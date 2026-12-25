@@ -3,36 +3,52 @@ import {
   LEDGER_SUMMARY_ACK_TAG,
   LEDGER_SUMMARY_TAG,
   LiveLedger,
+  estimateLiveImageTokens,
   estimateLiveTextTokens,
   type LedgerImage,
 } from "./ledger.js";
 import { resolveLiveParams } from "./params.js";
 
-function makeImage(seq: number, ts = 1_000_000 + seq * 100): LedgerImage {
+function makeImage(
+  seq: number,
+  ts = 1_000_000 + seq * 100,
+  width = 900,
+  height = 600,
+): LedgerImage {
   return {
     seq,
     ts,
-    width: 1280,
-    height: 800,
+    width,
+    height,
     dataUrl: `data:image/jpeg;base64,img_${String(seq)}`,
   };
 }
 
 describe("LiveLedger", () => {
-  it("estimates ASCII and CJK text tokens plus fixed image budget", () => {
+  it("estimates ASCII and CJK text tokens (1.2x weight) plus resolution-scaled image budget", () => {
     expect(estimateLiveTextTokens("abcd")).toBe(Math.ceil(4 / 3.5));
-    expect(estimateLiveTextTokens("\u4f60\u597d\u4e16\u754c")).toBe(4);
-    expect(estimateLiveTextTokens("\u4f60\u597dabcd")).toBe(
-      Math.ceil(2 + 4 / 3.5),
+    expect(estimateLiveTextTokens("\u4f60\u597d\u4e16\u754c")).toBe(
+      Math.ceil(4 * 1.2),
     );
+    expect(estimateLiveTextTokens("\u4f60\u597dabcd")).toBe(
+      Math.ceil(2 * 1.2 + 4 / 3.5),
+    );
+
+    expect(estimateLiveImageTokens({ width: 640, height: 360 })).toBe(512);
+    expect(estimateLiveImageTokens({ width: 900, height: 600 })).toBe(900);
+    expect(estimateLiveImageTokens({ width: 1280, height: 800 })).toBe(1600);
+    expect(estimateLiveImageTokens({ width: 0, height: 0 })).toBe(900);
 
     const ledger = new LiveLedger({
       systemPrompt: "System prompt",
     });
     const baseTokens = ledger.estimateTokens();
-    ledger.appendUser("Click button", [makeImage(1), makeImage(2)]);
+    ledger.appendUser("Click button", [
+      makeImage(1, 1_000_100, 900, 600),
+      makeImage(2, 1_000_200, 1280, 800),
+    ]);
     expect(ledger.estimateTokens()).toBe(
-      baseTokens + estimateLiveTextTokens("Click button") + 2 * 900,
+      baseTokens + estimateLiveTextTokens("Click button") + 900 + 1600,
     );
   });
 
@@ -274,10 +290,11 @@ describe("LiveLedger", () => {
     expect(ledger.prefixEpoch).toBe(0);
     expect(ledger.stats().attachedImages).toBe(7);
 
-    // At end-of-task idle rollover, rolloverIfIdle() prunes older unpinned images down to keepTurns (3) + pinned (1) = 4.
+    // At end-of-task idle rollover, rolloverIfIdle() prunes older unpinned images down to keepTurns (3) + pinned (1) = 4
+    // without forcing a redundant full-context prefill.
     expect(ledger.rolloverIfIdle()).toBe(true);
     expect(ledger.prefixEpoch).toBe(1);
-    expect(ledger.needsPrefill).toBe(true);
+    expect(ledger.needsPrefill).toBe(false);
     expect(ledger.stats().attachedImages).toBe(4);
 
     // Pinned opening turn wire object remains byte-identical across idle image pruning.
@@ -339,5 +356,63 @@ describe("LiveLedger", () => {
     const summaryTurn = ledger.turns.find((t) => t.tag === LEDGER_SUMMARY_TAG);
     expect(summaryTurn?.text).toContain("rabbit=bread");
     expect(summaryTurn?.text).toContain("[img seq=1]");
+  });
+
+  it("filters current prompts.ts boilerplate in summaries, preserves pinned Turn 0 in stripImagesForRemote without needsPrefill, and respects keepInitialFrame on 0.85 rollover", () => {
+    const params = resolveLiveParams({
+      contextWindowTokens: 12_000,
+      slowMaxTokens: 2_000,
+      evictHighRatio: 0.9,
+      rolloverIdleRatio: 0.85,
+      evictTargetRatio: 0.5,
+    });
+
+    // 1) stripImagesForRemote defaults preservePinned=true and does NOT set needsPrefill=true
+    const remoteLedger = new LiveLedger({
+      systemPrompt: "Remote system prompt",
+      params,
+      reserveOutputTokens: 2_000,
+      keepInitialFrame: true,
+    });
+    remoteLedger.appendUser("Pinned initial goal", [makeImage(1)], {
+      pinned: true,
+    });
+    remoteLedger.appendAssistant("click 10 10");
+    for (let i = 2; i <= 8; i += 1) {
+      remoteLedger.appendUser(
+        [
+          "[GEAR: REFLEX]",
+          "Timestamp: 2026-04-19T10:00:00.000+08:00",
+          "Active surface mode: GUIDE (read-only).",
+          "Timeline window available: 09:00 – 10:00.",
+          "Arbiter probes: roi_zoom X Y W H",
+          "Check the red crosshair on the newest frame first:",
+          "Audit the newest screenshot to confirm",
+          "Emit EXACTLY ONE mutating GUI command",
+          `Follow Arbiter next_plan: milestone_${String(i)}`,
+        ].join("\n"),
+        [makeImage(i)],
+      );
+      remoteLedger.appendAssistant("noop");
+    }
+    expect(remoteLedger.stripImagesForRemote(4, 2)).toBe(5);
+    expect(remoteLedger.needsPrefill).toBe(false);
+    // Pinned Turn 0 kept its image + 2 recent unpinned turns = 3 attached images
+    expect(remoteLedger.turns[0]?.images).toHaveLength(1);
+    expect(remoteLedger.stats().attachedImages).toBe(3);
+
+    // Push past 0.85 rollover with keepInitialFrame: true -> Turn 0 stays pinned, and summary preserves milestone_2 without boilerplate!
+    for (let i = 9; i <= 16; i += 1) {
+      remoteLedger.appendUser(`Goal: keep going ${String(i)}`, [makeImage(i)]);
+      remoteLedger.appendAssistant("noop");
+    }
+    expect(remoteLedger.rolloverIfIdle()).toBe(true);
+    expect(remoteLedger.turns[0]?.pinned).toBe(true);
+    expect(remoteLedger.turns[0]?.images[0]?.seq).toBe(1);
+    const summaryText =
+      remoteLedger.turns.find((t) => t.tag === LEDGER_SUMMARY_TAG)?.text ?? "";
+    expect(summaryText).toContain("Follow Arbiter next_plan: milestone_2");
+    expect(summaryText).not.toContain("[GEAR:");
+    expect(summaryText).not.toContain("Emit EXACTLY ONE");
   });
 });

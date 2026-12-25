@@ -24,6 +24,31 @@ const MIC_CHUNK_BYTES: usize = 960;
 const MIC_STATE_OFF: u8 = 0;
 const MIC_STATE_LISTENING: u8 = 1;
 const MIC_STATE_MUTED: u8 = 2;
+const SILENT_BUFFER_WARN_THRESHOLD: u32 = 75;
+
+#[derive(Default)]
+struct SilentMicDetector {
+    consecutive_silent: u32,
+    warned_in_episode: bool,
+}
+
+impl SilentMicDetector {
+    fn observe(&mut self, flagged_silent: bool, samples: &[u8]) -> bool {
+        let silent = flagged_silent || samples.iter().all(|&b| b == 0);
+        if silent {
+            self.consecutive_silent = self.consecutive_silent.saturating_add(1);
+            if !self.warned_in_episode && self.consecutive_silent >= SILENT_BUFFER_WARN_THRESHOLD {
+                self.warned_in_episode = true;
+                return true;
+            }
+            false
+        } else {
+            self.consecutive_silent = 0;
+            self.warned_in_episode = false;
+            false
+        }
+    }
+}
 
 const STREAMFLAGS_AUTOCONVERT_24K: u32 =
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -315,6 +340,7 @@ unsafe fn mic_worker(
         avail.store(true, Ordering::SeqCst);
 
         let mut staging: Vec<u8> = Vec::with_capacity(MIC_CHUNK_BYTES * 2);
+        let mut silent_detector = SilentMicDetector::default();
         while !shutdown.load(Ordering::SeqCst) {
             let cur_mode = mode.load(Ordering::SeqCst);
             if cur_mode == MIC_STATE_OFF {
@@ -350,11 +376,20 @@ unsafe fn mic_worker(
                         }
                     }
                 } else if byte_count > 0 {
-                    if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                    let flagged_silent =
+                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+                    let warned = if flagged_silent {
                         staging.resize(staging.len() + byte_count, 0);
+                        silent_detector.observe(true, &[])
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr, byte_count);
                         staging.extend_from_slice(slice);
+                        silent_detector.observe(false, slice)
+                    };
+                    if warned {
+                        eprintln!(
+                            "[skydive-audio] warning: 75 consecutive silent microphone capture buffers detected (check Windows microphone privacy settings or hardware mute)"
+                        );
                     }
                     while staging.len() >= MIC_CHUNK_BYTES {
                         while let Ok(cmd) = aec_rx.try_recv() {
@@ -438,6 +473,7 @@ unsafe fn tts_worker(
                         "playback_gen": cur_gen,
                         "route": route_name,
                         "aec_full_duplex": aec_duplex,
+                        "tail_ms": 0,
                     }),
                 ));
             }
@@ -622,5 +658,24 @@ mod tests {
         assert_eq!(block_align, 2);
         assert_eq!(avg_bytes, 48_000);
         assert_eq!(MIC_CHUNK_BYTES, 480 * 2);
+    }
+
+    #[test]
+    fn silent_mic_detector_warns_once_at_75_buffers_per_episode() {
+        let mut det = SilentMicDetector::default();
+        let zero_buf = [0u8; 96];
+        for _ in 0..74 {
+            assert!(!det.observe(false, &zero_buf));
+        }
+        assert!(det.observe(false, &zero_buf));
+        for _ in 0..20 {
+            assert!(!det.observe(true, &[]));
+        }
+        // Non-zero audio resets episode so a subsequent silent episode warns once again.
+        assert!(!det.observe(false, &[0, 4, 0, 0]));
+        for _ in 0..74 {
+            assert!(!det.observe(true, &[]));
+        }
+        assert!(det.observe(true, &[]));
     }
 }

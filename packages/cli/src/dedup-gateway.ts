@@ -79,8 +79,54 @@ function isLoopbackHostname(hostname: string): boolean {
   return lower === "127.0.0.1" || lower === "localhost" || lower === "::1";
 }
 
-function validateGatewayRequestSecurity(
-  req: http.IncomingMessage,
+function parseStrictHostAuthority(
+  rawHost: string,
+): { readonly hostOnly: string; readonly valid: boolean } {
+  const trimmed = rawHost.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    return { hostOnly: "", valid: false };
+  }
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1) {
+      return { hostOnly: "", valid: false };
+    }
+    const hostOnly = trimmed.slice(0, closeIdx + 1);
+    const suffix = trimmed.slice(closeIdx + 1);
+    if (suffix !== "") {
+      if (!/^:\d+$/.test(suffix)) {
+        return { hostOnly: "", valid: false };
+      }
+      const port = Number(suffix.slice(1));
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return { hostOnly: "", valid: false };
+      }
+    }
+    return { hostOnly, valid: true };
+  }
+  const parts = trimmed.split(":");
+  if (parts.length > 2) {
+    return { hostOnly: "", valid: false };
+  }
+  const hostOnly = parts[0] ?? "";
+  if (!hostOnly) {
+    return { hostOnly: "", valid: false };
+  }
+  if (parts.length === 2) {
+    const portStr = parts[1] ?? "";
+    if (!/^\d+$/.test(portStr)) {
+      return { hostOnly: "", valid: false };
+    }
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { hostOnly: "", valid: false };
+    }
+  }
+  return { hostOnly, valid: true };
+}
+
+export function validateGatewayRequestSecurity(
+  req: Pick<http.IncomingMessage, "url" | "headers">,
   boundHost: string,
 ):
   | { readonly ok: true }
@@ -94,12 +140,30 @@ function validateGatewayRequestSecurity(
     return { ok: false, status: 400, error: "invalid_request_path" };
   }
 
+  const secFetchSiteHeader = req.headers["sec-fetch-site"];
+  if (secFetchSiteHeader !== undefined) {
+    const values = Array.isArray(secFetchSiteHeader)
+      ? secFetchSiteHeader
+      : [secFetchSiteHeader];
+    const site = values.length === 1 ? values[0]?.trim().toLowerCase() : "";
+    if (site !== "same-origin" && site !== "none") {
+      return { ok: false, status: 403, error: "forbidden_sec_fetch_site" };
+    }
+  }
+
   const originHeader = req.headers.origin;
+  if (Array.isArray(originHeader) && originHeader.length > 1) {
+    return { ok: false, status: 403, error: "forbidden_origin" };
+  }
   const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
   if (origin !== undefined) {
     try {
       const parsedOrigin = new URL(origin);
-      if (!isLoopbackHostname(parsedOrigin.hostname)) {
+      if (
+        (parsedOrigin.protocol !== "http:" &&
+          parsedOrigin.protocol !== "https:") ||
+        !isLoopbackHostname(parsedOrigin.hostname)
+      ) {
         return { ok: false, status: 403, error: "forbidden_origin" };
       }
     } catch {
@@ -109,12 +173,13 @@ function validateGatewayRequestSecurity(
 
   if (isLoopbackHostname(boundHost)) {
     const hostHeader = req.headers.host;
+    if (Array.isArray(hostHeader) && hostHeader.length > 1) {
+      return { ok: false, status: 403, error: "forbidden_host" };
+    }
     const rawHost = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
     if (rawHost !== undefined) {
-      const hostOnly = rawHost.startsWith("[")
-        ? rawHost.slice(0, rawHost.indexOf("]") + 1)
-        : (rawHost.split(":", 1)[0] ?? "");
-      if (!isLoopbackHostname(hostOnly)) {
+      const parsedHost = parseStrictHostAuthority(rawHost);
+      if (!parsedHost.valid || !isLoopbackHostname(parsedHost.hostOnly)) {
         return { ok: false, status: 403, error: "forbidden_host" };
       }
     }

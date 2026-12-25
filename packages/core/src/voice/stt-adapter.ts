@@ -4,6 +4,15 @@ import {
   normalizeLoopbackApiV1BaseUrl,
 } from "../transport/loopback-http.js";
 
+export const DEFAULT_STT_REQUEST_TIMEOUT_MS = 15_000;
+
+const SENSEVOICE_TAG_RE = /<\|[^|]+\|>/g;
+
+/** Strips SenseVoice inline emotion/language/event tags such as `<|BGM|>`, `<|Laughter|>`, `<|HAPPY|>`. */
+export function stripSenseVoiceTags(text: string): string {
+  return text.replace(SENSEVOICE_TAG_RE, "").trim();
+}
+
 export interface SttTranscribeOptions {
   readonly language?: string;
   readonly signal?: AbortSignal;
@@ -67,6 +76,7 @@ export interface OpenAiCompatibleSttAdapterOptions {
   readonly model?: string;
   readonly loopbackOnly?: boolean;
   readonly preferredSampleRate?: number;
+  readonly timeoutMs?: number;
   readonly fetchFn?: FetchLike;
 }
 
@@ -77,6 +87,7 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
   readonly #baseUrl: string;
   readonly #apiKey: string;
   readonly #model: string;
+  readonly #timeoutMs: number;
   readonly #fetchFn: FetchLike;
 
   constructor(options: OpenAiCompatibleSttAdapterOptions = {}) {
@@ -102,6 +113,11 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
     }
     this.id = options.id ?? `stt:${this.#model}`;
     this.#apiKey = options.apiKey ?? "";
+    const rawTimeout = options.timeoutMs ?? DEFAULT_STT_REQUEST_TIMEOUT_MS;
+    this.#timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.round(rawTimeout)
+        : DEFAULT_STT_REQUEST_TIMEOUT_MS;
   }
 
   async transcribe(
@@ -127,13 +143,18 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
       headers.authorization = `Bearer ${this.#apiKey}`;
     }
 
+    const timeoutSignal = AbortSignal.timeout(this.#timeoutMs);
+    const requestSignal = options.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
     const response = await this.#fetchFn(
       `${this.#baseUrl}/audio/transcriptions`,
       {
         method: "POST",
         headers,
         body: form,
-        signal: options.signal,
+        signal: requestSignal,
       },
     );
     if (!response.ok) {
@@ -144,9 +165,9 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
     let text: string;
     if (contentType.includes("application/json")) {
       const json = (await response.json()) as { readonly text?: unknown };
-      text = typeof json.text === "string" ? json.text.trim() : "";
+      text = typeof json.text === "string" ? stripSenseVoiceTags(json.text) : "";
     } else {
-      text = (await response.text()).trim();
+      text = stripSenseVoiceTags(await response.text());
     }
 
     return {

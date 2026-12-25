@@ -11,6 +11,7 @@ export const SILERO_VAD_WINDOW_MS =
   (SILERO_VAD_WINDOW_SAMPLES / SILERO_VAD_SAMPLE_RATE) * 1000;
 export const SILERO_VAD_ONSET_PROBABILITY = 0.5;
 export const SILERO_VAD_OFFSET_PROBABILITY = 0.35;
+export const SILERO_VAD_DEFAULT_SPEECH_DBFS = -50.0;
 
 export interface NeuralVadModel {
   predict(window16k512: Int16Array): Promise<number> | number;
@@ -186,6 +187,17 @@ export function tryLoadSileroVadBinding(
   const pushCandidate = (specifier: string | undefined): void => {
     const trimmed = specifier?.trim();
     if (!trimmed || seen.has(trimmed)) return;
+    const ext = path.extname(trimmed).toLowerCase();
+    if (
+      ext === ".onnx" ||
+      ext === ".ort" ||
+      ext === ".bin" ||
+      ext === ".json" ||
+      ext === ".wasm" ||
+      ext === ".mjs"
+    ) {
+      return;
+    }
     seen.add(trimmed);
     candidates.push(trimmed);
   };
@@ -203,8 +215,19 @@ export function tryLoadSileroVadBinding(
     for (const rawExtra of options.extraPaths) {
       const extra = rawExtra?.trim();
       if (!extra) continue;
+      const ext = path.extname(extra).toLowerCase();
+      if (
+        ext === ".onnx" ||
+        ext === ".ort" ||
+        ext === ".bin" ||
+        ext === ".json" ||
+        ext === ".wasm" ||
+        ext === ".mjs"
+      ) {
+        continue;
+      }
       pushCandidate(extra);
-      if (target) {
+      if (target && ext !== ".node" && ext !== ".js" && ext !== ".cjs") {
         const subpkgParts = target.subpkg.split("/");
         pushCandidate(path.join(extra, target.nodeFile));
         pushCandidate(path.join(extra, ...subpkgParts));
@@ -461,6 +484,18 @@ function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
+function computeWindowRmsDbfs(samples: Int16Array): number {
+  if (samples.length <= 0) return -120;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i] ?? 0;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length) / 32768.0;
+  if (rms <= 1e-6) return -120;
+  return Math.max(-120, 20 * Math.log10(rms));
+}
+
 export class SileroVadInferenceError extends Error {
   constructor(message: string, options?: { readonly cause?: unknown }) {
     super(message, options);
@@ -471,6 +506,11 @@ export class SileroVadInferenceError extends Error {
 export interface SileroVadOptions extends EnergyVadOptions {
   readonly onsetProbability?: number;
   readonly offsetProbability?: number;
+  /**
+   * Near-field RMS energy floor in dBFS required to gate speech onset
+   * (defaults to `-50.0` dBFS; pass `false` or `-Infinity` to disable).
+   */
+  readonly speechDbfs?: number | false;
   /** Set `true` when the caller already warm-checked this `NeuralVadModel` instance. */
   readonly prewarmed?: boolean;
 }
@@ -493,6 +533,7 @@ export class SileroVAD {
   readonly #preRollLimit: number;
   readonly #onsetProb: number;
   readonly #offsetProb: number;
+  readonly #speechDbfs: number | undefined;
   readonly #resampler: Stateful16kResampler;
 
   #warmed = false;
@@ -530,6 +571,14 @@ export class SileroVAD {
     this.#onsetProb = options.onsetProbability ?? SILERO_VAD_ONSET_PROBABILITY;
     this.#offsetProb =
       options.offsetProbability ?? SILERO_VAD_OFFSET_PROBABILITY;
+    const rawSpeechDbfs =
+      options.speechDbfs === undefined
+        ? SILERO_VAD_DEFAULT_SPEECH_DBFS
+        : options.speechDbfs;
+    this.#speechDbfs =
+      rawSpeechDbfs !== false && Number.isFinite(rawSpeechDbfs)
+        ? rawSpeechDbfs
+        : undefined;
     this.#warmed = options.prewarmed === true;
     this.#resampler = createDetector16kResampler(this.#sampleRate);
   }
@@ -834,7 +883,16 @@ export class SileroVAD {
       if (prob > maxProbability) maxProbability = prob;
       totalWindows += 1;
 
+      const windowDbfs =
+        this.#speechDbfs !== undefined
+          ? computeWindowRmsDbfs(windowCopy)
+          : 0;
+      const passesEnergyFloor =
+        this.#speechDbfs === undefined ||
+        windowDbfs >=
+          (this.#inSpeech ? this.#speechDbfs - 6.0 : this.#speechDbfs);
       const voiced =
+        passesEnergyFloor &&
         prob >= (this.#inSpeech ? this.#offsetProb : this.#onsetProb);
       this.#inSpeech = voiced;
       if (voiced) {

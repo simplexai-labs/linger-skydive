@@ -6,7 +6,6 @@
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import path from "node:path";
 import {
   FrameRing,
   MultiDisplayComposition,
@@ -347,6 +346,26 @@ function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
         360,
       ];
       break;
+    case "box":
+      verb = "highlight";
+      category = "guide";
+      args = [
+        Number(cmd.args.x ?? 0),
+        Number(cmd.args.y ?? 0),
+        Number(cmd.args.w ?? 20),
+        Number(cmd.args.h ?? 20),
+      ];
+      break;
+    case "arrow":
+      verb = "arrow";
+      category = "guide";
+      args = [
+        Number(cmd.args.x1 ?? 0),
+        Number(cmd.args.y1 ?? 0),
+        Number(cmd.args.x2 ?? 0),
+        Number(cmd.args.y2 ?? 0),
+      ];
+      break;
     case "label":
     case "caption":
       verb = "label";
@@ -493,6 +512,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastAgentSayText: string | undefined;
   #lastAgentSayAtMs: number | undefined;
   #directActionAbort: AbortController | undefined;
+  #directActionCoordinateSpaceOverride: ResolvedCoordinateSpace | undefined;
   #activeDirectActionCount = 0;
   #directActionChain: Promise<void> = Promise.resolve();
 
@@ -734,6 +754,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
     this.#executor = new CompanionExecutor({
       transport: this.#server,
+      targetOs: this.#targetOs === "windows" ? "windows" : "macos",
       getMode: () => this.#settings.mode,
       getSessionId: () => this.#sessionId,
       getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
@@ -891,14 +912,12 @@ export class LiveSkydiveHost extends EventEmitter {
           : this.#modelClient),
     );
 
-    const historyDbPath =
-      options.episodicVaultPath ??
-      (options.storagePath && options.storagePath !== ":memory:"
-        ? path.join(options.storagePath, "episodic-timeline.sqlite")
-        : ":memory:");
-
     const liveHistory = new LiveHistory({
-      dbPath: historyDbPath,
+      ...(options.episodicVaultPath
+        ? { dbPath: options.episodicVaultPath }
+        : options.storagePath && options.storagePath !== ":memory:"
+          ? { storagePath: options.storagePath }
+          : { dbPath: ":memory:" }),
       ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
       clock: this.#clock,
     });
@@ -1075,7 +1094,10 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#companionCapabilities.has("playback_state")
           ? this.#companionPlayedMs
           : undefined,
-      isAgentBusy: () => this.isRunning || this.#loop.isSoftPaused,
+      isAgentBusy: () =>
+        this.isRunning ||
+        this.#loop.state === "watching" ||
+        this.#loop.isSoftPaused,
       isMicSuppressed: () => this.#micSuppressed(),
       isAgentSpeaking: () => this.#companionSpeaking || this.#ttsStreaming,
       isSpeakerEchoGated: () => this.#isSpeakerEchoGated(),
@@ -1124,6 +1146,7 @@ export class LiveSkydiveHost extends EventEmitter {
           return;
         }
         this.#resetPartialStopTracker();
+        this.#triggerRouter.onUtteranceStart();
         this.emit("voiceTranscript", trimmed);
         if (this.#server.isClientConnected && !this.isRunning) {
           this.#server.sendJson("computer.label.updated", {
@@ -1149,6 +1172,9 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
+        if (this.#loop.state === "watching") {
+          this.#loop.softPause(true);
+        }
       },
       onSpeechOnset: () => {
         this.#holdForSpeech();
@@ -1191,7 +1217,10 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       },
       onExecuteDirectActionLine: async (rawLine, mode) => {
-        await this.executeDirectActionLine(rawLine, { modeOverride: mode });
+        await this.executeDirectActionLine(rawLine, {
+          modeOverride: mode,
+          coordinateSpaceOverride: "norm1000",
+        });
       },
       onStopRequested: (reason, automatic) => {
         if (!automatic) {
@@ -2184,6 +2213,10 @@ export class LiveSkydiveHost extends EventEmitter {
     return this.#permissions;
   }
 
+  getCompanionCapabilities(): readonly string[] {
+    return [...this.#companionCapabilities];
+  }
+
   async requestPermission(
     permission: SkydivePermissionName,
     action: SkydivePermissionAction,
@@ -2588,6 +2621,7 @@ export class LiveSkydiveHost extends EventEmitter {
     options: {
       readonly signal?: AbortSignal;
       readonly modeOverride?: SkydiveMode;
+      readonly coordinateSpaceOverride?: ResolvedCoordinateSpace;
     } = {},
   ): Promise<{
     readonly ok: boolean;
@@ -2641,6 +2675,11 @@ export class LiveSkydiveHost extends EventEmitter {
       });
       this.#directActionAbort = controller;
       const exec = this.#customExecutor ?? this.#executor;
+      const prevCoordOverride = this.#directActionCoordinateSpaceOverride;
+      if (options.coordinateSpaceOverride !== undefined) {
+        this.#directActionCoordinateSpaceOverride =
+          options.coordinateSpaceOverride;
+      }
       exec.beginTask();
       try {
         const res = await exec.execute(
@@ -2658,6 +2697,7 @@ export class LiveSkydiveHost extends EventEmitter {
           ...(res.landing !== undefined ? { landing: res.landing } : {}),
         };
       } finally {
+        this.#directActionCoordinateSpaceOverride = prevCoordOverride;
         options.signal?.removeEventListener("abort", onExternalAbort);
         await exec.endTask().catch(() => undefined);
         if (this.#directActionAbort === controller) {
@@ -3691,6 +3731,10 @@ export class LiveSkydiveHost extends EventEmitter {
   ): Promise<LiveHostTurnResult> {
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
+    this.#triggerRouter.resetWatchBackoff();
+    if (source === "text" && text.trim().length > 0) {
+      this.#voice.noteContext(text.trim());
+    }
     if (
       this.#speechHeld ||
       this.#pendingSpeechSeq !== undefined ||
@@ -3779,7 +3823,9 @@ export class LiveSkydiveHost extends EventEmitter {
             alignAc.signal,
           );
         if (switched && !alignAc.signal.aborted) {
-          await this.#frameStore.waitFresh(prevFrame?.seq ?? 0, 450);
+          const afterFrameTs =
+            prevFrame?.captureMonotonicMs ?? prevFrame?.ts ?? this.#clock();
+          await this.#frameStore.waitFresh(afterFrameTs, 450);
         }
       } catch {
         // Non-fatal pre-turn display alignment.
@@ -4212,6 +4258,10 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#speechHeld = false;
       this.#nativeComputerHeld = false;
       this.#pendingSpeechSeq = undefined;
+      this.#frameStore.setNativeSelfExcluded(
+        this.#targetOs === "macos" ||
+          this.#companionCapabilities.has("hud.capture_excluded"),
+      );
 
       this.#server.sendJson("session.created", {
         session_id: this.#sessionId,
@@ -4476,11 +4526,13 @@ export class LiveSkydiveHost extends EventEmitter {
         const hadPendingWaiter =
           msg.data.reason === "stale_lease_epoch" &&
           msg.data.cmd_id !== undefined &&
-          this.#executor.inFlightReceiptCount > 0;
+          this.#executor.hasPendingReceipt(msg.data.cmd_id);
         this.#executor.onInputNack(msg.data);
 
-        if (hadPendingWaiter) {
-          // CompanionExecutor handles single lease re-acquire + resend (§12).
+        if (msg.data.reason === "stale_lease_epoch") {
+          // CompanionExecutor handles single lease re-acquire + resend when in flight (§12);
+          // late NACKs arriving after receipt timeout must not kill the active task.
+          void hadPendingWaiter;
           this.emit("inputNack", msg.data);
           break;
         }
@@ -4496,6 +4548,26 @@ export class LiveSkydiveHost extends EventEmitter {
         } else if (msg.data.reason === "protected_app") {
           this.#updatePrivacyState(true, false);
           void this.#loop.stop("nack:protected_app");
+        } else if (msg.data.reason === "tcc_denied") {
+          this.#notifyPermissionBlocked(
+            {
+              missing: ["accessibility"],
+              relaunchRequired: false,
+              mode: this.#settings.mode,
+              source: "voice",
+              permissions: this.#permissions,
+            },
+            { showReplyBubble: true },
+          );
+          void this.#loop.stop("nack:tcc_denied");
+        } else if (msg.data.reason === "user_stop") {
+          // Single-Escape task-level interrupt: stops active turn & TTS while
+          // preserving hands-free voice listening (`escPaused` stays false).
+          this.#directActionAbort?.abort();
+          this.#releaseSpeechHold();
+          this.#clearPlaybackEchoState();
+          this.#abortStreamingTts();
+          void this.#loop.stop("user_esc");
         } else if (msg.data.reason === "escape_killswitch") {
           this.stopSession("escape_killswitch");
         } else {
@@ -4621,7 +4693,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "input.audio.start": {
         if (this.#micSuppressed()) break;
-        this.#triggerRouter.setUserSpeaking(true);
+        if (msg.data.until_release === true) {
+          this.#triggerRouter.setUserSpeaking(true);
+        }
         this.#voice.handleAudioStart(
           msg.data.sample_rate,
           msg.data.until_release,
@@ -4649,9 +4723,14 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
-        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
-          // Even when ignored on the host, acknowledge & release any legacy
-          // companion speech_hold_v2 lock so subsequent commands never deadlock.
+        if (
+          this.#micSuppressed() ||
+          this.#isSpeakerEchoGated() ||
+          (this.#resolvedVoiceSttMode() === "server" && this.#voice.isHandsFree)
+        ) {
+          // In server hands-free mode, host-side Silero VAD is the sole speech
+          // authority; acknowledge & release any legacy companion speech_hold_v2
+          // lock so commands never deadlock on stale_context.
           this.#acknowledgeCompanionHoldRelease(msg.data.seq);
           break;
         }
@@ -4671,11 +4750,19 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "voice.speculative_pause": {
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        if (
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree &&
+          !msg.data.partial_text?.trim()
+        ) {
+          break;
+        }
         if (msg.data.partial_text?.trim()) {
           if (this.#handleIncomingPartialTranscript(msg.data.partial_text)) {
             break;
           }
         }
+        this.#loop.softPause(true);
         this.#voice.handleSpeculativePause(
           msg.data.seq,
           msg.data.pause_ms,
@@ -4686,6 +4773,13 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "voice.speech_resumed": {
         if (this.#micSuppressed()) break;
+        if (
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree
+        ) {
+          break;
+        }
+        this.#loop.softPause(false);
         this.#voice.handleSpeechResumed(msg.data.seq);
         break;
       }
@@ -4693,16 +4787,31 @@ export class LiveSkydiveHost extends EventEmitter {
       case "audio.clear": {
         this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
-        if (msg.data.reason === "escape" || msg.data.reason === "stop") {
+        if (msg.data.reason === "escape") {
+          this.#releaseSpeechHold();
+          if (
+            !(
+              this.#resolvedVoiceSttMode() === "server" &&
+              this.#voice.isHandsFree
+            )
+          ) {
+            this.#voice.resetSession();
+            this.#triggerRouter.onStop();
+            this.#triggerRouter.setEscPaused(true);
+          }
+          void this.#loop.stop("user_esc");
+          if (
+            this.#resolvedVoiceSttMode() === "server" &&
+            this.#voice.isHandsFree
+          ) {
+            this.emit("audioClear", msg.data);
+            break;
+          }
+        } else if (msg.data.reason === "stop") {
           this.#releaseSpeechHold();
           this.#voice.resetSession();
           this.#triggerRouter.onStop();
-          if (msg.data.reason === "escape") {
-            this.#triggerRouter.setEscPaused(true);
-          }
-          void this.#loop.stop(
-            msg.data.reason === "escape" ? "user_esc" : "user_stop",
-          );
+          void this.#loop.stop("user_stop");
         }
         this.#voice.handleAudioClear(msg.data.reason);
         this.emit("audioClear", msg.data);
@@ -4710,6 +4819,10 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "audio.playback_state": {
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
         if (typeof msg.data.playback_gen === "number") {
           if (msg.data.playback_gen < this.#companionPlaybackGen) break;
           this.#companionPlaybackGen = msg.data.playback_gen;
@@ -4717,11 +4830,10 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#negotiatedCapabilities.supportsPlaybackGeneration ||
           this.#companionPlaybackGen > 0
         ) {
+          // Route-only notification without `playback_gen`: update audio route
+          // above without clobbering active `companionSpeaking` state.
+          this.emit("playbackState", msg.data);
           break;
-        }
-        const route = msg.data.route;
-        if (route === "speaker" || route === "headphones") {
-          this.#audioOutputRoute = route;
         }
         this.#companionAecFullDuplex =
           this.#allowHardwareVerifiedSpeakerFullDuplex &&
@@ -4809,7 +4921,11 @@ export class LiveSkydiveHost extends EventEmitter {
           void this.#voice.handleAudioEnd(true);
         } else if (!wasSuppressed && this.#micSuppressed()) {
           this.#releaseSpeechHold();
-          this.#voice.handleAudioClear("voice_reconfigure");
+          if (this.#privacyHoldActive) {
+            this.#voice.handleAudioClear("voice_reconfigure");
+          } else {
+            void this.#voice.flushActiveUtteranceOnPause();
+          }
         } else if (
           msg.data.state === "listening" &&
           !this.#privacyHoldActive &&
@@ -4988,8 +5104,13 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
     if (isPrivacyProtected) {
+      const enteringHold = !this.#privacyHoldActive;
       this.#privacyHoldActive = true;
       this.#memory?.setPrivacyHold(true);
+      if (enteringHold) {
+        this.#releaseSpeechHold();
+        this.#voice.handleAudioClear("voice_reconfigure");
+      }
       if (!isSecureInput) {
         this.#frameRing.clearSensitive();
       }
@@ -5092,12 +5213,14 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     if (triage.decision === "drop") {
-      const windowCutoff = now - 20_000;
-      this.#recentDroppedVoiceTimestamps =
-        this.#recentDroppedVoiceTimestamps.filter((ts) => ts >= windowCutoff);
-      this.#recentDroppedVoiceTimestamps.push(now);
-      if (this.#recentDroppedVoiceTimestamps.length >= 3) {
-        this.#adaptiveHoldBypassUntilMs = now + 20_000;
+      if (triage.reason !== "tts_echo") {
+        const windowCutoff = now - 20_000;
+        this.#recentDroppedVoiceTimestamps =
+          this.#recentDroppedVoiceTimestamps.filter((ts) => ts >= windowCutoff);
+        this.#recentDroppedVoiceTimestamps.push(now);
+        if (this.#recentDroppedVoiceTimestamps.length >= 3) {
+          this.#adaptiveHoldBypassUntilMs = now + 20_000;
+        }
       }
       // Transient UI caption only: zero Vault, ledger, sessionHistory, or memory persistence.
       this.#sendUserCaption(trimmed, true, "voice");
@@ -5201,22 +5324,32 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#pendingSpeechSeq = undefined;
     this.#clearSpeechHoldWatchdog();
 
-    // Hard 2.5 s per-utterance hold cap (F6) so continuous room/TV audio can
-    // never starve an active Drive task indefinitely.
+    // Per-utterance hold cap (F6) so continuous room/TV audio can never starve
+    // an active Drive task indefinitely, while extending up to 8s when Silero
+    // neural VAD confirms the user is actively speaking a multi-second sentence.
     const capEpoch = this.#speechHoldEpoch;
-    const capTimer = setTimeout(() => {
-      this.#speechHoldMaxCapTimer = undefined;
-      if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
-        return;
-      }
-      this.#logger.info("skydive.voice.speech_hold_cap_released", {
-        speechSeq,
-        holdEpoch: capEpoch,
-      });
-      this.#releaseSpeechHold("allow");
-    }, 2_500);
-    capTimer.unref?.();
-    this.#speechHoldMaxCapTimer = capTimer;
+    const armHoldCap = (delayMs: number): void => {
+      const capTimer = setTimeout(() => {
+        this.#speechHoldMaxCapTimer = undefined;
+        if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
+          return;
+        }
+        const heldSoFarMs =
+          this.#clock() - (this.#speechHoldStartedAtMs ?? now);
+        if (this.#voice.isVadActive && heldSoFarMs < 8_000) {
+          armHoldCap(Math.min(1_000, Math.max(200, 8_000 - heldSoFarMs)));
+          return;
+        }
+        this.#logger.info("skydive.voice.speech_hold_cap_released", {
+          speechSeq,
+          holdEpoch: capEpoch,
+        });
+        this.#releaseSpeechHold("allow");
+      }, delayMs);
+      capTimer.unref?.();
+      this.#speechHoldMaxCapTimer = capTimer;
+    };
+    armHoldCap(2_500);
 
     // In server-STT mode (Silero neural VAD on host + RMS VAD on companion),
     // a brief non-speech sound (mouse click, breath, desk noise) can trip the
@@ -5543,6 +5676,9 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #resolveEffectiveCoordinateSpace(): ResolvedCoordinateSpace {
+    if (this.#directActionCoordinateSpaceOverride !== undefined) {
+      return this.#directActionCoordinateSpaceOverride;
+    }
     if (
       this.#settings.coordinateSpace === "pixels" ||
       this.#settings.coordinateSpace === "norm1000"

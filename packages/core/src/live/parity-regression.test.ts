@@ -587,8 +587,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       monotonic_ms: 2000,
     });
 
-    // Track U3: Companion `speech_hold_v2` lock is acknowledged immediately with `held: false`
-    // (never `held: true`), while the TS-side speech gate auto-releases after the 1.2s server-VAD watchdog.
+    // In server hands-free mode, host Silero VAD is the sole speech authority:
+    // residual companion RMS speech_onset must NEVER lock held=true and immediately releases speech_hold_v2.
     await vi.waitFor(
       () => {
         expect(holds.some((h) => h.held === false && h.speech_seq === 42)).toBe(
@@ -598,15 +598,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       { timeout: 1_000 },
     );
     expect(holds.some((h) => h.held === true)).toBe(false);
-
-    // Watchdog auto-releases the TS speech gate (~1.2s) because host VAD never saw speech.
-    await vi.waitFor(
-      () => {
-        expect(host.getFullDuplexRuntimeSnapshot().voiceTriage.holdCount).toBe(
-          1,
-        );
-      },
-      { timeout: 3_000 },
+    expect(holds.some((h) => h.held === true && h.speech_seq === 42)).toBe(
+      false,
     );
 
     await host.stop();

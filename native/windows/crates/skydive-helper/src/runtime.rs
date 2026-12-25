@@ -14,6 +14,8 @@ pub fn monotonic_ms() -> f64 {
     ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
+const DOUBLE_ESCAPE_WINDOW_MS: f64 = 450.0;
+
 fn paint_delay(d: &Value) -> Duration {
     if d["mode"] == "drive"
         && d["cmds"]
@@ -169,13 +171,30 @@ struct Session {
     protected: Vec<String>,
     batch: u64,
     hold_epoch: u64,
+    exclusion_epoch: Option<u64>,
+    playback_gen: u64,
+    tts_speaking: bool,
+    audio_route: Option<String>,
     mic_seq: u32,
     mic_streaming: bool,
+    live_listening: bool,
+    label_turn_active: bool,
+    command_executing: bool,
+    has_held_inputs: bool,
+    last_escape_mono_ms: Option<f64>,
     pending_confirm: Option<PendingConfirm>,
     approved_guardian: Option<ApprovedGuardian>,
 }
 
 impl Session {
+    fn is_turn_active(&self) -> bool {
+        self.label_turn_active || self.command_executing || self.has_held_inputs
+    }
+
+    fn is_driving_active(&self) -> bool {
+        self.active && !self.reviewing && !self.held && self.mode == "drive" && self.is_turn_active()
+    }
+
     fn reset(&mut self, b: &mut impl Backend) -> Result<()> {
         let _ = b.set_driving(false);
         self.driving = false;
@@ -192,6 +211,86 @@ impl Session {
         self.pinned = None;
         self.held = false;
         self.reviewing = false;
+        self.label_turn_active = false;
+        self.command_executing = false;
+        self.has_held_inputs = false;
+        self.tts_speaking = false;
+        self.last_escape_mono_ms = None;
+        Ok(())
+    }
+
+    fn emit_input_nack(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        data: Value,
+    ) -> Result<()> {
+        let reason = data["reason"].as_str().unwrap_or("");
+        let _ = b.set_driving(false);
+        self.driving = false;
+        self.turn_active = false;
+        self.standalone_drive_deadline = None;
+        b.release_checked()?;
+        self.has_held_inputs = false;
+        self.command_executing = false;
+        self.label_turn_active = false;
+        self.cancel_pending_confirm(b, w, true)?;
+        if !self.history.is_empty() {
+            self.retire_observations();
+            self.generation += 1;
+        }
+        if self.window_only && reason != "user_stop" {
+            self.reset(b)?;
+            self.active = false;
+            let _ = b.active(false);
+        }
+        w.send("computer.input.nack", data)
+    }
+
+    fn handle_escape_key(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        mono_ms: f64,
+    ) -> Result<()> {
+        if self.pending_confirm.is_some() {
+            self.last_escape_mono_ms = None;
+            return self.handle_guardian_key(b, w, "escape");
+        }
+        let is_double = self
+            .last_escape_mono_ms
+            .is_some_and(|prev| mono_ms >= prev && (mono_ms - prev) <= DOUBLE_ESCAPE_WINDOW_MS);
+        let turn_or_tts = self.is_turn_active() || self.tts_speaking;
+        if is_double && (turn_or_tts || self.live_listening || self.last_escape_mono_ms.is_some()) {
+            self.last_escape_mono_ms = None;
+            if self.tts_speaking {
+                self.tts_speaking = false;
+            }
+            b.clear_tts();
+            self.live_listening = false;
+            return self.emit_input_nack(
+                b,
+                w,
+                json!({"reason": "escape_killswitch", "scope": "all", "held_released": []}),
+            );
+        }
+        if turn_or_tts {
+            self.last_escape_mono_ms = Some(mono_ms);
+            if self.tts_speaking {
+                self.tts_speaking = false;
+                b.clear_tts();
+            }
+            return self.emit_input_nack(
+                b,
+                w,
+                json!({"reason": "user_stop", "scope": "all", "held_released": []}),
+            );
+        }
+        if self.live_listening {
+            self.last_escape_mono_ms = Some(mono_ms);
+            return Ok(());
+        }
+        self.last_escape_mono_ms = None;
         Ok(())
     }
 
@@ -352,37 +451,58 @@ impl Session {
             match kind {
                 "guardian.key" => {
                     if let Some(key) = data["key"].as_str() {
+                        self.last_escape_mono_ms = None;
                         self.handle_guardian_key(b, w, key)?;
                     }
                 }
+                "input.escape" => {
+                    let mono_ms = data["mono_ms"].as_f64().unwrap_or_else(monotonic_ms);
+                    self.handle_escape_key(b, w, mono_ms)?;
+                }
+                "input.takeover" => {
+                    if self.is_driving_active() || self.driving {
+                        let scope = data["scope"].as_str().unwrap_or("all");
+                        self.emit_input_nack(
+                            b,
+                            w,
+                            json!({
+                                "reason": "user_takeover",
+                                "scope": scope,
+                                "held_released": [],
+                            }),
+                        )?;
+                    }
+                }
                 "computer.input.nack" => {
-                    let _ = b.set_driving(false);
-                    self.driving = false;
-                    self.turn_active = false;
-                    self.standalone_drive_deadline = None;
-                    b.release_checked()?;
-                    self.cancel_pending_confirm(b, w, true)?;
-                    if !self.history.is_empty() {
-                        self.retire_observations();
-                        self.generation += 1;
-                    }
-                    if self.window_only {
-                        self.reset(b)?;
-                        self.active = false;
-                        let _ = b.active(false);
-                    }
                     let is_killswitch = data["reason"] == "escape_killswitch";
-                    w.send(kind, data)?;
+                    self.emit_input_nack(b, w, data)?;
                     if is_killswitch {
                         b.clear_tts();
                         w.send("ui.action", json!({"action": "stop"}))?;
                     }
                 }
+                "audio.playback.state" => {
+                    if let Some(gen_id) = data["playback_gen"].as_u64() {
+                        self.playback_gen = self.playback_gen.max(gen_id);
+                    }
+                    if let Some(speaking) = data["speaking"].as_bool() {
+                        self.tts_speaking = speaking;
+                    }
+                    if let Some(route) = data["route"].as_str() {
+                        self.audio_route = Some(route.to_owned());
+                    }
+                    w.send(kind, data)?;
+                }
                 "audio.route" => {
                     if let Some(route) = data["route"].as_str() {
+                        self.audio_route = Some(route.to_owned());
                         w.send(
                             "audio.playback_state",
-                            json!({"playing":false,"route":route}),
+                            json!({
+                                "playing": self.tts_speaking,
+                                "route": route,
+                                "playback_gen": self.playback_gen,
+                            }),
                         )?;
                     }
                 }
@@ -390,12 +510,19 @@ impl Session {
                     let action = data["action"].as_str().unwrap_or("");
                     if action == "escape" {
                         b.clear_tts();
+                        self.tts_speaking = false;
                         if self.launcher_visible {
                             self.launcher_visible = false;
                             b.hud_event("capsule.visibility", &json!({"visible": false}));
                             w.send(
                                 "launcher.state",
                                 json!({"visible":false,"working":self.turn_active,"state":"idle","settings_ready":true}),
+                            )?;
+                        } else if self.turn_active || self.driving || self.is_turn_active() {
+                            self.emit_input_nack(
+                                b,
+                                w,
+                                json!({"reason": "user_stop", "scope": "all", "held_released": []}),
                             )?;
                         }
                     } else if action == "stop" {
@@ -573,6 +700,9 @@ impl Session {
         }
         if !image.luma_grid_64x36_b64.is_empty() {
             meta["luma_grid_64x36_b64"] = json!(image.luma_grid_64x36_b64);
+        }
+        if let Some(ep) = self.exclusion_epoch {
+            meta["exclusion_epoch"] = json!(ep);
         }
         if let Some(bounds) = b.target_rect() {
             meta["target_rect"] = json!(bounds)
@@ -812,6 +942,7 @@ pub fn run(
         "roi_frame",
         "lease.actuator_epoch",
         "capture.idle_hibernate",
+        "capture.exclusion_epoch",
         "safety_guardian_v1",
         "private_stdio",
         "turn_cancel",
@@ -859,6 +990,9 @@ pub fn run(
                             s.generation = 1;
                         }
                         s.mode = d["mode"].as_str().unwrap_or("drive").to_owned();
+                        if let Some(ep) = d["exclusion_epoch"].as_u64() {
+                            s.exclusion_epoch = Some(ep);
+                        }
                         if let Some(pid) = d["host_pid"]
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
@@ -964,6 +1098,7 @@ pub fn run(
                         let action = d["action"].as_str().unwrap_or("");
                         if matches!(action, "reserve_for_host" | "release_from_host") {
                             let _ = b.mic_control("stop");
+                            s.live_listening = false;
                             if s.mic_streaming {
                                 s.mic_streaming = false;
                                 w.send(
@@ -983,6 +1118,7 @@ pub fn run(
                                 )?;
                             }
                         } else if let Ok(state) = b.mic_control(action) {
+                            s.live_listening = state == "listening";
                             if state == "listening" && !s.mic_streaming {
                                 s.mic_streaming = true;
                                 w.send(
@@ -1004,7 +1140,18 @@ pub fn run(
                         }
                     }
                     "audio.clear" => {
+                        s.tts_speaking = false;
                         b.clear_tts();
+                    }
+                    "ui.excluded_windows" => {
+                        if let Some(ep) = d["exclusion_epoch"].as_u64() {
+                            s.exclusion_epoch =
+                                Some(s.exclusion_epoch.map_or(ep, |cur| cur.max(ep)));
+                        }
+                        b.hud_event("ui.excluded_windows", d);
+                        if s.active && !s.hibernated {
+                            next = Instant::now();
+                        }
                     }
                     "__binary__" => {
                         if d["kind"].as_u64() == Some(3) {
@@ -1083,9 +1230,13 @@ pub fn run(
                         s.cancel_pending_confirm(b, &mut w, false)?;
                         s.held = false;
                         s.pinned = None;
+                        s.label_turn_active = false;
+                        s.command_executing = false;
+                        s.has_held_inputs = false;
                     }
                     "review.pause" if s.active && !s.reviewing && d["epoch"] == s.epoch => {
                         s.reviewing = true;
+                        s.has_held_inputs = false;
                         b.release_checked()?;
                         b.active(false)?;
                     }
@@ -1118,6 +1269,19 @@ pub fn run(
                         }
                     }
                     "computer.label.updated" => {
+                        let next_active = match d["state"].as_str() {
+                            Some("thinking" | "working" | "waiting") => true,
+                            Some("idle" | "listening" | "paused" | "done" | "error") => false,
+                            _ => s.label_turn_active,
+                        };
+                        if !s.label_turn_active && next_active {
+                            // Drain any pre-turn idle mouse/keyboard noise before activating drive takeover.
+                            s.poll_events(b, &mut w)?;
+                        }
+                        s.label_turn_active = next_active;
+                        if !next_active {
+                            s.has_held_inputs = false;
+                        }
                         if let Some(seq) = d["frame_seq"].as_u64() {
                             s.pinned = Some(seq as u32)
                         }
@@ -1157,8 +1321,50 @@ pub fn run(
                         next = Instant::now();
                     }
                     "computer.commands" => {
+                        let is_drive_action = s.active
+                            && !s.reviewing
+                            && s.mode == "drive"
+                            && d["mode"] == "drive"
+                            && d["cmds"].as_array().is_some_and(|cmds| {
+                                !(cmds.len() == 1
+                                    && (cmds[0]["verb"] == "inspect"
+                                        || (cmds[0]["verb"] == "release"
+                                            && cmds[0]["args"][0] == "all")))
+                            });
+                        if is_drive_action && !s.is_driving_active() {
+                            s.poll_events(b, &mut w)?;
+                        }
+                        s.command_executing = is_drive_action;
                         let started = monotonic_ms();
                         let mut result = s.apply(b, d, &c);
+                        s.command_executing = false;
+                        if result.is_ok() {
+                            if let Some(cmds) = d["cmds"].as_array() {
+                                if cmds.len() == 1
+                                    && cmds[0]["verb"] == "release"
+                                    && cmds[0]["args"][0] == "all"
+                                {
+                                    s.has_held_inputs = false;
+                                } else if is_drive_action {
+                                    for item in cmds {
+                                        match item["verb"].as_str() {
+                                            Some("hold") => s.has_held_inputs = true,
+                                            Some("steer") => {
+                                                s.has_held_inputs = item["args"]
+                                                    .as_array()
+                                                    .is_some_and(|arr| {
+                                                        arr.iter().any(|a| a.as_str() != Some("none"))
+                                                    });
+                                            }
+                                            Some("release") => s.has_held_inputs = false,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            s.has_held_inputs = false;
+                        }
                         let mut receipt = json!({"cmd_id":d["cmd_id"],"ok":true,"status":"succeeded","code":"ok","applied_at":now()});
                         if result.is_err() && b.release_checked().is_err() {
                             result = Err("release_unverified");
@@ -1988,5 +2194,151 @@ mod tests {
             peeked["data"]["other_display_windows"][0]["app"],
             "chrome"
         );
+    }
+
+    #[test]
+    fn two_tier_escape_active_only_takeover_audio_route_gen_and_exclusion_epoch() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let mut wire_buf = Vec::new();
+        let mut s = Session {
+            mode: "drive".to_owned(),
+            window_only: false,
+            exclusion_epoch: Some(0),
+            ..Session::default()
+        };
+
+        {
+            let mut w = Wire {
+                out: &mut wire_buf,
+                seq: 0,
+            };
+            b_activate(&mut backend, &mut s, &cancel());
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+
+            // 1. Completely idle: single Esc, double Esc (<450ms), and physical mouse takeover are 100% no-ops!
+            backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 100.0})));
+            backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 220.0})));
+            backend
+                .queued_events
+                .push_back(("input.takeover", json!({"scope": "pointer"})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+
+            // 2. Guardian confirmation Esc cancels confirm WITHOUT emitting escape_killswitch
+            let confirm_cmd = json!({
+                "verb": "click",
+                "args": [100, 92],
+                "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+            });
+            s.handle_confirm_request(
+                &mut backend,
+                &mut w,
+                &json!({
+                    "confirm_id": "cf-esc",
+                    "cmd_id": "cmd-esc",
+                    "check_id": "chk-esc",
+                    "frame_seq": 1,
+                    "frame_gen": 0,
+                    "mode": "drive",
+                    "countdown_s": 15,
+                    "command": confirm_cmd
+                }),
+            )
+            .unwrap();
+            backend
+                .queued_events
+                .push_back(("guardian.key", json!({"key": "escape"})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+
+            // 3. Hands-free live_listening idle: single Esc is no-op; double Esc within 450ms emits escape_killswitch
+            s.live_listening = true;
+            backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 1000.0})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(s.live_listening);
+
+            backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 1300.0})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(!s.live_listening);
+
+            // 4. Active turn + live_listening: single Esc emits user_stop while preserving live_listening!
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            s.live_listening = true;
+            s.label_turn_active = true;
+            backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 2000.0})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(!s.label_turn_active);
+            assert!(s.live_listening);
+
+            // 5. Active drive turn: physical mouse takeover emits user_takeover
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            s.label_turn_active = true;
+            backend
+                .queued_events
+                .push_back(("input.takeover", json!({"scope": "pointer"})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(!s.label_turn_active);
+
+            // 6. Audio playback_gen & active speaking preserved across audio.route change
+            backend.queued_events.push_back((
+                "audio.playback.state",
+                json!({
+                    "speaking": true,
+                    "played_ms": 0,
+                    "playback_gen": 3,
+                    "route": "speaker"
+                }),
+            ));
+            backend
+                .queued_events
+                .push_back(("audio.route", json!({"route": "headphones"})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert_eq!(s.playback_gen, 3);
+            assert!(s.tts_speaking);
+
+            // 7. exclusion_epoch reflected in media.frame.meta
+            s.exclusion_epoch = Some(4);
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        }
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let nacks: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "computer.input.nack")
+            .collect();
+        // Exactly 3 nacks: double-Esc killswitch (#3), single-Esc user_stop (#4), active drive takeover (#5)
+        assert_eq!(nacks.len(), 3);
+        assert_eq!(nacks[0]["data"]["reason"], "escape_killswitch");
+        assert_eq!(nacks[1]["data"]["reason"], "user_stop");
+        assert_eq!(nacks[2]["data"]["reason"], "user_takeover");
+        assert_eq!(nacks[2]["data"]["scope"], "pointer");
+
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "confirm.response"
+                && m["data"]["confirm_id"] == "cf-esc"
+                && m["data"]["approved"] == false
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "audio.playback_state"
+                && m["data"]["playing"] == true
+                && m["data"]["route"] == "headphones"
+                && m["data"]["playback_gen"] == 3
+        }));
+        let frame_metas: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .collect();
+        assert_eq!(frame_metas.first().unwrap()["data"]["exclusion_epoch"], 0);
+        assert_eq!(frame_metas.last().unwrap()["data"]["exclusion_epoch"], 4);
     }
 }

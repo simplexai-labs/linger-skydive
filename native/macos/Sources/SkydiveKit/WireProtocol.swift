@@ -17,6 +17,7 @@ public enum SkydiveProtocolConstants {
     public static let validNackReasons: Set<String> = [
         "user_takeover",
         "escape_killswitch",
+        "user_stop",
         "stale_display_frame",
         "background_target_unavailable",
         "protected_app",
@@ -114,6 +115,19 @@ public enum InputNackScope: String, Codable, Sendable, Equatable {
     case keyboard
     case click
     case all
+}
+
+public enum InputNackReason: String, Codable, Sendable, Equatable {
+    case userTakeover = "user_takeover"
+    case escapeKillswitch = "escape_killswitch"
+    case userStop = "user_stop"
+    case staleDisplayFrame = "stale_display_frame"
+    case backgroundTargetUnavailable = "background_target_unavailable"
+    case protectedApp = "protected_app"
+    case secureInput = "secure_input"
+    case tccDenied = "tcc_denied"
+    case leasePreempted = "lease_preempted"
+    case staleLeaseEpoch = "stale_lease_epoch"
 }
 
 public enum AudioClearReason: String, Codable, Sendable, Equatable {
