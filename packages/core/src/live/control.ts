@@ -1024,6 +1024,27 @@ export class ControlSession {
           key = requested;
           route = "local";
         }
+        // Either visual read may discover an obstruction. It vetoes all
+        // input on this view. Only an existing autonomous lease may wait
+        // read-only for dismissal and revalidate the replacement surface.
+        const waitForDismissal = (candidate: Plan | undefined) => {
+          if (
+            !candidate ||
+            !("status" in candidate) ||
+            candidate.reason !== "dialog" ||
+            !auto ||
+            !steps ||
+            requested ||
+            obstruction ||
+            waits
+          )
+            return false;
+          obstruction = current;
+          prepared = undefined;
+          continuation = undefined;
+          menuRetries = 0;
+          return true;
+        };
         if (!key) {
           route = "fast";
           const repeatsFailedMove = (p: Plan | undefined) =>
@@ -1098,19 +1119,7 @@ export class ControlSession {
           if (!plan) return pause("control_ambiguous");
           if (repeatsFailedMove(plan)) return pause("motion_blocked");
           if ("status" in plan) {
-            if (
-              plan.reason === "dialog" &&
-              auto &&
-              steps > 0 &&
-              !requested &&
-              !obstruction &&
-              !waits
-            ) {
-              obstruction = current;
-              prepared = undefined;
-              continuation = undefined;
-              continue;
-            }
+            if (waitForDismissal(plan)) continue;
             if (obstruction) return pause("control_dialog");
             // After a confirmed change, one transitional image can be blank.
             // Observe once without sending input. Never reinterpret a dialog,
@@ -1288,6 +1297,7 @@ export class ControlSession {
                     ? (verified.reason ?? "veto")
                     : "other_action",
               });
+              if (waitForDismissal(verified)) continue;
               return pause("control_selection_unverified");
             }
             const selected = plan.options.indexOf(plan.selection);

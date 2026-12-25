@@ -1128,6 +1128,36 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect(events).toEqual([]);
     },
   );
+  it("treats a dialog during verification as a veto until it is observably gone", async () => {
+    const { io, run, events } = menuRig([
+      activeScene,
+      menu,
+      { scene: "dialog" },
+      activeScene,
+      activeScene,
+      { scene: "ended" },
+    ]);
+    const latest = io.frames.latest;
+    const wait = io.frames.waitFresh;
+    let reads = 0;
+    let dismissed = false;
+    io.frames.latest = () => {
+      const before = latest()!;
+      return dismissed
+        ? { ...before, jpeg: scene(before.seq, 27).jpeg }
+        : before;
+    };
+    io.frames.waitFresh = async (...args) => {
+      if (++reads === 2) {
+        expect(events).toEqual(["hold_key left 230"]);
+        dismissed = true;
+      }
+      return wait(...args);
+    };
+    await run("自己玩");
+    expect(dismissed).toBe(true);
+    expect(events).toEqual(["hold_key left 230", "hold_key left 230"]);
+  });
   it("requires an independent matching pair after inconsistent option sets", async () => {
     const short = { ...menu, options: "123", names: menu.names.slice(0, 3) };
     const stable = menuRig([
