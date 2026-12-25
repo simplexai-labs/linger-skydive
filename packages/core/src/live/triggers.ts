@@ -479,9 +479,13 @@ export class LiveTriggerRouter {
     this.#inputGeneration += 1;
   }
 
-  #cancelClassification() {
-    this.#classifying?.abort();
+  #cancelClassification(reason = "cleared") {
+    const ac = this.#classifying;
+    if (!ac) return;
     this.#classifying = undefined;
+    ac.abort();
+    // No transcript, AX title, user query or scope key in diagnostics.
+    this.#logger?.info("skydive.live.submission_cancelled", { reason });
   }
 
   /** Synchronous for explicit commands. A late scorer cannot submit a task. */
@@ -492,7 +496,7 @@ export class LiveTriggerRouter {
     commit: (choice: Submission) => void,
     spokenStop?: boolean,
   ) {
-    this.#cancelClassification();
+    this.#cancelClassification("new_final");
     const raw = text.trim().replace(/[。！!.]+$/u, "");
     const control = controlRequest(raw, true);
     if (
@@ -542,7 +546,15 @@ export class LiveTriggerRouter {
         )
           return;
         this.#classifying = undefined;
-        if (scope() !== bound) return;
+        if (scope() !== bound) {
+          this.#logger?.info("skydive.live.submission_cancelled", {
+            reason: "scope_changed",
+          });
+          // A still-current utterance lost its target. Report uncertainty
+          // exactly once without executing or splicing into a new window.
+          commit({ kind: "WAIT", pending: "clarify" });
+          return;
+        }
         commit(decision);
       };
       const wait: Submission = { kind: "WAIT", pending: "clarify" };
@@ -670,13 +682,13 @@ export class LiveTriggerRouter {
   // Companion RMS and host VAD can report the same onset. Interrupt
   // pending work on either signal, but count only a VAD start as a segment.
   onSpeechHold(): void {
-    this.#cancelClassification();
+    this.#cancelClassification("speech_onset");
     this.#instantAbort?.abort();
     this.#launchGuard.finish();
   }
 
   onUtteranceStart(): void {
-    this.#cancelClassification();
+    this.#cancelClassification("new_utterance");
     const pending = this.#pendingSearch;
     if (pending) {
       const now = this.#clock();
@@ -707,6 +719,7 @@ export class LiveTriggerRouter {
    * explicit session stop or Esc killswitch so stale partials never re-fire.
    */
   onStop(): void {
+    this.#cancelClassification("stop");
     this.clearPendingSearch();
     this.#userSpeaking = false;
     this.#asrInFlight = false;

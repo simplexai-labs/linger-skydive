@@ -95,6 +95,78 @@ function rig() {
   };
 }
 describe("bounded control through ordinary desktop inputs", () => {
+  it.each([
+    "玩一把这个游戏",
+    "操作一轮这个模拟",
+    "不说话，我就你开始玩游戏。",
+    "你自己玩",
+    "请你开始操控晨风练习",
+  ])("scores a private delegation before vision: %s", async (goal) => {
+    const { run, io, events } = rig();
+    io.score = async (q) => {
+      events.push("jev");
+      expect(JSON.stringify(q.state)).not.toMatch(/晨风|不说话|游戏/);
+      return { choice: "auto", probabilities: { auto: 1, plan: 0 } };
+    };
+    await run(goal);
+    expect(events.slice(0, 3)).toEqual(["jev", "fast", "hold_key left 350"]);
+  });
+  it.each([
+    "我想玩一把这个游戏",
+    "玩一把这个游戏吗",
+    "不要开始操控这个模拟",
+    "如果你开始操控这个模拟",
+    "说你开始操控这个模拟",
+    "你开始操控然后支付练习",
+    "打开未知工具然后开始操作一轮",
+    "帮我搜索玩一把这个游戏",
+    "你开始操控这个模拟，再输入名字",
+    "开始删除这个任务",
+  ])("does not delegate on %s", (goal) => {
+    expect(controlRequest(goal, true)).toBeUndefined();
+  });
+  it.each(["用WASD自己玩", "往上走然后自己操作"])(
+    "requires authority before executing the leading segment of %s",
+    async (goal) => {
+      const { run, io, events } = rig();
+      io.score = async (q) => {
+        expect(q.state.goal).not.toMatch(/wasd/iu);
+        events.push("jev");
+        return { choice: "plan", probabilities: { plan: 1, auto: 0 } };
+      };
+      expect((await run(goal))?.reason).toBe("control_ambiguous");
+      expect(events).toEqual(["jev"]);
+    },
+  );
+  it.each(["ready", "reject", "missing", "cancel"])(
+    "requires a confirmed destination and live authority before planning (%s)",
+    async (mode) => {
+      const { run, io, events, session } = rig();
+      io.score = async (q) => {
+        events.push("jev");
+        expect(JSON.stringify(q.state)).not.toMatch(/chrome|浏览器|晨风/iu);
+        return mode === "reject"
+          ? { choice: "plan", probabilities: { auto: 0, plan: 1 } }
+          : { choice: "auto", probabilities: { auto: 1, plan: 0 } };
+      };
+      io.activate = async (app, f) => {
+        events.push("activate");
+        expect(app.toLowerCase()).toContain("chrome");
+        if (mode === "cancel") session.yieldControl();
+        return mode === "missing" ? undefined : f;
+      };
+      await run(
+        "你给我回的，现在你回到原来的这个呃chrome浏览器上，然后开始直接帮我开始操控晨风练习。",
+      );
+      expect(events).toEqual(
+        mode === "ready"
+          ? ["jev", "activate", "fast", "hold_key left 350", "fast"]
+          : mode === "reject"
+            ? ["jev"]
+            : ["jev", "activate"],
+      );
+    },
+  );
   it("requires an existing, matching session to return control", async () => {
     const { run, session, change, events } = rig();
     expect(await run("继续玩")).toMatchObject({ reason: "control_no_session" });
@@ -328,6 +400,12 @@ describe("bounded control through ordinary desktop inputs", () => {
     });
     expect(await run("用ZXPO往左走")).toMatchObject({ status: "superseded" });
     expect(events).toEqual([]);
+    // Only the first key decision was interrupted. The next spoken
+    // delegation passes JEV but cannot turn visual output into a shortcut.
+    io.score = async () => ({
+      choice: "auto",
+      probabilities: { auto: 1, plan: 0 },
+    });
     io.model.streamFast = async function* () {
       yield '{"surface":"interactive","scene":"active","axis":"left","key":"cmd+q"}';
     };
@@ -931,6 +1009,10 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
       await loop.submitTask("自己玩", "text", undefined, 99),
     ).toMatchObject({ status: "paused", reason: "control_target_changed" });
     expect(events).toEqual([]);
+    expect(loop.handlesControlPartial("往下")).toBe(true);
+    expect(loop.handlesControlPartial("往下滚动一点")).toBe(false);
+    expect(loop.handlesControlPartial("往右移动窗口")).toBe(false);
+    expect(controlRequest("往下滚动一点", true)).toBeUndefined();
     const old = loop.submitTask("用WASD自己玩", "voice");
     await started;
     const latest = loop.submitTask("往右走", "voice");
@@ -1201,3 +1283,116 @@ describe("control authority across final speech and fresh frames", () => {
     expect(stablePoint(scene(1), scene(2, 40), 0.5, 0.45)).toBe(false);
   });
 });
+
+it.each(["switch", "front", "wrong", "prepared", "lost"])(
+  "binds the destination of a spoken compound before control (%s)",
+  async (mode) => {
+    const { io, events } = rig();
+    const frame = (seq: number, app: string) => ({
+      ...scene(seq),
+      frontmostApp: app,
+      capturePid: app === "Google Chrome" ? 44 : 42,
+    });
+    let latest = frame(
+      1,
+      mode === "front" || mode === "prepared" ? "Google Chrome" : "Finder",
+    );
+    const cascade = new DecisionCascade(
+      () => ({
+        meta: {
+          seq: latest.seq,
+          frame_gen: 2,
+          display_id: 2,
+          capture_pid: latest.capturePid,
+          frontmost_bundle_id: "app",
+        } as MediaFrameMetaData,
+        ax: {
+          target_pid: latest.capturePid,
+          target_bundle_id: "app",
+          frame_seq: latest.companionSeq,
+          table_id: "t" + latest.seq,
+          truncated: false,
+          elements: [
+            {
+              n: 1,
+              role: "AXWindow",
+              name: "private",
+              actions: [],
+              bounds: [0, 0, 256, 144],
+            },
+          ],
+        },
+      }),
+      async () => {
+        events.push("jev");
+        return { choice: "auto", probabilities: { auto: 1, plan: 0 } };
+      },
+    );
+    const loop = new LiveLoop({
+      os: "macos",
+      model: io.model,
+      cascade,
+      frames: {
+        latest: () => latest,
+        capture: async () => latest,
+        waitFresh: async () => ({ frame: latest, fresh: false }),
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          events.push(command.verb);
+          if (command.verb === "open_app")
+            latest = frame(2, mode === "wrong" ? "Notes" : "Google Chrome");
+          else {
+            expect(command.ownerPid).toBe(44);
+            latest = frame(3, "Finder");
+          }
+          return {
+            command,
+            ok: true,
+            startedAt: latest.ts,
+            finishedAt: latest.ts,
+          };
+        },
+      },
+    });
+    try {
+      loop.on((e) => {
+        if (e.type === "task.progress") events.push(e.phase);
+      });
+      const prepared =
+        mode === "prepared" || mode === "lost"
+          ? { app: "Google Chrome", rest: "开始操控这个模拟", corrected: false }
+          : undefined;
+      if (prepared)
+        loop.recordInstantCommand("打开浏览器", {
+          verb: "open_app",
+          kind: "gui",
+          args: { app: prepared.app },
+          raw: "open_app Chrome",
+        });
+      await loop.submitTask(
+        "打开Chrome然后开始操控这个模拟",
+        "voice",
+        prepared,
+      );
+      expect(events).toEqual(
+        mode === "lost"
+          ? []
+          : mode === "wrong"
+            ? ["jev", "open_app"]
+            : [
+                "jev",
+                ...(mode === "switch" ? ["open_app"] : []),
+                "autonomous",
+                "fast",
+                "hold_key",
+              ],
+      );
+    } finally {
+      await loop.close();
+    }
+  },
+);

@@ -15,6 +15,7 @@ import {
   axes,
   direction,
   controlRequest,
+  delegationCue,
   resolveOperator,
   confirmHandoff,
   type Direction,
@@ -49,6 +50,11 @@ export interface ControlIO {
     expected?: string,
   ) => Promise<string | undefined>;
   allowed: () => boolean;
+  activate?: (
+    app: string,
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ) => Promise<LiveFrame | undefined>;
   locate?: (
     frame: LiveFrame,
     signal: AbortSignal,
@@ -385,7 +391,7 @@ export class ControlSession {
     outer: AbortSignal,
   ): Promise<Outcome | undefined> {
     if (this.#context && io.now() - this.#context.at > 90000) this.reset();
-    const prior = this.#context;
+    let prior = this.#context;
     let intent = controlRequest(raw, !!prior);
     if (!intent) {
       // A one-off user selection can temporarily interrupt a longer job.
@@ -433,9 +439,47 @@ export class ControlSession {
     };
     try {
       let origin = frame;
+      const startRequested =
+        intent.kind === "semantic"
+          ? !!intent.entry
+          : /开始|\bstart\b/iu.test(raw);
+      const destination = intent.kind === "semantic" ? intent.app : undefined;
+      // Even a short, explicit delegation passes through the operator gate
+      // when available. Direct steering and STOP do not wait for a model.
+      const delegation =
+        !!io.score &&
+        (intent.kind === "auto" ||
+          ((intent.kind === "layout" || intent.kind === "move") &&
+            intent.auto === true));
+      const semantic = intent.kind === "semantic" || delegation;
+      const decide = async (
+        request: Extract<NonNullable<typeof intent>, { kind: "semantic" }>,
+      ) => {
+        const op = await resolveOperator(request, io.score, io.model, signal);
+        check();
+        io.note("operator", {
+          kind: op?.kind ?? "uncertain",
+          route: op?.route,
+        });
+        return op;
+      };
+      if (destination && intent.kind === "semantic") {
+        const op = await decide(intent);
+        if (op?.kind !== "auto") return pause("control_ambiguous");
+        const next = await io.activate?.(destination, frame, signal);
+        check();
+        if (!next || next.secureInput || !next.capturePid)
+          return pause("control_target_changed");
+        // A requested switch is a new binding, never a transfer of the
+        // old window's keys, motion feedback or authority.
+        prior = this.#context = undefined;
+        origin = next;
+        intent = { kind: "auto" };
+      }
+      const ownerPid = origin.capturePid;
       const compatible = (next: LiveFrame) =>
         !next.secureInput &&
-        next.capturePid === frame.capturePid &&
+        next.capturePid === ownerPid &&
         next.activeDisplayId === origin.activeDisplayId &&
         next.frameGen === origin.frameGen &&
         io.now() - next.ts <= 1800;
@@ -492,11 +536,11 @@ export class ControlSession {
           return;
         return { frame: candidate, scope: bound };
       };
-      if (prior && prior.generation !== frame.frameGen) {
+      if (prior && prior.generation !== origin.frameGen) {
         this.reset();
         return pause("control_target_changed");
       }
-      const initial = await bind(frame, prior?.scope);
+      const initial = await bind(origin, prior?.scope);
       const scope = initial?.scope;
       if (
         !initial ||
@@ -509,14 +553,19 @@ export class ControlSession {
         );
       }
 
-      const semantic = intent.kind === "semantic";
-      if (intent.kind === "semantic") {
-        const op = await resolveOperator(intent, io.score, io.model, signal);
-        check();
-        io.note("operator", {
-          kind: op?.kind ?? "uncertain",
-          route: op?.route,
+      if (delegation) {
+        // Confirm the transfer without losing an explicit key layout or
+        // the directed segment preceding it. Neither is chosen by JEV.
+        const op = await decide({
+          kind: "semantic",
+          allowAuto: true,
+          allowChoice: false,
+          cue: delegationCue(raw),
         });
+        if (op?.kind !== "auto") return pause("control_ambiguous");
+      }
+      if (intent.kind === "semantic") {
+        const op = await decide(intent);
         if (!op) return pause("control_ambiguous");
         intent =
           op.kind === "auto"
@@ -703,7 +752,7 @@ export class ControlSession {
             !steps &&
             !last &&
             (intent.kind === "auto" || intent.kind === "handoff") &&
-            /开始|\bstart\b/iu.test(raw);
+            startRequested;
           let plan = await visual(
             io,
             current,

@@ -343,6 +343,103 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("LiveLoop & SlowGear", () => {
+  it.each([1499, 1501, 2500, 3001])(
+    "checks the speculative capture admission limit for a %d ms still",
+    async (age) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now - age));
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        recoverStaleFrame: async () => {
+          throw new Error("unexpected recovery");
+        },
+      });
+      try {
+        const result = await loop.submitPartial("please open the calendar");
+        expect(result.reason).not.toBe("screen_capture_stalled");
+        expect(frames.captureCalls).toBe(age > 1500 ? 1 : 0);
+        expect(model.fastRequests).toHaveLength(1);
+        expect(executor.calls).toHaveLength(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("dispatches a recovered point once and keeps the canonical line in history", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      getCoordinateSpace: () => "norm1000",
+    });
+    model.enqueueFast(["click X Y left [125 420]\n"], ["done\n"]);
+    try {
+      await loop.submitTask("activate the selected item");
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 125 420 left",
+      ]);
+      const messages = JSON.stringify(model.allRequests.slice(1));
+      expect(messages).toContain("click 125 420 left");
+      expect(messages).not.toContain("click X Y left");
+    } finally {
+      await loop.close();
+    }
+  });
+  it("bounds invalid-only turns, ignores a spurious done and never replays broken syntax", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.enqueueFast(
+      ["click X Y left [12 ?]\n"],
+      ["click X Y left [??]\ndone\n"],
+    );
+    try {
+      expect(await loop.submitTask("find an item")).toMatchObject({
+        status: "paused",
+        reason: "invalid_action_format",
+      });
+      expect(executor.calls).toEqual([]);
+      expect(model.fastRequests).toHaveLength(2);
+      expect(JSON.stringify(model.fastRequests[1])).not.toContain(
+        "click X Y left",
+      );
+      expect(extractMessageText(model.fastRequests[1]?.at(-1))).toContain(
+        "Nothing was executed",
+      );
+      expect(model.slowRequests).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+  it("keeps a template out of Slow advice and retains independent valid actions", () => {
+    expect(
+      sanitizeSlowPlanForFastGear(
+        "click X Y left [125 420] # wrong\npress enter",
+      ),
+    ).toBe("press enter");
+    expect(
+      sanitizeSlowPlanForFastGear("click X Y left [125 420]"),
+    ).not.toContain("click X Y");
+  });
   it("retains trailing notes, standalone state and overlay target labels", () => {
     const withNote = "click 10 20\n# state: moving right";
     const overlay = "# icon\ncircle 5 8 3 color=rose";

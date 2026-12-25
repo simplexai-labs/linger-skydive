@@ -530,6 +530,7 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
       inMultilineShell = true;
       continue;
     }
+    if (hasPointerTemplate(candidate)) continue;
     keptLines.push(line);
   }
 
@@ -552,16 +553,25 @@ function frameToLedgerImage(frame: LiveFrame): LedgerImage {
   };
 }
 
+function hasPointerTemplate(text: string): boolean {
+  return /\b(?:click|double_click|right_click|move)\s+(?:X\s+Y\b|<integer-x>)/iu.test(
+    text,
+  );
+}
+
 function formatDecisionWireText(
   completion: LiveSlowCompletion,
   decision: LiveSlowDecision,
 ): string {
   const trimmed = completion.content.trim();
-  if (trimmed.length > 0) return trimmed;
+  const invalidPlan = hasPointerTemplate(decision.nextActionPlan);
+  if (trimmed.length > 0 && !invalidPlan) return trimmed;
   return JSON.stringify({
     goal_met: decision.taskCompleted,
     keep_running: decision.shouldContinue,
-    next_plan: decision.nextActionPlan,
+    next_plan: invalidPlan
+      ? sanitizeSlowPlanForFastGear(decision.nextActionPlan)
+      : decision.nextActionPlan,
     user_reply: decision.userReply ?? "",
   });
 }

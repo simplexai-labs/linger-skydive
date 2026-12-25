@@ -185,7 +185,7 @@ export function buildLiveSystemPrompt(options: {
     ? "All `X Y` values are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right)."
     : "All `X Y` values are integer screenshot pixels `0..W, 0..H`.";
   const pointerDsl =
-    "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
+    "- move X Y | click <integer-x> <integer-y> [left|right|middle] | double_click X Y | right_click X Y. For both gears use two actual space-separated integers followed by an optional button. Never output placeholder letters, angle brackets, square brackets or an extra coordinate pair. Locate the point on the newest frame.";
   const dragDsl = "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
   const scrollDsl = isNorm
     ? "- scroll X Y DX DY — wheel scroll at normalized X Y (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 wheel notches)"

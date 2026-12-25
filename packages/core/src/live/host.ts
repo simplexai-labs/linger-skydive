@@ -3973,6 +3973,21 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
 
+        case "task.progress": {
+          if (
+            this.#loop.activeTaskId === event.taskId &&
+            this.#server.isClientConnected
+          ) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "working",
+              label:
+                event.phase === "autonomous"
+                  ? "自主控制中，随时可以说停"
+                  : "指令格式有误，正在重新确认动作",
+            });
+          }
+          break;
+        }
         case "fast_step": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
@@ -4089,18 +4104,21 @@ export class LiveSkydiveHost extends EventEmitter {
           if (
             event.kind === "task" &&
             (event.status === "paused" || event.status === "failed") &&
-            (event.reason === "target_position_unconfirmed" ||
+            (event.reason === "invalid_action_format" ||
+              event.reason === "target_position_unconfirmed" ||
               event.reason === "navigation_unconfirmed" ||
               event.reason === "remaining_action_unconfirmed")
           ) {
             this.#server.sendJson("computer.label.updated", {
               state: "listening",
               label:
-                event.reason === "target_position_unconfirmed"
-                  ? "无法确认目标位置，未执行点击"
-                  : event.reason === "remaining_action_unconfirmed"
-                    ? "还有操作未确认，任务已暂停"
-                    : "未确认页面切换，任务已暂停",
+                event.reason === "invalid_action_format"
+                  ? "无法解析操作指令，已暂停。请重新说明要执行的动作"
+                  : event.reason === "target_position_unconfirmed"
+                    ? "无法确认目标位置，未执行点击"
+                    : event.reason === "remaining_action_unconfirmed"
+                      ? "还有操作未确认，任务已暂停"
+                      : "未确认页面切换，任务已暂停",
             });
           }
           if (
@@ -5107,6 +5125,10 @@ export class LiveSkydiveHost extends EventEmitter {
           ...reply,
           pendingConfirm: this.#executor.hasPendingConfirmation,
         }) &&
+          !(
+            this.#loop.controlActive &&
+            controlIntent(trimmed, true)?.kind === "move"
+          ) &&
           isAmbientBackchannelOrNonCommand(trimmed, true)))
     ) {
       this.#metrics.recordVoiceTriage("drop");
@@ -5179,7 +5201,17 @@ export class LiveSkydiveHost extends EventEmitter {
       (decision) => {
         if (taskId !== this.#loop.activeTaskId) {
           // Never apply delayed speech to a task that acquired control later.
-          if (!this.#loop.hasActiveTask) this.#releaseSpeechHold();
+          this.#logger.info("skydive.live.submission_cancelled", {
+            reason: "task_changed",
+          });
+          if (!this.#loop.hasActiveTask) {
+            this.#releaseSpeechHold();
+            if (this.#server.isClientConnected)
+              this.#server.sendJson("computer.label.updated", {
+                state: "listening",
+                label: "上一个任务已结束，请重新说明操作",
+              });
+          }
           return;
         }
         this.#logger.info("skydive.live.submission", { kind: decision.kind });

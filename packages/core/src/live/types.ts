@@ -260,6 +260,11 @@ export type LiveLoopEvent =
       command: LiveCommand;
       reason: "deferred_until_final_speech";
     }
+  | {
+      type: "task.progress";
+      taskId: string;
+      phase: "autonomous" | "correcting";
+    }
   | { type: "parse_error"; taskId: string; error: LiveParseError }
   | { type: "watch"; ratio: number; result: "noop" | "acted" | "skipped" }
   | {

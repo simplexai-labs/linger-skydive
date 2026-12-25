@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createLiveGrammarParser,
   isLiveSpeculativeSafe,
   matchInstantLiveClear,
   matchInstantPartialPrep,
@@ -431,4 +432,27 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       matchStandaloneInstantCommand("打开系统设置", "macos"),
     ).toBeUndefined();
   });
+});
+
+it("accepts one complete normalized Fast point only, including across chunks", () => {
+  const parser = createLiveGrammarParser({ normalizedModelOutput: true });
+  expect(parser.feed("click X Y left [125 ")).toEqual([]);
+  expect(parser.feed("420] # select\n")).toMatchObject([
+    { raw: "click 125 420 left", args: { x: 125, y: 420, button: "left" } },
+  ]);
+  expect(createLiveGrammarParser().feed("click X Y left [125 420]\n")).toEqual(
+    [],
+  );
+  for (const line of [
+    "click X Y left [1 2] [3 4]",
+    "click X Y left [1 2] press enter",
+    "click X Y left [10 -1]",
+    "click X Y left [1001 0]",
+    "click X Y left [4.2 4]",
+    "click X Y right [4 4]",
+    "click X Y left [1]",
+  ]) {
+    expect(parser.feed(line + "\n")).toEqual([]);
+  }
+  expect(parser.drainErrors()).toHaveLength(7);
 });

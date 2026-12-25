@@ -1394,7 +1394,17 @@ export function parseLiveLine(rawLine: string): LiveLineOutcome {
 // Incremental parser
 // ---------------------------------------------------------------------------
 
+// Some models echo the schema and append their single normalized point.
+// Only a complete Fast line can opt in. Never extract coordinates from
+// prose, guesses, competing points, speculative input or pixel commands.
+function normalizedModelLine(line: string): string {
+  const match = /^click\s+X\s+Y\s+left\s+\[(\d{1,4})\s+(\d{1,4})\]$/u.exec(stripInlineComment(line.trim()).trim());
+  if (!match || Number(match[1]) > 1000 || Number(match[2]) > 1000) return line;
+  return "click " + Number(match[1]) + " " + Number(match[2]) + " left";
+}
+
 export interface LiveLineParserOptions {
+  readonly normalizedModelOutput?: boolean;
   /** Called for every parse error as soon as it is detected. */
   readonly onError?: (error: LiveParseError) => void;
   /** Called for every comment line (`# …`, including `# state:` lines). */
@@ -1491,6 +1501,7 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
 export class LiveLineParser implements LiveGrammarParser {
   readonly #onError?: (error: LiveParseError) => void;
   readonly #onComment?: (text: string) => void;
+  readonly #normalizedModelOutput: boolean;
   readonly #maxLineChars: number;
   #buffer = "";
   #dsmlBuffer = "";
@@ -1500,6 +1511,7 @@ export class LiveLineParser implements LiveGrammarParser {
   #commandCount = 0;
 
   constructor(options: LiveLineParserOptions = {}) {
+    this.#normalizedModelOutput = options.normalizedModelOutput === true;
     this.#onError = options.onError;
     this.#onComment = options.onComment;
     this.#maxLineChars = Math.max(256, options.maxLineChars ?? 8192);
@@ -1608,7 +1620,9 @@ export class LiveLineParser implements LiveGrammarParser {
       }
       return;
     }
-    const outcome = parseLiveLine(line);
+    const outcome = parseLiveLine(
+      this.#normalizedModelOutput ? normalizedModelLine(line) : line,
+    );
     switch (outcome.type) {
       case "command":
         this.#commandCount += 1;

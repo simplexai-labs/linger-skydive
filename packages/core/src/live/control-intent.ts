@@ -1,3 +1,4 @@
+import { matchStandaloneInstantCommand } from "./grammar.js";
 import type { ChatMessage, LiveModel } from "./types.js";
 import { validDistribution, type JevScorer } from "./decision-cascade.js";
 
@@ -14,6 +15,8 @@ type Intent =
       allowAuto: boolean;
       allowChoice: boolean;
       axis?: Direction;
+      entry?: boolean;
+      app?: string;
     }
   | { kind: "layout"; keys: string; auto: boolean }
   | {
@@ -185,6 +188,69 @@ const vocabulary = [
   .split(" ")
   .sort((a, b) => b.length - a.length);
 
+// Parse the scope and authority separately. A destination is resolved only
+// against the existing desktop allowlist. Neither it nor a named activity
+// is included in the closed vocabulary sent to the intent scorer.
+function scopedRequest(text: string): Intent | undefined {
+  let clause = text.replace(
+    /^(?:不用|不必|不要|不)(?:说话|出声|讲解|解释)[,，]\s*/u,
+    "",
+  );
+  let app: string | undefined;
+  const switchTo =
+    /^(?:(?:你)?(?:给我)?(?:回|切|开)(?:的|到)?[,，])?(?:现在)?(?:请)?(?:你)?(?:帮我)?(?:返回到?|回到|切回|切换到|打开)(?:原来的?)?(?:这个|那个)?(?:呃)?([\p{L}0-9 ]{1,32}?)(?:上|里)?[,，]?\s*(?:然后|再|接着)(.+)$/u.exec(
+      clause,
+    );
+  if (switchTo) {
+    const name = switchTo[1]!
+      .trim()
+      .replace(/(?<=[a-z])(?:浏览器|应用)$/iu, "");
+    const cmd = matchStandaloneInstantCommand("打开" + name, "macos");
+    if (cmd?.verb !== "open_app" || typeof cmd.args.app !== "string") return;
+    app = cmd.args.app;
+    clause = switchTo[2]!;
+  }
+  // Keep affirmative verbs, manner and duration. Allow an opaque activity
+  // name only as a noun, never a second instruction or a negated delegation.
+  const compact = clause.replace(/[ \t呃嗯哦]/gu, "");
+  const match =
+    /^((?:我就(?=你)|请|麻烦|现在|你|帮我|直接|开始|自己|自主|自动|来){0,10})(操作|操控|控制|驾驶|移动|走动|接管|接手|玩)(一把|一轮|一局|一段|一会儿?)?(?:这个|那个|当前的?)?(?:([\p{L}\d]{0,24}?)(活动|场景|练习|模拟|游戏))?(?:吧|啊)?$/u.exec(
+      compact,
+    );
+  if (!match) return;
+  const [, prefix = "", verb, duration, name, activity] = match;
+  // A short movement is steering, not authority to launch an activity.
+  const round = !!duration && /^(?:一把|一轮|一局)$/u.test(duration);
+  if (!activity && !round && !/自己|自主|自动|帮我|你来/u.test(prefix)) return;
+  if (
+    !duration &&
+    !prefix.includes("开始") &&
+    !(activity && /自主|自己|自动|帮我|你来/u.test(prefix))
+  )
+    return;
+  if (
+    name &&
+    (!prefix.includes("开始") ||
+      /[不没别勿停取消问我你]|如果|要是|然后|再|并|点击|打开|输入|搜索|下载|发送|支付|购买|删除|切换|退出|关闭|登录|确认|授权|https?/iu.test(
+        name,
+      ))
+  )
+    return;
+  const cue =
+    prefix.replace(/^我就/u, "") +
+    verb! +
+    (duration ?? "") +
+    (activity ? "当前活动" : "");
+  return {
+    kind: "semantic",
+    cue,
+    allowAuto: true,
+    allowChoice: false,
+    entry: round || (!!activity && prefix.includes("开始")),
+    app,
+  };
+}
+
 export function controlRequest(
   raw: string,
   active = false,
@@ -195,6 +261,8 @@ export function controlRequest(
     .normalize("NFKC")
     .trim()
     .replace(/[。!！]+$/u, "");
+  const scoped = scopedRequest(text);
+  if (scoped) return scoped;
   const question =
     text.startsWith("你能不能") ||
     text.startsWith("能不能") ||
@@ -289,7 +357,26 @@ export function controlRequest(
             : t,
     )
     .join("");
-  return { kind: "semantic", cue, allowAuto, allowChoice, axis };
+  return {
+    kind: "semantic",
+    cue,
+    allowAuto,
+    allowChoice,
+    axis,
+    entry: allowAuto && has("开始") && has("游戏", "模拟", "场景"),
+  };
+}
+
+// Called only for the closed, whole-clause auto grammar above. Project
+// the user's actual manner and verb instead of preselecting a class.
+export function delegationCue(raw: string): string {
+  const tokens = raw
+    .normalize("NFKC")
+    .toLowerCase()
+    .match(
+      /take over|play on your own|autonomous control|请|你|帮我|自己|自主|自动|开始|直接|操作|控制|玩|移动|执行|走动|走位|行驶|前进|一会儿|一下|吧/gu,
+    );
+  return tokens?.join("") ?? "";
 }
 
 export async function resolveOperator(

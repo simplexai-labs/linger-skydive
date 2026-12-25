@@ -159,6 +159,7 @@ export interface LiveLoopOptions {
 interface ActiveRunHandle {
   readonly epoch: number;
   readonly expectedControlPid?: number;
+  readonly preparedControlApp?: string;
   readonly taskId: string;
   readonly kind: LiveTaskKind;
   readonly abortController: AbortController;
@@ -405,7 +406,9 @@ export class LiveLoop {
         !!this.#cascade &&
         this.#controlEnabled() &&
         (!!controlRequest(text) ||
-          /^(?:往|向|朝)[上下左右](?:走|移动|跑)?/u.test(text.trim())))
+          // A bare direction can still become steering. A longer phrase
+          // must match a whole control request, not just its first syllables.
+          /^(?:往|向|朝)[上下左右](?:边|面|方)?(?:走|移|移动|跑)?[。.!！]?$/u.test(text.trim())))
     );
   }
   interruptControl() {
@@ -424,7 +427,7 @@ export class LiveLoop {
   readonly #history: LiveHistory;
   readonly #ownsHistory: boolean;
   readonly #slowGear: SlowGear;
-  readonly #parserFactory: LiveGrammarParserFactory;
+  readonly #parserFactory?: LiveGrammarParserFactory;
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
@@ -495,8 +498,7 @@ export class LiveLoop {
     this.#getMode = options.getMode ?? (() => "drive");
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
-    this.#parserFactory =
-      options.parserFactory ?? (() => createLiveGrammarParser());
+    this.#parserFactory = options.parserFactory;
 
     this.#os = options.os
       ? normalizeLiveTargetOs(options.os)
@@ -931,7 +933,14 @@ export class LiveLoop {
             source,
             prior.command,
           );
-        return this.#launchRun({ kind: "task", text: prepared.rest, source });
+        return this.#launchRun({
+          kind: "task",
+          text: prepared.rest,
+          source,
+          preparedControlApp: controlRequest(prepared.rest, this.controlActive)
+            ? prepared.app
+            : undefined,
+        });
       }
     }
     const standaloneInstant = matchStandaloneInstantCommand(trimmed, this.#os);
@@ -1376,6 +1385,7 @@ export class LiveLoop {
 
   #launchRun(input: {
     readonly expectedControlPid?: number;
+    readonly preparedControlApp?: string;
     readonly kind: LiveTaskKind;
     readonly text: string;
     readonly source?: LiveTaskSource;
@@ -1387,6 +1397,7 @@ export class LiveLoop {
     const handle: ActiveRunHandle = {
       epoch: this.#authority.epoch,
       expectedControlPid: input.expectedControlPid,
+      preparedControlApp: input.preparedControlApp,
       taskId,
       kind: input.kind,
       abortController: ac,
@@ -1680,7 +1691,13 @@ export class LiveLoop {
 
     if (kind === "speculative") {
       const cached = this.#frames.latest();
-      if (cached && now - cached.ts < this.#params.speculativeFrameReuseMs) {
+      // A cached partial must not outlive the admission check applied
+      // immediately afterwards. Ask for a new capture before giving up.
+      if (
+        cached &&
+        now - cached.ts < this.#params.speculativeFrameReuseMs &&
+        (!this.#recoverStaleFrame || now - cached.ts <= MAX_CAPTURE_AGE_MS)
+      ) {
         return { frame: cached, alreadyAttachedInLedger: false };
       }
       const captured = (await this.#frames.capture()) ?? cached;
@@ -2043,6 +2060,18 @@ export class LiveLoop {
         controlIntent(goal)?.kind !== "auto")
     )
       return { steps: 0, status: "paused", reason: "control_target_changed" };
+    // A successful speculative launch consumes the launch command, not
+    // the destination constraint. Never replay it after a focus change.
+    if (
+      handle.preparedControlApp &&
+      this.#os === "macos" &&
+      this.#cascade &&
+      (!initialFrame?.frontmostApp ||
+        !initialFrame.capturePid ||
+        resolveMacAppName(initialFrame.frontmostApp).toLowerCase() !==
+          resolveMacAppName(handle.preparedControlApp).toLowerCase())
+    )
+      return { steps: 0, status: "paused", reason: "control_target_changed" };
     if (!this.#controlEnabled()) this.#control.reset();
     else if (cascade && this.#os === "macos") {
       const outcome = await this.#control.run(
@@ -2064,6 +2093,59 @@ export class LiveLoop {
                 owner: f.capturePid,
               });
             return bound;
+          },
+          activate: async (app, f, s) => {
+            const matches = (frame: LiveFrame) =>
+              !!frame.frontmostApp &&
+              resolveMacAppName(frame.frontmostApp).toLowerCase() ===
+                resolveMacAppName(app).toLowerCase();
+            let next = this.#frames.latest() ?? f;
+            if (
+              s.aborted ||
+              this.#hasPendingLiveSpeech ||
+              !sameSurface(f, next) ||
+              next.secureInput ||
+              this.#clock() - next.ts > 1800
+            )
+              return;
+            if (matches(next)) return next;
+            const cmd = matchStandaloneInstantCommand(
+              "open_app " + JSON.stringify(app),
+              this.#os,
+            );
+            if (cmd?.verb !== "open_app") return;
+            onFirstAction(this.#clock());
+            this.#emit({
+              type: "command.dispatched",
+              taskId: handle.taskId,
+              command: cmd,
+              step: 0,
+            });
+            const result = await this.#dispatch(handle, cmd, next, s);
+            this.#history.recordActionResult(0, result);
+            this.#emit({
+              type: "command.result",
+              taskId: handle.taskId,
+              result,
+            });
+            if (!result.ok || s.aborted) return;
+            const before = next;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              next = this.#frames.latest() ?? next;
+              if (s.aborted || this.#hasPendingLiveSpeech || next.secureInput)
+                return;
+              if (next.companionSeq > before.companionSeq && matches(next))
+                return next;
+              if (next.capturePid !== before.capturePid && !matches(next))
+                return;
+              await this.#frames.waitFresh(next.ts, 300);
+            }
+            const fresh = this.#frames.latest();
+            return fresh &&
+              fresh.companionSeq > before.companionSeq &&
+              matches(fresh)
+              ? fresh
+              : undefined;
           },
           locate: async (f, s) => {
             const target = cascade.controlDestination(f);
@@ -2119,11 +2201,22 @@ export class LiveLoop {
               });
             return allowed;
           },
-          note: (event, fields) =>
+          note: (event, fields) => {
+            if (
+              event === "mode" &&
+              fields.mode === "autonomous" &&
+              !signal.aborted
+            )
+              this.#emit({
+                type: "task.progress",
+                phase: "autonomous",
+                taskId: handle.taskId,
+              });
             this.#logger?.info("skydive.live.control_" + event, {
               taskId: handle.taskId,
               ...fields,
-            }),
+            });
+          },
           execute: async (command, frame, step, controlSignal, scope) => {
             this.#beginCascadeStep?.();
             controlSignal.throwIfAborted();
@@ -2227,6 +2320,7 @@ export class LiveLoop {
         ? [initialFrame]
         : [];
 
+    let formatRetry = false;
     let justReflected = false;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
@@ -2260,6 +2354,7 @@ export class LiveLoop {
         // Slow reviews the combined goal for free-form amendments.
         activation = undefined;
         remainingActivation = false;
+        formatRetry = false;
         searchRevision = revision;
         webSearch = webQuery(this.#goalAmendments.at(-1)?.text ?? goal);
         queryEntered = false;
@@ -2683,6 +2778,52 @@ export class LiveLoop {
               : "failed",
           reason: stepRes.fatalErrorReason,
         };
+      }
+
+      // A rejected action cannot establish completion. Retry from the
+      // current surface once, without echoing its invalid syntax or replaying
+      // a step that already dispatched input.
+      if (stepRes.results.length > 0) formatRetry = false;
+      else if (
+        stepRes.parseErrorCount &&
+        !stepRes.waitCount &&
+        !stepRes.sawEscalate &&
+        !stepRes.clickDeferred &&
+        !stepRes.editorDeferred
+      ) {
+        if (formatRetry || step >= maxSteps)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "invalid_action_format",
+          };
+        const latest = this.#frames.latest() ?? currentFrame;
+        if (
+          !latest ||
+          latest.secureInput ||
+          (currentFrame && !sameSurface(currentFrame, latest)) ||
+          this.#hasPendingLiveSpeech ||
+          revision !== this.#goalRevision ||
+          this.#clock() - latest.ts > MAX_CAPTURE_AGE_MS
+        )
+          return {
+            steps: step,
+            status: "paused",
+            reason: "control_target_changed",
+          };
+        formatRetry = true;
+        this.#emit({
+          type: "task.progress",
+          phase: "correcting",
+          taskId: handle.taskId,
+        });
+        activePlan = undefined;
+        currentFrame = latest;
+        pendingFrames = [latest];
+        nextTurnWarnings.push(
+          "Nothing was executed. Re-read the current frame. Output one valid command only. A click takes two space-separated integer coordinates, no placeholders or brackets. Escalate if uncertain.",
+        );
+        continue;
       }
 
       if (stepRes.editorDeferred) {
@@ -3967,7 +4108,15 @@ export class LiveLoop {
       requestMessages = this.#ledger.messages();
     }
 
-    const parser = this.#parserFactory();
+    const parser =
+      this.#parserFactory?.() ??
+      createLiveGrammarParser({
+        normalizedModelOutput:
+          input.handle.kind === "task" &&
+          !input.speculative &&
+          !input.proposal &&
+          this.#getCoordinateSpace() === "norm1000",
+      });
     const requestStartedAt = this.#clock();
     let firstCommandMs: number | undefined;
     const queue: LiveCommand[] = [];
@@ -4468,9 +4617,12 @@ export class LiveLoop {
           ? "# click rejected: target location unconfirmed"
           : clickDeferred
             ? "# duplicate click skipped pending a fresh screenshot"
-            : input.singleActivation && executedRealAction
-              ? executedLinesForInterrupt.join("\n")
-              : rawChunks.join("").trim() || "noop";
+            : parseErrorCount || /\bclick\s+X\s+Y\b/iu.test(rawChunks.join(""))
+              ? executedLinesForInterrupt.join("\n") ||
+                "# invalid action format, no action executed"
+              : input.singleActivation && executedRealAction
+                ? executedLinesForInterrupt.join("\n")
+                : rawChunks.join("").trim() || "noop";
       this.#ledger.appendAssistant(commandFirstHistory(assistantText), {
         ts: this.#clock(),
         tag: "reflex_step",

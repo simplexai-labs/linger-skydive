@@ -73,6 +73,7 @@ describe("hands-free search continuation", () => {
 
   it.each([
     "onset",
+    "hold",
     "stop",
     "scope",
     "typed",
@@ -111,6 +112,7 @@ describe("hands-free search continuation", () => {
           "private window",
         );
         if (kind === "onset") start(700);
+        if (kind === "hold") router.onSpeechHold();
         if (kind === "stop") router.onStop();
         if (kind === "scope") scope = "other";
         if (kind === "typed") await router.onTypedText("打开日历");
@@ -126,7 +128,7 @@ describe("hands-free search continuation", () => {
         expect(commit.mock.calls.slice(1).map((c) => c[0])).toEqual(
           kind === "score"
             ? [{ kind: "ACT", text: "下一页" }]
-            : ["weak", "resume", "timeout"].includes(kind)
+            : ["weak", "resume", "timeout", "scope"].includes(kind)
               ? [{ kind: "WAIT", pending: "clarify" }]
               : [],
         );
@@ -320,6 +322,50 @@ it("dispatches just one host search for two consecutive local speech segments", 
     expect(decisions).toEqual(["WAIT", "ACT", "STOP"]);
     expect(submit).toHaveBeenCalledTimes(1);
   } finally {
+    await host.stop();
+  }
+});
+
+it("keeps a one-character direction only while a controller owns the active task", async () => {
+  const decisions: unknown[] = [];
+  const host = new LiveSkydiveHost({
+    logger: {
+      info(event, data) {
+        if (event === "skydive.live.submission") decisions.push(data?.kind);
+      },
+      warn() {},
+      error() {},
+    },
+    dbPath: ":memory:",
+    transport: createInMemoryCompanionTransportPair().hostTransport,
+    navigation: {},
+    targetOs: "macos",
+    enableHostDirectOpen: false,
+    enableLocalScreenCaptureFallback: false,
+    settings: { mode: "drive", voiceMode: "local-live" },
+  });
+  const active = vi
+    .spyOn(host.loop, "hasActiveTask", "get")
+    .mockReturnValue(true);
+  const control = vi
+    .spyOn(host.loop, "controlActive", "get")
+    .mockReturnValue(false);
+  const submit = vi
+    .spyOn(host.loop, "submitTask")
+    .mockImplementation(async () => host.loop.supersededVoice());
+  try {
+    voice.onTranscript("左");
+    expect(decisions).toEqual([]);
+    control.mockReturnValue(true);
+    voice.onTranscript("好的");
+    expect(decisions).toEqual([]);
+    voice.onTranscript("左");
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(decisions).toEqual(["ACT"]);
+  } finally {
+    submit.mockRestore();
+    active.mockRestore();
+    control.mockRestore();
     await host.stop();
   }
 });
