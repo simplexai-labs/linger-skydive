@@ -11,13 +11,14 @@
 <h1 align="center">Linger-Skydive</h1>
 
 <p align="center">
-  <b>Open-source Skydive engine (<code>@linger-skydive/core</code>) and native macOS 14+ / Windows 11 companion — built for <a href="https://github.com/simplexai-labs/linger">Linger</a>, embeddable in any agent runtime.</b>
+  <b>Open-source Skydive engine (<code>@linger-skydive/core</code>) and native macOS 14+ / Windows 11 companion — built into <a href="https://github.com/simplexai-labs/linger">Linger Desktop</a>, embeddable in any agent runtime.</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Linger Desktop (Coming Soon)" src="https://img.shields.io/badge/Linger%20Desktop-Coming%20Soon-0975ce?logo=apple&amp;logoColor=white&amp;style=for-the-badge"></a>
+  <a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Linger Desktop Built-In" src="https://img.shields.io/badge/Linger%20Desktop-Built--In-16a34a?style=for-the-badge"></a>
   <a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Linger GitHub Stars" src="https://img.shields.io/github/stars/simplexai-labs/linger?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;label=Linger%20Stars&amp;color=1a1a16"></a>
   <img height="28" alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111827?style=for-the-badge">
+  <img height="28" alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0f4c81?style=for-the-badge">
   <a href="LICENSE"><img height="28" alt="MIT License" src="https://img.shields.io/badge/License-MIT-0f766e?style=for-the-badge"></a>
   <a href="https://discord.gg/bmgnw6pdZ7"><img height="28" alt="Join our Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white&amp;style=for-the-badge"></a>
   <a href="https://x.com/HeyLingerAI"><img height="28" alt="Follow on X" src="https://img.shields.io/badge/@HeyLingerAI-000000?logo=x&amp;logoColor=white&amp;style=for-the-badge"></a>
@@ -25,19 +26,19 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/linger-skydive-hero.gif" width="520" alt="Linger-Skydive in motion: summon the Liquid Glass Skydive capsule with Option+Space, type or speak your goal, and watch the virtual cursor complete the task.">
+  <img src="docs/assets/linger-skydive-hero.gif" width="520" alt="Linger-Skydive in motion: summon the Skydive capsule from anywhere, type or speak your goal, and watch the virtual cursor complete the task.">
 </p>
 
-- **A native macOS screen sidekick.** Press `Option+Space` anywhere to summon a Liquid Glass capsule that sees your screen, guides you with live callouts, or drives apps alongside you.
-- **3.8× higher accuracy on local Qwen4, up to 3× faster.** Two-stage 4K ROI grounding, single-IPC Accessibility snapshots, and tile-budgeted `ScreenCaptureKit` streaming make local 4-bit VLMs fast and accurate.
+- **A native macOS 14+ & Windows 11 screen sidekick.** Press `⌘⇧Space` (macOS) or `Ctrl+Shift+Space` (Windows) inside [Linger Desktop](https://github.com/simplexai-labs/linger) — or `Option+Space` standalone — to summon a floating capsule that sees your screen, guides you with live callouts, or drives apps alongside you.
+- **3.8× higher accuracy on local Qwen4, up to 3× faster.** Two-stage 4K ROI grounding, single-IPC accessibility snapshots, and tile-budgeted native capture (`ScreenCaptureKit` on macOS, `Windows Graphics Capture` on Windows 11) make local 4-bit VLMs fast and accurate.
 - **Human-AI shared control, private by default.** Move your mouse or type to pause immediately, press `Esc` twice to stop and release every AI-held key, and strip password fields automatically.
 
 ## Features
 
-- **Liquid Glass Capsule & Four Modes** — Toggle with `Option+Space` across **Drive** (shared-control cursor & keyboard), **Guide** (read-only visual ink callouts), **Background** (`AXUIElement` + `CGEventPostToPid` without moving your cursor), and **Dry-run** (zero OS input).
+- **Native Floating Capsule on macOS & Windows** — Built natively in Swift/SwiftUI (Liquid Glass on macOS 14+) and Rust/Win32 (`skydive-helper.exe` with `WDA_EXCLUDEFROMCAPTURE` self-hiding overlay on Windows 11). Dynamically adapts between **Drive** (shared-control cursor & keyboard), **Guide** (read-only visual ink callouts), **Background** (`AXUIElement` / `CGEventPostToPid`), and **Dry-run** (zero OS input).
 - **Instant Human Takeover** — Three-channel physical input detection (`pointer`, `click`, `keyboard`) yields immediately on human touch; `Esc × 2` aborts in `<170 ms`.
-- **4K ROI Vision & Low-Latency Voice** — Adaptive `ScreenCaptureKit` tile budgeting (`<=768` cruising, `<=2,048` inspect + 1:1 ROI zoom), 24 kHz mic intake (`local-live`, `xai-live`, `push-to-talk`), and a built-in speaker echo gate.
-- **Dedicated macOS Companion Identity & Safety** — Ships as a standalone zero-dependency Swift app bundle with its own macOS icon in **System Settings › Privacy & Security**, self-excluding capture, `AXSecureTextField` stripping, and risky-action confirmation gates.
+- **4K ROI Vision & Full-Duplex Voice** — Adaptive screen tile budgeting (`<=768` cruising, `<=2,048` inspect + 1:1 ROI zoom), 24 kHz mic capture (`local-live` with SenseVoice + Silero VAD, `xai-live`, `gpt-live`, `gemini-live`, or `push-to-talk`), and built-in **WebRTC AEC3** acoustic echo cancellation on both macOS and Windows.
+- **Multi-Protocol Models & Safety** — Supports **OpenAI Chat** (`/chat/completions`), **OpenAI Responses** (`/responses`), **Anthropic** (`/messages`, including custom gateways), **Gemini**, **Codex CLI**, and local OpenAI-compatible VLMs (`Qwen4-35B-A3B` via [PolyStrata](https://github.com/simplexai-labs/PolyStrata)). Includes self-excluding capture, `AXSecureTextField` / password-box redaction, Windows UIPI protection, and risky-action confirmation gates.
 
 ## Benchmarks (vs Freefall, Same Model)
 
@@ -51,22 +52,25 @@ Evaluated head to head against [`walidboulanouar/freefall`](https://github.com/w
   <img src="docs/assets/benchmark-frontier.png" width="100%" alt="Frontier Model Benchmark across 4 macOS suites on Apple M5 Pro: Skydive Community Suite (gpt-6.2-sol) 97.9/100 (12/12, 100% pass) vs Freefall 82.2/100 (9/12); MacArena Stage A1 (gpt-6.2-sol) 80.0% (8/10, 24.95s median) vs Freefall 70.0% (7/10, 47.35s median); ScreenSpot-Pro 4K macOS (gpt-6.2-sol) 76.7% (69/90) vs Freefall 70.0% (63/90); OSWorld-G Stratified 100 (claude-sonnet-5-5-low) 83.0% overall and 87.8% grounding.">
 </p>
 
-👉 **Want to run Qwen4 + Skydive locally without manual setup?** Native one-click integration is **coming soon** to **[Linger](https://github.com/simplexai-labs/linger)** — star the repo to get notified when it ships.
+👉 **Want to run Qwen4 or BYOK with Skydive in one click?** Skydive is now **built directly into [Linger Desktop](https://github.com/simplexai-labs/linger)** for macOS (`arm64` / `x64`) and Windows 11 (`x64`) — no Swift/Rust build required.
 
 ## Quickstart
 
-|                    | **Option 1: Inside [Linger Desktop](https://github.com/simplexai-labs/linger)** _(Recommended · **Coming Soon**)_       | **Option 2: Standalone CLI / Embed (`@linger-skydive/core`)** _(Available Today)_ |
-| :----------------- | :---------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------- |
-| **Experience**     | **Zero compilation** — pre-signed `.app` bundle, guided macOS permission cards, shared memory & approval cards          | Build locally with `Node >= 22`, `pnpm`, and Swift (`xcode-select --install`)     |
-| **Models & Voice** | One-click local **Qwen4-35B-A3B** ([PolyStrata](https://github.com/simplexai-labs/PolyStrata)) / BYOK + voice key reuse | Connect any OpenAI-compatible VLM, OpenAI, Anthropic, Gemini, or Codex CLI        |
+|                    | **Option 1: Inside [Linger Desktop](https://github.com/simplexai-labs/linger)** _(Recommended · Built-In)_                           | **Option 2: Standalone CLI / Embed (`@linger-skydive/core`)**                                        |
+| :----------------- | :----------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| **Platforms**      | **macOS 14+ (`arm64` & `x64`)** and **Windows 11 (`x64`)** — pre-signed bundles + automatic V2 hot-updates                           | Build locally with `Node >= 22`, `pnpm`, plus Swift (macOS) or Rust MSVC (Windows 11)                |
+| **Models & Voice** | Automatically reuses **BYOK** (OpenAI / Anthropic) and local **Qwen4** from **Settings › Models** + speech from **Settings › Voice** | Connect any OpenAI-compatible VLM, OpenAI, Anthropic, Gemini, Codex CLI, or `standalone`             |
+| **Permissions**    | macOS inherits `Linger.app` TCC (no duplicate grants across hot-updates); Windows uses native WGC + Win32/UIA with zero restart      | Standalone `.app` bundle registers its own macOS TCC identity; Windows runs via `skydive-helper.exe` |
 
-### Option 1: Linger Desktop (Recommended · Coming Soon)
+### Option 1: Built Into Linger Desktop (Recommended)
 
-Running `Linger-Skydive` directly inside **[Linger Desktop](https://github.com/simplexai-labs/linger)** is the best experience — no Swift compilation, no manual socket tokens, and built-in [PolyStrata](https://github.com/simplexai-labs/PolyStrata) local VLM inference. Built-in desktop support is **coming soon**; star **[`simplexai-labs/linger`](https://github.com/simplexai-labs/linger)** (and **Watch → Custom → Releases**) to get notified on launch.
+1. Install **[Linger Desktop](https://github.com/simplexai-labs/linger)** on macOS 14+ or Windows 11.
+2. Configure a **BYOK** vision model (OpenAI Chat, OpenAI Responses, or Anthropic) or download a local vision model such as **Qwen4-35B-A3B** in **Settings › Models** (and microphone / local speech in **Settings › Voice**).
+3. Open **Settings › Skydive** to pick among your configured models or customize the launcher shortcut, then press **`⌘ ⇧ Space`** (macOS) / **`Ctrl + Shift + Space`** (Windows) — or click **Skydive** in the Linger sidebar — to summon the floating capsule.
 
 ### Option 2: Run Standalone from Source
 
-Requires **macOS 14+**, **Node.js `>= 22`**, `pnpm`, and Swift.
+Requires **Node.js `>= 22`** and `pnpm`, plus **Swift** on macOS 14+ or **Rust (`x86_64-pc-windows-msvc`)** on Windows 11.
 
 ```bash
 git clone https://github.com/simplexai-labs/linger-skydive.git
@@ -74,6 +78,11 @@ cd linger-skydive
 
 pnpm install --frozen-lockfile
 pnpm check
+```
+
+#### macOS 14+
+
+```bash
 bash scripts/package-macos-app.sh --profile standalone --out native/macos/.build/staged --verify
 
 # Launch the native companion with your running local vision model
@@ -92,6 +101,21 @@ pnpm linger-skydive serve \
   --launch native/macos/.build/staged/LingerSkydiveOverlay.app \
   --provider codex-cli --model gpt-6.3-astra --mode drive
 ```
+
+#### Windows 11 (`x64`)
+
+```powershell
+cargo build --manifest-path native/windows/Cargo.toml --release -p skydive-helper
+
+pnpm linger-skydive serve `
+  --launch-win native/windows/target/release/skydive-helper.exe `
+  --provider openai-compatible `
+  --base-url http://127.0.0.1:18100/v1 `
+  --model qwen4-35b-a3b `
+  --vision --mode drive
+```
+
+You can also use `pnpm standalone --configure` / `pnpm standalone` on macOS or Windows to auto-reuse local models/BYOK or set up standalone SenseVoice + Silero VAD voice.
 
 See the [macOS acceptance guide](docs/macos-acceptance.md) for permissions, shortcuts, local history and the isolated desktop profile.
 See [the Codex adapter guide](docs/codex-adapter.md) for streaming and recovery details.
@@ -116,12 +140,12 @@ const engine = new SkydiveEngine({
 });
 
 const socketPath = await engine.start();
-// Launch LingerSkydiveOverlay with SKYDIVE_CONTROL_SOCKET=socketPath and SKYDIVE_CONTROL_TOKEN=engine.authToken
+// Launch LingerSkydiveOverlay (macOS) or skydive-helper.exe (Windows) with SKYDIVE_CONTROL_SOCKET and SKYDIVE_CONTROL_TOKEN
 engine.open();
 await engine.runTurn("Open Linger Release Notes");
 ```
 
-For non-Node runtimes (Python, Go, Rust), connect directly to `control.sock` using the wire protocol in [`packages/core/src/protocol/`](packages/core/src/protocol/).
+For Electron / desktop thin-host embedding (the architecture used by Linger Desktop), spawn `linger-skydive serve --provision-stdin --host-ipc` and communicate over the authenticated NDJSON Host IPC socket (Unix domain socket on macOS / Named Pipe on Windows); see [`packages/core/src/host-bridge/host-ipc.ts`](packages/core/src/host-bridge/host-ipc.ts). For non-Node runtimes (Python, Go, Rust), connect directly to `control.sock` using the wire protocol in [`packages/core/src/protocol/`](packages/core/src/protocol/).
 
 ## License
 
