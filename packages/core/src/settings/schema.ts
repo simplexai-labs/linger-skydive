@@ -29,7 +29,6 @@ export interface SkydiveSettingsState {
   readonly enablePrivateSPI: boolean;
   readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
-  readonly singleDisplay: boolean;
   readonly compositeVideoCursor: boolean;
   readonly showInputStatusHUD: boolean;
   readonly pointerQuietPeriodMs: number;
@@ -59,7 +58,6 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   enablePrivateSPI: true,
   instantCommandsEnabled: true,
   displayFrameRate: 4,
-  singleDisplay: true,
   compositeVideoCursor: true,
   showInputStatusHUD: true,
   pointerQuietPeriodMs: 0,
@@ -217,14 +215,6 @@ export function buildSkydiveSettingsSections(
           minimum: 1,
           maximum: 15,
           step: 1,
-        },
-        {
-          id: "singleDisplay",
-          label: "Active Display Only",
-          kind: "toggle",
-          value: String(state.singleDisplay),
-          enabled: true,
-          hint: extras.activeDisplayLabel,
         },
         {
           id: "compositeVideoCursor",
@@ -548,7 +538,6 @@ export function applySkydiveSettingUpdate(
       return { ok: false, nextState: state, error: STOP_SHORTCUT_HINT };
     case "showInputStatusHUD":
       return { ok: false, nextState: state, error: INPUT_STATUS_HINT };
-    case "singleDisplay":
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "spokenRepliesEnabled":

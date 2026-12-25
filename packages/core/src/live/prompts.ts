@@ -12,7 +12,6 @@
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
   DisplayInfo,
-  DisplayTile,
   OtherDisplayWindowInfo,
   SkydiveMode,
 } from "../protocol/types.js";
@@ -69,7 +68,6 @@ export interface FrameDims {
   readonly height: number;
   readonly ts?: number;
   readonly activeDisplayId?: number;
-  readonly tiles?: readonly DisplayTile[];
   readonly displays?: readonly DisplayInfo[];
   readonly otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
 }
@@ -83,59 +81,24 @@ export function resolutionNote(
   const base = isNorm
     ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
-  if (!frame.tiles || frame.tiles.length <= 1) {
-    const otherDisplays = (frame.displays ?? []).filter(
-      (d) =>
-        frame.activeDisplayId === undefined ||
-        d.display_id !== frame.activeDisplayId,
-    );
-    if (otherDisplays.length === 0) {
-      return base;
-    }
-    const windows = frame.otherDisplayWindows ?? [];
-    const perDisplay = otherDisplays.map((d) => {
-      const wins = windows
-        .filter((w) => w.display_id === d.display_id)
-        .map((w) => (w.title ? `${w.app} ("${w.title}")` : w.app));
-      return wins.length > 0
-        ? `Display #${String(d.display_id)} shows ${wins.join(", ")}`
-        : `Display #${String(d.display_id)}`;
-    });
-    return `${base}\nOther connected displays (not shown in this screenshot): ${perDisplay.join("; ")}. Call \`switch_display <id>\` (or \`open_app "App Name"\`) to switch view to another display.`;
+  const otherDisplays = (frame.displays ?? []).filter(
+    (d) =>
+      frame.activeDisplayId === undefined ||
+      d.display_id !== frame.activeDisplayId,
+  );
+  if (otherDisplays.length === 0) {
+    return base;
   }
-  const primary = frame.tiles[0]!;
-  const primaryId = frame.activeDisplayId ?? primary.display_id;
-  const secondaryTiles = frame.tiles.slice(1);
   const windows = frame.otherDisplayWindows ?? [];
-  const otherWindowSummary = secondaryTiles
-    .map((tile) => {
-      const wins = windows
-        .filter((w) => w.display_id === tile.display_id)
-        .map((w) => (w.title ? `${w.app} ("${w.title}")` : w.app));
-      return wins.length > 0
-        ? `Display #${String(tile.display_id)} shows ${wins.join(", ")}`
-        : undefined;
-    })
-    .filter((s): s is string => s !== undefined)
-    .join("; ");
-  const otherWindowSuffix = otherWindowSummary
-    ? ` (${otherWindowSummary})`
-    : "";
-  if (isNorm) {
-    const secondaryIds = secondaryTiles
-      .map((tile) => `#${String(tile.display_id)}`)
-      .join(", ");
-    return `${base}\nMulti-display composite: main view shows active display #${String(primaryId)}; edge preview thumbnails show secondary display(s) ${secondaryIds}${otherWindowSuffix}. Thumbnails may be stale or gray. Click a secondary thumbnail (or call \`switch_display <id>\`) to peek and bring that display into the large view without moving the mouse, then wait for the fresh screenshot before clicking or drawing inside the large view. Do not mention this internal thumbnail view to the user.`;
-  }
-  const toRange = (x: number, y: number, w: number, h: number): string =>
-    `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
-  const [px, py, pw, ph] = primary.pixel_rect;
-  const primaryDesc = `active display #${String(primaryId)} occupies ${toRange(px, py, pw, ph)}`;
-  const secondaryDescs = secondaryTiles.map((tile) => {
-    const [tx, ty, tw, th] = tile.pixel_rect;
-    return `secondary display #${String(tile.display_id)} thumbnail occupies ${toRange(tx, ty, tw, th)}`;
+  const perDisplay = otherDisplays.map((d) => {
+    const wins = windows
+      .filter((w) => w.display_id === d.display_id)
+      .map((w) => (w.title ? `${w.app} ("${w.title}")` : w.app));
+    return wins.length > 0
+      ? `Display #${String(d.display_id)} shows ${wins.join(", ")}`
+      : `Display #${String(d.display_id)}`;
   });
-  return `${base}\nMulti-display composite: ${primaryDesc}; ${secondaryDescs.join("; ")}${otherWindowSuffix} (click a secondary thumbnail or call \`switch_display <id>\` to peek that display into the large view without moving the mouse).`;
+  return `${base}\nOther connected displays (not shown in this screenshot): ${perDisplay.join("; ")}. Call \`switch_display <id>\` (or \`open_app "App Name"\`) to switch view to another display.`;
 }
 
 // ---------------------------------------------------------------------------

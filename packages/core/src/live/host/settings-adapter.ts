@@ -189,7 +189,6 @@ export function applyLiveHostSettingUpdate(
     case "opensWithVoice":
     case "spokenRepliesEnabled":
     case "sendSystemAudio":
-    case "singleDisplay":
     case "compositeVideoCursor":
     case "speculativeVoicePrefetch":
     case "enablePrivateSPI":
@@ -259,7 +258,6 @@ export function settingTriggersCompanionSync(
       id === "mode" ||
       id === "displayFrameRate" ||
       id === "compositeVideoCursor" ||
-      id === "singleDisplay" ||
       id === "pointerQuietPeriodMs" ||
       id === "clickQuietPeriodMs" ||
       id === "keyboardQuietPeriodMs" ||

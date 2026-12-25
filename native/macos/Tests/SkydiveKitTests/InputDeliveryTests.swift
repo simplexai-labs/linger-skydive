@@ -553,4 +553,85 @@ final class InputDeliveryTests: XCTestCase {
         }
         XCTAssertNil(NativeGuardian.activationKey(.init(line: "release space", verb: "release", args: [.string("space")])))
     }
+
+    func testPrintableASCIICalculatorAndMixedCJKDeliverRealANSIKeyCodesAndFlags() throws {
+        XCTAssertEqual(KeyboardLayout.shared.resolveStroke(" "), ResolvedKeyStroke(code: CGKeyCode(kVK_Space)))
+        XCTAssertEqual(KeyboardLayout.shared.resolveStroke("\t"), ResolvedKeyStroke(code: CGKeyCode(kVK_Tab)))
+        XCTAssertEqual(KeyboardLayout.shared.resolveStroke("\n"), ResolvedKeyStroke(code: CGKeyCode(kVK_Return)))
+
+        // Every printable ASCII character (0x20..0x7E, all 95 chars) must resolve to a real non-0xFF hardware keycode.
+        for codePoint in 0x20...0x7E {
+            let scalar = try XCTUnwrap(UnicodeScalar(codePoint))
+            let ch = Character(scalar)
+            let resolved = try XCTUnwrap(KeyboardLayout.shared.resolveASCIIPrintable(ch), "Missing ASCII mapping for \(ch)")
+            XCTAssertNotEqual(resolved.code, CommandExecutor.unicodeInjectionVirtualKey, "ASCII \(ch) must not fall back to 0xFF")
+        }
+
+        let exec = executor()
+        let gen = exec.currentCancellationGeneration()
+
+        // Calculator expression "18+18=\n" -> [1, 8, Shift+=, 1, 8, =, Return]
+        var calcDowns: [(CGKeyCode, Bool)] = []
+        let calcDelivery = exec.postUnicodeText("18+18=\n", targetPID: nil, inputPID: 42, generation: gen, send: { event, _ in
+            if event.type == .keyDown {
+                let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+                calcDowns.append((code, event.flags.contains(.maskShift)))
+            }
+        })
+        XCTAssertEqual(calcDelivery, .complete)
+        XCTAssertEqual(calcDowns.map(\.0), [
+            CGKeyCode(kVK_ANSI_1),
+            CGKeyCode(kVK_ANSI_8),
+            CGKeyCode(kVK_ANSI_Equal),
+            CGKeyCode(kVK_ANSI_1),
+            CGKeyCode(kVK_ANSI_8),
+            CGKeyCode(kVK_ANSI_Equal),
+            CGKeyCode(kVK_Return),
+        ])
+        XCTAssertEqual(calcDowns.map(\.1), [false, false, true, false, false, false, false])
+
+        // Multiplication "18*18=" and division "123/4="
+        var mulDowns: [(CGKeyCode, Bool)] = []
+        XCTAssertEqual(exec.postUnicodeText("18*18=", targetPID: nil, inputPID: 42, generation: gen, send: { event, _ in
+            if event.type == .keyDown {
+                mulDowns.append((CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)), event.flags.contains(.maskShift)))
+            }
+        }), .complete)
+        XCTAssertEqual(mulDowns[2].0, CGKeyCode(kVK_ANSI_8))
+        XCTAssertTrue(mulDowns[2].1)
+
+        var divCodes: [CGKeyCode] = []
+        XCTAssertEqual(exec.postUnicodeText("123/4=", targetPID: nil, inputPID: 42, generation: gen, send: { event, _ in
+            if event.type == .keyDown {
+                divCodes.append(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
+            }
+        }), .complete)
+        XCTAssertEqual(divCodes, [
+            CGKeyCode(kVK_ANSI_1),
+            CGKeyCode(kVK_ANSI_2),
+            CGKeyCode(kVK_ANSI_3),
+            CGKeyCode(kVK_ANSI_Slash),
+            CGKeyCode(kVK_ANSI_4),
+            CGKeyCode(kVK_ANSI_Equal),
+        ])
+
+        // Mixed CJK + space + ASCII ("黄润君 26"): CJK stays on 0xFF UTF-16 chunk, space & digits use real ANSI keycodes.
+        var mixedCodes: [CGKeyCode] = []
+        XCTAssertEqual(exec.postUnicodeText("黄润君 26", targetPID: nil, inputPID: 42, generation: gen, groupForIME: true, send: { event, _ in
+            if event.type == .keyDown {
+                mixedCodes.append(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
+            }
+        }), .complete)
+        XCTAssertEqual(mixedCodes, [
+            CommandExecutor.unicodeInjectionVirtualKey,
+            CGKeyCode(kVK_Space),
+            CGKeyCode(kVK_ANSI_2),
+            CGKeyCode(kVK_ANSI_6),
+        ])
+
+        // Calculator math operator normalization: ×/÷/− map to *//− ONLY for com.apple.calculator, preserved elsewhere.
+        XCTAssertEqual(CommandExecutor.normalizeCalculatorOperators("18×18=", bundleID: "com.apple.calculator"), "18*18=")
+        XCTAssertEqual(CommandExecutor.normalizeCalculatorOperators("123÷4=", bundleID: "com.apple.calculator"), "123/4=")
+        XCTAssertEqual(CommandExecutor.normalizeCalculatorOperators("18×18= & 123÷4", bundleID: "com.apple.TextEdit"), "18×18= & 123÷4")
+    }
 }

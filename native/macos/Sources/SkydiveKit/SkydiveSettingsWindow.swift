@@ -29,7 +29,6 @@ struct StandaloneSettingsSnapshot {
     var opensWithVoice: Bool = true
     var proactiveWatch: Bool = true
     var spokenReplies: Bool = false
-    var singleDisplay: Bool = false
 
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
@@ -72,7 +71,6 @@ struct StandaloneSettingsSnapshot {
                 if let v = prefs["opensWithVoice"] as? Bool { snap.opensWithVoice = v }
                 if let w = prefs["proactiveWatch"] as? Bool { snap.proactiveWatch = w }
                 if let r = prefs["spokenReplies"] as? Bool { snap.spokenReplies = r }
-                if let s = prefs["singleDisplay"] as? Bool { snap.singleDisplay = s }
             }
         }
 
@@ -128,7 +126,6 @@ struct StandaloneSettingsSnapshot {
                 "opensWithVoice": opensWithVoice,
                 "proactiveWatch": proactiveWatch,
                 "spokenReplies": spokenReplies,
-                "singleDisplay": singleDisplay,
             ],
         ]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
@@ -834,15 +831,6 @@ private struct SkydiveSettingsRootView: View {
                         title: "主动屏幕观察（Screen Watch）",
                         subtitle: "屏幕发生明显变化时主动感知并配合当前任务。",
                         isOn: $vm.snapshot.proactiveWatch
-                    )
-                    hairline
-                    toggleRow(
-                        title: "副屏缩略图拼接（同屏多显）",
-                        subtitle: "默认开启官方同屏多显：左侧为主工作屏，右侧拼接副屏缩略图，点击缩略图即可无感切屏；关闭则仅采当前单屏。",
-                        isOn: Binding(
-                            get: { !vm.snapshot.singleDisplay },
-                            set: { vm.snapshot.singleDisplay = !$0 }
-                        )
                     )
                     hairline
                     toggleRow(

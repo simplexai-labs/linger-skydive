@@ -129,46 +129,29 @@ export function screenObjects(
   return { list, add };
 }
 
-// Normalized image region for the working display. Secondary tiles are
-// previews only. They must never supply evidence for the active surface.
-export function viewport(
-  meta: MediaFrameMetaData,
-  frame: LiveFrame,
-): Box | undefined {
-  const raw = frame.rawTiles ?? meta.tiles;
-  const tiles = raw ?? frame.tiles;
-  if (!tiles?.length) return [0, 0, 1, 1];
-  const primary = tiles[0]!;
-  if (primary.display_id !== meta.display_id) return;
-  const width = raw ? (frame.sourceWidth ?? meta.width) : frame.width;
-  const height = raw ? (frame.sourceHeight ?? meta.height) : frame.height;
-  const [x, y, w, h] = primary.pixel_rect;
-  if (!inside(primary.pixel_rect, [0, 0, width, height])) return;
-  if (
-    tiles.slice(1).some((tile) => {
-      const [a, b, c, d] = tile.pixel_rect;
-      return a < x + w && b < y + h && a + c > x && b + d > y;
-    })
-  )
-    return;
-  return [x / width, y / height, w / width, h / height];
+// Each frame covers one display. AX uses global points while OCR reports
+// fractions of the active display, including displays with negative origins.
+export function matchesDisplay(meta: MediaFrameMetaData, frame: LiveFrame) {
+  const rect = meta.active_display_rect;
+  return (
+    rect.every(Number.isFinite) &&
+    rect[2] > 0 &&
+    rect[3] > 0 &&
+    (frame.activeDisplayId === undefined ||
+      meta.display_id === frame.activeDisplayId) &&
+    !frame.activeDisplayRect?.some((v, i) => v !== rect[i])
+  );
 }
+
 export function fromImage(
   box: Box,
   meta: MediaFrameMetaData,
   frame: LiveFrame,
 ): Box | undefined {
-  const view = viewport(meta, frame);
-  if (!view || !inside(box, view)) return;
+  if (!matchesDisplay(meta, frame) || !inside(box, [0, 0, 1, 1])) return;
   const [x, y, w, h] = box,
-    [vx, vy, vw, vh] = view,
     [rx, ry, rw, rh] = meta.active_display_rect;
-  return [
-    rx + ((x - vx) * rw) / vw,
-    ry + ((y - vy) * rh) / vh,
-    (w * rw) / vw,
-    (h * rh) / vh,
-  ];
+  return [rx + x * rw, ry + y * rh, w * rw, h * rh];
 }
 
 const sideWords: Record<string, Side> = {
@@ -327,16 +310,14 @@ export function markObject(
   const [x, y, w, h] = target.bounds,
     [l, t, width, height] = meta.active_display_rect;
   if (!inside(target.bounds, meta.active_display_rect)) return;
-  const view = viewport(meta, frame);
-  if (!view) return;
-  const [vx, vy, vw, vh] = view;
+  if (!matchesDisplay(meta, frame)) return;
   const iw = space === "norm1000" ? 1000 : frame.width,
     ih = space === "norm1000" ? 1000 : frame.height;
-  const sx = (iw * vw) / width,
-    sy = (ih * vh) / height;
+  const sx = iw / width,
+    sy = ih / height;
   const coords = [
-    vx * iw + (x + w / 2 - l) * sx,
-    vy * ih + (y + h / 2 - t) * sy,
+    (x + w / 2 - l) * sx,
+    (y + h / 2 - t) * sy,
     Math.min(w / 2 + 5, x + w / 2 - l, l + width - x - w / 2) * sx,
     Math.min(h / 2 + 4, y + h / 2 - t, t + height - y - h / 2) * sy,
   ].map(Math.round);

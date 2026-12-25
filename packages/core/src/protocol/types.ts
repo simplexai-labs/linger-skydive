@@ -646,16 +646,8 @@ export type VisualLabelTarget = Pick<
     >
   > & { readonly pid: number };
 
-export interface DisplayTile {
-  readonly display_id: number;
-  /** Top-left pixel coordinates in the JPEG. Tile zero is the working view. */
-  readonly pixel_rect: readonly [number, number, number, number];
-}
-
 export interface MediaFrameMetaData {
   readonly exclusion_epoch?: number;
-  /** Large view then unique navigation targets along the right or bottom edge. Omit the active preview. */
-  readonly tiles?: readonly DisplayTile[];
   readonly interruption_revision?: number;
   /** Native capture clock is past every outstanding human quiet period. */
   readonly resume_ready?: boolean;

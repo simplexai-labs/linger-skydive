@@ -494,14 +494,15 @@ describe("screen objects and bounded effects", () => {
     expect((await plan("圈出导出"))?.stage).toBe("mark-ocr");
     expect((await plan("点击导出"))?.stage).toBe("clarify");
   });
-  it("projects a native text span from the primary tile and rejects secondary previews", async () => {
+  it("projects OCR on the active display and rejects invalid spans and unbound clicks", async () => {
     const { state, ac } = setup();
-    const tiles = [
-      { display_id: 1, pixel_rect: [0, 0, 800, 800] as const },
-      { display_id: 2, pixel_rect: [800, 0, 200, 200] as const },
-    ];
-    state.meta = { ...state.meta, tiles };
-    state.frame.rawTiles = tiles;
+    state.meta = {
+      ...state.meta,
+      displays: [
+        { display_id: 1, scale: 1 },
+        { display_id: 2, scale: 1 },
+      ],
+    };
     state.frame.sourceWidth = 1000;
     state.frame.sourceHeight = 800;
     const lookup = vi.fn<import("./decision-cascade.js").ScreenTextLookup>(
@@ -516,7 +517,7 @@ describe("screen objects and bounded effects", () => {
     expect(
       await c.plan("点击周视图", state.frame, "norm1000", ac.signal),
     ).toBeUndefined();
-    lookup.mockResolvedValueOnce([[0.82, 0.1, 0.1, 0.1]]);
+    lookup.mockResolvedValueOnce([[0.98, 0.1, 0.1, 0.1]]);
     expect(await mark()).toBeUndefined();
     state.frame.secureInput = true;
     expect(await mark()).toBeUndefined();
@@ -663,7 +664,7 @@ it("requests the current AX frame when the native companion deduplicates unchang
   expect(requested).toEqual([2]);
 });
 
-describe("browser navigation on a composite desktop", () => {
+describe("browser navigation across displays", () => {
   function browser() {
     const s = snapshot(1, [
       {
@@ -690,13 +691,12 @@ describe("browser navigation on a composite desktop", () => {
       },
     ]);
     const app = "com.google.Chrome";
-    const tiles = [
-      { display_id: 3, pixel_rect: [0, 0, 800, 800] as const },
-      { display_id: 2, pixel_rect: [800, 0, 200, 200] as const },
-    ];
     s.meta = {
       ...s.meta,
-      tiles,
+      displays: [
+        { display_id: 3, scale: 1 },
+        { display_id: 2, scale: 1 },
+      ],
       display_id: 3,
       frontmost_bundle_id: app,
       capture_bundle_id: app,
@@ -706,7 +706,7 @@ describe("browser navigation on a composite desktop", () => {
     Object.assign(s.frame, {
       activeDisplayId: 3,
       activeDisplayRect: s.meta.active_display_rect,
-      rawTiles: tiles,
+      displays: s.meta.displays,
       sourceWidth: 1000,
       sourceHeight: 800,
     });
@@ -810,12 +810,12 @@ describe("browser navigation on a composite desktop", () => {
       ),
     ).toBeUndefined();
   });
-  it("projects only active-window targets into the large tile and invalidates stale bindings", async () => {
+  it("projects active-window targets at a negative display origin and invalidates stale bindings", async () => {
     const { s, plan } = browser();
     const p = await plan("呃，帮我点击页面上的image。");
     expect(p?.command).toMatchObject({
       verb: "click",
-      args: { x: 200, y: 150 },
+      args: { x: 250, y: 150 },
       observation: { index: 1 },
     });
     expect((await plan("点击 Journal"))?.command.observation?.index).toBe(3);

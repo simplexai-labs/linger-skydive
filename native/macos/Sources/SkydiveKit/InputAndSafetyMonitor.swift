@@ -5389,63 +5389,220 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
                 return false
             }
-            if let rawType = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) {
-                let cfType = Unmanaged<CFString>.fromOpaque(rawType).takeUnretainedValue() as String
-                if cfType == (kTISTypeKeyboardInputMode as String) || cfType == (kTISTypeKeyboardInputMethodWithoutModes as String) {
-                    return true
-                }
-            }
-            if let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
-                let sourceID = (Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String).lowercased()
-                if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") || sourceID.contains("kotoeri") {
-                    return true
-                }
-            }
-            return false
+            return Self.isInputSourceIME(source)
         }
         return Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+    }
+
+    private static func isInputSourceIME(_ source: TISInputSource) -> Bool {
+        if let rawType = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) {
+            let cfType = Unmanaged<CFString>.fromOpaque(rawType).takeUnretainedValue() as String
+            if cfType == (kTISTypeKeyboardInputMode as String) || cfType == (kTISTypeKeyboardInputMethodWithoutModes as String) {
+                return true
+            }
+        }
+        if let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+            let sourceID = (Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String).lowercased()
+            if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") || sourceID.contains("kotoeri") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func copyPreferredASCIICapableInputSource() -> TISInputSource? {
+        for preferredID in ["com.apple.keylayout.ABC", "com.apple.keylayout.US"] {
+            let filter: [CFString: Any] = [
+                kTISPropertyInputSourceID: preferredID as CFString,
+                kTISPropertyInputSourceIsEnabled: kCFBooleanTrue as Any,
+            ]
+            if let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource],
+               let first = list.first {
+                return first
+            }
+        }
+        return TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+    }
+
+    private static func withTemporaryASCIICapableInputSourceIfNeeded<T>(
+        enabled: Bool,
+        body: () -> T
+    ) -> T {
+        guard enabled else { return body() }
+        let switchedOriginal: TISInputSource? = {
+            let switchAction: () -> TISInputSource? = {
+                guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+                      Self.isInputSourceIME(current),
+                      let ascii = Self.copyPreferredASCIICapableInputSource() else {
+                    return nil
+                }
+                let status = TISSelectInputSource(ascii)
+                guard status == noErr else { return nil }
+                KeyboardLayout.shared.reloadOnMainThread()
+                return current
+            }
+            return Thread.isMainThread ? switchAction() : DispatchQueue.main.sync(execute: switchAction)
+        }()
+        if switchedOriginal != nil {
+            usleep(12_000)
+        }
+        defer {
+            if let original = switchedOriginal {
+                usleep(6_000)
+                let restore: () -> Void = {
+                    _ = TISSelectInputSource(original)
+                    KeyboardLayout.shared.reloadOnMainThread()
+                }
+                if Thread.isMainThread {
+                    restore()
+                } else {
+                    DispatchQueue.main.sync(execute: restore)
+                }
+            }
+        }
+        return body()
+    }
+
+    enum KeyDeliveryPiece: Equatable, Sendable {
+        case controlKey(Character)
+        case asciiKey(Character, ResolvedKeyStroke)
+        case utf16Chunk([UniChar])
+    }
+
+    static func buildKeyDeliveryPieces(
+        _ text: String,
+        groupForIME: Bool,
+        maxUnits: Int = 16
+    ) -> [KeyDeliveryPiece] {
+        let cap = max(1, min(20, maxUnits))
+        var pieces: [KeyDeliveryPiece] = []
+        var buffer: [UniChar] = []
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                pieces.append(.utf16Chunk(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\t" {
+                flushBuffer()
+                pieces.append(.controlKey(ch))
+                continue
+            }
+            if let stroke = KeyboardLayout.shared.resolveASCIIPrintable(ch) {
+                flushBuffer()
+                pieces.append(.asciiKey(ch, stroke))
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            if !groupForIME {
+                flushBuffer()
+                var offset = 0
+                while offset < units.count {
+                    let end = min(units.count, offset + cap)
+                    pieces.append(.utf16Chunk(Array(units[offset..<end])))
+                    offset = end
+                }
+                continue
+            }
+            if !buffer.isEmpty && (buffer.count + units.count > cap) {
+                flushBuffer()
+            }
+            buffer.append(contentsOf: units)
+            if buffer.count >= cap {
+                flushBuffer()
+            }
+        }
+        flushBuffer()
+        return pieces
+    }
+
+    static func normalizeCalculatorOperators(_ text: String, bundleID: String?) -> String {
+        guard bundleID?.lowercased() == "com.apple.calculator" else { return text }
+        var out = String()
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "×", "✕", "✖": out.append("*")
+            case "÷": out.append("/")
+            case "−", "–", "—": out.append("-")
+            case "＋": out.append("+")
+            case "＝": out.append("=")
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 
     func postUnicodeText(
         _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil,
         groupForIME: Bool = false, validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
     ) -> InputDelivery {
-        let src = makeEventSource()
-        let post = send ?? { self.deliver($0, to: $1) }
-        var progress = InputDelivery.notStarted
-        let pieces = groupForIME ? Self.chunkUnicodeForCGEvent(text, maxUnits: expectedRev == nil ? 16 : 2)
-            : text.flatMap { Self.chunkUnicodeForCGEvent(String($0)) }
-        for piece in pieces {
-            let code: CGKeyCode
-            let control: Bool
-            switch piece {
-            case .controlKey(let ch):
-                code = CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return)
-                control = true
-            case .utf16Chunk:
-                code = Self.unicodeInjectionVirtualKey
-                control = false
-            }
-            // Allocate both events before sending either one, even for controls.
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { return progress }
-            down.flags = []
-            up.flags = []
-            if case .utf16Chunk(let units) = piece {
-                units.withUnsafeBufferPointer { buf in
-                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                }
-            }
-            guard canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev),
-                  validate(), !isCancelled(generation) else { return progress }
-            post(down, targetPID)
-            progress = .partial
-            if control { usleep(expectedRev == nil ? 6_000 : 250) }
-            post(up, targetPID)
-            usleep(expectedRev == nil ? (control ? 8_000 : 4_000) : 250)
+        let effectiveBundle = targetPID == nil ? frontmostBundleIDProvider() : nil
+        let normalizedText = Self.normalizeCalculatorOperators(text, bundleID: effectiveBundle)
+        let pieces = Self.buildKeyDeliveryPieces(
+            normalizedText,
+            groupForIME: groupForIME,
+            maxUnits: expectedRev == nil ? 16 : 2
+        )
+        let hasASCII = pieces.contains {
+            if case .asciiKey = $0 { return true }
+            return false
         }
-        return .complete
+        return Self.withTemporaryASCIICapableInputSourceIfNeeded(
+            enabled: send == nil && targetPID == nil && hasASCII &&
+                canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev) &&
+                validate() && !isCancelled(generation)
+        ) {
+            let src = makeEventSource()
+            let post = send ?? { self.deliver($0, to: $1) }
+            var progress = InputDelivery.notStarted
+            for piece in pieces {
+                let code: CGKeyCode
+                let strokeFlags: CGEventFlags
+                let control: Bool
+                switch piece {
+                case .controlKey(let ch):
+                    code = CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return)
+                    strokeFlags = []
+                    control = true
+                case .asciiKey(_, let stroke):
+                    code = stroke.code
+                    strokeFlags = stroke.flags
+                    control = false
+                case .utf16Chunk:
+                    code = Self.unicodeInjectionVirtualKey
+                    strokeFlags = []
+                    control = false
+                }
+                // Allocate both events before sending either one, even for controls.
+                guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { return progress }
+                if case .asciiKey = piece {
+                    let activeFlags = modifierTracker.activeModifierFlags(targetPID: targetPID)
+                    let combined = activeFlags.union(strokeFlags)
+                    down.flags = combined
+                    up.flags = combined
+                } else {
+                    down.flags = []
+                    up.flags = []
+                }
+                if case .utf16Chunk(let units) = piece {
+                    units.withUnsafeBufferPointer { buf in
+                        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                    }
+                }
+                guard canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev),
+                      validate(), !isCancelled(generation) else { return progress }
+                post(down, targetPID)
+                progress = .partial
+                if control { usleep(expectedRev == nil ? 6_000 : 250) }
+                post(up, targetPID)
+                usleep(expectedRev == nil ? (control ? 8_000 : 4_000) : 250)
+            }
+            return .complete
+        }
     }
 
     @discardableResult

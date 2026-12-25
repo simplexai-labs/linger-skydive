@@ -1,4 +1,4 @@
-import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import { projectActivePoint, type ResolvedCoordinateSpace } from "../display/composition.js";
 import {
   buildAxCandidateTable,
   deterministicCandidatePermutation,
@@ -20,7 +20,7 @@ import {
   gridIndex,
   imageTile,
   searchField,
-  viewport,
+  matchesDisplay,
   fromImage,
   markObject,
   maskedReference,
@@ -287,24 +287,13 @@ const excluded =
 function aligned(
   obs: Observation | undefined,
   frame: LiveFrame,
-  annotation = false,
   userText = "",
 ) {
-  if (!obs || frame.secureInput || !viewport(obs.meta, frame)) return;
+  if (!obs || frame.secureInput || !matchesDisplay(obs.meta, frame)) return;
   const { meta, ax } = obs;
   if (
     meta.seq !== frame.companionSeq ||
     meta.frame_gen !== frame.frameGen ||
-    (frame.activeDisplayId !== undefined &&
-      meta.display_id !== frame.activeDisplayId) ||
-    (frame.activeDisplayRect &&
-      frame.activeDisplayRect.some(
-        (v, i) => v !== meta.active_display_rect[i],
-      )) ||
-    (!annotation &&
-      (meta.tiles?.length ?? 0) > 1 &&
-      !frame.rawTiles &&
-      !frame.tiles) ||
     meta.capture_pid !== ax.target_pid ||
     meta.frontmost_bundle_id !== ax.target_bundle_id ||
     ax.truncated ||
@@ -341,16 +330,11 @@ function point(
     )
   )
     return;
-  const view = viewport(meta, frame);
-  if (!view) return;
-  const [vx, vy, vw, vh] = view;
-  const fx = Math.round(
-    (vx + (vw * (x + w / 2 - rx)) / rw) *
-      (space === "norm1000" ? 1000 : frame.width),
-  );
-  const fy = Math.round(
-    (vy + (vh * (y + h / 2 - ry)) / rh) *
-      (space === "norm1000" ? 1000 : frame.height),
+  const [fx, fy] = projectActivePoint(
+    frame,
+    (x + w / 2 - rx) / rw,
+    (y + h / 2 - ry) / rh,
+    space,
   );
   return String(fx) + " " + String(fy);
 }
@@ -753,7 +737,7 @@ export class DecisionCascade {
   }
 
   // An OCR result can restrict Fast's own click proposal but never dispatch
-  // one. Keep the point in the model's coordinate space, including the mosaic.
+  // one. Keep the point in the model's coordinate space, on the active display.
   async fastHint(
     goal: string,
     frame: LiveFrame,
@@ -871,7 +855,7 @@ export class DecisionCascade {
     )
       return true;
     const obs = this.read();
-    const table = aligned(obs, frame, false, text);
+    const table = aligned(obs, frame, text);
     if (!table || !obs) return true;
     const calendar = obs.ax.target_bundle_id === "com.apple.iCal";
     const choices: Choice[] = /(滚|翻|滑|scroll|page)/iu.test(text)
@@ -983,12 +967,7 @@ export class DecisionCascade {
     if (signal.aborted) return;
     const obs = this.read();
     if (!obs) return;
-    const table = aligned(
-      obs,
-      frame,
-      request?.effect === "mark",
-      request?.name ?? style ?? text,
-    );
+    const table = aligned(obs, frame, request?.name ?? style ?? text);
     if (!table) return;
     const current = () => {
       const live = this.read();
@@ -1068,7 +1047,7 @@ export class DecisionCascade {
         live.ax.target_bundle_id !== obs.ax.target_bundle_id
       )
         return;
-      return aligned(live, after, false, request?.name ?? style ?? text);
+      return aligned(live, after, request?.name ?? style ?? text);
     };
     const query = searchTerm(searchRequest(goal)?.text ?? withoutFillers(goal));
     if (query) {
@@ -1336,10 +1315,10 @@ export class DecisionCascade {
     const windows = table.sanitizedAx.elements.filter(
       (e) => e.role === "AXWindow",
     );
-    const composite =
-      (frame.rawTiles ?? obs.meta.tiles ?? frame.tiles ?? []).length > 1;
+    const multiDisplay =
+      (frame.displays?.length ?? 0) > 1 || obs.meta.displays.length > 1;
     if (
-      (composite || windows.length) &&
+      (multiDisplay || windows.length) &&
       windows.filter((w) => inside(el.bounds, w.bounds)).length !== 1
     )
       return;

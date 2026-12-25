@@ -6,11 +6,7 @@
  * against these shapes in parallel.
  */
 
-import type {
-  DisplayInfo,
-  DisplayTile,
-  OtherDisplayWindowInfo,
-} from "../protocol/types.js";
+import type { DisplayInfo, OtherDisplayWindowInfo } from "../protocol/types.js";
 import type { SafetyVerdict } from "../safety/safety-gate.js";
 
 // ---------------------------------------------------------------------------
@@ -37,10 +33,6 @@ export interface LiveFrame {
   capturePid?: number;
   /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */
   activeDisplayRect?: readonly [number, number, number, number];
-  /** Composite mosaic tiles scaled proportionally into this `LiveFrame`'s `width × height` pixel space. */
-  tiles?: readonly DisplayTile[];
-  /** Unscaled original companion composite mosaic tiles (`meta.tiles`) in `sourceWidth × sourceHeight` pixel space. */
-  rawTiles?: readonly DisplayTile[];
   /** Connected display descriptors (`meta.displays`). */
   displays?: readonly DisplayInfo[];
   /** Non-protected visible windows on other connected displays (when single-display capture is active). */
@@ -118,6 +110,8 @@ export type LiveGrammarParserFactory = () => LiveGrammarParser;
 export interface LiveActionResult {
   command: LiveCommand;
   ok: boolean;
+  /** True when execution was skipped/preempted by burst cap, speech epoch, or visual change. */
+  preempted?: boolean;
   error?: string;
   startedAt: number;
   finishedAt: number;
@@ -180,6 +174,8 @@ export interface LiveModel {
   detectMaxModelLen(): Promise<number | undefined>;
   readonly lastTtftMs?: number;
   readonly lastUsage?: Usage;
+  readonly lastFinishReason?: string;
+  readonly lastStepPreempted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
