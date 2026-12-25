@@ -141,7 +141,7 @@ impl Client {
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsSelectionItemPatternAvailablePropertyId,
             UIA_IsTogglePatternAvailablePropertyId,
-            UIA_Window_IsModalPropertyId,
+            UIA_WindowIsModalPropertyId,
         ] {
             cache.AddProperty(id)?;
         }
@@ -410,7 +410,7 @@ fn role(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
 }
 
 unsafe fn is_modal_window_element(window: &IUIAutomationElement) -> bool {
-    if let Ok(val) = window.GetPropertyValue(UIA_Window_IsModalPropertyId) {
+    if let Ok(val) = window.GetCurrentPropertyValue(UIA_WindowIsModalPropertyId) {
         if bool::try_from(&val).unwrap_or(false) {
             return true;
         }
