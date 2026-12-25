@@ -606,6 +606,206 @@ describe("bounded control through ordinary desktop inputs", () => {
     };
     return test;
   }
+  const activeScene = {
+    surface: "interactive",
+    scene: "active",
+    axis: "left",
+    ms: 230,
+  };
+  function vote(io: ControlIO, choice: string) {
+    const questions: { cue: string; options: string[] }[] = [];
+    io.score = async ({ state, criteria }) => {
+      const options = Object.keys(criteria);
+      questions.push({ cue: state.goal, options });
+      return {
+        choice,
+        probabilities: Object.fromEntries(
+          options.map((k) => [k, Number(k === choice)]),
+        ),
+      };
+    };
+    return questions;
+  }
+  it("keeps direct steering local and asks the scorer before vision on an unparsed modifier", async () => {
+    const { run, io, events } = rig();
+    const seen = vote(io, "auto");
+    await run("往左走");
+    expect(seen).toHaveLength(0);
+    expect(events).toEqual(["hold_key left 550"]);
+    await run("然后你自己大胆一点走位一下。");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.options).toEqual(["auto", "plan"]);
+    expect(seen[0]!.cue).not.toContain("大胆");
+    expect(events.slice(1, 3)).toEqual(["fast", "hold_key left 350"]);
+  });
+  it("does not use local authorization to prune the compound vote", async () => {
+    const { io, events, run } = rig();
+    const seen = vote(io, "auto");
+    await run("随便选择一个，然后继续操作。");
+    expect(seen.map((q) => q.options)).toEqual([["auto", "choose", "plan"]]);
+    expect(events).toEqual([]);
+  });
+  it("starts a single redacted vote during AX alignment but waits for the original window", async () => {
+    for (const same of [true, false]) {
+      const { io, events, run } = menuRig([menu, menu, activeScene]);
+      let release!: () => void;
+      const ready = new Promise<void>((r) => {
+        release = r;
+      });
+      const notes: string[] = [];
+      io.anchor = () => "owner";
+      io.canRefresh = () => true;
+      io.scope = async (f) => {
+        if (f.companionSeq === 1) {
+          await ready;
+          await io.frames.waitFresh(f.ts, 100);
+          return;
+        }
+        return same ? "owner" : "other";
+      };
+      io.score = async () => {
+        notes.push("score");
+        release();
+        return { choice: "choose", probabilities: { choose: 1, plan: 0 } };
+      };
+      await run("继续选择，随便选一个。");
+      expect(notes).toEqual(["score"]);
+      expect(events).toEqual(same ? ["hold_key 2 90"] : []);
+    }
+  });
+  it("does not infer authority over an unknown object from a positive vote", async () => {
+    for (const choice of ["auto", "plan"]) {
+      const { io, events, run } = rig();
+      const seen = vote(io, choice);
+      const r = await run("你自己控制一下晨风模拟。");
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.cue).not.toContain("晨风");
+      expect(events).toEqual([]);
+      if (choice === "auto") expect(r?.reason).toBe("control_ambiguous");
+      else expect(r).toBeUndefined();
+    }
+  });
+  it("keeps a compound delegation through six different panels and six subsequent movements", async () => {
+    const panels = Array.from({ length: 6 }, (_, i) => ({
+      ...menu,
+      names: menu.names.map((n) => n + i),
+    }));
+    const { run, io, events } = menuRig([
+      ...panels.flatMap((m) => [m, m, activeScene]),
+      { scene: "ended" },
+    ]);
+    const seen = vote(io, "auto");
+    const result = await run("你自己继续选择，然后继续操作。");
+    expect(seen.map((q) => q.options)).toEqual([["auto", "choose", "plan"]]);
+    expect(events).toEqual(
+      panels.flatMap(() => ["hold_key 2 90", "hold_key left 230"]),
+    );
+    expect(result?.reason).toBe("control_ended");
+  });
+  it("does not skip the initial selection or grant an implicit continuing goal", async () => {
+    const first = menuRig([activeScene]);
+    vote(first.io, "auto");
+    expect((await first.run("你自己继续选择，然后继续操作。"))?.reason).toBe(
+      "control_no_choice",
+    );
+    expect(first.events).toEqual([]);
+    for (const phrase of [
+      "继续选择，随便选一个。",
+      "继续选啊。",
+      "你自己选择，然后我来操作。",
+    ]) {
+      const { run, io, events } = menuRig([menu, menu, activeScene]);
+      const seen = vote(io, "choose");
+      await run(phrase);
+      expect(seen.flatMap((q) => q.options)).not.toContain("auto");
+      expect(events).toEqual(phrase.includes("我来") ? [] : ["hold_key 2 90"]);
+    }
+  });
+  it("requires an explicit start-over request and two consistent free entries", async () => {
+    const retry = {
+      scene: "ended",
+      surface: "interactive",
+      free: true,
+      label: "Restart",
+      x: 500,
+      y: 450,
+    };
+    for (const kind of ["valid", "implicit", "paid", "shifted"]) {
+      const { run, io, events } = menuRig([
+        retry,
+        { ...retry, free: kind !== "paid", x: kind === "shifted" ? 150 : 500 },
+        activeScene,
+        { scene: "ended" },
+      ]);
+      io.entryPoint = (_f, x, y) => [x * 1000, y * 1000];
+      const seen = vote(io, "auto");
+      await run(
+        "对，然后打开这个嗯晨风模拟，然后" +
+          (kind === "implicit" ? "" : "重新") +
+          "开始操作，你自己开始操作吧。",
+      );
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.cue).not.toContain("晨风");
+      expect(events).toEqual(
+        kind === "valid" ? ["click 500 450", "hold_key left 230"] : [],
+      );
+    }
+  });
+  it("constrains spatial requests to one visible movement on the specified axes", async () => {
+    for (const axis of ["left", "right"]) {
+      const { run, io, events } = menuRig([
+        { ...activeScene, axis },
+        activeScene,
+      ]);
+      const seen = vote(io, "move");
+      await run("然后右上角有个星标去靠近它。");
+      expect(seen[0]!.cue).not.toContain("星标");
+      expect(events).toEqual(axis === "right" ? ["hold_key right 230"] : []);
+    }
+    for (const goal of [
+      "去右上角的链接",
+      "去右上角点击按钮",
+      "别去右上角",
+      "向右移动这个窗口",
+      "你自己操作然后购买",
+      "如果你自己操作",
+      "往下滚动一点",
+    ])
+      expect(controlRequest(goal, true)).toBeUndefined();
+  });
+  it("falls through JEV, Fast and Slow in order without granting the fallback a key", async () => {
+    const { run, io, events } = menuRig([menu, menu, activeScene]);
+    const stream = io.model.streamFast;
+    io.score = async () => {
+      events.push("jev");
+      return { choice: "choose", probabilities: { choose: 0.52, plan: 0.48 } };
+    };
+    io.model.streamFast = async function* (...args) {
+      if (events.length === 1) {
+        events.push("fast");
+        yield "invalid";
+        return;
+      }
+      yield* stream(...args);
+    };
+    io.model.completeSlow = async () => {
+      events.push("slow");
+      return { content: "choose", elapsedMs: 1 };
+    };
+    await run("继续选择，随便选一个。");
+    expect(events).toEqual(["jev", "fast", "slow", "hold_key 2 90"]);
+  });
+  it("releases a cancelled vote even if the scorer ignores abort", async () => {
+    const { run, session, io, events } = rig();
+    io.score = () =>
+      new Promise(() => {
+        session.interrupt();
+      });
+    expect((await run("你自己继续选择，然后继续操作。"))?.status).toBe(
+      "superseded",
+    );
+    expect(events).toEqual([]);
+  });
   it("classifies a spoken handoff after local redaction and requires a live owner", async () => {
     for (const invalidate of ["none", "stop", "window"]) {
       const { io, run, events, session, change } = rig();
