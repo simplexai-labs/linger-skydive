@@ -128,6 +128,9 @@ describe("bounded control through ordinary desktop inputs", () => {
     "不说话，我就你开始玩游戏。",
     "你自己玩",
     "请你开始操控晨风练习",
+    "帮我直接开始打晨风游戏。",
+    "不是不是，开始玩游戏，你直接帮我。",
+    "你帮我开始进行晨风练习。",
   ])("scores a private delegation before vision: %s", async (goal) => {
     const { run, io, events } = rig();
     io.score = async (q) => {
@@ -149,6 +152,12 @@ describe("bounded control through ordinary desktop inputs", () => {
     "帮我搜索玩一把这个游戏",
     "你开始操控这个模拟，再输入名字",
     "开始删除这个任务",
+    "帮我开始打字。",
+    "不是不是，不要开始操作，你直接帮我。",
+    "不要帮我开始打晨风游戏。",
+    "你帮我开始打开发送练习。",
+    "你帮我开始打开晨风练习。",
+    "点击开始玩游戏。",
   ])("does not delegate on %s", (goal) => {
     expect(controlRequest(goal, true)).toBeUndefined();
   });

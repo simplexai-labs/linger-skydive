@@ -21,7 +21,11 @@ import type { JevScorer } from "./decision-cascade.js";
 import { controlRequest } from "./control.js";
 import { classify } from "./control-intent.js";
 import { validDistribution } from "./decision-cascade.js";
-import { spokenRequest, unfinishedPrefix } from "./spoken-request.js";
+import {
+  spokenRequest,
+  unfinishedDirective,
+  unfinishedPrefix,
+} from "./spoken-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -539,7 +543,7 @@ export class LiveTriggerRouter {
     const operation = spokenRequest(raw);
     // Never start the first half of a local action without a trustworthy
     // surface, even when there is no safe scope in which to keep the text.
-    if (!bound && operation && unfinishedPrefix(operation)) {
+    if (!bound && (unfinishedPrefix(operation) || unfinishedDirective(raw))) {
       this.onStop();
       commit({ kind: "WAIT", pending: "clarify" });
       return;
@@ -737,8 +741,8 @@ export class LiveTriggerRouter {
       .replace(/[。.!！]+$/u, "")
       .trim();
     const request = spokenRequest(raw);
-    const prefix = unfinishedPrefix(request);
-    if (request && prefix) {
+    const prefix = unfinishedPrefix(request) ?? unfinishedDirective(raw);
+    if (prefix) {
       this.onStop();
       // Never submit on a timer. Drop retained text even if no more VAD arrives.
       const expiry = setTimeout(() => {
@@ -752,7 +756,7 @@ export class LiveTriggerRouter {
         // ASR may finalize segment N after the onset of N+1. Only live
         // VAD counts here, never the speech hold for the previous segment.
         started: nextSegmentActive ? now : undefined,
-        web: request.web,
+        web: !!request?.web,
         prefix,
         expiry,
       };
@@ -1009,7 +1013,8 @@ export class LiveTriggerRouter {
     const blocked =
       blockVoicePartial(text, cleaned) ||
       !!request?.web ||
-      !!unfinishedPrefix(request);
+      !!unfinishedPrefix(request) ||
+      !!unfinishedDirective(text);
     const launch =
       !blocked && this.#instantExecutor
         ? readVoiceLaunch(cleaned, this.#platform)

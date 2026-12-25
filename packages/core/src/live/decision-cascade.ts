@@ -527,6 +527,32 @@ function sameWindow(
 }
 
 // Never forward a query to an arbitrary URL extracted from page content.
+const engines = [
+  {
+    title: /(?:google (?:search|搜索)|^google$|google 图片)/iu,
+    host: "www.google.com",
+    path: "/search",
+  },
+  { title: /\bbing\b|必应/iu, host: "www.bing.com", path: "/search" },
+  { title: /\bduckduckgo\b/iu, host: "duckduckgo.com", path: "/" },
+];
+// Document-independent fallback is limited to the existing provider set
+// and a single exact requested value. A URL alone grants no authority.
+export function exactDestination(command: LiveCommand, value: string) {
+  if (command.verb !== "open_url") return false;
+  const url = URL.parse(String(command.args.url));
+  return (
+    !!url &&
+    url.protocol === "https:" &&
+    !url.username &&
+    !url.password &&
+    !url.hash &&
+    url.searchParams.size === 1 &&
+    url.searchParams.get("q") === value &&
+    engines.some((e) => url.host === e.host && url.pathname === e.path)
+  );
+}
+
 // Recognize the active provider by both browser window and local link evidence.
 function searchSurface(table: AxCandidateTable) {
   if (
@@ -546,15 +572,6 @@ function searchSurface(table: AxCandidateTable) {
     ),
   );
   if (!owner) return;
-  const engines = [
-    {
-      title: /(?:google (?:search|搜索)|^google$|google 图片)/iu,
-      host: "www.google.com",
-      path: "/search",
-    },
-    { title: /\bbing\b|必应/iu, host: "www.bing.com", path: "/search" },
-    { title: /\bduckduckgo\b/iu, host: "duckduckgo.com", path: "/" },
-  ];
   const engine = single(
     engines.filter(
       ({ title, host }) =>
@@ -646,32 +663,59 @@ export class DecisionCascade {
 
   // In-memory comparison only. Never append titles or values to model input.
   windowIdentity(
-    scope: "window" | "document" = "document",
+    scope: "window" | "document" | "launch" | "geometry" = "document",
   ): string | undefined {
     const obs = this.read();
     if (!obs || obs.ax.target_pid !== obs.meta.capture_pid) return;
     const win = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
     if (!win) return;
+    const launch = scope === "launch";
+    // Used to discard an unsent point and re-observe, never to authorize it.
+    const geometry = scope === "geometry";
+    if (
+      geometry &&
+      (obs.ax.truncated ||
+        obs.ax.elements.some(
+          (e) => e.role === "AXWebArea" || e.is_focused_editable,
+        ))
+    )
+      return;
+    const modal = obs.ax.elements.some(
+      (e) =>
+        e.in_dialog || /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+    );
+    if (
+      (launch || geometry) &&
+      (modal ||
+        obs.meta.secure_input ||
+        !obs.meta.capture_pid ||
+        !obs.ax.target_bundle_id ||
+        obs.meta.frontmost_bundle_id !== obs.ax.target_bundle_id ||
+        (obs.meta.capture_bundle_id &&
+          obs.meta.capture_bundle_id !== obs.ax.target_bundle_id) ||
+        !win.window_id ||
+        !Number.isSafeInteger(win.window_id) ||
+        win.window_id < 1)
+    )
+      return;
     return JSON.stringify([
       obs.ax.target_pid,
       obs.meta.display_id,
       obs.meta.frame_gen,
       obs.meta.frontmost_bundle_id,
       obs.meta.secure_input,
-      win.ax_identifier,
-      win.name,
-      win.bounds,
-      ...(scope === "window"
+      obs.meta.exclusion_epoch,
+      win.window_id,
+      ...(launch
+        ? []
+        : [win.ax_identifier, geometry ? undefined : win.name, win.bounds]),
+      ...(scope !== "document"
         ? []
         : [
             obs.ax.elements
               .filter((e) => e.role === "AXWebArea")
               .map((e) => [e.ax_identifier, e.name, e.bounds]),
-            obs.ax.elements.some(
-              (e) =>
-                e.in_dialog ||
-                /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
-            ),
+            modal,
           ]),
     ]);
   }

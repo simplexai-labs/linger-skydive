@@ -1,7 +1,8 @@
 import { controlIntent, voteIntent } from "./control-intent.js";
 import type { JevScorer } from "./decision-cascade.js";
 import { matchStandaloneInstantCommand } from "./grammar.js";
-import { withoutFillers } from "./spoken-request.js";
+import { directRequest } from "./screen-objects.js";
+import { addressedScope, withoutFillers } from "./spoken-request.js";
 import type { LiveCommand } from "./types.js";
 
 // This vote only selects what evidence to look for. It has no authority to
@@ -52,6 +53,31 @@ export function destinationRequest(raw: string) {
     cue: m[1]!.toLowerCase() + "【目标】" + (tail ? "，开始自主操作" : ""),
     delegate: tail,
   };
+}
+
+// Reuse whole-command recognizers for final speech. A qualifier or
+// an unverified fragment must not revoke an unrelated desktop task.
+export function independentDirective(raw: string) {
+  const scoped = addressedScope(raw);
+  if (
+    scoped?.rest &&
+    !/^(?:不要|不必|别|取消|如果|假如|等一下|停)/u.test(scoped.rest)
+  )
+    return true;
+  if (
+    raw.length > 120 ||
+    /[\r\n"'「」“”‘’《》?？]|(?:吗|呢)[。.!！]*$/u.test(raw)
+  )
+    return false;
+  const text = withoutFillers(raw).replace(/^直接(?:帮我)?/u, "");
+  if (/^(?:不要|不必|别|取消|如果|假如)/u.test(text)) return false;
+  return (
+    !!destinationRequest(text) ||
+    !!directRequest(text) ||
+    /^(?:回到|返回|退出|切回)(?:另一个|上一个|当前的?|现在的?|这个|那个)?(?:页面|窗口|应用|标签页)$/u.test(
+      text,
+    )
+  );
 }
 
 // Only an existing desktop alias may become a launch. Never manufacture

@@ -25,6 +25,7 @@ import {
 import { resolveMacAppName } from "./companion-executor.js";
 import {
   isBrowser,
+  exactDestination,
   viewRequest,
   type ActivationRoute,
   type CascadeProposal,
@@ -203,6 +204,7 @@ interface PriorClick {
 
 interface FastStepOutcome {
   readonly clickDeferred?: boolean;
+  readonly reobserveOwner?: string;
   readonly editorDeferred?: boolean;
   readonly interrupted: boolean;
   readonly error?: unknown;
@@ -2989,6 +2991,10 @@ export class LiveLoop {
           JSON.stringify(value.value);
       const stepRes = await this.#runFastStep({
         requestedValue: value,
+        explicitLaunch:
+          progress.intent?.effect === "open" &&
+          !progress.intent.delegate &&
+          !progress.boundary,
         deferEditor: !!editor,
         annotationOnly,
         feedback,
@@ -3053,8 +3059,7 @@ export class LiveLoop {
       // The model may use a stale coordinate even with a good label. Allow
       // one new observation, never adjust or execute the rejected point.
       if (
-        activation &&
-        clickGuard &&
+        ((activation && clickGuard) || stepRes.reobserveOwner) &&
         !retriedPoint &&
         currentFrame &&
         stepRes.fatalErrorReason === "target_position_unconfirmed" &&
@@ -3069,6 +3074,9 @@ export class LiveLoop {
           fresh.frame &&
           !fresh.frame.secureInput &&
           fresh.frame.companionSeq > currentFrame.companionSeq &&
+          (!stepRes.reobserveOwner ||
+            stepRes.reobserveOwner ===
+              this.#cascade?.windowIdentity("geometry")) &&
           sameSurface(currentFrame, fresh.frame) &&
           !signal.aborted &&
           !this.#hasPendingLiveSpeech &&
@@ -4660,7 +4668,12 @@ export class LiveLoop {
     readonly annotationOnly?: boolean;
     readonly feedback?: InputFeedback;
     readonly deferEditor?: boolean;
-    readonly requestedValue?: { value: string; local: boolean };
+    readonly requestedValue?: {
+      value: string;
+      local: boolean;
+      commit: boolean;
+    };
+    readonly explicitLaunch?: boolean;
     readonly preventReopen?: boolean;
     readonly singleActivation?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
@@ -4680,6 +4693,21 @@ export class LiveLoop {
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
     const windowIdentity = this.#cascade?.windowIdentity();
+    const geometry =
+      windowIdentity &&
+      !input.speculative &&
+      !input.proposal &&
+      handle.kind === "task"
+        ? this.#cascade?.windowIdentity("geometry")
+        : undefined;
+    let reobserveOwner: string | undefined;
+    const launchOwner =
+      !input.speculative &&
+      !input.proposal &&
+      (input.explicitLaunch ||
+        (input.requestedValue?.commit && !input.requestedValue.local))
+        ? this.#cascade?.windowIdentity("launch")
+        : undefined;
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
@@ -5052,6 +5080,23 @@ export class LiveLoop {
           break;
         }
 
+        // An application may reflect its current value in its title. Do
+        // not click the old point. Reuse the bounded fresh-frame path only
+        // for the same native owner and layout, before any action was sent.
+        if (
+          cmd.verb === "click" &&
+          geometry &&
+          !cmd.observation &&
+          !results.length &&
+          windowIdentity !== this.#cascade?.windowIdentity() &&
+          geometry === this.#cascade?.windowIdentity("geometry")
+        ) {
+          reobserveOwner = geometry;
+          fatalErrorReason = "target_position_unconfirmed";
+          stopStepCommands = true;
+          break;
+        }
+
         const dispatchAt = this.#clock();
         input.onFirstAction(dispatchAt);
         this.#emit({
@@ -5074,10 +5119,30 @@ export class LiveLoop {
               !input.clickGuard(Number(cmd.args.x), Number(cmd.args.y))
             )
               return false;
-            return (
+            if (
               !windowIdentity ||
               windowIdentity === this.#cascade?.windowIdentity()
-            );
+            )
+              return true;
+            // Opening an independent destination has no page-relative
+            // coordinates. A title/document refresh cannot revoke it, but
+            // losing the native owner, privacy or focus still can.
+            const independent =
+              (input.explicitLaunch && cmd.verb === "open_app") ||
+              (requested?.commit &&
+                !requested.local &&
+                exactDestination(cmd, requested.value));
+            if (!independent || cmd.observation || !input.executionFrame)
+              return false;
+            const sameOwner =
+              !!launchOwner &&
+              launchOwner === this.#cascade?.windowIdentity("launch") &&
+              !!this.#cascade.permitsLaunch(input.executionFrame);
+            this.#logger?.info("skydive.live.launch_rebound", {
+              verb: cmd.verb,
+              sameOwner,
+            });
+            return sameOwner;
           },
         );
         // Account at the delivery boundary, before cancellation or another
@@ -5329,6 +5394,7 @@ export class LiveLoop {
 
     return {
       interrupted: false,
+      reobserveOwner,
       clickDeferred,
       editorDeferred,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),

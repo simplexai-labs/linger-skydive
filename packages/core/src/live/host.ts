@@ -167,6 +167,7 @@ import { DecisionCascade } from "./decision-cascade.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
 import { LiveTriggerRouter } from "./triggers.js";
+import { independentDirective } from "./intent-route.js";
 import { spokenRequest } from "./spoken-request.js";
 import type {
   ChatMessage,
@@ -5829,6 +5830,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#loop.hasActiveTask &&
           this.#settings.mode === "drive" &&
           !spokenRequest(decision.text) &&
+          !independentDirective(decision.text) &&
           !this.#loop.handlesControlPartial(decision.text) &&
           !this.#executor.hasHeldInput
         ) {

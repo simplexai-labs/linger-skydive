@@ -984,6 +984,142 @@ describe("browser navigation across displays", () => {
       cascade.plan(goal, s.frame, "norm1000", new AbortController().signal);
     return { s, plan };
   }
+  it.each([
+    ["native refresh", true],
+    ["title", true],
+    ["app", true],
+    ["owner", false],
+    ["dialog", false],
+    ["private", false],
+    ["click", false],
+    ["wrong", false],
+    ["foreign", false],
+    ["unknown", false],
+    ["local", false],
+  ] as const)(
+    "checks owner and action scope across a document refresh: %s",
+    async (scenario, allowed) => {
+      const { s } = browser();
+      Object.assign(s.frame, { frontmostApp: "Google Chrome", capturePid: 7 });
+      const win = {
+        ...s.ax.elements[3]!,
+        window_id: scenario === "unknown" ? undefined : 42,
+      };
+      const native = scenario === "native refresh";
+      if (native) {
+        s.frame.frontmostApp = "Preview";
+        s.ax = { ...s.ax, target_bundle_id: "com.apple.Preview" };
+        s.meta = {
+          ...s.meta,
+          frontmost_bundle_id: "com.apple.Preview",
+          capture_bundle_id: "com.apple.Preview",
+        };
+      }
+      s.ax = { ...s.ax, truncated: !native, elements: [win] };
+      const sent: string[] = [];
+      const goal = native
+        ? "在当前窗口操作"
+        : scenario === "app"
+          ? "打开晨风"
+          : scenario === "local"
+            ? "在里面搜索wind"
+            : "你先搜索吧，你先搜索wind。";
+      const url =
+        scenario === "foreign"
+          ? "https://example.org/search?q=wind"
+          : "https://www.google.com/search?q=" +
+            (scenario === "wrong" ? "other" : "wind");
+      const loop = new LiveLoop({
+        os: "macos",
+        cascade: new DecisionCascade(() => s),
+        frames: {
+          latest: () => s.frame,
+          capture: async () => s.frame,
+          waitFresh: async () => ({ frame: s.frame, fresh: true }),
+        },
+        model: {
+          async *streamFast() {
+            if (sent.length) {
+              yield 'done "ok"\n';
+              return;
+            }
+            s.ax = {
+              ...s.ax,
+              elements: [
+                {
+                  ...win,
+                  name: scenario === "owner" ? win.name : "Updated",
+                  window_id: scenario === "owner" ? 43 : win.window_id,
+                  in_dialog: scenario === "dialog",
+                },
+              ],
+            };
+            if (native) {
+              if (s.frame.seq === 1) {
+                s.frame = {
+                  ...s.frame,
+                  seq: 2,
+                  companionSeq: 2,
+                  ts: Date.now(),
+                };
+                s.meta = { ...s.meta, seq: 2 };
+                s.ax = { ...s.ax, frame_seq: 2 };
+                yield "click 101 101\n";
+              } else yield "click 303 303\n";
+              return;
+            }
+            if (scenario === "private")
+              s.meta = { ...s.meta, secure_input: true };
+            yield (scenario === "app"
+              ? 'open_app "晨风"'
+              : scenario === "click"
+                ? "click 240 140"
+                : 'open_url "' + url + '"') + "\n";
+          },
+          async completeSlow() {
+            return {
+              content:
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(command) {
+            sent.push(native ? command.raw : command.verb);
+            const ts = Date.now();
+            s.frame = {
+              ...s.frame,
+              ts,
+              seq: 2,
+              companionSeq: 2,
+              jpeg: Uint8Array.of(4, 5, 6),
+            };
+            return { ok: true, command, startedAt: ts, finishedAt: ts };
+          },
+        },
+      });
+      try {
+        await loop.submitTask(goal, "voice");
+        expect(sent).toEqual(
+          native
+            ? ["click 303 303"]
+            : allowed
+              ? [scenario === "app" ? "open_app" : "open_url"]
+              : [],
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it("rejects a Fast click above a named link without dispatching OCR as a click", async () => {
     const { s } = browser();
     s.frame.frontmostApp = "Google Chrome";
@@ -1306,6 +1442,12 @@ describe("browser navigation across displays", () => {
     expect(cascade.requestedValue("你搜索呀宝可梦拯救者。")?.value).toBe(
       "宝可梦拯救者",
     );
+    expect(cascade.requestedValue("你先搜索吧，你先搜索微风。")?.value).toBe(
+      "微风",
+    );
+    expect(
+      cascade.requestedValue("你先搜索海风，你先搜索微风。"),
+    ).toBeUndefined();
     expect(cascade.requestedValue("你搜索呀微风。")?.value).toBe("微风");
     expect(cascade.requestedValue("输入呀微风。")?.value).toBe("呀微风");
     expect(cascade.requestedValue("在里面搜索微风。")?.local).toBe(true);

@@ -417,6 +417,15 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       args: { url: "https://linear.app" },
     });
 
+    expect(
+      matchStandaloneInstantCommand("帮我打开一下我的计算器。", "macos"),
+    ).toMatchObject({ verb: "open_app", args: { app: "Calculator" } });
+    expect(
+      matchStandaloneInstantCommand("帮我打开我的浏览器。", "macos")?.verb,
+    ).toBe("open_app");
+    expect(
+      matchStandaloneInstantCommand("帮我打开我的计算器再算一下", "macos"),
+    ).toBeUndefined();
     // Compound multi-step utterances MUST never match as standalone instant commands.
     expect(
       matchStandaloneInstantCommand("打开计算器算 55+55", "macos"),

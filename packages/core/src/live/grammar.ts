@@ -2301,7 +2301,12 @@ export function matchStandaloneInstantCommand(
 
   const resolvedTarget =
     target !== undefined ? normalizeLiveTargetOs(target) : "macos";
-  const app = STANDALONE_APPS_BY_TARGET[resolvedTarget][lowerTarget];
+  // Resolve a spoken possessive only within the application catalog.
+  // It must never transform arbitrary text into a website or URL.
+  const app =
+    STANDALONE_APPS_BY_TARGET[resolvedTarget][
+      lowerTarget.replace(/^我的\s*/u, "")
+    ];
   if (app && !isProtectedInstantAppTarget(app)) {
     return {
       verb: "open_app",

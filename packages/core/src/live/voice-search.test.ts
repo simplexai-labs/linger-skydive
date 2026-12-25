@@ -520,6 +520,13 @@ vi.mock("../voice/voice-session.js", async (load) => {
 });
 
 it.each([
+  [
+    "然后那个你现在打开那个。",
+    "呃，晨风这个练习。",
+    "打开晨风这个练习。",
+    true,
+  ],
+  ["帮我在计算器里面。", "计算12加12。", "帮我在计算器里面计算12加12。", true],
   ["然后你帮我搜索一下。", "吉摩克。", "搜索吉摩克。", false],
   ["哦，然后在里面搜索卡比兽的。", "照片。", "在里面搜索卡比兽的照片。", true],
 ] as const)(
@@ -601,6 +608,48 @@ it.each([
       expect(decisions).toEqual(["WAIT", "ACT", "STOP"]);
       expect(submit).toHaveBeenCalledTimes(1);
     } finally {
+      await host.stop();
+    }
+  },
+);
+
+it.each([
+  "帮我直接开始打晨风游戏。",
+  "不是不是，开始玩游戏，你直接帮我。",
+  "点击back呀。",
+  "帮我退出现在页面。",
+  "你帮我直接点开始。",
+  "回到另一个页面。",
+  "然后帮我在计算器里面计算12加12等于多少？",
+])(
+  "replaces an active answer with a new positive voice directive: %s",
+  async (text) => {
+    const host = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      transport: createInMemoryCompanionTransportPair().hostTransport,
+      navigation: {},
+      targetOs: "macos",
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      settings: { mode: "drive", voiceMode: "local-live" },
+    });
+    const active = vi
+      .spyOn(host.loop, "hasActiveTask", "get")
+      .mockReturnValue(true);
+    const amend = vi.spyOn(host.loop, "amendActiveTask").mockReturnValue(true);
+    const interrupt = vi.spyOn(host.loop, "interruptForVoice");
+    const submit = vi
+      .spyOn(host.loop, "submitTask")
+      .mockImplementation(async () => host.loop.supersededVoice());
+    try {
+      voice.onUtteranceStart?.(1);
+      voice.onTranscript(text);
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+      expect(interrupt).toHaveBeenCalled();
+      expect(amend).not.toHaveBeenCalled();
+      expect(submit.mock.calls[0]?.slice(0, 2)).toEqual([text, "voice"]);
+    } finally {
+      for (const spy of [amend, submit, interrupt, active]) spy.mockRestore();
       await host.stop();
     }
   },

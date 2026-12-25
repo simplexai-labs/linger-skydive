@@ -1,3 +1,5 @@
+import { matchStandaloneInstantCommand } from "./grammar.js";
+
 export function withoutFillers(goal: string) {
   return goal
     .normalize("NFKC")
@@ -14,11 +16,16 @@ export function withoutFillers(goal: string) {
 // A location prefix is meaningful only when followed by a whole operator.
 export function spokenRequest(goal: string) {
   if (/[\r\n]/u.test(goal) || goal.length > 120) return;
-  const text = withoutFillers(goal);
+  // A restart is safe to collapse only when the first operator had no
+  // operand and the second has exactly the same intent and scope.
+  const text = withoutFillers(goal).replace(
+    /^(?:你)?(?:先)?(搜索|查找|筛选|过滤|定位)(?:一下)?(?:吧|啊|呀)?[,，]\s*(?=(?:你)?(?:先)?\1)/u,
+    "",
+  );
   // A vocative and a discourse particle can frame a spoken operator.
   // Preserve literal dictation, quoted text and the rest of the operand.
   const command = text.replace(
-    /^(?:你(?:快点?|赶紧)?(?:给我|帮我)?|快(?:点)?(?:给我|帮我)?)(?=(?:重新)?(?:搜|查找|筛选|过滤|定位))/u,
+    /^(?:你(?:先|快点?|赶紧)?(?:给我|帮我)?|快(?:点)?(?:给我|帮我)?)(?=(?:重新)?(?:搜|查找|筛选|过滤|定位))/u,
     "",
   );
   const match =
@@ -41,6 +48,33 @@ export function spokenRequest(goal: string) {
     object: rest.trim(),
     original: web || local ? text : operator! + rest,
   };
+}
+
+// An explicit request with a known application as its location. This
+// only routes speech. It cannot open the application or authorize input.
+export function addressedScope(raw: string) {
+  if (raw.length > 120 || /[\r\n"'「」“”‘’《》]/u.test(raw)) return;
+  const m =
+    /^(?:然后|现在|请|麻烦|嗯|哦|呃|[,， ])*(?:你)?帮我在([\p{L}\p{N} ]{1,32}?)(?:里面|里|中|上)(.*)$/u.exec(
+      raw.trim().replace(/[。.!！]+$/u, ""),
+    );
+  if (
+    !m ||
+    matchStandaloneInstantCommand("打开" + m[1]!, "macos")?.verb !== "open_app"
+  )
+    return;
+  return { prefix: raw.trim().replace(/[。.!！]+$/u, ""), rest: m[2]!.trim() };
+}
+
+// No destination has been spoken. Use the same short-lived, local
+// continuation as other incomplete operators. Never infer a destination.
+export function unfinishedDirective(raw: string) {
+  const location = addressedScope(raw);
+  if (location && !location.rest) return location.prefix;
+  if (raw.length > 80 || /[\r\n]/u.test(raw)) return;
+  return /^(?:(?:然后|那个|嗯|呃|哦|你现在|现在|你先|请|帮我|你帮我)[,， ]*)*(打开|启动|进入)(?:一下)?(?:那个|这个)?[。.!！]*$/u.exec(
+    raw.trim(),
+  )?.[1];
 }
 
 export function searchRequest(goal: string) {

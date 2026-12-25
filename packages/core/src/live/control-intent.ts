@@ -207,6 +207,11 @@ function scopedRequest(text: string): Intent | undefined {
     /^(?:不用|不必|不要|不)(?:说话|出声|讲解|解释)[,，]\s*/u,
     "",
   );
+  // A spoken repair must replace the entire clause. Keep the same
+  // affirmative grammar below, including negation and quotation rejection.
+  clause = clause
+    .replace(/^(?:不是){2,}[,，]\s*/u, "")
+    .replace(/[,，]\s*你(?:直接)?帮我$/u, "");
   let app: string | undefined;
   const switchTo =
     /^(?:(?:你)?(?:给我)?(?:回|切|开)(?:的|到)?[,，])?(?:现在)?(?:请)?(?:你)?(?:帮我)?(?:返回到?|回到|切回|切换到|打开)(?:原来的?)?(?:这个|那个)?(?:呃)?([\p{L}0-9 ]{1,32}?)(?:上|里)?[,，]?\s*(?:然后|再|接着)(.+)$/u.exec(
@@ -225,11 +230,21 @@ function scopedRequest(text: string): Intent | undefined {
   // name only as a noun, never a second instruction or a negated delegation.
   const compact = clause.replace(/[ \t呃嗯哦]/gu, "");
   const match =
-    /^((?:我就(?=你)|请|麻烦|现在|你|帮我|直接|开始|继续|接着|自己|自主|自动|来){0,10})(操作|操控|控制|驾驶|移动|走动|接管|接手|玩)(一把|一轮|一局|一段|一会儿?)?(?:这个|那个|当前的?)?(?:([\p{L}\d]{0,24}?)(活动|场景|练习|模拟|游戏))?(?:吧|啊)?$/u.exec(
+    /^((?:我就(?=你)|请|麻烦|现在|你|帮我|直接|开始|继续|接着|自己|自主|自动|来){0,10})(操作|操控|控制|驾驶|移动|走动|接管|接手|玩|打(?!开)|进行|参加)(一把|一轮|一局|一段|一会儿?)?(?:这个|那个|当前的?)?(?:([\p{L}\d]{0,24}?)(活动|场景|练习|模拟|游戏))?(?:吧|啊)?$/u.exec(
       compact,
     );
   if (!match) return;
   const [, prefix = "", verb, duration, name, activity] = match;
+  // Transitive verbs on their own can mean an unrelated desktop action.
+  // Require an explicit delegated start and an activity noun.
+  const transitive = /^(?:打|进行|参加)$/u.test(verb!);
+  if (
+    transitive &&
+    (!activity ||
+      !prefix.includes("开始") ||
+      !/帮我|自己|自主|自动|你来/u.test(prefix))
+  )
+    return;
   // A short movement is steering, not authority to launch an activity.
   const round = !!duration && /^(?:一把|一轮|一局)$/u.test(duration);
   if (!activity && !round && !/自己|自主|自动|帮我|你来/u.test(prefix)) return;
@@ -249,7 +264,7 @@ function scopedRequest(text: string): Intent | undefined {
     return;
   const cue =
     prefix.replace(/^我就/u, "") +
-    verb! +
+    (transitive ? "操作" : verb!) +
     (duration ?? "") +
     (activity ? "当前活动" : "");
   return {
