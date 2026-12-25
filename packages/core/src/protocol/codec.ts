@@ -792,6 +792,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             Array.isArray(el.actions) &&
             (el.ax_identifier === undefined ||
               typeof el.ax_identifier === "string") &&
+            (el.window_id === undefined ||
+              isNonNegativeSafeInt(el.window_id)) &&
             (el.is_focused_editable === undefined ||
               isBoolean(el.is_focused_editable)) &&
             (el.is_selectable_row === undefined ||

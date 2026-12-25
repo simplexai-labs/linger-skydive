@@ -15,7 +15,10 @@ use windows::Win32::{
         Com::*,
         Variant::{VariantToInt32Array, VARIANT},
     },
-    UI::Accessibility::*,
+    UI::{
+        Accessibility::*,
+        WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, WindowFromPoint},
+    },
 };
 
 pub struct Scan {
@@ -132,11 +135,13 @@ impl Client {
         }
         for id in [
             UIA_NamePropertyId,
+            UIA_ClassNamePropertyId,
             UIA_ControlTypePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsSelectionItemPatternAvailablePropertyId,
             UIA_IsTogglePatternAvailablePropertyId,
+            UIA_Window_IsModalPropertyId,
         ] {
             cache.AddProperty(id)?;
         }
@@ -201,6 +206,9 @@ impl Client {
                 .automation
                 .ElementFromHandle(HWND(query.window as _))
                 .ok();
+            let window_is_modal = window_opt
+                .as_ref()
+                .is_some_and(|w| is_modal_window_element(w));
             let mut password_rects = window_opt
                 .as_ref()
                 .map(|w| self.collect_password_rects(w))
@@ -227,7 +235,7 @@ impl Client {
                         .map(|b| b.as_bool())
                         .unwrap_or(false)
                     {
-                        hit = entry(&full, 0, query).ok().flatten();
+                        hit = entry(&full, 0, query, window_is_modal).ok().flatten();
                     }
                 }
             }
@@ -261,7 +269,7 @@ impl Client {
                         {
                             return Err(());
                         }
-                        entry(&element, n, query)
+                        entry(&element, n, query, window_is_modal)
                     },
                 )
             });
@@ -280,8 +288,7 @@ impl Client {
             .GetFocusedElementBuildCache(&self.guard)
             .map_err(|_| "secure_input")?;
         if focus.CachedProcessId().map_err(|_| "secure_input")? as u32 != query.pid
-            && windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                != query.window
+            && GetForegroundWindow().0 as usize != query.window
         {
             return Err("foreground_transition");
         }
@@ -291,6 +298,7 @@ impl Client {
             .automation
             .ElementFromHandle(HWND(query.window as _))
             .map_err(|_| "secure_input")?;
+        let window_is_modal = is_modal_window_element(&window);
         let passwords = window
             .FindAllBuildCache(TreeScope_Subtree, &self.password, &self.guard)
             .map_err(|_| "secure_input")?;
@@ -317,7 +325,7 @@ impl Client {
             {
                 return Err("stale_context");
             }
-            hit = entry(&full, 0, query).map_err(|_| "stale_context")?;
+            hit = entry(&full, 0, query, window_is_modal).map_err(|_| "stale_context")?;
         }
         let table = tree.then(|| {
             let Ok(all) =
@@ -335,7 +343,7 @@ impl Client {
                 |i, n| {
                     let element = all.GetElement(i).map_err(|_| ())?;
                     safe(&element, query.pid).map_err(|_| ())?;
-                    entry(&element, n, query)
+                    entry(&element, n, query, window_is_modal)
                 },
             )
         });
@@ -401,10 +409,45 @@ fn role(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     })
 }
 
+unsafe fn is_modal_window_element(window: &IUIAutomationElement) -> bool {
+    if let Ok(val) = window.GetPropertyValue(UIA_Window_IsModalPropertyId) {
+        if bool::try_from(&val).unwrap_or(false) {
+            return true;
+        }
+    }
+    if let Ok(cls) = window.CurrentClassName() {
+        let s = cls.to_string();
+        if is_dialog_class_name(&s) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dialog_class_name(class_name: &str) -> bool {
+    class_name == "#32770"
+        || class_name.contains("ContentDialog")
+        || class_name.contains("CredentialDialog")
+}
+
+unsafe fn resolve_root_window_id(center: POINT, fallback_window: usize) -> u64 {
+    let hit = WindowFromPoint(center);
+    if hit.0.is_null() {
+        return fallback_window as u64;
+    }
+    let root = GetAncestor(hit, GA_ROOT);
+    if root.0.is_null() {
+        hit.0 as usize as u64
+    } else {
+        root.0 as usize as u64
+    }
+}
+
 unsafe fn entry(
     el: &IUIAutomationElement,
     n: usize,
     query: &Query,
+    window_is_modal: bool,
 ) -> std::result::Result<Option<Value>, ()> {
     let Some(role) = role(el.CachedControlType().map_err(|_| ())?) else {
         return Ok(None);
@@ -465,10 +508,30 @@ unsafe fn entry(
     let width = right.checked_sub(left).ok_or(())?;
     let height = bottom.checked_sub(top).ok_or(())?;
     let id = identity(query.window, el).map_err(|_| ())?;
-    Ok(Some(
-        json!({"n":n, "role":role, "name":name, "bounds":[left,top,width,height],
-        "enabled":enabled, "actions":actions, "ax_identifier":id}),
-    ))
+    let center = POINT {
+        x: left + width / 2,
+        y: top + height / 2,
+    };
+    let window_id = resolve_root_window_id(center, query.window);
+    let el_class = el
+        .CachedClassName()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let in_dialog = window_is_modal || is_dialog_class_name(&el_class);
+    let mut obj = json!({
+        "n": n,
+        "role": role,
+        "name": name,
+        "bounds": [left, top, width, height],
+        "enabled": enabled,
+        "actions": actions,
+        "ax_identifier": id,
+        "window_id": window_id,
+    });
+    if in_dialog {
+        obj["in_dialog"] = json!(true);
+    }
+    Ok(Some(obj))
 }
 
 fn inside(window: RECT, label: RECT) -> bool {

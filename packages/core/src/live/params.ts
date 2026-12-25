@@ -14,6 +14,8 @@ export interface LiveParams {
   readonly fastBurstMaxSteps: number;
   /** Max executable action lines dispatched within a single Fast turn. */
   readonly fastTurnMaxActions: number;
+  /** Max coalesced left clicks dispatched within a single Fast turn on static AX/UIA button grids (`K2`). */
+  readonly fastMaxCoalescedClicks: number;
   /** Visual diff ratio that preempts remaining queued GUI actions mid-burst (0 disables). */
   readonly fastBurstVisualPreemptRatio: number;
 
@@ -23,7 +25,11 @@ export interface LiveParams {
   readonly evictTargetRatio: number;
   readonly prefillOnRollover: boolean;
   readonly imageTokenEstimate: number;
-  /** Local endpoints: prune old images once more than this many are attached. */
+  /** Local endpoints (active Fast turns): batch-prune older unpinned screenshots once more than this many are attached (`K3`). */
+  readonly fastImageStripThreshold: number;
+  /** Local endpoints (active Fast turns): recent unpinned image-bearing turns kept after batch pruning (`K3`). */
+  readonly fastImageKeepTurns: number;
+  /** Local endpoints (idle rollover): prune old images once more than this many are attached. */
   readonly localImageStripThreshold: number;
   /** Local endpoints: recent unpinned image-bearing turns kept after pruning. */
   readonly localImageKeepTurns: number;
@@ -96,6 +102,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
   fastTurnMaxActions: 1,
+  fastMaxCoalescedClicks: 16,
   fastBurstVisualPreemptRatio: 0,
 
   contextWindowTokens: 131_072,
@@ -104,7 +111,9 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   evictTargetRatio: T.evictTargetRatio,
   prefillOnRollover: T.prefillOnRollover,
   imageTokenEstimate: T.imageTokenEstimate,
-  localImageStripThreshold: 0,
+  fastImageStripThreshold: 14,
+  fastImageKeepTurns: 5,
+  localImageStripThreshold: 8,
   localImageKeepTurns: 4,
   remoteImageStripThreshold: 12,
   remoteImageKeepTurns: 4,

@@ -700,6 +700,8 @@ export interface AxElementEntry {
   readonly bounds: readonly [number, number, number, number];
   readonly actions: readonly string[];
   readonly ax_identifier?: string;
+  /** Owning native top-level window ID (`CGWindowID` on macOS, root `HWND` on Windows). */
+  readonly window_id?: number;
   /** Native-only proof for the current snapshot, never derived from model text. */
   readonly is_focused_editable?: boolean;
   readonly is_selectable_row?: boolean;

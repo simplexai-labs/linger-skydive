@@ -2749,6 +2749,17 @@ export class LiveLoop {
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
+      if (
+        !this.#isRemote() &&
+        this.#params.fastImageStripThreshold > 0 &&
+        this.#ledger.stats().attachedImages >
+          this.#params.fastImageStripThreshold
+      ) {
+        this.#ledger.pruneOldImages(
+          this.#params.fastImageStripThreshold,
+          this.#params.fastImageKeepTurns,
+        );
+      }
       if (this.#ledger.evictIfNeeded()) {
         this.#metrics?.increment("evictions");
       }
