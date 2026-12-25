@@ -1340,7 +1340,19 @@ export class ControlSession {
         // Briefly sample the next image before a visual decision, without
         // delaying direct steering or the release path.
         const latestBeforeDispatch = io.frames.latest();
-        if (
+        // A numbered choice is meaningful only while its panel survives.
+        // Read once *after* decoding, even if a cached sample is <100 ms
+        // old. A delayed decoder can otherwise press a key on the next view.
+        if (selection && latestBeforeDispatch) {
+          await io.frames.waitFresh(latestBeforeDispatch.ts, 240, signal);
+          await check();
+          const observed = io.frames.latest();
+          if (
+            !observed ||
+            observed.companionSeq <= latestBeforeDispatch.companionSeq
+          )
+            return pause("control_no_feedback");
+        } else if (
           auto &&
           !requested &&
           !direct &&
@@ -1370,6 +1382,8 @@ export class ControlSession {
           continue;
         // A panel can replace the scene while a model is decoding. Even the
         // same PID/AX window cannot authorize applying that stale motion.
+        if (selection && replacedView(plannedOn, current) && !auto)
+          return pause("control_selection_unverified");
         if (
           auto &&
           !requested &&

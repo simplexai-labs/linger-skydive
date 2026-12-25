@@ -1108,6 +1108,26 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect(events).toEqual(Array(count).fill("hold_key 2 90"));
     }
   });
+  it.each(["expired", "stalled"])(
+    "drops a verified choice when the post-decode frame is %s",
+    async (kind) => {
+      const { io, run, events } = menuRig([menu, menu, { scene: "ended" }]);
+      const latest = io.frames.latest;
+      const wait = io.frames.waitFresh;
+      let reads = 0;
+      io.frames.waitFresh = async (...args) => {
+        if (++reads !== 2) return wait(...args);
+        const old = latest()!;
+        if (kind === "stalled") return { frame: old, fresh: false };
+        const next = { ...scene(old.companionSeq + 1, 15), ts: old.ts + 1 };
+        io.frames.latest = () => next;
+        return { frame: next, fresh: true };
+      };
+      await run("自己玩");
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(events).toEqual([]);
+    },
+  );
   it("requires an independent matching pair after inconsistent option sets", async () => {
     const short = { ...menu, options: "123", names: menu.names.slice(0, 3) };
     const stable = menuRig([
