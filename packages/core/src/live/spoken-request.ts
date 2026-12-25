@@ -15,12 +15,22 @@ export function withoutFillers(goal: string) {
 export function spokenRequest(goal: string) {
   if (/[\r\n]/u.test(goal) || goal.length > 120) return;
   const text = withoutFillers(goal);
+  // A vocative and a discourse particle can frame a spoken operator.
+  // Preserve literal dictation, quoted text and the rest of the operand.
+  const command = text.replace(
+    /^你(?=(?:重新)?(?:搜|查找|筛选|过滤|定位))/u,
+    "",
+  );
   const match =
     /^(?:(打开(?:一下)?(?:网页|浏览器)[,， ]*(?:(?:然后|并|再)[,， ]*)?|在(?:网页|浏览器)(?:里|上|中)?\s*)|(在(?:里面|这里|当前(?:页面|窗口|应用)(?:里|中)?)\s*))?((?:重新)?(?:搜索(?:一下)?|搜一下|搜一搜)|(?:查找|筛选|过滤|定位)(?:一下)?)(.*)$/u.exec(
-      text,
+      command,
     );
   if (!match) return;
-  const [, web, local, operator, rest] = match;
+  const [, web, local, operator, rawRest] = match;
+  const rest =
+    command !== text
+      ? rawRest!.replace(/^[呀啊][,， ]*(?=[\p{L}\p{N}])/u, "")
+      : rawRest!;
   const search = operator!.includes("搜");
   if (web && !search) return;
   return {
@@ -29,7 +39,7 @@ export function spokenRequest(goal: string) {
     search,
     text: operator! + rest!,
     object: rest!.trim(),
-    original: text,
+    original: web || local ? text : operator! + rest,
   };
 }
 

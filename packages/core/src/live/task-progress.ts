@@ -44,7 +44,8 @@ export function operationBoundary(raw: string) {
 // replayed to repair missing evidence. A pending clause needs a later action.
 export class TaskProgress {
   readonly boundary: ReturnType<typeof operationBoundary>;
-  #stage: "initial" | "submitted" | "following" | "acted" = "initial";
+  #stage: "initial" | "submitted" | "following" | "dispatched" | "acted" =
+    "initial";
   #rechecks = 0;
   constructor(
     readonly original: string,
@@ -69,7 +70,7 @@ export class TaskProgress {
     return this.following ? b.tail : b.head;
   }
   get following() {
-    return this.#stage === "following" || this.#stage === "acted";
+    return this.#stage !== "initial" && !this.submitted;
   }
   get pending() {
     return (
@@ -80,9 +81,18 @@ export class TaskProgress {
     return this.#stage === "submitted";
   }
   record(issued: boolean, activated: boolean) {
-    if (this.#stage === "following" && activated) this.#stage = "acted";
+    if (this.#stage === "following" && activated) this.#stage = "dispatched";
     if (this.#stage === "initial" && issued && this.pending)
       this.#stage = "submitted";
+  }
+  // A receipt establishes delivery only. Either the bound action's verifier
+  // or a review of the post-action observation must establish its result.
+  get awaitingResult() {
+    return this.#stage === "dispatched";
+  }
+  confirm(revision: number) {
+    if (this.awaitingResult && revision === this.revision)
+      this.#stage = "acted";
   }
   advance() {
     if (!this.submitted) return false;

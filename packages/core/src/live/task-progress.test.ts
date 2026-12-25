@@ -22,6 +22,10 @@ describe("operation boundaries and task ownership", () => {
     expect(p.current).toBe(tail);
     expect(p.canFinish(7, false)).toBe(false);
     p.record(true, true);
+    expect(p.canFinish(7, false)).toBe(false);
+    p.confirm(8);
+    expect(p.awaitingResult).toBe(true);
+    p.confirm(7);
     expect(p.canFinish(7, false)).toBe(true);
     expect(p.canFinish(8, false)).toBe(false);
     expect(p.canFinish(7, true)).toBe(false);

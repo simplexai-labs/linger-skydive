@@ -72,6 +72,8 @@ export type LiveCommandArgValue = string | number | boolean | number[];
 export interface LiveCommand {
   /** A scoped local decision may never target the owner behind a window. */
   ownerPid?: number;
+  editGuard?: string;
+  controlWindow?: import("../protocol/types.js").ComputerCommandElementRef;
   /** Internal AX binding. Never parsed from model-generated commands. */
   observation?: {
     tableId: string;

@@ -6,6 +6,19 @@ import type { LiveActionResult, LiveFrame, LiveCommand } from "./types.js";
 export class ActionSession {
   #epoch = 0;
   #manual = false;
+  // Voice steering replaces one operation, not the user's time/step limit.
+  // A planner may spend the active grant. It cannot refill it on a new turn.
+  #grant?: { scope: string; deadline: number; remaining: number };
+  delegate(scope: string, now: number) {
+    if (this.#manual) return;
+    return (this.#grant ??= { scope, deadline: now + 90_000, remaining: 100 });
+  }
+  endDelegation() {
+    this.#grant = undefined;
+  }
+  get grant() {
+    return this.#grant;
+  }
   get manual() {
     return this.#manual;
   }
@@ -15,6 +28,7 @@ export class ActionSession {
   revoke(manual = false) {
     this.#epoch++;
     this.#manual ||= manual;
+    if (manual) this.endDelegation();
   }
   begin() {
     this.#manual = false;
@@ -92,7 +106,8 @@ function inputSignature(command: LiveCommand) {
     );
   if (["press", "hold_key", "hotkey", "key_down"].includes(verb))
     return "key:" + String(args.key ?? args.keys).toLowerCase();
-  if (verb === "type" || verb === "drag") return verb;
+  if (verb === "type") return "type:" + String(args.text);
+  if (verb === "drag") return verb;
   return;
 }
 

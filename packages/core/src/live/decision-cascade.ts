@@ -1,4 +1,7 @@
-import { projectActivePoint, type ResolvedCoordinateSpace } from "../display/composition.js";
+import {
+  projectActivePoint,
+  type ResolvedCoordinateSpace,
+} from "../display/composition.js";
 import {
   buildAxCandidateTable,
   deterministicCandidatePermutation,
@@ -576,6 +579,7 @@ export class DecisionCascade {
       frame: LiveFrame,
       signal: AbortSignal,
       budgetMs?: number,
+      identityOnly?: boolean,
     ) => Promise<void>,
     private readonly lookup?: ScreenTextLookup,
   ) {}
@@ -709,8 +713,7 @@ export class DecisionCascade {
       !obs ||
       !frame.capturePid ||
       obs.ax.frame_seq !== frame.companionSeq ||
-      obs.meta.seq < frame.companionSeq ||
-      obs.meta.seq - frame.companionSeq > 3
+      obs.meta.seq < frame.companionSeq
     )
       return;
     return this.controlWindow(frame, obs);
@@ -728,7 +731,6 @@ export class DecisionCascade {
     if (
       !obs ||
       obs.meta.seq <= frame.companionSeq ||
-      obs.meta.seq - frame.companionSeq > 3 ||
       obs.ax.frame_seq > obs.meta.seq
     )
       return false;
@@ -745,7 +747,7 @@ export class DecisionCascade {
   async controlScope(frame: LiveFrame, signal: AbortSignal, expected?: string) {
     if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
       return;
-    await this.align?.(frame, signal, 170);
+    await this.align?.(frame, signal, 240, true);
     if (!signal.aborted) return this.currentControlScope(frame, expected);
   }
 
@@ -754,23 +756,45 @@ export class DecisionCascade {
   currentControlScope(frame: LiveFrame, expected?: string) {
     const obs = this.controlObservation(frame);
     if (!obs || !frame.capturePid || !frame.activeDisplayId) return;
-    // Animated surfaces keep capturing while AX scans the requested image.
-    // Only an already bound keyboard session may follow newer frames, and
-    // only with an observation at least as new as the one requested.
-    const exact =
-      obs.meta.seq === frame.companionSeq &&
-      obs.ax.frame_seq === frame.companionSeq;
+    // Geometry still needs an exact observation. A native window from the
+    // requested scan remains identifiable across any number of newer frames
+    // inside the capture budget. The actuator rechecks its AX reference.
     if (
-      !exact &&
-      (!expected ||
-        obs.ax.frame_seq < frame.companionSeq ||
-        obs.ax.frame_seq > obs.meta.seq ||
-        obs.meta.seq - frame.companionSeq > 3)
+      obs.meta.seq < frame.companionSeq ||
+      obs.ax.frame_seq > obs.meta.seq ||
+      obs.ax.frame_seq < frame.companionSeq
+    )
+      return;
+    if (
+      !expected &&
+      (obs.ax.frame_seq !== frame.companionSeq ||
+        (obs.meta.seq !== frame.companionSeq &&
+          !this.controlReference(frame, true)))
     )
       return;
     const target = this.controlWindow(frame, obs);
     if (!target || target.display !== frame.activeDisplayId) return;
     return !expected || target.scope === expected ? target.scope : undefined;
+  }
+
+  controlReference(frame: LiveFrame, requireStableId = false) {
+    const obs = this.controlObservation(frame);
+    if (
+      !obs ||
+      obs.ax.frame_seq < frame.companionSeq ||
+      obs.ax.frame_seq > obs.meta.seq
+    )
+      return;
+    const win = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
+    if (
+      !win ||
+      (requireStableId &&
+        (!win.window_id ||
+          !Number.isSafeInteger(win.window_id) ||
+          win.window_id < 1))
+    )
+      return;
+    return { table_id: obs.ax.table_id, index: win.n };
   }
 
   // The pointer can be on a different monitor from the focused window.
@@ -799,8 +823,10 @@ export class DecisionCascade {
       display,
       frame.capturePid,
       obs.ax.target_bundle_id,
+      obs.meta.exclusion_epoch,
+      window.window_id ?? [window.ax_identifier, window.name, window.bounds],
       ...obs.ax.elements
-        .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
+        .filter((e) => e.role === "AXWebArea")
         .map((e) => [e.ax_identifier, e.name, e.bounds]),
     ]);
     return { display, scope: identity };

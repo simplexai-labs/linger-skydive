@@ -609,7 +609,7 @@ describe("bounded control through ordinary desktop inputs", () => {
   });
   const menu = {
     surface: "interactive",
-    scene: "reward",
+    scene: "selection",
     free: true,
     options: "1234",
     names: ["dash", "speed", "shield", "heal"],
@@ -748,6 +748,21 @@ describe("bounded control through ordinary desktop inputs", () => {
       await run("继续选择，随便选一个。");
       expect(notes).toEqual(["score"]);
       expect(events).toEqual(same ? ["hold_key 2 90"] : []);
+    }
+  });
+  it("keeps a complete delegation when the speaker adds opaque qualifications", async () => {
+    const { io, events, run } = rig();
+    const seen = vote(io, "auto");
+    await run("哦，你开始自己控制，自己走路，自己打小怪。");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.cue).not.toContain("小怪");
+    expect(events).toContain("hold_key left 350");
+    for (const phrase of [
+      "你开始自己控制，自己打开文件。",
+      "你开始自己控制，自己不要走。",
+      "你开始自己控制，自己发送消息。",
+    ]) {
+      expect(controlRequest(phrase)).toBeUndefined();
     }
   });
   it("does not infer authority over an unknown object from a positive vote", async () => {
@@ -1030,6 +1045,22 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(events).toEqual([]);
     expect(reads).toBe(3);
   });
+  it("keeps authority through successive distinct temporary choices", async () => {
+    const options = Array.from({ length: 5 }, (_, i) => ({
+      ...menu,
+      names: menu.names.map((n) => n + i),
+    }));
+    const { events, run } = menuRig([
+      ...options.flatMap((m) => [m, m]),
+      activeScene,
+      { scene: "ended" },
+    ]);
+    await run("自己玩");
+    expect(events).toEqual([
+      ...Array(5).fill("hold_key 2 90"),
+      "hold_key left 230",
+    ]);
+  });
   it("allows back-to-back rewards only for confirmed distinct menus", async () => {
     const next = { ...menu, names: ["dash", "speed", "power", "luck"] };
     const reordered = { ...menu, names: [...menu.names].reverse() };
@@ -1049,7 +1080,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     const changed = { ...menu, names: ["dash", "power", "shield", "heal"] };
     const conflict = menuRig([menu, changed, menu, changed]);
     expect(await conflict.run("自己玩")).toMatchObject({
-      reason: "control_reward_unverified",
+      reason: "control_selection_unverified",
     });
     expect(conflict.events).toEqual([]);
     const differentChoice = { ...menu, choice: "1" };
@@ -1164,6 +1195,18 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(await ahead.controlScope(scene(2), s, bound)).toBe(bound);
     expect(await ahead.controlScope(scene(2), s, "new window")).toBeUndefined();
     expect(await ahead.controlScope(scene(3), s, bound)).toBeUndefined();
+    const delayed = new DecisionCascade(() => ({
+      meta: { ...meta, seq: 12 },
+      ax: { ...ax, elements: [{ ...ax.elements[0]!, window_id: 80 }] },
+    }));
+    const identity = await delayed.controlScope(scene(2), s);
+    expect(identity).toBeTruthy();
+    expect(delayed.controlReference(scene(2))).toEqual({
+      table_id: "test",
+      index: 1,
+    });
+    expect(await delayed.controlScope(scene(2), s, bound)).toBeUndefined();
+    expect(await delayed.controlScope(scene(12), s, identity)).toBeUndefined();
     const remote = [256, 0, 256, 144] as const;
     const cross = new DecisionCascade(() => ({
       meta: { ...meta, active_display_rect: remote },
@@ -1224,6 +1267,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       raw: "hold_key a 550",
       verb: "hold_key",
       ownerPid: 42,
+      controlWindow: { table_id: "native", index: 1 },
       args: { key: "a", ms: 550 },
     };
     const meta = {
@@ -1238,7 +1282,9 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect((await executor.execute(cmd, f, signal)).ok).toBe(true);
       expect(payloads[0]).toMatchObject({
         input_capture_pid: 42,
-        cmds: [{ verb: "hold", args: ["a", 550] }],
+        cmds: [
+          { verb: "hold", args: ["a", 550], control_window: cmd.controlWindow },
+        ],
       });
       executor.onFrameMeta({ ...meta, capture_pid: 43 });
       expect((await executor.execute(cmd, f, signal)).ok).toBe(false);

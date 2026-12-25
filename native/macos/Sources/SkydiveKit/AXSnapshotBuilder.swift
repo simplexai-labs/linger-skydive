@@ -2319,6 +2319,33 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return hits.map { $0 as! AXUIElement }
     }
 
+    // Compare the actual native handle, including when two windows have the
+    // same title and bounds. An expired table cannot identify a destination.
+    func acceptsControlWindow(_ ref: ElementRef, pid: pid_t, focus: FocusedControl) -> Bool {
+        let target = focus.target
+        guard !ref.tableId.isEmpty, ref.tableId != "latest", ref.cueIndex == nil,
+              let (owner, _, stored) = lookupElement(tableId: ref.tableId, index: ref.index),
+              owner == pid, stored.role == "AXWindow", let window = target.window,
+              CFEqual(window, stored.element), !target.secure, target.pid == pid,
+              !Self.isEditingRole(target.role),
+              !["AXMenu", "AXMenuItem", "AXSheet", "AXDialog"].contains(target.role) else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        return copyElementAttribute(app, kAXFocusedWindowAttribute as CFString) == window &&
+            currentWindowAccess.permits(window, pid: pid) && focus.current()
+    }
+
+    static func isEditingRole(_ role: String) -> Bool {
+        NativeGuardian.isEditorRole(role) || role == "AXComboBox"
+    }
+
+    // This is a veto on an already-permitted operation. No field content
+    // leaves the companion, and ambiguous focus cannot authorize overwrite.
+    func acceptsEdit(pid: pid_t, expected: String) -> Bool {
+        guard let focus = currentWindowFocus(pid: pid), Self.isEditingRole(focus.role) else { return false }
+        return expected.isEmpty || copyStringAttribute(focus.element, kAXValueAttribute as CFString) == expected
+    }
+
     func isInWebArea(_ element: AXUIElement) -> Bool {
         containingWebArea(of: element) != nil
     }

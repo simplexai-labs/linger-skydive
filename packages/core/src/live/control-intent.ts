@@ -296,7 +296,9 @@ export function controlRequest(
     const move = controlIntent(gesture, active);
     if (move?.kind === "move") return move;
   }
-  return projectedRequest(compact, question, active, continuing) ?? explicit;
+  return (
+    projectedRequest(compact, question, active, continuing, text) ?? explicit
+  );
 }
 
 // Never send ASR spans outside the control vocabulary. Preserve gaps so
@@ -319,6 +321,7 @@ function projectedRequest(
   question: boolean,
   active: boolean,
   continuing: boolean,
+  raw: string,
 ): Intent | undefined {
   const clause = question ? compact.replace(/能不能|可不可以/u, "请") : compact;
   const nonCommand =
@@ -405,7 +408,42 @@ function projectedRequest(
     );
   });
   // A previous manual command does not grant ongoing authority.
-  const delegated = operation && (agency || (continuing && (ongoing || bound)));
+  // A complete delegation stands on its own. Qualifying clauses can narrow
+  // the activity, never name a different target or add executable verbs.
+  // Check the entire utterance for exclusion/negation before projecting it.
+  const clauses = raw
+    .normalize("NFKC")
+    .trim()
+    .replace(/[。!！]+$/u, "")
+    .split(/[,，、]/u)
+    .map((s) => s.replace(/^[呃嗯哦\s]+/u, "").trim())
+    .filter(Boolean);
+  const [first, ...qualifiers] = clauses;
+  const explicitGrant =
+    !!first &&
+    qualifiers.length > 0 &&
+    qualifiers.length <= 4 &&
+    controlIntent(first)?.kind === "auto" &&
+    qualifiers.every((q) =>
+      /^(?:你)?(?:自己|自主|自动)[\p{L}]{1,18}$/u.test(q),
+    );
+  const directedStart =
+    bound &&
+    !choice &&
+    has("你") &&
+    has("开始") &&
+    !has("打开", "再", "重新") &&
+    tokens.every(
+      (t) =>
+        operations.has(t) ||
+        ["你", "开始", "请", "啊", "呀", "吧", "一下", "现在", "直接"].includes(
+          t,
+        ),
+    );
+  const delegated =
+    operation &&
+    (agency || directedStart || (continuing && (ongoing || bound)));
+  const grant = (bound && delegated) || (explicitGrant && !choice);
   // Keep ordinary named selections in navigation. Do not require a
   // complete local parse to score a request that addresses the assistant.
   if (!allowChoice && !(operation && (delegated || has("你", "请", "帮我"))))
@@ -423,7 +461,7 @@ function projectedRequest(
   )
     return { kind: "choose", manual: true };
   if (manual) return;
-  const entry = bound && delegated && !choice && has("开始");
+  const entry = bound && delegated && !choice && has("开始") && !directedStart;
   return {
     kind: "semantic",
     question: choice ? (operation ? "compound" : "choose") : "auto",
@@ -433,7 +471,7 @@ function projectedRequest(
       bound && !choice && (implicitSubject || (continuing && !agency))
         ? "对你说：" + cue
         : cue,
-    allowAuto: bound && delegated,
+    allowAuto: grant,
     allowChoice: bound && allowChoice,
     entry: entry && has("重新", "再次") ? "restart" : entry,
   };

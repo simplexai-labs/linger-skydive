@@ -221,6 +221,7 @@ function holdStroke(cmd: LiveCommand): {
       line: "hold " + stroke + " " + ms,
       verb: "hold",
       args: [stroke, ms],
+      ...(cmd.controlWindow ? { control_window: cmd.controlWindow } : {}),
     },
     ms,
     key: stroke,
@@ -372,6 +373,7 @@ interface FreshMetaWaiter {
 }
 
 interface FreshAxWaiter {
+  readonly identity?: MediaFrameMetaData;
   readonly frameSeq?: number;
   readonly previousTable?: string;
   readonly expectedBundleId: string;
@@ -1008,6 +1010,20 @@ export class CompanionExecutor implements LiveExecutor {
     for (const waiter of this.#axAlignWaiters) {
       if (waiter.frameSeq === undefined || waiter.frameSeq === meta.seq)
         continue;
+      // A new image invalidates geometry. It does not cancel an in-flight
+      // identity check on the same capture source. Never extend its timer.
+      const owner = waiter.identity;
+      if (
+        owner &&
+        !meta.secure_input &&
+        owner.frame_gen === meta.frame_gen &&
+        owner.display_id === meta.display_id &&
+        owner.capture_pid === meta.capture_pid &&
+        owner.frontmost_bundle_id === meta.frontmost_bundle_id &&
+        owner.exclusion_epoch === meta.exclusion_epoch &&
+        owner.interruption_revision === meta.interruption_revision
+      )
+        continue;
       this.#axAlignWaiters.delete(waiter);
       clearTimeout(waiter.timer);
       waiter.cleanupAbort();
@@ -1046,6 +1062,15 @@ export class CompanionExecutor implements LiveExecutor {
 
   onAxElements(ax: AxElementsData): void {
     if (isProtectedBundleId(ax.target_bundle_id)) return;
+    // Accessibility snapshots can complete out of order under animation.
+    // A late table must not replace a newer focus or revive a stale window.
+    if (
+      this.#latestAx &&
+      this.#latestAx.frame_seq > ax.frame_seq &&
+      this.#latestMeta &&
+      this.#latestMeta.seq >= this.#latestAx.frame_seq
+    )
+      return;
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
     this.#latestAx = sanitized;
@@ -3374,6 +3399,9 @@ export class CompanionExecutor implements LiveExecutor {
             {
               line: `type ${JSON.stringify(text)}`,
               verb: "type",
+              ...(cmd.editGuard !== undefined
+                ? { edit_guard: cmd.editGuard }
+                : {}),
               ...(cmd.observation?.inputIndex !== undefined
                 ? {
                     input_focus: {
@@ -3399,6 +3427,9 @@ export class CompanionExecutor implements LiveExecutor {
             {
               line: `press ${key}`,
               verb: "press",
+              ...(cmd.editGuard !== undefined
+                ? { edit_guard: cmd.editGuard }
+                : {}),
               ...(cmd.observation?.inputIndex !== undefined
                 ? {
                     input_focus: {
@@ -3424,6 +3455,9 @@ export class CompanionExecutor implements LiveExecutor {
             {
               line: `press ${keys}`,
               verb: "press",
+              ...(cmd.editGuard !== undefined
+                ? { edit_guard: cmd.editGuard }
+                : {}),
               args: [keys],
             },
           ],
@@ -4145,6 +4179,7 @@ export class CompanionExecutor implements LiveExecutor {
     frame: LiveFrame,
     signal: AbortSignal,
     budgetMs = 80,
+    identityOnly = false,
   ): Promise<void> {
     const meta = this.#latestMeta;
     if (
@@ -4178,6 +4213,8 @@ export class CompanionExecutor implements LiveExecutor {
         deadline - this.#clock(),
         signal,
         meta.seq,
+        undefined,
+        identityOnly ? meta : undefined,
       );
     }
     // Only a grounded request can ask for one wider pass on this capture.
@@ -4214,6 +4251,7 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     frameSeq?: number,
     previousTable?: string,
+    identity?: MediaFrameMetaData,
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
@@ -4240,6 +4278,7 @@ export class CompanionExecutor implements LiveExecutor {
       timer.unref?.();
 
       const waiter: FreshAxWaiter = {
+        identity,
         frameSeq,
         previousTable,
         expectedBundleId,

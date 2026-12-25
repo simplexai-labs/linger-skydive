@@ -344,6 +344,9 @@ export interface ComputerCommandItem {
   readonly element?: ComputerCommandElementRef;
   /** Require this editor to still be focused before inserting or submitting a browser query. */
   readonly input_focus?: ComputerCommandElementRef;
+  /** Local scope for a timed hold, never supplied by the model. */
+  readonly control_window?: ComputerCommandElementRef;
+  readonly edit_guard?: string;
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
   /** Continuous curved/polyline drag path (`MouseDown(p0) -> MouseDragged(p_i)* -> MouseUp(p_N)`). */
