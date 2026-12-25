@@ -2,8 +2,9 @@
 //! - Topmost frameless rounded capsule (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`)
 //! - Self-excluded from WGC & GDI screen capture (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`)
 //! - Registered as exempt HWND in `Hooks` so clicking, dragging, or typing never triggers `Takeover`
-//! - Native Win32 `EDIT` control with full Windows IME (Chinese Pinyin) composition, `Enter` to send, `Esc` to hide
+//! - Native Win32 `EDIT` control with full Windows & third-party IME composition tracking, `Enter` to send, `Esc` to hide
 //! - Interactive `[Drive / Guide]` mode toggle pill, `[Mic]` live voice toggle, `[Send / Stop]` action button, and live status/caption bar
+use crate::capsule_state::{CapsuleModel, CapsuleOps, HitZone, PaintModel, RectI32, UiLayout};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -21,7 +22,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE},
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWM_WINDOW_CORNER_PREFERENCE,
+            },
             Gdi::*,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -46,6 +50,15 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
+const fn to_win_rect(r: RectI32) -> RECT {
+    RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
 const COL_BG: COLORREF = rgb(15, 23, 42); // Slate-900 #0F172A
 const COL_BORDER: COLORREF = rgb(51, 65, 85); // Slate-700 #334155
 const COL_INPUT_BG: COLORREF = rgb(30, 41, 59); // Slate-800 #1E293B
@@ -67,126 +80,6 @@ pub enum CapsuleCmd {
 
 type OutEvent = (&'static str, Value);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HitZone {
-    None,
-    DragArea,
-    ModeBtn,
-    CloseBtn,
-    MicBtn,
-    ActionBtn,
-}
-
-#[derive(Clone, Copy)]
-struct UiLayout {
-    width: i32,
-    height: i32,
-    mode_rect: RECT,
-    close_rect: RECT,
-    input_outer: RECT,
-    edit_rect: RECT,
-    mic_rect: RECT,
-    action_rect: RECT,
-    status_rect: RECT,
-    dot_center: (i32, i32, i32),
-}
-
-impl UiLayout {
-    fn compute(dpi: u32) -> Self {
-        let s = |v: i32| (v * dpi as i32 + 48) / 96;
-        let width = s(560);
-        let height = s(88);
-        let pad = s(12);
-        let top_h = s(24);
-
-        let close_w = s(24);
-        let close_rect = RECT {
-            left: width - pad - close_w,
-            top: s(8),
-            right: width - pad,
-            bottom: s(8) + top_h,
-        };
-        let mode_w = s(68);
-        let mode_rect = RECT {
-            left: close_rect.left - s(8) - mode_w,
-            top: s(8),
-            right: close_rect.left - s(8),
-            bottom: s(8) + top_h,
-        };
-        let dot_r = s(4);
-        let dot_cx = pad + dot_r + s(2);
-        let dot_cy = s(8) + top_h / 2;
-        let status_rect = RECT {
-            left: dot_cx + dot_r + s(8),
-            top: s(8),
-            right: mode_rect.left - s(8),
-            bottom: s(8) + top_h,
-        };
-
-        let row2_top = s(38);
-        let row2_bottom = height - s(10);
-        let action_w = s(68);
-        let action_rect = RECT {
-            left: width - pad - action_w,
-            top: row2_top,
-            right: width - pad,
-            bottom: row2_bottom,
-        };
-        let mic_w = s(66);
-        let mic_rect = RECT {
-            left: action_rect.left - s(8) - mic_w,
-            top: row2_top,
-            right: action_rect.left - s(8),
-            bottom: row2_bottom,
-        };
-        let input_outer = RECT {
-            left: pad,
-            top: row2_top,
-            right: mic_rect.left - s(8),
-            bottom: row2_bottom,
-        };
-        let edit_vpad = s(9);
-        let edit_hpad = s(10);
-        let edit_rect = RECT {
-            left: input_outer.left + edit_hpad,
-            top: input_outer.top + edit_vpad,
-            right: input_outer.right - edit_hpad,
-            bottom: input_outer.bottom - s(7),
-        };
-
-        Self {
-            width,
-            height,
-            mode_rect,
-            close_rect,
-            input_outer,
-            edit_rect,
-            mic_rect,
-            action_rect,
-            status_rect,
-            dot_center: (dot_cx, dot_cy, dot_r),
-        }
-    }
-
-    fn hit_test(&self, x: i32, y: i32) -> HitZone {
-        let pt = POINT { x, y };
-        let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-        if inside(&self.action_rect) {
-            HitZone::ActionBtn
-        } else if inside(&self.mic_rect) {
-            HitZone::MicBtn
-        } else if inside(&self.mode_rect) {
-            HitZone::ModeBtn
-        } else if inside(&self.close_rect) {
-            HitZone::CloseBtn
-        } else if inside(&self.input_outer) {
-            HitZone::None
-        } else {
-            HitZone::DragArea
-        }
-    }
-}
-
 struct CapsuleWindowState {
     hwnd: HWND,
     edit_hwnd: HWND,
@@ -196,13 +89,7 @@ struct CapsuleWindowState {
     font_bold: HFONT,
     dpi: u32,
     layout: UiLayout,
-    visible: bool,
-    mode: String,
-    state: String,
-    status_text: String,
-    shortcut_hint: String,
-    mic_listening: bool,
-    working: bool,
+    model: CapsuleModel,
     dragging: Option<(POINT, RECT)>,
     out_tx: SyncSender<OutEvent>,
 }
@@ -216,6 +103,7 @@ pub struct CapsuleUi {
     out_rx: Receiver<OutEvent>,
     hwnd_raw: Arc<AtomicIsize>,
     excluded: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -226,12 +114,14 @@ impl CapsuleUi {
         let (ready_tx, ready_rx) = sync_channel::<()>(1);
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let excluded = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let hwnd_slot = hwnd_raw.clone();
         let excl_slot = excluded.clone();
+        let stop_flag = shutdown.clone();
         let worker = thread::Builder::new()
             .name("capsule-ui".into())
             .spawn(move || unsafe {
-                run_capsule_thread(cmd_rx, out_tx, hwnd_slot, excl_slot, ready_tx);
+                run_capsule_thread(cmd_rx, out_tx, hwnd_slot, excl_slot, stop_flag, ready_tx);
             })
             .ok();
         if worker.is_some() {
@@ -242,6 +132,7 @@ impl CapsuleUi {
             out_rx,
             hwnd_raw,
             excluded,
+            shutdown,
             worker,
         }
     }
@@ -285,6 +176,8 @@ impl CapsuleUi {
 
 impl Drop for CapsuleUi {
     fn drop(&mut self) {
+        // Set lock-free shutdown flag first so `drop` never deadlocks even if `cmd_tx` is full.
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.try_send(CapsuleCmd::Shutdown);
         self.wake_window();
         if let Some(w) = self.worker.take() {
@@ -333,6 +226,24 @@ unsafe fn primary_work_area() -> RECT {
     rc
 }
 
+unsafe fn apply_round_corners(hwnd: HWND, dpi: u32, layout: UiLayout) {
+    let corner = DWMWCP_ROUND_VAL;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    )
+    .is_err()
+    {
+        let rad = (18 * dpi as i32 + 48) / 96;
+        let rgn = CreateRoundRectRgn(0, 0, layout.width + 1, layout.height + 1, rad, rad);
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+            let _ = DeleteObject(HGDIOBJ(rgn.0));
+        }
+    }
+}
+
 unsafe fn read_edit_text(edit_hwnd: HWND) -> String {
     let len = GetWindowTextLengthW(edit_hwnd);
     if len <= 0 {
@@ -365,12 +276,28 @@ struct PaintSnapshot {
     dpi: u32,
     font_ui: HFONT,
     font_bold: HFONT,
-    mic_listening: bool,
-    working: bool,
-    is_guide: bool,
-    state: String,
-    display_status: String,
-    muted_status: bool,
+    model: PaintModel,
+}
+
+fn translate_model_ops(st: &mut CapsuleWindowState, ops: CapsuleOps) -> PendingWin32Ops {
+    for ev in ops.out_events {
+        let _ = st.out_tx.try_send(ev);
+    }
+    let release_capture = if ops.clear_drag && st.dragging.take().is_some() {
+        Some(false)
+    } else {
+        None
+    };
+    PendingWin32Ops {
+        hwnd: st.hwnd,
+        edit_hwnd: st.edit_hwnd,
+        clear_edit: ops.clear_edit,
+        show: ops.show,
+        focus_edit: ops.focus_edit,
+        invalidate: ops.invalidate,
+        capture: release_capture,
+        move_to: None,
+    }
 }
 
 /// Executes Win32 windowing calls strictly outside any `CAPSULE_STATE` `RefCell` borrow
@@ -382,16 +309,30 @@ unsafe fn execute_win32_ops(ops: PendingWin32Ops) {
     }
     if let Some(vis) = ops.show {
         if vis {
-            let _ = ShowWindow(ops.hwnd, SW_SHOW);
-            let _ = SetWindowPos(
-                ops.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+            if ops.focus_edit {
+                let _ = ShowWindow(ops.hwnd, SW_SHOW);
+                let _ = SetWindowPos(
+                    ops.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            } else {
+                // Honor `focus_composer: false` without stealing foreground focus.
+                let _ = ShowWindow(ops.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    ops.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
         } else {
             let _ = ShowWindow(ops.hwnd, SW_HIDE);
         }
@@ -426,74 +367,68 @@ unsafe fn execute_win32_ops(ops: PendingWin32Ops) {
     }
 }
 
-fn record_submit_in_state(st: &mut CapsuleWindowState, text: String) -> PendingWin32Ops {
-    if text.is_empty() {
-        return PendingWin32Ops::default();
-    }
-    st.working = true;
-    st.state = "thinking".to_owned();
-    st.status_text = format!("Thinking: {text}");
-    let _ = st.out_tx.try_send((
-        "input.text",
-        json!({
-            "text": text,
-            "source": "typed",
-            "mode": st.mode,
-        }),
-    ));
-    PendingWin32Ops {
-        hwnd: st.hwnd,
-        edit_hwnd: st.edit_hwnd,
-        clear_edit: true,
-        invalidate: true,
-        ..Default::default()
-    }
-}
-
-fn record_hide_in_state(st: &mut CapsuleWindowState) -> PendingWin32Ops {
-    if st.visible {
-        st.visible = false;
-        let _ = st.out_tx.try_send(("capsule.hidden", json!({})));
-        PendingWin32Ops {
-            hwnd: st.hwnd,
-            show: Some(false),
-            ..Default::default()
-        }
-    } else {
-        PendingWin32Ops::default()
-    }
-}
-
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_KEYDOWN {
-        let vk = wparam.0 as u16;
-        if vk == VK_RETURN.0 {
-            let text = read_edit_text(hwnd);
-            let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
-                slot.as_mut()
-                    .map(|st| record_submit_in_state(st, text))
-                    .unwrap_or_default()
+    match msg {
+        WM_IME_STARTCOMPOSITION => {
+            CAPSULE_STATE.with_borrow_mut(|slot| {
+                if let Some(st) = slot.as_mut() {
+                    st.model.ime_composing = true;
+                }
             });
-            execute_win32_ops(ops);
-            return LRESULT(0);
         }
-        if vk == VK_ESCAPE.0 {
-            let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
-                slot.as_mut()
-                    .map(record_hide_in_state)
-                    .unwrap_or_default()
+        WM_IME_ENDCOMPOSITION => {
+            CAPSULE_STATE.with_borrow_mut(|slot| {
+                if let Some(st) = slot.as_mut() {
+                    st.model.ime_composing = false;
+                }
             });
-            execute_win32_ops(ops);
-            return LRESULT(0);
         }
-    } else if msg == WM_CHAR && (wparam.0 as u16 == 13 || wparam.0 as u16 == 27) {
-        // Suppress Enter / Esc system ding in single-line EDIT control.
-        return LRESULT(0);
+        WM_KEYDOWN => {
+            let ime_active = CAPSULE_STATE
+                .with_borrow(|slot| slot.as_ref().is_some_and(|s| s.model.ime_composing));
+            if !ime_active {
+                let vk = wparam.0 as u16;
+                if vk == VK_RETURN.0 {
+                    let text = read_edit_text(hwnd);
+                    let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+                        slot.as_mut()
+                            .map(|st| {
+                                let m_ops = st.model.submit_text(text);
+                                translate_model_ops(st, m_ops)
+                            })
+                            .unwrap_or_default()
+                    });
+                    execute_win32_ops(ops);
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE.0 {
+                    let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+                        slot.as_mut()
+                            .map(|st| {
+                                let m_ops = st.model.hide();
+                                translate_model_ops(st, m_ops)
+                            })
+                            .unwrap_or_default()
+                    });
+                    execute_win32_ops(ops);
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_CHAR if wparam.0 as u16 == 13 || wparam.0 as u16 == 27 => {
+            let ime_active = CAPSULE_STATE
+                .with_borrow(|slot| slot.as_ref().is_some_and(|s| s.model.ime_composing));
+            if !ime_active {
+                // Suppress Enter / Esc system ding in single-line EDIT control.
+                return LRESULT(0);
+            }
+        }
+        _ => {}
     }
 
     let orig = CAPSULE_STATE.with_borrow(|slot| slot.as_ref().and_then(|s| s.orig_edit_proc));
@@ -504,13 +439,15 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 }
 
-unsafe fn fill_round_pill(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
+unsafe fn fill_round_pill(
+    hdc: HDC,
+    rc: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: Option<COLORREF>,
+) {
     let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(
-        PS_SOLID,
-        1,
-        border.unwrap_or(fill),
-    );
+    let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
     let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
     let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
@@ -520,7 +457,14 @@ unsafe fn fill_round_pill(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, borde
     let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
-unsafe fn draw_centered_text(hdc: HDC, mut rc: RECT, text: &str, color: COLORREF, font: HFONT, left_align: bool) {
+unsafe fn draw_centered_text(
+    hdc: HDC,
+    mut rc: RECT,
+    text: &str,
+    color: COLORREF,
+    font: HFONT,
+    left_align: bool,
+) {
     let old_f = SelectObject(hdc, HGDIOBJ(font.0));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, color);
@@ -535,24 +479,12 @@ unsafe fn draw_centered_text(hdc: HDC, mut rc: RECT, text: &str, color: COLORREF
 }
 
 fn snapshot_for_paint(st: &CapsuleWindowState) -> PaintSnapshot {
-    let display_status = if !st.status_text.is_empty() {
-        st.status_text.clone()
-    } else if st.mic_listening {
-        "Listening (24 kHz Live Mic) · Speak or type below".to_owned()
-    } else {
-        st.shortcut_hint.clone()
-    };
     PaintSnapshot {
         layout: st.layout,
         dpi: st.dpi,
         font_ui: st.font_ui,
         font_bold: st.font_bold,
-        mic_listening: st.mic_listening,
-        working: st.working,
-        is_guide: st.mode == "guide",
-        state: st.state.clone(),
-        display_status,
-        muted_status: st.status_text.is_empty() && !st.mic_listening,
+        model: st.model.paint_model(),
     }
 }
 
@@ -560,7 +492,14 @@ unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
     let w = st.layout.width;
     let h = st.layout.height;
     let mem_dc = CreateCompatibleDC(Some(hdc));
+    if mem_dc.is_invalid() {
+        return;
+    }
     let bmp = CreateCompatibleBitmap(hdc, w, h);
+    if bmp.is_invalid() {
+        let _ = DeleteDC(mem_dc);
+        return;
+    }
     let old_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
 
     let s = |v: i32| (v * st.dpi as i32 + 48) / 96;
@@ -574,10 +513,10 @@ unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
 
     // Status dot
     let (cx, cy, r) = st.layout.dot_center;
-    let dot_color = if st.mic_listening {
+    let dot_color = if st.model.mic_listening {
         rgb(52, 211, 153) // Emerald
     } else {
-        match st.state.as_str() {
+        match st.model.state.as_str() {
             "thinking" | "working" => rgb(56, 189, 248), // Sky
             "paused" | "waiting" => rgb(251, 191, 36),   // Amber
             "error" => rgb(248, 113, 113),               // Red
@@ -595,9 +534,13 @@ unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
     // Status / live caption text
     draw_centered_text(
         mem_dc,
-        st.layout.status_rect,
-        st.display_status.as_str(),
-        if st.muted_status { COL_MUTED } else { COL_TEXT },
+        to_win_rect(st.layout.status_rect),
+        st.model.display_status.as_str(),
+        if st.model.muted_status {
+            COL_MUTED
+        } else {
+            COL_TEXT
+        },
         st.font_ui,
         true,
     );
@@ -605,28 +548,45 @@ unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
     // Mode pill ([Drive] / [Guide])
     fill_round_pill(
         mem_dc,
-        st.layout.mode_rect,
+        to_win_rect(st.layout.mode_rect),
         s(10),
-        if st.is_guide { COL_GUIDE_BG } else { COL_DRIVE_BG },
+        if st.model.is_guide {
+            COL_GUIDE_BG
+        } else {
+            COL_DRIVE_BG
+        },
         None,
     );
     draw_centered_text(
         mem_dc,
-        st.layout.mode_rect,
-        if st.is_guide { "Guide" } else { "Drive" },
+        to_win_rect(st.layout.mode_rect),
+        if st.model.is_guide { "Guide" } else { "Drive" },
         COL_TEXT,
         st.font_bold,
         false,
     );
 
     // Close button (×)
-    fill_round_pill(mem_dc, st.layout.close_rect, s(10), COL_CLOSE_BG, Some(COL_BORDER));
-    draw_centered_text(mem_dc, st.layout.close_rect, "×", COL_MUTED, st.font_bold, false);
+    fill_round_pill(
+        mem_dc,
+        to_win_rect(st.layout.close_rect),
+        s(10),
+        COL_CLOSE_BG,
+        Some(COL_BORDER),
+    );
+    draw_centered_text(
+        mem_dc,
+        to_win_rect(st.layout.close_rect),
+        "×",
+        COL_MUTED,
+        st.font_bold,
+        false,
+    );
 
     // Input rounded box container
     fill_round_pill(
         mem_dc,
-        st.layout.input_outer,
+        to_win_rect(st.layout.input_outer),
         s(12),
         COL_INPUT_BG,
         Some(COL_BORDER),
@@ -635,29 +595,56 @@ unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
     // Mic toggle button
     fill_round_pill(
         mem_dc,
-        st.layout.mic_rect,
+        to_win_rect(st.layout.mic_rect),
         s(12),
-        if st.mic_listening { COL_MIC_ON } else { COL_MIC_OFF },
+        if st.model.mic_listening {
+            COL_MIC_ON
+        } else {
+            COL_MIC_OFF
+        },
         None,
     );
     draw_centered_text(
         mem_dc,
-        st.layout.mic_rect,
-        if st.mic_listening { "● 语音中" } else { "🎤 语音" },
+        to_win_rect(st.layout.mic_rect),
+        if st.model.mic_listening {
+            "● 语音中"
+        } else {
+            "🎤 语音"
+        },
         COL_TEXT,
         st.font_bold,
         false,
     );
 
     // Send / Stop button
-    if st.working {
-        fill_round_pill(mem_dc, st.layout.action_rect, s(12), COL_STOP_BG, None);
-        draw_centered_text(mem_dc, st.layout.action_rect, "停止", COL_TEXT, st.font_bold, false);
-    } else {
-        fill_round_pill(mem_dc, st.layout.action_rect, s(12), COL_SEND_BG, None);
+    if st.model.working {
+        fill_round_pill(
+            mem_dc,
+            to_win_rect(st.layout.action_rect),
+            s(12),
+            COL_STOP_BG,
+            None,
+        );
         draw_centered_text(
             mem_dc,
-            st.layout.action_rect,
+            to_win_rect(st.layout.action_rect),
+            "停止",
+            COL_TEXT,
+            st.font_bold,
+            false,
+        );
+    } else {
+        fill_round_pill(
+            mem_dc,
+            to_win_rect(st.layout.action_rect),
+            s(12),
+            COL_SEND_BG,
+            None,
+        );
+        draw_centered_text(
+            mem_dc,
+            to_win_rect(st.layout.action_rect),
             "发送",
             COL_SEND_TEXT,
             st.font_bold,
@@ -701,19 +688,103 @@ unsafe extern "system" fn capsule_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         }
+        WM_CAPTURECHANGED => {
+            CAPSULE_STATE.with_borrow_mut(|slot| {
+                if let Some(st) = slot.as_mut() {
+                    st.dragging = None;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
+            let new_layout = UiLayout::compute(new_dpi);
+            let new_font_ui = create_ui_font(new_dpi, 10, FW_NORMAL.0 as i32);
+            let new_font_bold = create_ui_font(new_dpi, 10, FW_SEMIBOLD.0 as i32);
+            let suggested = if lparam.0 != 0 {
+                Some(*(lparam.0 as *const RECT))
+            } else {
+                None
+            };
+            let swapped = CAPSULE_STATE.with_borrow_mut(|slot| {
+                let st = slot.as_mut()?;
+                st.dpi = new_dpi;
+                st.layout = new_layout;
+                let old_ui = std::mem::replace(&mut st.font_ui, new_font_ui);
+                let old_bold = std::mem::replace(&mut st.font_bold, new_font_bold);
+                Some((st.edit_hwnd, old_ui, old_bold))
+            });
+            if let Some((edit_hwnd, old_ui, old_bold)) = swapped {
+                if let Some(rc) = suggested {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        rc.left,
+                        rc.top,
+                        new_layout.width,
+                        new_layout.height,
+                        SWP_NOACTIVATE,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        new_layout.width,
+                        new_layout.height,
+                        SWP_NOMOVE | SWP_NOACTIVATE,
+                    );
+                }
+                if !edit_hwnd.is_invalid() {
+                    let _ = SetWindowPos(
+                        edit_hwnd,
+                        None,
+                        new_layout.edit_rect.left,
+                        new_layout.edit_rect.top,
+                        new_layout.edit_rect.width(),
+                        new_layout.edit_rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SendMessageW(
+                        edit_hwnd,
+                        WM_SETFONT,
+                        Some(WPARAM(new_font_ui.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+                apply_round_corners(hwnd, new_dpi, new_layout);
+                if !old_ui.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(old_ui.0));
+                }
+                if !old_bold.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(old_bold.0));
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else {
+                if !new_font_ui.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(new_font_ui.0));
+                }
+                if !new_font_bold.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(new_font_bold.0));
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (hit, edit_hwnd, is_working) = CAPSULE_STATE.with_borrow(|slot| {
                 slot.as_ref()
-                    .map(|st| (st.layout.hit_test(x, y), st.edit_hwnd, st.working))
+                    .map(|st| (st.layout.hit_test(x, y), st.edit_hwnd, st.model.working))
                     .unwrap_or((HitZone::None, HWND::default(), false))
             });
-            let typed_text = if hit == HitZone::ActionBtn && !is_working && !edit_hwnd.is_invalid() {
-                read_edit_text(edit_hwnd)
-            } else {
-                String::new()
-            };
+            let typed_text =
+                if hit == HitZone::ActionBtn && !is_working && !edit_hwnd.is_invalid() {
+                    read_edit_text(edit_hwnd)
+                } else {
+                    String::new()
+                };
             let drag_seed = if hit == HitZone::DragArea {
                 let mut cur = POINT::default();
                 let mut wr = RECT::default();
@@ -732,21 +803,8 @@ unsafe extern "system" fn capsule_wnd_proc(
                 };
                 match hit {
                     HitZone::ActionBtn => {
-                        if st.working {
-                            st.working = false;
-                            st.state = "idle".to_owned();
-                            st.status_text = "Stopped".to_owned();
-                            let _ = st
-                                .out_tx
-                                .try_send(("ui.action", json!({"action": "stop"})));
-                            PendingWin32Ops {
-                                hwnd,
-                                invalidate: true,
-                                ..Default::default()
-                            }
-                        } else {
-                            record_submit_in_state(st, typed_text)
-                        }
+                        let m_ops = st.model.stop_or_submit(typed_text);
+                        translate_model_ops(st, m_ops)
                     }
                     HitZone::MicBtn => {
                         let _ = st.out_tx.try_send(("capsule.toggle_mic", json!({})));
@@ -758,7 +816,10 @@ unsafe extern "system" fn capsule_wnd_proc(
                             .try_send(("ui.action", json!({"action": "toggle_mode"})));
                         PendingWin32Ops::default()
                     }
-                    HitZone::CloseBtn => record_hide_in_state(st),
+                    HitZone::CloseBtn => {
+                        let m_ops = st.model.hide();
+                        translate_model_ops(st, m_ops)
+                    }
                     HitZone::DragArea => {
                         if let Some(seed) = drag_seed {
                             st.dragging = Some(seed);
@@ -783,8 +844,8 @@ unsafe extern "system" fn capsule_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let drag = CAPSULE_STATE
-                .with_borrow(|slot| slot.as_ref().and_then(|st| st.dragging));
+            let drag =
+                CAPSULE_STATE.with_borrow(|slot| slot.as_ref().and_then(|st| st.dragging));
             if let Some((start_pt, start_rc)) = drag {
                 let mut cur = POINT::default();
                 if GetCursorPos(&mut cur).is_ok() {
@@ -818,101 +879,12 @@ unsafe extern "system" fn capsule_wnd_proc(
     }
 }
 
-fn apply_capsule_event_state(
-    st: &mut CapsuleWindowState,
-    kind: &str,
-    d: &Value,
-) -> PendingWin32Ops {
-    match kind {
-        "session.created" | "settings.response" => {
-            if let Some(m) = d["mode"].as_str() {
-                st.mode = m.to_owned();
-            }
-            if let Some(sc) = d["launcher_shortcut"].as_str() {
-                st.shortcut_hint = format!("Linger Skydive · {sc}");
-            }
-            PendingWin32Ops {
-                hwnd: st.hwnd,
-                invalidate: true,
-                ..Default::default()
-            }
-        }
-        "mic.state" => {
-            st.mic_listening = d["state"].as_str() == Some("listening");
-            PendingWin32Ops {
-                hwnd: st.hwnd,
-                invalidate: true,
-                ..Default::default()
-            }
-        }
-        "user.caption" => {
-            if let Some(text) = d["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                st.status_text = format!("🎙 {text}");
-                PendingWin32Ops {
-                    hwnd: st.hwnd,
-                    invalidate: true,
-                    ..Default::default()
-                }
-            } else {
-                PendingWin32Ops::default()
-            }
-        }
-        "say" => {
-            if let Some(text) = d["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                st.status_text = text.to_owned();
-                PendingWin32Ops {
-                    hwnd: st.hwnd,
-                    invalidate: true,
-                    ..Default::default()
-                }
-            } else {
-                PendingWin32Ops::default()
-            }
-        }
-        "computer.label.updated" => {
-            let new_state = d["state"].as_str().unwrap_or("idle").to_owned();
-            st.working = matches!(new_state.as_str(), "thinking" | "working");
-            st.state = new_state;
-            if let Some(lbl) = d["label"].as_str() {
-                st.status_text = lbl.to_owned();
-            }
-            PendingWin32Ops {
-                hwnd: st.hwnd,
-                invalidate: true,
-                ..Default::default()
-            }
-        }
-        "ui.visibility" | "capsule.visibility" => {
-            let want_vis = d["visible"].as_bool().unwrap_or(true);
-            let want_focus = d["focus_composer"].as_bool().unwrap_or(true)
-                && d["open_composer"].as_bool().unwrap_or(true);
-            st.visible = want_vis;
-            if want_vis {
-                PendingWin32Ops {
-                    hwnd: st.hwnd,
-                    edit_hwnd: st.edit_hwnd,
-                    show: Some(true),
-                    focus_edit: want_focus,
-                    invalidate: true,
-                    ..Default::default()
-                }
-            } else {
-                PendingWin32Ops {
-                    hwnd: st.hwnd,
-                    show: Some(false),
-                    ..Default::default()
-                }
-            }
-        }
-        _ => PendingWin32Ops::default(),
-    }
-}
-
 unsafe fn run_capsule_thread(
     cmd_rx: Receiver<CapsuleCmd>,
     out_tx: SyncSender<OutEvent>,
     hwnd_slot: Arc<AtomicIsize>,
     excl_slot: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     ready_tx: SyncSender<()>,
 ) {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -966,21 +938,7 @@ unsafe fn run_capsule_thread(
         SWP_NOACTIVATE,
     );
 
-    let corner = DWMWCP_ROUND_VAL;
-    if DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-    )
-    .is_err()
-    {
-        let rad = (18 * dpi as i32 + 48) / 96;
-        let rgn = CreateRoundRectRgn(0, 0, layout.width + 1, layout.height + 1, rad, rad);
-        if !rgn.is_invalid() {
-            let _ = SetWindowRgn(hwnd, Some(rgn), true);
-        }
-    }
+    apply_round_corners(hwnd, dpi, layout);
 
     if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDE_CAPTURE).is_ok() {
         let mut readback = 0u32;
@@ -995,13 +953,11 @@ unsafe fn run_capsule_thread(
         WINDOW_EX_STYLE::default(),
         w!("EDIT"),
         w!(""),
-        WS_CHILD
-            | WS_VISIBLE
-            | WINDOW_STYLE(ES_LEFT as u32 | ES_AUTOHSCROLL as u32),
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_LEFT as u32 | ES_AUTOHSCROLL as u32),
         layout.edit_rect.left,
         layout.edit_rect.top,
-        layout.edit_rect.right - layout.edit_rect.left,
-        layout.edit_rect.bottom - layout.edit_rect.top,
+        layout.edit_rect.width(),
+        layout.edit_rect.height(),
         Some(hwnd),
         Some(HMENU(EDIT_ID as *mut core::ffi::c_void)),
         Some(hinst.into()),
@@ -1037,7 +993,10 @@ unsafe fn run_capsule_thread(
             edit_subclass_proc as *const () as usize as isize,
         );
         if prev != 0 {
-            orig_edit_proc = Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(prev));
+            orig_edit_proc = Some(std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(prev));
         }
     }
 
@@ -1050,13 +1009,7 @@ unsafe fn run_capsule_thread(
         font_bold,
         dpi,
         layout,
-        visible: false,
-        mode: "drive".to_owned(),
-        state: "idle".to_owned(),
-        status_text: String::new(),
-        shortcut_hint: "Linger Skydive · Ctrl+Shift+Space".to_owned(),
-        mic_listening: false,
-        working: false,
+        model: CapsuleModel::default(),
         dragging: None,
         out_tx,
     }));
@@ -1065,9 +1018,13 @@ unsafe fn run_capsule_thread(
     let _ = ready_tx.try_send(());
 
     let mut msg = MSG::default();
-    loop {
+    while !shutdown.load(Ordering::SeqCst) {
         let mut exit_loop = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
+            if shutdown.load(Ordering::SeqCst) {
+                exit_loop = true;
+                break;
+            }
             match cmd {
                 CapsuleCmd::Shutdown => {
                     exit_loop = true;
@@ -1076,14 +1033,17 @@ unsafe fn run_capsule_thread(
                 CapsuleCmd::Event(kind, data) => {
                     let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
                         slot.as_mut()
-                            .map(|st| apply_capsule_event_state(st, &kind, &data))
+                            .map(|st| {
+                                let m_ops = st.model.apply_event(&kind, &data);
+                                translate_model_ops(st, m_ops)
+                            })
                             .unwrap_or_default()
                     });
                     execute_win32_ops(ops);
                 }
             }
         }
-        if exit_loop {
+        if exit_loop || shutdown.load(Ordering::SeqCst) {
             break;
         }
 
@@ -1099,8 +1059,20 @@ unsafe fn run_capsule_thread(
     }
 
     hwnd_slot.store(0, Ordering::SeqCst);
+    // Restore subclassed EDIT WndProc and destroy the Win32 window BEFORE clearing
+    // `CAPSULE_STATE` and deleting GDI handles so synchronous teardown messages
+    // (`WM_DESTROY`, `WM_NCDESTROY`, `WM_CTLCOLOREDIT`) never observe dangling resources.
+    let teardown = CAPSULE_STATE
+        .with_borrow(|slot| slot.as_ref().map(|st| (st.hwnd, st.edit_hwnd, st.orig_edit_proc)));
+    if let Some((main_hwnd, child_edit, orig_proc)) = teardown {
+        if !child_edit.is_invalid() {
+            if let Some(proc_fn) = orig_proc {
+                let _ = SetWindowLongPtrW(child_edit, GWLP_WNDPROC, proc_fn as usize as isize);
+            }
+        }
+        let _ = DestroyWindow(main_hwnd);
+    }
     if let Some(st) = CAPSULE_STATE.take() {
-        let _ = DestroyWindow(st.hwnd);
         if !st.edit_brush.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(st.edit_brush.0));
         }
@@ -1116,6 +1088,7 @@ unsafe fn run_capsule_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn pack_lparam_xy(x: i32, y: i32) -> LPARAM {
         let lx = (x as i16 as u16 as usize) & 0xFFFF;
@@ -1153,12 +1126,32 @@ mod tests {
                 .expect("Capsule child EDIT control exists");
             assert!(!edit_hwnd.is_invalid());
 
-            // Populate Chinese text and trigger Enter submission via subclassed EDIT WndProc
+            // During active third-party IME composition, Enter and Escape must pass through
+            // instead of prematurely submitting or hiding the capsule.
             let prompt: Vec<u16> = "打开记事本 输入你好"
                 .encode_utf16()
                 .chain([0])
                 .collect();
             let _ = SetWindowTextW(edit_hwnd, PCWSTR(prompt.as_ptr()));
+            let _ = SendMessageW(edit_hwnd, WM_IME_STARTCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_ESCAPE.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(read_edit_text(edit_hwnd), "打开记事本 输入你好");
+            assert!(ui.poll().is_empty());
+            let _ = SendMessageW(edit_hwnd, WM_IME_ENDCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            // Once IME composition ends, Enter submits cleanly.
             let _ = SendMessageW(
                 edit_hwnd,
                 WM_KEYDOWN,
@@ -1178,7 +1171,7 @@ mod tests {
             // Click [停止] (ActionBtn while working == true), [Drive/Guide] pill, and [语音] pill
             let dpi = GetDpiForWindow(hwnd).max(96);
             let layout = UiLayout::compute(dpi);
-            let click_center = |rc: RECT| {
+            let click_center = |rc: RectI32| {
                 let cx = (rc.left + rc.right) / 2;
                 let cy = (rc.top + rc.bottom) / 2;
                 let _ = SendMessageW(
@@ -1216,6 +1209,15 @@ mod tests {
                 "Expected capsule.toggle_mic, got: {btn_events:?}"
             );
 
+            // Verify WM_CAPTURECHANGED clears active drag cleanly without stuck drag state.
+            let _ = SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(1)),
+                Some(pack_lparam_xy(4, 4)),
+            );
+            let _ = SendMessageW(hwnd, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+
             // Press Escape inside EDIT control -> hides window cleanly without panic
             let _ = SendMessageW(
                 edit_hwnd,
@@ -1229,6 +1231,30 @@ mod tests {
                 hide_events.iter().any(|(k, _)| *k == "capsule.hidden"),
                 "Expected capsule.hidden, got: {hide_events:?}"
             );
+
+            // Re-open with focus_composer: false -> shows without stealing focus.
+            ui.event(
+                "ui.visibility",
+                &json!({"visible": true, "open_composer": true, "focus_composer": false}),
+            );
+            thread::sleep(Duration::from_millis(60));
+            assert!(IsWindowVisible(hwnd).as_bool());
         }
+    }
+
+    #[test]
+    fn capsule_ui_drop_completes_promptly_even_when_command_channel_is_saturated() {
+        let ui = CapsuleUi::new();
+        assert_ne!(ui.hwnd(), 0);
+        // Saturate all 64 slots of cmd_tx before immediately dropping.
+        for i in 0..80 {
+            ui.event("say", &json!({"text": format!("burst-{i}")}));
+        }
+        let started = Instant::now();
+        drop(ui);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "CapsuleUi::drop must never deadlock when cmd_tx is full"
+        );
     }
 }

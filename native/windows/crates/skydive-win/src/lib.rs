@@ -1,5 +1,6 @@
 pub mod aec;
 pub mod app_match;
+pub mod capsule_state;
 pub mod takeover;
 use skydive_proto as _;
 
