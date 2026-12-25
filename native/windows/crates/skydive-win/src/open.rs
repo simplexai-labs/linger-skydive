@@ -1,11 +1,14 @@
 //! Resolve display names through `FOLDERID_AppsFolder` and verified OS Start Menu
 //! `.lnk` directories using deterministic bilingual fuzzy matching (`app_match`).
 //! Never interpret an argument as a command line, arbitrary executable path, or shell script.
-use crate::app_match::{
-    resolve_system_app, select_best_app_candidate, validate_application_query, AppCandidate,
-    SystemApp,
+use crate::{
+    app_match::{
+        resolve_system_app, select_best_app_candidate, validate_application_query,
+        validate_shortcut_target_and_args, AppCandidate, SystemApp,
+    },
+    hooks::Hooks,
 };
-use skydive_proto::Result;
+use skydive_proto::{Cancel, Result};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -16,7 +19,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
-        System::Com::*,
+        System::{
+            Com::*,
+            SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
+        },
         UI::{
             Shell::*,
             WindowsAndMessaging::{
@@ -159,22 +165,108 @@ unsafe fn collect_apps_folder_candidates(out: &mut Vec<AppCandidate>, started: I
 
 fn start_menu_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for (env_key, rel) in [
-        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
-        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
-    ] {
-        if let Some(base) = std::env::var_os(env_key) {
-            let dir = PathBuf::from(base).join(rel);
-            if let Ok(canon) = dir.canonicalize() {
-                if canon.is_dir() {
-                    roots.push(canon);
+    let known = unsafe {
+        [
+            SHGetKnownFolderPath(&FOLDERID_CommonPrograms, KF_FLAG_DEFAULT, None)
+                .ok()
+                .and_then(|raw| pwstr_to_string(raw))
+                .map(PathBuf::from),
+            SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None)
+                .ok()
+                .and_then(|raw| pwstr_to_string(raw))
+                .map(PathBuf::from),
+        ]
+    };
+    for dir in known.into_iter().flatten() {
+        if let Ok(canon) = dir.canonicalize() {
+            if canon.is_dir() && !roots.iter().any(|r| r == &canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    if roots.is_empty() {
+        for (env_key, rel) in [
+            ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+            ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+        ] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let dir = PathBuf::from(base).join(rel);
+                if let Ok(canon) = dir.canonicalize() {
+                    if canon.is_dir() && !roots.iter().any(|r| r == &canon) {
+                        roots.push(canon);
+                    }
                 }
-            } else if dir.is_dir() {
-                roots.push(dir);
             }
         }
     }
     roots
+}
+
+fn system_exe_path(exe: &str, windows_dir: bool) -> Result<String> {
+    let mut buf = [0u16; 1024];
+    let len = unsafe {
+        if windows_dir {
+            GetWindowsDirectoryW(Some(&mut buf))
+        } else {
+            GetSystemDirectoryW(Some(&mut buf))
+        }
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err("application_not_found");
+    }
+    let dir = String::from_utf16_lossy(&buf[..len]);
+    let full = PathBuf::from(dir).join(exe);
+    if !full.is_file() {
+        return Err("application_not_found");
+    }
+    full.to_str()
+        .map(str::to_owned)
+        .ok_or("application_not_found")
+}
+
+/// Inspects a Start Menu `.lnk` file through `IShellLinkW` + `IPersistFile::Load`
+/// before launching, rejecting UNC paths, blocked shells/scripts, protected apps,
+/// or suspicious command-line arguments.
+unsafe fn inspect_shortcut_target(lnk_path: &Path) -> Result<()> {
+    let Some(path_str) = lnk_path.to_str() else {
+        return Err("invalid_application");
+    };
+    // Strip Rust `\\?\` verbatim prefix before passing to `IPersistFile::Load`.
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
+    let wide_path: Vec<u16> = clean_path.encode_utf16().chain([0]).collect();
+
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let check = (|| -> Result<()> {
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|_| "invalid_application")?;
+        let persist: IPersistFile = link.cast().map_err(|_| "invalid_application")?;
+        persist
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ)
+            .map_err(|_| "invalid_application")?;
+
+        let mut target_buf = [0u16; 2048];
+        link.GetPath(&mut target_buf, std::ptr::null_mut(), 0)
+            .map_err(|_| "invalid_application")?;
+        let target_len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        let target = String::from_utf16_lossy(&target_buf[..target_len]);
+
+        let mut args_buf = [0u16; 2048];
+        let _ = link.GetArguments(&mut args_buf);
+        let args_len = args_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(args_buf.len());
+        let args = String::from_utf16_lossy(&args_buf[..args_len]);
+
+        validate_shortcut_target_and_args(&target, &args)
+    })();
+    if com.is_ok() {
+        CoUninitialize();
+    }
+    check
 }
 
 fn scan_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<AppCandidate>, limit: usize) {
@@ -242,6 +334,9 @@ fn resolve_installed(query: &str) -> Result<Destination> {
         {
             return Err("invalid_application");
         }
+        unsafe {
+            inspect_shortcut_target(&canon)?;
+        }
         Ok(Destination::Shortcut(canon))
     }
 }
@@ -256,9 +351,12 @@ impl Destination {
         }
         validate_application_query(text)?;
         if let Some(sys) = resolve_system_app(text) {
-            if matches!(sys, SystemApp::Chrome | SystemApp::Edge)
-                && find_browser_executable(sys).is_none()
-            {
+            let needs_fallback = match sys {
+                SystemApp::Chrome | SystemApp::Edge => find_browser_executable(sys).is_none(),
+                SystemApp::SnippingTool => system_exe_path("SnippingTool.exe", false).is_err(),
+                _ => false,
+            };
+            if needs_fallback {
                 return resolve_installed(text);
             }
             return Ok(Self::System(sys));
@@ -266,17 +364,15 @@ impl Destination {
         resolve_installed(text)
     }
 
-    pub fn launch(&self) -> Result<()> {
+    pub fn launch(&self, cancel: &Cancel, hooks: &Hooks) -> Result<()> {
         unsafe {
             let prev_fg = GetForegroundWindow();
-            // When the user submits via our topmost floating capsule, `skydive-helper.exe`
-            // owns foreground focus. Grant foreground activation permission before launching
-            // so Windows 11 MSIX/Win32 targets (`calc.exe`, `notepad.exe`, `mspaint.exe`, etc.)
-            // open in front rather than flashing behind existing windows on the taskbar.
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-
+            // Grant foreground activation permission only for `ShellExecuteW` branches so
+            // Windows 11 MSIX/Win32 targets launched while our topmost capsule holds focus
+            // open in front rather than flashing behind existing windows.
             match self {
                 Self::Web(url) => {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
                     let status = ShellExecuteW(
                         None,
@@ -291,13 +387,14 @@ impl Destination {
                     }
                 }
                 Self::System(app) => {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     let target_str = match app {
-                        SystemApp::Notepad => "notepad.exe".to_owned(),
-                        SystemApp::Calculator => "calc.exe".to_owned(),
-                        SystemApp::Paint => "mspaint.exe".to_owned(),
-                        SystemApp::Explorer => "explorer.exe".to_owned(),
+                        SystemApp::Notepad => system_exe_path("notepad.exe", false)?,
+                        SystemApp::Calculator => system_exe_path("calc.exe", false)?,
+                        SystemApp::Paint => system_exe_path("mspaint.exe", false)?,
+                        SystemApp::Explorer => system_exe_path("explorer.exe", true)?,
                         SystemApp::Settings => "ms-settings:".to_owned(),
-                        SystemApp::SnippingTool => "snippingtool.exe".to_owned(),
+                        SystemApp::SnippingTool => system_exe_path("snippingtool.exe", false)?,
                         SystemApp::Clock => "ms-clock:".to_owned(),
                         SystemApp::Photos => "ms-photos:".to_owned(),
                         SystemApp::Store => "ms-windows-store:".to_owned(),
@@ -319,10 +416,12 @@ impl Destination {
                     }
                 }
                 Self::Shortcut(lnk_path) => {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     let Some(path_str) = lnk_path.to_str() else {
                         return Err("invalid_application");
                     };
-                    let target: Vec<u16> = path_str.encode_utf16().chain([0]).collect();
+                    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
+                    let target: Vec<u16> = clean_path.encode_utf16().chain([0]).collect();
                     let status = ShellExecuteW(
                         None,
                         w!("open"),
@@ -346,25 +445,39 @@ impl Destination {
                 }
             }
 
-            wait_for_foreground_activation(prev_fg);
+            wait_for_foreground_activation(prev_fg, cancel, hooks)?;
         }
         Ok(())
     }
 }
 
-/// Waits up to `950 ms` for an asynchronously activated Windows 11 MSIX/UWP/Win32 app
-/// (`calc.exe` -> `CalculatorApp.exe`, `notepad.exe` -> `Notepad.exe`) to materialize as the
-/// visible foreground window and complete its initial DWM frame paint before the next WGC capture.
-unsafe fn wait_for_foreground_activation(prev_fg: HWND) {
+/// Waits up to `400 ms` total (checking cancellation and takeover hooks every `25 ms`)
+/// for an asynchronously activated Windows 11 MSIX/UWP/Win32 app to materialize as the
+/// visible foreground window and paint its first frame without risking the Host's `1500 ms`
+/// command receipt timeout.
+unsafe fn wait_for_foreground_activation(
+    prev_fg: HWND,
+    cancel: &Cancel,
+    hooks: &Hooks,
+) -> Result<()> {
     let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(950) {
+    let max_wait = Duration::from_millis(400);
+    while started.elapsed() < max_wait {
+        cancel.check()?;
+        hooks.check()?;
         let cur_fg = GetForegroundWindow();
         if !cur_fg.0.is_null() && cur_fg != prev_fg && IsWindowVisible(cur_fg).as_bool() {
-            std::thread::sleep(Duration::from_millis(150));
-            return;
+            let settle_until = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < settle_until && started.elapsed() < max_wait {
+                cancel.check()?;
+                hooks.check()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(())
 }
 
 #[cfg(test)]

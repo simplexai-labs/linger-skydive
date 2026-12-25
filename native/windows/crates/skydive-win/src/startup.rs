@@ -56,10 +56,9 @@ unsafe extern "system" fn collect_monitor_cb(
     if dpi_x == 0 {
         dpi_x = 96;
     }
-    let raw_id = (hmon.0 as usize as u32).max(1);
     list.push(MonitorEntry {
         monitor: hmon,
-        display_id: raw_id,
+        display_id: 0,
         screen: r,
         rect: [r.left, r.top, w, h],
         scale: dpi_x as f64 / 96.0,
@@ -80,7 +79,18 @@ pub fn enumerate_monitors() -> Vec<MonitorEntry> {
             .then_with(|| a.rect[0].cmp(&b.rect[0]))
             .then_with(|| a.rect[1].cmp(&b.rect[1]))
     });
+    // Assign deterministic collision-free 1-based display IDs (avoiding 64-bit HMONITOR truncation).
+    for (idx, entry) in list.iter_mut().enumerate() {
+        entry.display_id = (idx + 1) as u32;
+    }
     list
+}
+
+pub fn display_id_for_monitor(monitors: &[MonitorEntry], hmon: HMONITOR) -> Option<u32> {
+    monitors
+        .iter()
+        .find(|m| m.monitor == hmon)
+        .map(|m| m.display_id)
 }
 
 pub fn resolve_monitor_by_display_id(
@@ -90,17 +100,28 @@ pub fn resolve_monitor_by_display_id(
     if requested_id == 0 {
         return None;
     }
-    if let Some(&exact) = monitors.iter().find(|m| m.display_id == requested_id) {
-        return Some(exact);
-    }
-    let idx = (requested_id as usize).checked_sub(1)?;
-    monitors.get(idx).copied()
+    monitors
+        .iter()
+        .find(|m| m.display_id == requested_id)
+        .copied()
 }
 
-pub fn enumerate_other_display_windows(active_display_id: u32) -> Vec<Value> {
-    let monitors = enumerate_monitors();
+static OTHER_DISPLAY_CACHE: OnceLock<Mutex<Option<(Instant, u32, Vec<Value>)>>> = OnceLock::new();
+
+pub fn enumerate_other_display_windows(
+    monitors: &[MonitorEntry],
+    active_display_id: u32,
+) -> Vec<Value> {
     if monitors.len() <= 1 {
         return Vec::new();
+    }
+    let cache = OTHER_DISPLAY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(slot) = cache.try_lock() {
+        if let Some((at, cached_active, ref cached_wins)) = *slot {
+            if cached_active == active_display_id && at.elapsed() <= Duration::from_millis(600) {
+                return cached_wins.clone();
+            }
+        }
     }
     let mut out = Vec::new();
     unsafe {
@@ -112,7 +133,9 @@ pub fn enumerate_other_display_windows(active_display_id: u32) -> Vec<Value> {
             if mon.is_invalid() {
                 continue;
             }
-            let mon_id = (mon.0 as usize as u32).max(1);
+            let Some(mon_id) = display_id_for_monitor(monitors, mon) else {
+                continue;
+            };
             if mon_id == active_display_id {
                 continue;
             }
@@ -148,6 +171,9 @@ pub fn enumerate_other_display_windows(active_display_id: u32) -> Vec<Value> {
                 "title": title,
             }));
         }
+    }
+    if let Ok(mut slot) = cache.try_lock() {
+        *slot = Some((Instant::now(), active_display_id, out.clone()));
     }
     out
 }
@@ -199,6 +225,24 @@ fn session(pid: u32) -> Result<u32> {
     } else {
         Ok(id)
     }
+}
+
+static INTERACTIVE_CACHE: OnceLock<Mutex<Option<(Instant, Result<()>)>>> = OnceLock::new();
+
+pub fn interactive_cached(max_age: Duration) -> Result<()> {
+    let cache = INTERACTIVE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(slot) = cache.try_lock() {
+        if let Some((at, res)) = *slot {
+            if at.elapsed() <= max_age {
+                return res;
+            }
+        }
+    }
+    let res = interactive();
+    if let Ok(mut slot) = cache.try_lock() {
+        *slot = Some((Instant::now(), res));
+    }
+    res
 }
 
 pub fn interactive() -> Result<()> {
@@ -523,6 +567,7 @@ pub struct Target {
     pub pid: u32,
     pub app: String,
     pub monitor: HMONITOR,
+    pub display_id: u32,
     pub screen: RECT,
     pub window: RECT,
     pub scale: f64,
@@ -559,6 +604,7 @@ impl Target {
         if unrestricted && has_visible_protected_window() {
             return Err("privacy_suppressed");
         }
+        let monitors = enumerate_monitors();
         unsafe {
             let raw_fg = GetForegroundWindow();
             if !unrestricted {
@@ -581,11 +627,13 @@ impl Target {
                 }
                 let mut window = RECT::default();
                 GetWindowRect(raw_fg, &mut window).map_err(|_| "stale_context")?;
+                let display_id = display_id_for_monitor(&monitors, monitor).unwrap_or(1);
                 let target = Self {
                     hwnd: raw_fg,
                     pid,
                     app,
                     monitor,
+                    display_id,
                     screen: info.rcMonitor,
                     window,
                     scale: x as f64 / 96.0,
@@ -595,6 +643,52 @@ impl Target {
                 return Ok(target);
             }
 
+            if let Some(req_id) = peek_display_id {
+                let entry =
+                    resolve_monitor_by_display_id(&monitors, req_id).ok_or("invalid_display")?;
+                let fg_on_entry = !raw_fg.is_invalid()
+                    && MonitorFromWindow(raw_fg, MONITOR_DEFAULTTONEAREST) == entry.monitor;
+                let (hwnd, pid, app, window) = if fg_on_entry {
+                    let pid = owner(raw_fg).unwrap_or_else(|_| GetCurrentProcessId());
+                    let app = process_name_for_monitor(pid, raw_fg)?;
+                    let mut wrect = entry.screen;
+                    let _ = GetWindowRect(raw_fg, &mut wrect);
+                    (raw_fg, pid, app, wrect)
+                } else {
+                    // Pick the topmost visible uncloaked window located on the peeked display
+                    // so `frontmost_bundle_id`, `capture_pid`, and UIA scan match the peeked
+                    // monitor rather than leaking the primary display's focused app.
+                    let top_on_peek = visible_uncloaked_top_windows(0, 32)
+                        .into_iter()
+                        .find(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == entry.monitor);
+                    if let Some(peek_hwnd) = top_on_peek {
+                        let pid = owner(peek_hwnd).unwrap_or_else(|_| GetCurrentProcessId());
+                        let app = process_name_for_monitor(pid, peek_hwnd)?;
+                        let mut wrect = entry.screen;
+                        let _ = GetWindowRect(peek_hwnd, &mut wrect);
+                        (peek_hwnd, pid, app, wrect)
+                    } else {
+                        (
+                            GetDesktopWindow(),
+                            GetCurrentProcessId(),
+                            "desktop.exe".to_owned(),
+                            entry.screen,
+                        )
+                    }
+                };
+                return Ok(Self {
+                    hwnd,
+                    pid,
+                    app,
+                    monitor: entry.monitor,
+                    display_id: entry.display_id,
+                    screen: entry.screen,
+                    window,
+                    scale: entry.scale,
+                    unrestricted: true,
+                });
+            }
+
             let hwnd = if raw_fg.is_invalid() {
                 GetDesktopWindow()
             } else {
@@ -602,28 +696,6 @@ impl Target {
             };
             let pid = owner(hwnd).unwrap_or_else(|_| GetCurrentProcessId());
             let app = process_name_for_monitor(pid, hwnd)?;
-
-            if let Some(req_id) = peek_display_id {
-                let monitors = enumerate_monitors();
-                if let Some(entry) = resolve_monitor_by_display_id(&monitors, req_id) {
-                    let mut window = entry.screen;
-                    if !raw_fg.is_invalid()
-                        && MonitorFromWindow(raw_fg, MONITOR_DEFAULTTONEAREST) == entry.monitor
-                    {
-                        let _ = GetWindowRect(raw_fg, &mut window);
-                    }
-                    return Ok(Self {
-                        hwnd,
-                        pid,
-                        app,
-                        monitor: entry.monitor,
-                        screen: entry.screen,
-                        window,
-                        scale: entry.scale,
-                        unrestricted: true,
-                    });
-                }
-            }
 
             let mut monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             if monitor.is_invalid() {
@@ -646,11 +718,13 @@ impl Target {
             if !raw_fg.is_invalid() {
                 let _ = GetWindowRect(raw_fg, &mut window);
             }
+            let display_id = display_id_for_monitor(&monitors, monitor).unwrap_or(1);
             Ok(Self {
                 hwnd,
                 pid,
                 app,
                 monitor,
+                display_id,
                 screen: info.rcMonitor,
                 window,
                 scale: x as f64 / 96.0,
@@ -717,7 +791,7 @@ impl Target {
         ]
     }
     pub fn display(&self) -> u32 {
-        (self.monitor.0 as usize as u32).max(1)
+        self.display_id
     }
 }
 

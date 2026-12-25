@@ -260,7 +260,7 @@ impl State {
             return;
         }
         // Never retry stale releases in a different interactive context.
-        if interactive().is_err() {
+        if crate::startup::interactive_cached(Duration::from_millis(250)).is_err() {
             self.unverified = true;
             return;
         }
@@ -280,12 +280,27 @@ impl State {
 pub struct Held {
     inner: Arc<Mutex<State>>,
     active: Arc<AtomicBool>,
+    mouse_mask: Arc<AtomicU8>,
 }
 
 impl Held {
     fn sync_active(&self, state: &State) {
         self.active
             .store(!state.down.is_empty(), Ordering::SeqCst);
+        let mut mask = 0u8;
+        for b in &state.down {
+            match b {
+                Button::Left => mask |= 1 << 0,
+                Button::Right => mask |= 1 << 1,
+                Button::Middle => mask |= 1 << 2,
+                Button::Key(_) => {}
+            }
+        }
+        self.mouse_mask.store(mask, Ordering::SeqCst);
+    }
+
+    pub fn ai_mouse_button_mask(&self) -> u8 {
+        self.mouse_mask.load(Ordering::SeqCst)
     }
 
     pub fn watchdog(&self, signal: &AtomicU8) {
@@ -807,7 +822,7 @@ pub fn execute(
             }
             let destination = crate::open::Destination::resolve(arg(0)?)?;
             guard.verify(None, None)?;
-            destination.launch()
+            destination.launch(cancel, hooks)
         }
         "click" | "double" | "right_click" | "press" | "focus" | "select"
             if verb != "press" || element.is_some() =>
