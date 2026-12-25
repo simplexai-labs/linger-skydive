@@ -581,9 +581,22 @@ export async function classify(
     {
       role: "system",
       content:
-        instructions + JSON.stringify(criteria) + "只输出所选的英文键名。",
+        "你是文本分类器。只分类，不对话，不追问，不执行任务。" +
+        instructions +
+        "\n" +
+        Object.entries(criteria)
+          .map(([id, label]) => id + " = " + label)
+          .join("\n"),
     },
-    { role: "user", content: cue },
+    {
+      role: "user",
+      content:
+        "待分类文本「" +
+        cue +
+        "」\n严格输出一个标签（" +
+        Object.keys(criteria).join(" / ") +
+        "），禁止解释或 JSON。",
+    },
   ];
   for (const route of ["fast", "slow"] as const) {
     signal.throwIfAborted();
