@@ -131,7 +131,8 @@ export async function loopbackFetch(
         ? input.toString()
         : input.url;
   const target = parseLoopbackHttpUrl(rawUrl);
-  if (init?.signal?.aborted) {
+  const signal = init?.signal;
+  if (signal?.aborted) {
     throw new LoopbackHttpError("LOOPBACK_ABORTED", "Request aborted");
   }
 
@@ -158,6 +159,11 @@ export async function loopbackFetch(
   }
 
   const bodyBuffer = await serializeRequestBody(init?.body, normalizedHeaders);
+  // Multipart encoding yields before the request has an abort listener.
+  // Discard audio if its owner muted or rotated the recording meanwhile.
+  if (signal?.aborted) {
+    throw new LoopbackHttpError("LOOPBACK_ABORTED", "Request aborted");
+  }
   if (bodyBuffer && !normalizedHeaders["content-length"]) {
     normalizedHeaders["content-length"] = String(bodyBuffer.byteLength);
   }
@@ -172,7 +178,7 @@ export async function loopbackFetch(
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
-      init?.signal?.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
       reject(err);
     };
 
@@ -190,6 +196,11 @@ export async function loopbackFetch(
         agent: false,
       },
       (res) => {
+        if (settled || signal?.aborted) {
+          res.destroy();
+          fail(new LoopbackHttpError("LOOPBACK_ABORTED", "Request aborted"));
+          return;
+        }
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {
           res.destroy();
@@ -201,53 +212,55 @@ export async function loopbackFetch(
           );
           return;
         }
-        if (settled) {
-          res.destroy();
-          return;
-        }
-        settled = true;
 
-        const responseHeaders = new Headers();
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (typeof v === "string") {
-            responseHeaders.set(k, v);
-          } else if (Array.isArray(v)) {
-            for (const item of v) {
-              responseHeaders.append(k, item);
+        // This callback runs outside the Promise constructor. A malformed
+        // response or a disturbed stream must fail only this request.
+        try {
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(res.headers)) {
+            if (typeof value === "string") headers.set(name, value);
+            else if (Array.isArray(value)) {
+              for (const item of value) headers.append(name, item);
             }
           }
-        }
-
-        const onStreamAbort = (): void => {
-          res.destroy(
-            new LoopbackHttpError("LOOPBACK_ABORTED", "Stream aborted"),
-          );
-        };
-        init?.signal?.removeEventListener("abort", onAbort);
-        if (init?.signal) {
-          if (init.signal.aborted) {
-            res.destroy();
-          } else {
-            init.signal.addEventListener("abort", onStreamAbort, {
-              once: true,
-            });
-            res.once("close", () => {
-              init.signal?.removeEventListener("abort", onStreamAbort);
-            });
-          }
-        }
-
-        const webStream =
-          status === 204 || status === 304
+          const noBody =
+            status === 204 ||
+            status === 205 ||
+            init?.method?.toUpperCase() === "HEAD";
+          const body = noBody
             ? null
             : (Readable.toWeb(res) as ReadableStream<Uint8Array>);
-        resolve(
-          new Response(webStream, {
+          const response = new Response(body, {
             status,
             statusText: res.statusMessage ?? "",
-            headers: responseHeaders,
-          }),
-        );
+            headers,
+          });
+          // Transfer cancellation to the body only after the web stream
+          // has a reader for errors. Bodyless responses still need draining.
+          signal?.removeEventListener("abort", onAbort);
+          if (!body) res.resume();
+          else if (signal) {
+            const onStreamAbort = () => {
+              res.destroy(
+                new LoopbackHttpError("LOOPBACK_ABORTED", "Stream aborted"),
+              );
+            };
+            signal.addEventListener("abort", onStreamAbort, { once: true });
+            res.once("close", () =>
+              signal.removeEventListener("abort", onStreamAbort),
+            );
+          }
+          settled = true;
+          resolve(response);
+        } catch {
+          res.destroy();
+          fail(
+            new LoopbackHttpError(
+              "LOOPBACK_REQUEST_FAILED",
+              "Invalid loopback HTTP response",
+            ),
+          );
+        }
       },
     );
 
@@ -255,7 +268,7 @@ export async function loopbackFetch(
       req.destroy();
       fail(new LoopbackHttpError("LOOPBACK_ABORTED", "Request aborted"));
     };
-    init?.signal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     req.once("error", () => {
       fail(
