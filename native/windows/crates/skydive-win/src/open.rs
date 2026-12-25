@@ -14,9 +14,16 @@ use url::Url;
 use windows::{
     core::{w, Interface, PCWSTR, PWSTR},
     Win32::{
+        Foundation::HWND,
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
         System::Com::*,
-        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+        UI::{
+            Shell::*,
+            WindowsAndMessaging::{
+                AllowSetForegroundWindow, GetForegroundWindow, IsWindowVisible, ASFW_ANY,
+                SW_SHOWNORMAL,
+            },
+        },
     },
 };
 
@@ -261,6 +268,13 @@ impl Destination {
 
     pub fn launch(&self) -> Result<()> {
         unsafe {
+            let prev_fg = GetForegroundWindow();
+            // When the user submits via our topmost floating capsule, `skydive-helper.exe`
+            // owns foreground focus. Grant foreground activation permission before launching
+            // so Windows 11 MSIX/Win32 targets (`calc.exe`, `notepad.exe`, `mspaint.exe`, etc.)
+            // open in front rather than flashing behind existing windows on the taskbar.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
             match self {
                 Self::Web(url) => {
                     let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
@@ -331,8 +345,25 @@ impl Destination {
                         .map_err(|_| "open_failed")?;
                 }
             }
+
+            wait_for_foreground_activation(prev_fg);
         }
         Ok(())
+    }
+}
+
+/// Waits up to `950 ms` for an asynchronously activated Windows 11 MSIX/UWP/Win32 app
+/// (`calc.exe` -> `CalculatorApp.exe`, `notepad.exe` -> `Notepad.exe`) to materialize as the
+/// visible foreground window and complete its initial DWM frame paint before the next WGC capture.
+unsafe fn wait_for_foreground_activation(prev_fg: HWND) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(950) {
+        let cur_fg = GetForegroundWindow();
+        if !cur_fg.0.is_null() && cur_fg != prev_fg && IsWindowVisible(cur_fg).as_bool() {
+            std::thread::sleep(Duration::from_millis(150));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(35));
     }
 }
 
