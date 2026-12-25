@@ -2,6 +2,7 @@
 //! - Default render endpoint route watcher (`"speaker"` vs `"headphones"`)
 //! - Microphone capture (`IAudioCaptureClient`, `BINARY_KIND_MIC_PCM16` 20ms chunks)
 //! - Low-latency TTS render queue (`IAudioRenderClient`, `BINARY_KIND_TTS_PCM16`, `< 5ms` `audio.clear`)
+use crate::aec::SpeakerAec3;
 use serde_json::{json, Value};
 use skydive_proto::Result;
 use std::{
@@ -81,11 +82,19 @@ struct TtsQueue {
     played_samples: u64,
 }
 
+enum RenderRefCmd {
+    Samples(Vec<i16>),
+    Reset,
+}
+
 pub struct AudioEngine {
     mic_mode: Arc<AtomicU8>,
     mic_available: Arc<AtomicBool>,
+    aec_available: bool,
     mic_rx: Receiver<Vec<u8>>,
     tts_queue: Arc<Mutex<TtsQueue>>,
+    aec_tx: SyncSender<RenderRefCmd>,
+    speaker_route: Arc<AtomicBool>,
     events_rx: Receiver<(&'static str, Value)>,
     shutdown: Arc<AtomicBool>,
 }
@@ -95,7 +104,12 @@ impl AudioEngine {
         let mic_mode = Arc::new(AtomicU8::new(MIC_STATE_OFF));
         let mic_available = Arc::new(AtomicBool::new(unsafe { probe_capture_endpoint() }));
         let (mic_tx, mic_rx) = sync_channel::<Vec<u8>>(64);
+        let (aec_tx, aec_rx) = sync_channel::<RenderRefCmd>(128);
         let tts_queue = Arc::new(Mutex::new(TtsQueue::default()));
+        let aec_available = SpeakerAec3::new().is_some();
+        let speaker_route = Arc::new(AtomicBool::new(
+            unsafe { query_route_name().unwrap_or("speaker") } == "speaker",
+        ));
         let (events_tx, events_rx) = sync_channel::<(&'static str, Value)>(32);
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -103,24 +117,34 @@ impl AudioEngine {
             let mode = mic_mode.clone();
             let avail = mic_available.clone();
             let stop = shutdown.clone();
+            let mic_spk = speaker_route.clone();
             let _ = thread::Builder::new()
                 .name("wasapi-mic".into())
-                .spawn(move || unsafe { mic_worker(mode, avail, mic_tx, stop) });
+                .spawn(move || unsafe {
+                    mic_worker(mode, avail, mic_tx, aec_rx, mic_spk, stop)
+                });
         }
 
         {
             let queue = tts_queue.clone();
             let stop = shutdown.clone();
+            let tts_aec = aec_tx.clone();
+            let tts_spk = speaker_route.clone();
             let _ = thread::Builder::new()
                 .name("wasapi-tts".into())
-                .spawn(move || unsafe { tts_worker(queue, events_tx, stop) });
+                .spawn(move || unsafe {
+                    tts_worker(queue, events_tx, tts_aec, tts_spk, aec_available, stop)
+                });
         }
 
         Self {
             mic_mode,
             mic_available,
+            aec_available,
             mic_rx,
             tts_queue,
+            aec_tx,
+            speaker_route,
             events_rx,
             shutdown,
         }
@@ -128,6 +152,10 @@ impl AudioEngine {
 
     pub fn has_microphone(&self) -> bool {
         self.mic_available.load(Ordering::SeqCst)
+    }
+
+    pub fn has_aec3(&self) -> bool {
+        self.aec_available
     }
 
     pub fn mic_control(&mut self, action: &str) -> Result<&'static str> {
@@ -187,6 +215,15 @@ impl AudioEngine {
             q.samples.clear();
             q.clear_requested = true;
         }
+        let _ = self.aec_tx.try_send(RenderRefCmd::Reset);
+    }
+
+    pub fn set_route(&self, route: &str) {
+        let is_spk = route == "speaker";
+        let prev = self.speaker_route.swap(is_spk, Ordering::SeqCst);
+        if prev != is_spk {
+            let _ = self.aec_tx.try_send(RenderRefCmd::Reset);
+        }
     }
 }
 
@@ -217,16 +254,37 @@ unsafe fn mic_worker(
     mode: Arc<AtomicU8>,
     avail: Arc<AtomicBool>,
     tx: SyncSender<Vec<u8>>,
+    aec_rx: Receiver<RenderRefCmd>,
+    speaker_route: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
         return;
     }
 
+    let mut local_aec = SpeakerAec3::new();
+
     while !shutdown.load(Ordering::SeqCst) {
         if mode.load(Ordering::SeqCst) == MIC_STATE_OFF {
+            let mut drained_any = false;
+            while aec_rx.try_recv().is_ok() {
+                drained_any = true;
+            }
+            if drained_any {
+                if let Some(ref mut proc) = local_aec {
+                    proc.reset();
+                }
+            }
             thread::sleep(Duration::from_millis(15));
             continue;
+        }
+        while let Ok(cmd) = aec_rx.try_recv() {
+            if let Some(ref mut proc) = local_aec {
+                match cmd {
+                    RenderRefCmd::Samples(s) => proc.feed_render_pcm16(&s),
+                    RenderRefCmd::Reset => proc.reset(),
+                }
+            }
         }
 
         let session_res = (|| -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
@@ -280,7 +338,18 @@ unsafe fn mic_worker(
                     break;
                 }
                 let byte_count = (num_frames as usize) * size_of::<i16>();
-                if cur_mode == MIC_STATE_LISTENING && byte_count > 0 {
+                if cur_mode != MIC_STATE_LISTENING {
+                    staging.clear();
+                    let mut drained_any = false;
+                    while aec_rx.try_recv().is_ok() {
+                        drained_any = true;
+                    }
+                    if drained_any {
+                        if let Some(ref mut proc) = local_aec {
+                            proc.reset();
+                        }
+                    }
+                } else if byte_count > 0 {
                     if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
                         staging.resize(staging.len() + byte_count, 0);
                     } else {
@@ -288,7 +357,21 @@ unsafe fn mic_worker(
                         staging.extend_from_slice(slice);
                     }
                     while staging.len() >= MIC_CHUNK_BYTES {
-                        let chunk: Vec<u8> = staging.drain(..MIC_CHUNK_BYTES).collect();
+                        while let Ok(cmd) = aec_rx.try_recv() {
+                            if let Some(ref mut proc) = local_aec {
+                                match cmd {
+                                    RenderRefCmd::Samples(s) => proc.feed_render_pcm16(&s),
+                                    RenderRefCmd::Reset => proc.reset(),
+                                }
+                            }
+                        }
+                        let mut chunk: Vec<u8> = staging.drain(..MIC_CHUNK_BYTES).collect();
+                        let on_speaker = speaker_route.load(Ordering::SeqCst);
+                        if on_speaker {
+                            if let Some(ref mut proc) = local_aec {
+                                proc.process_capture_pcm16_le(&mut chunk, true);
+                            }
+                        }
                         let _ = tx.try_send(chunk);
                     }
                 }
@@ -305,6 +388,9 @@ unsafe fn mic_worker(
 unsafe fn tts_worker(
     queue: Arc<Mutex<TtsQueue>>,
     events_tx: SyncSender<(&'static str, Value)>,
+    aec_tx: SyncSender<RenderRefCmd>,
+    speaker_route: Arc<AtomicBool>,
+    aec_available: bool,
     shutdown: Arc<AtomicBool>,
 ) {
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -314,7 +400,9 @@ unsafe fn tts_worker(
     let mut active_client: Option<(IAudioClient, IAudioRenderClient, u32)> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let route_name = query_route_name().unwrap_or("speaker");
+        let on_speaker = speaker_route.load(Ordering::SeqCst);
+        let route_name = if on_speaker { "speaker" } else { "headphones" };
+        let aec_duplex = on_speaker && aec_available;
 
         let (has_samples, clear_now, was_speaking, cur_gen, played_ms) = {
             let Ok(mut q) = queue.lock() else {
@@ -349,6 +437,7 @@ unsafe fn tts_worker(
                         "played_ms": played_ms,
                         "playback_gen": cur_gen,
                         "route": route_name,
+                        "aec_full_duplex": aec_duplex,
                     }),
                 ));
             }
@@ -388,6 +477,7 @@ unsafe fn tts_worker(
                             "played_ms": done_ms,
                             "playback_gen": done_gen,
                             "route": route_name,
+                            "aec_full_duplex": aec_duplex,
                         }),
                     ));
                 }
@@ -483,6 +573,9 @@ unsafe fn tts_worker(
                 );
             }
             let _ = render.ReleaseBuffer(write_frames, 0);
+            if route_name == "speaker" {
+                let _ = aec_tx.try_send(RenderRefCmd::Samples(chunk_samples));
+            }
             if started_event.is_some() {
                 let _ = client.Start();
             }
@@ -499,6 +592,7 @@ unsafe fn tts_worker(
                     "played_ms": 0,
                     "playback_gen": gen_id,
                     "route": route_name,
+                    "aec_full_duplex": aec_duplex,
                 }),
             ));
         }
