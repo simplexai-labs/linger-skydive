@@ -493,7 +493,9 @@ impl Session {
             .back()
             .is_some_and(|prev| !prev.frame.same_display(&f))
         {
+            let keep_turn = self.turn_active;
             self.reset(b)?;
+            self.turn_active = keep_turn;
         } else if self.window_only
             && self
                 .history
@@ -517,14 +519,19 @@ impl Session {
         self.seq = self.seq.checked_add(1).ok_or("seq_overflow")?;
         let seq = self.seq;
         let ts = now();
+        let (displays, other_display_windows) =
+            b.display_topology(f.display_id, f.rect, f.scale);
         let mut meta = json!({
             "epoch":self.epoch,"seq":seq,"frame_gen":self.generation,"display_id":f.display_id,
-            "active_display_rect":f.rect,"displays":[{"display_id":f.display_id,"rect":f.rect,"scale":f.scale,"is_active":true}],
+            "active_display_rect":f.rect,"displays":displays,
             "width":image.width,"height":image.height,"scale":f.scale,"cursor":{"x":f.cursor[0],"y":f.cursor[1]},
             "capture_pid":f.pid,"frontmost_bundle_id":f.app_id,"capture_bundle_id":f.app_id,
             "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_started,"tile_count":image.tiles,
             "tile_budget_tier":if inspect{"inspect"}else{"standard"}
         });
+        if !other_display_windows.is_empty() {
+            meta["other_display_windows"] = json!(other_display_windows);
+        }
         if !image.luma_grid_64x36_b64.is_empty() {
             meta["luma_grid_64x36_b64"] = json!(image.luma_grid_64x36_b64);
         }
@@ -808,6 +815,9 @@ pub fn run(
                     }
                     "session.created" if !s.ready => {
                         s.ready = true;
+                        if s.generation == 0 {
+                            s.generation = 1;
+                        }
                         s.mode = d["mode"].as_str().unwrap_or("drive").to_owned();
                         if let Some(pid) = d["host_pid"]
                             .as_u64()
@@ -1047,6 +1057,11 @@ pub fn run(
                         }
                         if let Some(st) = d["state"].as_str() {
                             if matches!(st, "thinking" | "working") {
+                                if !s.turn_active {
+                                    // Clear stale cross-turn virtual peek when a fresh turn begins,
+                                    // unless re-peeked within the turn (`alignWithFrontmostWindowIfUnpeeked` parity).
+                                    b.set_peek_display(None);
+                                }
                                 s.turn_active = true;
                                 s.standalone_drive_deadline = None;
                             } else {
@@ -1064,6 +1079,13 @@ pub fn run(
                         b.hud_event("computer.label.updated", d);
                     }
                     "computer.inspect.request" => {
+                        if let Some(peek_id) = d["peek_display_id"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v > 0)
+                        {
+                            b.set_peek_display(Some(peek_id));
+                        }
                         request = d.clone();
                         s.hibernated = false;
                         next = Instant::now();
@@ -1242,6 +1264,7 @@ mod tests {
         driving: bool,
         pointer_finishes: usize,
         tts_clears: usize,
+        peek_display: Option<u32>,
         confirm_pending: bool,
         suppress_capture: bool,
         app_id: String,
@@ -1257,6 +1280,7 @@ mod tests {
                 driving: false,
                 pointer_finishes: 0,
                 tts_clears: 0,
+                peek_display: None,
                 confirm_pending: false,
                 suppress_capture: false,
                 app_id: "chrome.exe".to_owned(),
@@ -1294,6 +1318,26 @@ mod tests {
         fn clear_tts(&mut self) {
             self.tts_clears += 1;
         }
+        fn set_peek_display(&mut self, display_id: Option<u32>) {
+            self.peek_display = display_id;
+        }
+        fn display_topology(
+            &self,
+            active_display_id: u32,
+            _active_rect: [i32; 4],
+            _active_scale: f64,
+        ) -> (Vec<Value>, Vec<Value>) {
+            let displays = vec![
+                json!({"display_id": 1, "rect": [0, 0, 1280, 720], "scale": 1.0, "is_active": active_display_id == 1, "is_primary": true}),
+                json!({"display_id": 2, "rect": [1280, 0, 1920, 1080], "scale": 1.25, "is_active": active_display_id == 2, "is_primary": false}),
+            ];
+            let other = if active_display_id == 1 {
+                vec![json!({"display_id": 2, "app": "notepad", "title": "Notes.txt"})]
+            } else {
+                vec![json!({"display_id": 1, "app": "chrome", "title": "Docs"})]
+            };
+            (displays, other)
+        }
         fn set_confirm_pending(&mut self, pending: bool) {
             self.confirm_pending = pending;
         }
@@ -1304,13 +1348,19 @@ mod tests {
             if self.suppress_capture {
                 return Err("privacy_suppressed");
             }
+            let disp = self.peek_display.unwrap_or(1);
+            let (rect, scale) = if disp == 2 {
+                ([1280, 0, 1920, 1080], 1.25)
+            } else {
+                ([0, 0, 1280, 720], 1.0)
+            };
             Ok(Frame {
                 rgb: vec![64; 64 * 36 * 3],
                 width: 64,
                 height: 36,
-                rect: [0, 0, 1280, 720],
-                display_id: 1,
-                scale: 1.0,
+                rect,
+                display_id: disp,
+                scale,
                 cursor: [100, 100],
                 pid: self.pid,
                 app_id: self.app_id.clone(),
@@ -1783,5 +1833,42 @@ mod tests {
         assert!(msgs2
             .iter()
             .any(|m| m["type"] == "ui.action" && m["data"]["action"] == "stop"));
+    }
+
+    #[test]
+    fn multi_display_inventory_and_switch_display_peek_advance_frame_gen() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        for msg in [
+            json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}}),
+            json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}}),
+            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+        ] {
+            tx.send((msg, cancel(), 1.0)).unwrap();
+        }
+        drop(tx);
+        run(&mut backend, &"a".repeat(64), rx, &mut wire_buf).unwrap();
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let metas: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .collect();
+        assert!(!metas.is_empty());
+        let peeked = metas
+            .iter()
+            .find(|m| m["data"]["request_id"] == "peek-2")
+            .expect("peek-2 frame meta");
+        assert_eq!(peeked["data"]["display_id"], 2);
+        assert!(peeked["data"]["frame_gen"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(peeked["data"]["displays"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            peeked["data"]["other_display_windows"][0]["app"],
+            "chrome"
+        );
     }
 }

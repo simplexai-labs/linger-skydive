@@ -1,7 +1,15 @@
-//! Resolve display names through the installed applications namespace. Never
-//! interpret an argument as a command line, executable path or shell item.
+//! Resolve display names through `FOLDERID_AppsFolder` and verified OS Start Menu
+//! `.lnk` directories using deterministic bilingual fuzzy matching (`app_match`).
+//! Never interpret an argument as a command line, arbitrary executable path, or shell script.
+use crate::app_match::{
+    resolve_system_app, select_best_app_candidate, validate_application_query, AppCandidate,
+    SystemApp,
+};
 use skydive_proto::Result;
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use url::Url;
 use windows::{
     core::{w, Interface, PCWSTR, PWSTR},
@@ -12,39 +20,12 @@ use windows::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SystemApp {
-    Notepad,
-    Calculator,
-    Paint,
-    Explorer,
-    Settings,
-    Edge,
-    Chrome,
-}
-
 #[derive(Debug)]
 pub enum Destination {
     Web(Url),
     Application(String),
+    Shortcut(PathBuf),
     System(SystemApp),
-}
-
-pub fn resolve_system_app(text: &str) -> Option<SystemApp> {
-    match text.trim().to_lowercase().as_str() {
-        "notepad" | "记事本" => Some(SystemApp::Notepad),
-        "calculator" | "calc" | "计算器" => Some(SystemApp::Calculator),
-        "paint" | "mspaint" | "ms paint" | "画图" => Some(SystemApp::Paint),
-        "explorer" | "file explorer" | "windows explorer" | "文件资源管理器" | "资源管理器" => {
-            Some(SystemApp::Explorer)
-        }
-        "settings" | "windows settings" | "system settings" | "设置" | "系统设置" => {
-            Some(SystemApp::Settings)
-        }
-        "edge" | "microsoft edge" => Some(SystemApp::Edge),
-        "chrome" | "google chrome" => Some(SystemApp::Chrome),
-        _ => None,
-    }
 }
 
 fn find_browser_executable(app: SystemApp) -> Option<String> {
@@ -63,7 +44,7 @@ fn find_browser_executable(app: SystemApp) -> Option<String> {
     };
     for &(env_key, rel) in candidates {
         if let Some(root) = std::env::var_os(env_key) {
-            let candidate = std::path::PathBuf::from(root).join(rel);
+            let candidate = PathBuf::from(root).join(rel);
             if candidate.is_file() {
                 return candidate.to_str().map(str::to_owned);
             }
@@ -104,114 +85,158 @@ fn web(text: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn application_name(text: &str) -> Result<()> {
-    if text.is_empty()
-        || text.len() > 200
-        || text.trim() != text
-        || !text.chars().all(|c| {
-            c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '+' | '&')
-        })
-        || text.starts_with('.')
-        || text.ends_with('.')
-        || text.contains("..")
-        || matches!(
-            text.rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "exe"
-                | "cmd"
-                | "com"
-                | "msi"
-                | "bat"
-                | "ps1"
-                | "pif"
-                | "lnk"
-                | "url"
-                | "vbs"
-                | "js"
-                | "dll"
-                | "scr"
-        )
-    {
-        return Err("invalid_application");
-    }
-    if crate::startup::protected(&format!("{}.exe", text.to_ascii_lowercase())) {
-        return Err("protected_app");
-    }
-    Ok(())
-}
-
-unsafe fn string(raw: PWSTR) -> Result<String> {
+unsafe fn pwstr_to_string(raw: PWSTR) -> Option<String> {
     if raw.is_null() {
-        return Err("application_not_found");
+        return None;
     }
-    let result = raw.to_string().map_err(|_| "invalid_application");
+    let result = raw.to_string().ok();
     CoTaskMemFree(Some(raw.0.cast()));
     result
 }
 
-unsafe fn installed(text: &str) -> Result<String> {
-    let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
-        .map_err(|_| "application_not_found")?;
-    let items: IEnumShellItems = folder
-        .BindToHandler(None, &BHID_EnumItems)
-        .map_err(|_| "application_not_found")?;
-    let started = Instant::now();
-    let mut found = None;
+unsafe fn collect_apps_folder_candidates(out: &mut Vec<AppCandidate>, started: Instant) {
+    let Ok(folder): windows::core::Result<IShellItem> =
+        SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+    else {
+        return;
+    };
+    let Ok(items): windows::core::Result<IEnumShellItems> =
+        folder.BindToHandler(None, &BHID_EnumItems)
+    else {
+        return;
+    };
     for _ in 0..2048 {
-        if started.elapsed() > Duration::from_millis(500) {
-            return Err("application_lookup_timeout");
+        if started.elapsed() > Duration::from_millis(650) {
+            break;
         }
         let mut slot = [None];
-        items
-            .Next(&mut slot, None)
-            .map_err(|_| "application_lookup_failed")?;
+        if items.Next(&mut slot, None).is_err() {
+            break;
+        }
         let Some(item) = slot[0].take() else {
-            return found.ok_or("application_not_found");
+            break;
         };
-        let Ok(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+        let Some(display_name) = item
+            .GetDisplayName(SIGDN_NORMALDISPLAY)
+            .ok()
+            .and_then(|raw| pwstr_to_string(raw))
+            .filter(|s| !s.trim().is_empty())
+        else {
             continue;
         };
-        if !string(name)?.eq_ignore_ascii_case(text) {
+        let Ok(app) = item.cast::<IShellItem2>() else {
             continue;
-        }
-        if found.is_some() {
-            return Err("ambiguous_application");
-        }
-        let app: IShellItem2 = item.cast().map_err(|_| "invalid_application")?;
-        let id = string(
-            app.GetString(&PKEY_AppUserModel_ID)
-                .map_err(|_| "invalid_application")?,
-        )?;
+        };
+        let Some(id) = app
+            .GetString(&PKEY_AppUserModel_ID)
+            .ok()
+            .and_then(|raw| pwstr_to_string(raw))
+        else {
+            continue;
+        };
         if id.is_empty()
             || id.len() > 256
             || !id
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'))
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '!' | '\\' | ' '))
+        {
+            continue;
+        }
+        out.push(AppCandidate {
+            display_name,
+            launch_id: id,
+            is_apps_folder: true,
+        });
+    }
+}
+
+fn start_menu_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for (env_key, rel) in [
+        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+    ] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let dir = PathBuf::from(base).join(rel);
+            if let Ok(canon) = dir.canonicalize() {
+                if canon.is_dir() {
+                    roots.push(canon);
+                }
+            } else if dir.is_dir() {
+                roots.push(dir);
+            }
+        }
+    }
+    roots
+}
+
+fn scan_lnk_dir(dir: &Path, depth: usize, out: &mut Vec<AppCandidate>, limit: usize) {
+    if depth > 3 || out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            scan_lnk_dir(&path, depth + 1, out, limit);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(full_str) = path.to_str() else {
+                continue;
+            };
+            out.push(AppCandidate {
+                display_name: stem.to_owned(),
+                launch_id: full_str.to_owned(),
+                is_apps_folder: false,
+            });
+        }
+    }
+}
+
+fn resolve_installed(query: &str) -> Result<Destination> {
+    let started = Instant::now();
+    let mut candidates = Vec::with_capacity(256);
+    unsafe {
+        collect_apps_folder_candidates(&mut candidates, started);
+    }
+    let roots = start_menu_roots();
+    for root in &roots {
+        scan_lnk_dir(root, 0, &mut candidates, 3072);
+    }
+    let best = select_best_app_candidate(query, &candidates)?;
+    if best.is_apps_folder {
+        Ok(Destination::Application(best.launch_id.clone()))
+    } else {
+        let lnk = PathBuf::from(&best.launch_id);
+        let canon = lnk.canonicalize().map_err(|_| "application_not_found")?;
+        if !roots.iter().any(|root| canon.starts_with(root))
+            || !canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
         {
             return Err("invalid_application");
         }
-        let lowered = id.to_ascii_lowercase();
-        if [
-            "1password",
-            "bitwarden",
-            "keepass",
-            "dashlane",
-            "nordpass",
-            "protonpass",
-            "windowssecurity",
-            "sechealthui",
-        ]
-        .iter()
-        .any(|name| lowered.contains(name))
-        {
-            return Err("protected_app");
-        }
-        found = Some(id);
+        Ok(Destination::Shortcut(canon))
     }
-    Err("application_lookup_timeout")
 }
 
 impl Destination {
@@ -222,16 +247,16 @@ impl Destination {
         if text.contains(':') {
             return web(text).map(Self::Web);
         }
-        application_name(text)?;
+        validate_application_query(text)?;
         if let Some(sys) = resolve_system_app(text) {
             if matches!(sys, SystemApp::Chrome | SystemApp::Edge)
                 && find_browser_executable(sys).is_none()
             {
-                return unsafe { installed(text).map(Self::Application) };
+                return resolve_installed(text);
             }
             return Ok(Self::System(sys));
         }
-        unsafe { installed(text).map(Self::Application) }
+        resolve_installed(text)
     }
 
     pub fn launch(&self) -> Result<()> {
@@ -258,11 +283,32 @@ impl Destination {
                         SystemApp::Paint => "mspaint.exe".to_owned(),
                         SystemApp::Explorer => "explorer.exe".to_owned(),
                         SystemApp::Settings => "ms-settings:".to_owned(),
+                        SystemApp::SnippingTool => "snippingtool.exe".to_owned(),
+                        SystemApp::Clock => "ms-clock:".to_owned(),
+                        SystemApp::Photos => "ms-photos:".to_owned(),
+                        SystemApp::Store => "ms-windows-store:".to_owned(),
                         SystemApp::Edge | SystemApp::Chrome => {
                             find_browser_executable(*app).ok_or("application_not_found")?
                         }
                     };
                     let target: Vec<u16> = target_str.encode_utf16().chain([0]).collect();
+                    let status = ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(target.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                    if status.0 as usize <= 32 {
+                        return Err("open_failed");
+                    }
+                }
+                Self::Shortcut(lnk_path) => {
+                    let Some(path_str) = lnk_path.to_str() else {
+                        return Err("invalid_application");
+                    };
+                    let target: Vec<u16> = path_str.encode_utf16().chain([0]).collect();
                     let status = ShellExecuteW(
                         None,
                         w!("open"),
@@ -312,31 +358,5 @@ mod tests {
         ] {
             assert!(web(text).is_err());
         }
-    }
-
-    #[test]
-    fn rejects_arbitrary_application_paths() {
-        for app in [
-            "\\\\host\\share",
-            "C:\\Windows",
-            "file:stream",
-            "foo.cmd",
-            "app.exe",
-            "a/../b",
-            "App -x.exe",
-            "Bitwarden",
-            "consent",
-            "app.lnk",
-            "..",
-            "",
-        ] {
-            assert!(application_name(app).is_err());
-        }
-        assert!(application_name("Calculator").is_ok());
-        assert!(application_name("记事本").is_ok());
-        assert_eq!(resolve_system_app("Notepad"), Some(SystemApp::Notepad));
-        assert_eq!(resolve_system_app("记事本"), Some(SystemApp::Notepad));
-        assert_eq!(resolve_system_app("画图"), Some(SystemApp::Paint));
-        assert_eq!(resolve_system_app("计算器"), Some(SystemApp::Calculator));
     }
 }

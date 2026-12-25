@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -50,6 +50,24 @@ pub trait Backend: Sized {
     fn capture(&mut self) -> Result<Frame>;
     fn target_rect(&self) -> Option<[i32; 4]> {
         None
+    }
+    fn set_peek_display(&mut self, _display_id: Option<u32>) {}
+    fn display_topology(
+        &self,
+        active_display_id: u32,
+        active_rect: [i32; 4],
+        active_scale: f64,
+    ) -> (Vec<Value>, Vec<Value>) {
+        (
+            vec![json!({
+                "display_id": active_display_id,
+                "rect": active_rect,
+                "scale": active_scale,
+                "is_active": true,
+                "is_primary": true
+            })],
+            Vec::new(),
+        )
     }
     fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()>;
     fn release(&mut self);
