@@ -269,13 +269,22 @@ impl Session {
             .last_escape_mono_ms
             .is_some_and(|prev| mono_ms >= prev && (mono_ms - prev) <= DOUBLE_ESCAPE_WINDOW_MS);
         let turn_or_tts = self.is_turn_active() || self.tts_speaking;
-        if is_double && (turn_or_tts || self.live_listening || self.last_escape_mono_ms.is_some()) {
+        let mic_engaged = self.live_listening || self.mic_streaming;
+        if is_double && (turn_or_tts || mic_engaged || self.last_escape_mono_ms.is_some()) {
             self.last_escape_mono_ms = None;
             if self.tts_speaking {
                 self.tts_speaking = false;
             }
             b.clear_tts();
+            let _ = b.mic_control("stop");
             self.live_listening = false;
+            if std::mem::replace(&mut self.mic_streaming, false) {
+                w.send(
+                    "input.audio.end",
+                    json!({"sample_rate": 24000, "commit": false}),
+                )?;
+                w.send("mic.state", json!({"state": "off"}))?;
+            }
             return self.emit_input_nack(
                 b,
                 w,
@@ -294,7 +303,7 @@ impl Session {
                 json!({"reason": "user_stop", "scope": "all", "held_released": []}),
             );
         }
-        if self.live_listening {
+        if mic_engaged {
             self.last_escape_mono_ms = Some(mono_ms);
             return Ok(());
         }
@@ -483,9 +492,20 @@ impl Session {
                 }
                 "computer.input.nack" => {
                     let is_killswitch = data["reason"] == "escape_killswitch";
-                    self.emit_input_nack(b, w, data)?;
                     if is_killswitch {
                         b.clear_tts();
+                        let _ = b.mic_control("stop");
+                        self.live_listening = false;
+                        if std::mem::replace(&mut self.mic_streaming, false) {
+                            w.send(
+                                "input.audio.end",
+                                json!({"sample_rate": 24000, "commit": false}),
+                            )?;
+                            w.send("mic.state", json!({"state": "off"}))?;
+                        }
+                    }
+                    self.emit_input_nack(b, w, data)?;
+                    if is_killswitch {
                         w.send("ui.action", json!({"action": "stop"}))?;
                     }
                 }
@@ -592,6 +612,17 @@ impl Session {
                     }
                 }
                 "session.revoked" => {
+                    if self.mic_streaming || self.live_listening {
+                        let _ = b.mic_control("stop");
+                        self.live_listening = false;
+                        if std::mem::replace(&mut self.mic_streaming, false) {
+                            w.send(
+                                "input.audio.end",
+                                json!({"sample_rate": 24000, "commit": false}),
+                            )?;
+                            w.send("mic.state", json!({"state": "off"}))?;
+                        }
+                    }
                     self.cancel_pending_confirm(b, w, true)?;
                     self.reset(b)?;
                     self.active = false;
@@ -985,7 +1016,14 @@ pub fn run(
     loop {
         let mut request = Value::Null;
         match rx.recv_timeout(Duration::from_millis(12)) {
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => {
+                if s.mic_streaming || s.live_listening {
+                    let _ = b.mic_control("stop");
+                    s.live_listening = false;
+                    s.mic_streaming = false;
+                }
+                return Ok(());
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Ok((inbound, c, received)) => {
                 let msg = match inbound {
@@ -1000,6 +1038,17 @@ pub fn run(
                 let d = &msg["data"];
                 match msg["type"].as_str().unwrap_or("") {
                     "session.stop" => {
+                        if s.mic_streaming || s.live_listening {
+                            let _ = b.mic_control("stop");
+                            s.live_listening = false;
+                            if std::mem::replace(&mut s.mic_streaming, false) {
+                                w.send(
+                                    "input.audio.end",
+                                    json!({"sample_rate": 24000, "commit": false}),
+                                )?;
+                                w.send("mic.state", json!({"state": "off"}))?;
+                            }
+                        }
                         s.cancel_pending_confirm(b, &mut w, false)?;
                         return Ok(());
                     }
@@ -1350,8 +1399,10 @@ pub fn run(
                         s.command_executing = is_drive_action;
                         let started = monotonic_ms();
                         let mut result = s.apply(b, d, &c);
+                        s.poll_events(b, &mut w)?;
+                        let interrupted_during_cmd = is_drive_action && !s.command_executing;
                         s.command_executing = false;
-                        if result.is_ok() {
+                        if result.is_ok() && !interrupted_during_cmd {
                             if let Some(cmds) = d["cmds"].as_array() {
                                 if cmds.len() == 1
                                     && cmds[0]["verb"] == "release"
@@ -2224,6 +2275,286 @@ mod tests {
         assert_eq!(
             peeked["data"]["other_display_windows"][0]["app"],
             "chrome"
+        );
+    }
+
+    #[test]
+    fn double_escape_stops_wasapi_mic_even_when_muted_and_teardown_stops_active_mic() {
+        struct MockEscMicBackend {
+            mic_state: &'static str,
+            start_calls: usize,
+            stop_calls: usize,
+            queued_events: VecDeque<(&'static str, Value)>,
+        }
+
+        impl Backend for MockEscMicBackend {
+            fn new() -> Result<Self> {
+                Ok(Self {
+                    mic_state: "off",
+                    start_calls: 0,
+                    stop_calls: 0,
+                    queued_events: VecDeque::new(),
+                })
+            }
+            fn session_type(&self) -> &'static str {
+                "windows"
+            }
+            fn capabilities(&self) -> Vec<&'static str> {
+                vec!["capture", "ax", "input", "takeover", "mic", "mic_control"]
+            }
+            fn active(&mut self, _enabled: bool) -> Result<()> {
+                Ok(())
+            }
+            fn poll(&mut self) -> Vec<(&'static str, Value)> {
+                self.queued_events.drain(..).collect()
+            }
+            fn capture(&mut self) -> Result<Frame> {
+                Err("privacy_suppressed")
+            }
+            fn execute(&mut self, _item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
+                Ok(())
+            }
+            fn release(&mut self) {}
+            fn mic_control(&mut self, action: &str) -> Result<&'static str> {
+                if action == "start" {
+                    self.start_calls += 1;
+                    if self.start_calls == 1 {
+                        // Queue double-Esc right after first live mic start!
+                        self.queued_events
+                            .push_back(("input.escape", json!({"mono_ms": 500.0})));
+                        self.queued_events
+                            .push_back(("input.escape", json!({"mono_ms": 700.0})));
+                    }
+                }
+                if action == "stop" {
+                    self.stop_calls += 1;
+                }
+                self.mic_state = match action {
+                    "start" | "unmute" => "listening",
+                    "mute" => "muted",
+                    _ => "off",
+                };
+                Ok(self.mic_state)
+            }
+        }
+
+        // 1. Live listening via real mic.control("start") -> double-Esc stops WASAPI and emits input.audio.end + mic.state: off before escape_killswitch NACK.
+        let mut backend = MockEscMicBackend::new().unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        tx.send((
+            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-esc-mic", "mode": "drive", "frame_rate": 1}})),
+            cancel(),
+            1.0,
+        ))
+        .unwrap();
+        tx.send((
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
+            cancel(),
+            2.0,
+        ))
+        .unwrap();
+        // 2. Restart mic, mute it (`live_listening == false, mic_streaming == true`), then let session.stop tear down the active WASAPI stream.
+        tx.send((
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
+            cancel(),
+            3.0,
+        ))
+        .unwrap();
+        tx.send((
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "mute"}})),
+            cancel(),
+            4.0,
+        ))
+        .unwrap();
+        // Start again and let session.stop tear down an active WASAPI stream.
+        tx.send((
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
+            cancel(),
+            5.0,
+        ))
+        .unwrap();
+        drop(tx);
+
+        run(&mut backend, &"b".repeat(64), rx, &mut wire_buf).unwrap();
+        assert_eq!(backend.mic_state, "off");
+        assert_eq!(backend.stop_calls, 2);
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let end_idx = msgs
+            .iter()
+            .position(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == false)
+            .expect("expected input.audio.end with commit=false on double-Esc");
+        let off_idx = msgs
+            .iter()
+            .enumerate()
+            .find(|(idx, m)| *idx > end_idx && m["type"] == "mic.state" && m["data"]["state"] == "off")
+            .map(|(idx, _)| idx)
+            .expect("expected mic.state off after input.audio.end");
+        let nack_idx = msgs
+            .iter()
+            .position(|m| {
+                m["type"] == "computer.input.nack" && m["data"]["reason"] == "escape_killswitch"
+            })
+            .expect("expected escape_killswitch nack");
+        assert!(end_idx < nack_idx && off_idx < nack_idx);
+
+        // Explicitly verify muted (`live_listening == false, mic_streaming == true`) 2-tier double-Esc directly:
+        let mut muted_wire = Vec::new();
+        let mut muted_backend = MockEscMicBackend::new().unwrap();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        {
+            let mut w = Wire {
+                out: &mut muted_wire,
+                seq: 0,
+            };
+            assert_eq!(muted_backend.mic_control("start").unwrap(), "listening");
+            muted_backend.queued_events.clear();
+            s.mic_streaming = true;
+            s.live_listening = true;
+            assert_eq!(muted_backend.mic_control("mute").unwrap(), "muted");
+            s.live_listening = false;
+            muted_backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 1000.0})));
+            s.poll_events(&mut muted_backend, &mut w).unwrap();
+            assert!(s.mic_streaming);
+            assert_eq!(muted_backend.mic_state, "muted");
+
+            muted_backend
+                .queued_events
+                .push_back(("input.escape", json!({"mono_ms": 1200.0})));
+            s.poll_events(&mut muted_backend, &mut w).unwrap();
+            assert!(!s.mic_streaming);
+            assert_eq!(muted_backend.mic_state, "off");
+        }
+        let muted_msgs = parse_wire_messages(&muted_wire);
+        assert!(muted_msgs
+            .iter()
+            .any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == false));
+        assert!(muted_msgs
+            .iter()
+            .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "off"));
+        assert!(muted_msgs.iter().any(|m| {
+            m["type"] == "computer.input.nack" && m["data"]["reason"] == "escape_killswitch"
+        }));
+    }
+
+    #[test]
+    fn physical_takeover_during_computer_commands_emits_nack_before_receipt_without_label_turn() {
+        struct TakeoverDuringExecuteBackend {
+            inner: MockDesktopBackend,
+            inject_takeover_on_execute: bool,
+        }
+
+        impl Backend for TakeoverDuringExecuteBackend {
+            fn new() -> Result<Self> {
+                Ok(Self {
+                    inner: MockDesktopBackend::new_ready(),
+                    inject_takeover_on_execute: true,
+                })
+            }
+            fn session_type(&self) -> &'static str {
+                self.inner.session_type()
+            }
+            fn capabilities(&self) -> Vec<&'static str> {
+                self.inner.capabilities()
+            }
+            fn active(&mut self, enabled: bool) -> Result<()> {
+                self.inner.active(enabled)
+            }
+            fn poll(&mut self) -> Vec<(&'static str, Value)> {
+                self.inner.poll()
+            }
+            fn capture(&mut self) -> Result<Frame> {
+                self.inner.capture()
+            }
+            fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()> {
+                let res = self.inner.execute(item, expected, cancel);
+                if self.inject_takeover_on_execute {
+                    self.inner
+                        .queued_events
+                        .push_back(("input.takeover", json!({"scope": "pointer"})));
+                    return Err("user_takeover");
+                }
+                res
+            }
+            fn release(&mut self) {}
+        }
+
+        let mut backend = TakeoverDuringExecuteBackend::new().unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        tx.send((
+            Inbound::Json(json!({
+                "type": "session.created",
+                "data": {"session_id": "s-takeover-cmd", "mode": "drive", "frame_rate": 10}
+            })),
+            cancel(),
+            1.0,
+        ))
+        .unwrap();
+        // Deliberately do NOT send `computer.label.updated` (`label_turn_active == false`)!
+        tx.send((
+            Inbound::Json(json!({
+                "type": "computer.commands",
+                "data": {
+                    "cmd_id": "cmd-takeover-1",
+                    "mode": "drive",
+                    "frame_seq": 1,
+                    "frame_gen": 1,
+                    "batch_seq": 1,
+                    "cmds": [{
+                        "verb": "click",
+                        "args": [100, 92],
+                        "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+                    }]
+                }
+            })),
+            cancel(),
+            2.0,
+        ))
+        .unwrap();
+        tx.send((
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
+            cancel(),
+            3.0,
+        ))
+        .unwrap();
+        drop(tx);
+
+        run(&mut backend, &"c".repeat(64), rx, &mut wire_buf).unwrap();
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let nack_pos = msgs
+            .iter()
+            .position(|m| {
+                m["type"] == "computer.input.nack"
+                    && m["data"]["reason"] == "user_takeover"
+                    && m["data"]["scope"] == "pointer"
+            })
+            .expect("expected user_takeover computer.input.nack even when label_turn_active == false");
+        let receipt_pos = msgs
+            .iter()
+            .position(|m| {
+                m["type"] == "computer.command.results"
+                    && m["data"]["cmd_id"] == "cmd-takeover-1"
+            })
+            .expect("expected computer.command.results receipt");
+        assert!(
+            nack_pos < receipt_pos,
+            "user_takeover NACK ({nack_pos}) must be emitted BEFORE computer.command.results ({receipt_pos})"
         );
     }
 

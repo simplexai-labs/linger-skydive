@@ -17,26 +17,25 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: darwin-arm64
-            os: macos-15
+            runs_on: [self-hosted, macOS, ARM64, m5-119]
           - target: darwin-x64
-            os: macos-15
+            runs_on: [self-hosted, macOS, ARM64, m5-119]
           - target: win32-x64
-            os: windows-latest
+            runs_on: [windows-latest]
           - target: linux-x64
-            os: ubuntu-latest
+            runs_on: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: pnpm
+      - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - name: Determine release version
         id: ver

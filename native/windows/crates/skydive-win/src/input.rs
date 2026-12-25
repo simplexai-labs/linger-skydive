@@ -646,39 +646,88 @@ impl Guard<'_> {
     }
 
     fn text(&self, text: &str) -> Result<()> {
-        if text.is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
-            return Err("invalid_text");
-        }
-        let mut events = Vec::with_capacity(68);
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            let consume_lf = append_text_char_events(&mut events, ch, chars.peek().copied());
-            if consume_lf {
-                let _ = chars.next();
-            }
-            if events.len() >= 64 {
-                self.verify(None, None)?;
-                inject(&events)?;
-                events.clear();
-            }
-        }
-        if !events.is_empty() {
-            self.verify(None, None)?;
-            inject(&events)?;
-        }
-        Ok(())
+        drive_text_batches(
+            text,
+            || self.verify(None, None),
+            inject,
+            |ms| self.wait(ms),
+            || {
+                if self.target.unrestricted
+                    && self
+                        .automation
+                        .inspect(self.target, None, false)?
+                        .focused_password
+                {
+                    return Err("secure_input");
+                }
+                self.verify(None, None)
+            },
+        )
     }
 }
 
-fn resolve_click_button(verb: &str, args: &[Value]) -> Button {
+fn drive_text_batches(
+    text: &str,
+    mut verify_fn: impl FnMut() -> Result<()>,
+    mut inject_fn: impl FnMut(&[INPUT]) -> Result<()>,
+    mut wait_fn: impl FnMut(u64) -> Result<()>,
+    mut post_control_check_fn: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if text.is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
+        return Err("invalid_text");
+    }
+    let mut events = Vec::with_capacity(68);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            if !events.is_empty() {
+                verify_fn()?;
+                inject_fn(&events)?;
+                events.clear();
+            }
+            let vk = if ch == '\t' { VK_TAB } else { VK_RETURN };
+            let tap = [
+                keyboard(vk, 0, KEYBD_EVENT_FLAGS(0)),
+                keyboard(vk, 0, KEYEVENTF_KEYUP),
+            ];
+            verify_fn()?;
+            inject_fn(&tap)?;
+            if chars.peek().is_some() {
+                wait_fn(8)?;
+                post_control_check_fn()?;
+            }
+            continue;
+        }
+        let consume_lf = append_text_char_events(&mut events, ch, chars.peek().copied());
+        if consume_lf {
+            let _ = chars.next();
+        }
+        if events.len() >= 64 {
+            verify_fn()?;
+            inject_fn(&events)?;
+            events.clear();
+        }
+    }
+    if !events.is_empty() {
+        verify_fn()?;
+        inject_fn(&events)?;
+    }
+    Ok(())
+}
+
+fn resolve_click_button(verb: &str, args: &[Value], has_element: bool) -> Button {
     if verb == "right_click" {
         return Button::Right;
     }
     let button_arg = args.get(2).and_then(Value::as_str).or_else(|| {
-        if args
-            .first()
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with('#'))
+        if has_element
+            || args
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with('#'))
         {
             args.get(1).and_then(Value::as_str)
         } else {
@@ -851,7 +900,7 @@ pub fn execute(
                 held,
                 p()?,
                 element,
-                resolve_click_button(verb, args),
+                resolve_click_button(verb, args, element.is_some()),
                 count,
             )
         }
@@ -993,40 +1042,134 @@ mod tests {
     }
 
     #[test]
-    fn click_button_resolves_verb_and_third_arg() {
-        assert_eq!(
-            resolve_click_button("right_click", &[serde_json::json!(10), serde_json::json!(20)]),
-            Button::Right
-        );
+    fn click_button_resolves_verb_element_second_arg_and_third_arg() {
         assert_eq!(
             resolve_click_button(
-                "click",
-                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("right")]
+                "right_click",
+                &[serde_json::json!(10), serde_json::json!(20)],
+                false
             ),
             Button::Right
         );
         assert_eq!(
             resolve_click_button(
                 "click",
-                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("middle")]
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("right")],
+                false
+            ),
+            Button::Right
+        );
+        assert_eq!(
+            resolve_click_button(
+                "click",
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("middle")],
+                false
             ),
             Button::Middle
         );
         assert_eq!(
             resolve_click_button(
                 "click",
-                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("left")]
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("left")],
+                false
             ),
             Button::Left
         );
         assert_eq!(
-            resolve_click_button("click", &[serde_json::json!(10), serde_json::json!(20)]),
+            resolve_click_button("click", &[serde_json::json!(10), serde_json::json!(20)], false),
             Button::Left
+        );
+        // Element clicks (`has_element == true` or `#N` first arg) inspect `args.get(1)`
+        assert_eq!(
+            resolve_click_button("click", &[serde_json::json!(5), serde_json::json!("right")], true),
+            Button::Right
+        );
+        assert_eq!(
+            resolve_click_button("click", &[serde_json::json!(5), serde_json::json!("middle")], true),
+            Button::Middle
+        );
+        assert_eq!(
+            resolve_click_button("click", &[serde_json::json!(5)], true),
+            Button::Left
+        );
+        assert_eq!(
+            resolve_click_button("click", &[serde_json::json!("#5"), serde_json::json!("right")], false),
+            Button::Right
         );
         let mid_down = unsafe { Button::Middle.event(true).Anonymous.mi };
         let mid_up = unsafe { Button::Middle.event(false).Anonymous.mi };
         assert_eq!(mid_down.dwFlags, MOUSEEVENTF_MIDDLEDOWN);
         assert_eq!(mid_up.dwFlags, MOUSEEVENTF_MIDDLEUP);
+    }
+
+    #[test]
+    fn text_batches_flush_before_control_keys_and_abort_on_post_tab_secure_input() {
+        let mut injected_batches: Vec<Vec<(u16, u16)>> = Vec::new();
+        let mut waits: Vec<u64> = Vec::new();
+        let focused_password = std::cell::Cell::new(false);
+
+        let res = drive_text_batches(
+            "ab\tsecret",
+            || Ok(()),
+            |batch| {
+                let decoded: Vec<(u16, u16)> = batch
+                    .iter()
+                    .map(|ev| unsafe { (ev.Anonymous.ki.wVk.0, ev.Anonymous.ki.wScan) })
+                    .collect();
+                if decoded.first().is_some_and(|&(vk, _)| vk == VK_TAB.0) {
+                    // Simulate Tab moving focus into a password input!
+                    focused_password.set(true);
+                }
+                injected_batches.push(decoded);
+                Ok(())
+            },
+            |ms| {
+                waits.push(ms);
+                Ok(())
+            },
+            || {
+                if focused_password.get() {
+                    Err("secure_input")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(res, Err("secure_input"));
+        // Batch 0: 'a' down/up, 'b' down/up (4 events); Batch 1: VK_TAB down/up (2 events).
+        // Zero characters of "secret" may ever be injected!
+        assert_eq!(injected_batches.len(), 2);
+        assert_eq!(injected_batches[0].len(), 4);
+        assert_eq!(injected_batches[1], vec![(VK_TAB.0, 0), (VK_TAB.0, 0)]);
+        assert_eq!(waits, vec![8]);
+
+        // Trailing CRLF flushes prior characters, emits a single VK_RETURN tap, and skips post-control wait.
+        injected_batches.clear();
+        waits.clear();
+        drive_text_batches(
+            "hi\r\n",
+            || Ok(()),
+            |batch| {
+                injected_batches.push(
+                    batch
+                        .iter()
+                        .map(|ev| unsafe { (ev.Anonymous.ki.wVk.0, ev.Anonymous.ki.wScan) })
+                        .collect(),
+                );
+                Ok(())
+            },
+            |ms| {
+                waits.push(ms);
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(injected_batches.len(), 2);
+        assert_eq!(injected_batches[0].len(), 4);
+        assert_eq!(injected_batches[1], vec![(VK_RETURN.0, 0), (VK_RETURN.0, 0)]);
+        assert!(waits.is_empty());
     }
 
     #[test]

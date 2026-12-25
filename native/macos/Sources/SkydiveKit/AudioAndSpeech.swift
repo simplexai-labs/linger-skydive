@@ -2347,7 +2347,7 @@ public final class MicAudioCapture: @unchecked Sendable {
         lock.withLock { deliveringZeroSilence }
     }
 
-    public var consecutiveZeroBuffersForTesting: Int {
+    var consecutiveZeroBuffersForTesting: Int {
         lock.withLock { consecutiveZeroBufferCount }
     }
 
@@ -2355,11 +2355,8 @@ public final class MicAudioCapture: @unchecked Sendable {
         let sampleCount = pcm16.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return false }
         return pcm16.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return false }
-            for i in 0..<sampleCount where ptr[i] != 0 {
-                return false
-            }
-            return true
+            let byteCount = sampleCount * MemoryLayout<Int16>.size
+            return raw.prefix(byteCount).allSatisfy { $0 == 0 }
         }
     }
 
@@ -2401,8 +2398,22 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
     }
 
-    public func ingestPCMChunkForZeroSilenceTesting(_ pcm16: Data) {
+    func ingestPCMChunkForZeroSilenceTesting(_ pcm16: Data) {
         recordPCMChunkZeroSilence(pcm16)
+    }
+
+    func setStateForTesting(_ newState: MicAudioState) {
+        lock.withLock {
+            if newState == .muted {
+                gate.muted = true
+            } else if newState == .listening {
+                gate.muted = false
+            } else if newState == .off {
+                gate.stopped()
+            }
+            micState = newState
+            sampleWindow.transition(to: newState)
+        }
     }
 
     func sealInput() -> Bool {
@@ -3181,7 +3192,6 @@ public final class MicAudioCapture: @unchecked Sendable {
         // callback time would assign all of them to the same speaker samples.
         for (index, chunk) in chunks.enumerated() {
             guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
-            recordPCMChunkZeroSilence(chunk)
             let remainingSamples = (chunks.count - 1 - index) * chunk.count / 2
             let chunkEndMs = endMs.map { $0 - Double(remainingSamples) / 24 }
             guard deliverySlots.wait(timeout: .now()) == .success else {
@@ -3196,6 +3206,7 @@ public final class MicAudioCapture: @unchecked Sendable {
                     self.reportGap(epoch: epoch)
                     return
                 }
+                self.recordPCMChunkZeroSilence(chunk)
                 self.onLevelChanged?(PCMChunker.normalizedRmsLevel(pcm16: chunk))
                 // A level observer can stop and re-open the input synchronously.
                 guard self.acceptsChunk(epoch: epoch) else { return }
@@ -3495,9 +3506,14 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         snapshotLock.withLock { snapshot.echoGate }
     }
 
+    var isSpeakingThreadSafe: Bool {
+        snapshotLock.withLock { snapshot.speaking }
+    }
+
     public var isSpeaking: Bool {
         let snapSpeaking = snapshotLock.withLock { snapshot.speaking }
-        return snapSpeaking || synthesizer.isSpeaking
+        if snapSpeaking { return true }
+        return Thread.isMainThread ? synthesizer.isSpeaking : false
     }
 
     public var currentClearGeneration: UInt64 {

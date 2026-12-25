@@ -171,11 +171,16 @@ final class PortsBCDJointIntegrationTests: XCTestCase {
         controller.updateSpeakingState(true)
         controller.showReplyBubble("98 × 98 = 9604")
         controller.updateState(.done, label: "Done", detail: nil)
-        try await Task.sleep(nanoseconds: 200_000_000)
+        for _ in 0..<25 where controller.displayedReplyBubbleText != "98 × 98 = 9604" {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertTrue(controller.isReplyBubbleVisible, "Spoken reply must stay visible while TTS is speaking")
 
         controller.updateSpeakingState(false)
-        try await Task.sleep(nanoseconds: 220_000_000)
+        for _ in 0..<30 where controller.isReplyBubbleVisible {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
         XCTAssertFalse(controller.isReplyBubbleVisible, "Reply bubble must auto-hide after TTS completes")
 
         controller.clearInk()

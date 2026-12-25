@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   LiveSkydiveHost,
@@ -421,6 +421,12 @@ describe("linger-skydive mcp server", () => {
       relaunch_required: false,
     });
     pushFrame();
+    await vi.waitFor(
+      () => {
+        expect(host.frameStore.latest()).toBeDefined();
+      },
+      { timeout: 2_000 },
+    );
 
     // Kick off an active background loop turn (`wait 400`) and immediately call MCP computer_action
     const bgTurn = host.runTurn("wait briefly");

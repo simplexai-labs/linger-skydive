@@ -2797,7 +2797,11 @@ export class LiveSkydiveHost extends EventEmitter {
       return { ok: true, verb: cmd.verb };
     }
     const effectiveMode = options.modeOverride ?? this.#settings.mode;
-    if (cmd.kind === "gui" && effectiveMode === "guide") {
+    if (
+      cmd.kind === "gui" &&
+      cmd.verb !== "switch_display" &&
+      effectiveMode === "guide"
+    ) {
       return { ok: false, verb: cmd.verb, error: "guide_mode_readonly" };
     }
 
@@ -2828,11 +2832,32 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#directActionCoordinateSpaceOverride =
           options.coordinateSpaceOverride;
       }
+      if (this.#capturePowerState !== "active") {
+        this.wakeCapture("direct_action");
+      }
+      let frame = this.#frameStore.latest();
+      if (
+        !frame &&
+        this.#server.isClientConnected &&
+        cmd.verb !== "open_app" &&
+        cmd.verb !== "open_url" &&
+        cmd.verb !== "say" &&
+        cmd.verb !== "clear"
+      ) {
+        const deadline = Date.now() + 1_500;
+        while (!frame && Date.now() < deadline && !controller.signal.aborted) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 25);
+            t.unref?.();
+          });
+          frame = this.#frameStore.latest();
+        }
+      }
       exec.beginTask();
       try {
         const res = await exec.execute(
           cmd,
-          this.#frameStore.latest(),
+          frame,
           controller.signal,
         );
         if (res.ok) {
@@ -4926,16 +4951,14 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.cmd_id) {
           this.#memory?.acknowledge(msg.data.cmd_id, false);
         }
-        const hadPendingWaiter =
-          msg.data.reason === "stale_lease_epoch" &&
-          msg.data.cmd_id !== undefined &&
-          this.#executor.hasPendingReceipt(msg.data.cmd_id);
         this.#executor.onInputNack(msg.data);
 
-        if (msg.data.reason === "stale_lease_epoch") {
+        if (
+          msg.data.reason === "stale_lease_epoch" &&
+          msg.data.cmd_id !== undefined
+        ) {
           // CompanionExecutor handles single lease re-acquire + resend when in flight (§12);
-          // late NACKs arriving after receipt timeout must not kill the active task.
-          void hadPendingWaiter;
+          // late per-command NACKs arriving after receipt timeout must not kill the active task.
           this.emit("inputNack", msg.data);
           break;
         }
@@ -4964,12 +4987,15 @@ export class LiveSkydiveHost extends EventEmitter {
           );
           void this.#loop.stop("nack:tcc_denied");
         } else if (msg.data.reason === "user_stop") {
-          // Single-Escape task-level interrupt: stops active turn & TTS while
-          // preserving hands-free voice listening (`escPaused` stays false).
+          // Single-Escape task-level interrupt: stops active turn, cloud realtime
+          // speech/actions, prefetches & TTS while preserving hands-free voice
+          // listening (`escPaused` stays false).
           this.#directActionAbort?.abort();
           this.#releaseSpeechHold();
           this.#clearPlaybackEchoState();
           this.#abortStreamingTts();
+          this.#voice.cancelActiveSpeech();
+          this.#triggerRouter.onStop();
           void this.#loop.stop("user_esc");
         } else if (msg.data.reason === "escape_killswitch") {
           this.stopSession("escape_killswitch");
@@ -5128,14 +5154,22 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
+        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
+          if (this.#speechHeld) {
+            this.#pendingSpeechSeq = msg.data.seq;
+            this.#releaseSpeechHold();
+          } else {
+            this.#acknowledgeCompanionHoldRelease(msg.data.seq);
+          }
+          break;
+        }
         if (
-          this.#micSuppressed() ||
-          this.#isSpeakerEchoGated() ||
-          (this.#resolvedVoiceSttMode() === "server" && this.#voice.isHandsFree)
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree
         ) {
           // In server hands-free mode, host-side Silero VAD is the sole speech
           // authority; acknowledge & release any legacy companion speech_hold_v2
-          // lock so commands never deadlock on stale_context.
+          // lock without desyncing an active TS-side #speechHoldEpoch / capEpoch.
           this.#acknowledgeCompanionHoldRelease(msg.data.seq);
           break;
         }
@@ -5193,6 +5227,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
         if (msg.data.reason === "escape") {
+          this.#directActionAbort?.abort();
           this.#releaseSpeechHold();
           if (
             !(
@@ -5203,6 +5238,9 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#voice.resetSession();
             this.#triggerRouter.onStop();
             this.#triggerRouter.setEscPaused(true);
+          } else {
+            this.#voice.cancelActiveSpeech();
+            this.#triggerRouter.onStop();
           }
           void this.#loop.stop("user_esc");
           if (
@@ -5594,7 +5632,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionCapabilities.has("speech_hold_v2") &&
       !this.#companionCapabilities.has("speech_gate_ts_v1")
     ) {
-      this.#speechHoldEpoch += 1;
+      if (!this.#speechHeld) {
+        this.#speechHoldEpoch += 1;
+      }
       this.#sendComputerHold(false, speechSeq);
     }
   }
@@ -5605,7 +5645,9 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#resetPartialStopTracker();
     this.#logger.info("skydive.voice.final", { text: trimmed });
     if (!trimmed) {
-      this.#releaseSpeechHold("allow");
+      if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
+        this.#releaseSpeechHold("allow");
+      }
       return;
     }
 
@@ -5660,7 +5702,9 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       // Display a transient caption without creating a task or history entry.
       this.#sendUserCaption(trimmed, true, "voice");
-      this.#resolveSpeechNoise();
+      if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
+        this.#resolveSpeechNoise();
+      }
       return;
     }
 
@@ -5860,7 +5904,10 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         const heldSoFarMs =
           this.#clock() - (this.#speechHoldStartedAtMs ?? startedAtMs);
-        if (this.#voice.isVadActive && heldSoFarMs < 8_000) {
+        if (
+          (this.#voice.isVadActive || this.#voice.hasInFlightStt) &&
+          heldSoFarMs < 8_000
+        ) {
           armHoldCap(Math.min(1_000, Math.max(200, 8_000 - heldSoFarMs)));
           return;
         }
@@ -6307,8 +6354,14 @@ export class LiveSkydiveHost extends EventEmitter {
 
     const run = async (): Promise<void> => {
       if (this.#voiceRevision !== revision) return;
+      if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
+        this.#releaseSpeechHold();
+      }
       await this.#voice.reconfigure(resolved);
       if (this.#voiceRevision !== revision) return;
+      if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
+        this.#releaseSpeechHold();
+      }
       this.#logger.info("skydive.live.voice_configured", {
         voiceMode: this.#voice.voiceMode,
         activeTrack: this.#voice.activeTrack,

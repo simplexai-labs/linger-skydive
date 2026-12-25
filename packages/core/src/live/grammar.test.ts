@@ -3,6 +3,7 @@ import { isExplicitRepeatRequest } from "./cycle.js";
 import {
   createLiveGrammarParser,
   isLiveSpeculativeSafe,
+  isProtectedInstantAppTarget,
   matchInstantLiveClear,
   matchInstantPartialPrep,
   matchStandaloneInstantCommand,
@@ -532,6 +533,102 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(isExplicitRepeatRequest("点3次")).toBe(true);
     expect(isExplicitRepeatRequest("click twice")).toBe(true);
     expect(isExplicitRepeatRequest("tap 4 times")).toBe(true);
+  });
+
+  it("strips # inline comments on open_url (preserving #anchor), open_app, and caption, preserves leading decade apostrophes, maps label= on box/arrow, and enforces unified protected-app blocklist", () => {
+    expect(
+      parseLiveCommand("open_url https://example.com/page#anchor # open docs"),
+    ).toMatchObject({
+      verb: "open_url",
+      kind: "gui",
+      args: { url: "https://example.com/page#anchor" },
+    });
+    expect(parseLiveCommand("open_app Calculator # launch")).toMatchObject({
+      verb: "open_app",
+      kind: "gui",
+      args: { app: "Calculator" },
+    });
+    expect(
+      parseLiveCommand("caption Step 1 ttl=3000 # note"),
+    ).toMatchObject({
+      verb: "caption",
+      kind: "overlay",
+      args: { text: "Step 1", ttlMs: 3000 },
+    });
+
+    expect(
+      parseLiveCommand("say '90s music and '80s hits"),
+    ).toMatchObject({
+      verb: "say",
+      args: { text: "'90s music and '80s hits" },
+    });
+    expect(parseLiveCommand("say 'Don't say can't'")).toMatchObject({
+      verb: "say",
+      args: { text: "Don't say can't" },
+    });
+
+    expect(
+      parseLiveCommand('box 100 150 240 80 label="Save" color=mint'),
+    ).toMatchObject({
+      verb: "box",
+      kind: "overlay",
+      args: { x: 100, y: 150, w: 240, h: 80, text: "Save", color: "mint" },
+    });
+    expect(
+      parseLiveCommand('arrow 100 150 320 260 label="Here" color=sky'),
+    ).toMatchObject({
+      verb: "arrow",
+      kind: "overlay",
+      args: { x1: 100, y1: 150, x2: 320, y2: 260, text: "Here", color: "sky" },
+    });
+
+    // Unified protected-app blocklist across INSTANT_APPS_BY_TARGET & matchStandaloneInstantCommand
+    for (const targetOs of ["macos", "windows", "linux", "android"] as const) {
+      expect(matchInstantPartialPrep("打开系统设置", targetOs)).toBeUndefined();
+      expect(matchInstantPartialPrep("open settings", targetOs)).toBeUndefined();
+    }
+    for (const protectedApp of [
+      "settings",
+      "Windows Settings",
+      "System Settings.app",
+      "System Preferences",
+      "设置",
+      "系统设置",
+      "系统偏好设置",
+      "Control Panel",
+      "控制面板",
+      "Keychain Access.app",
+      "钥匙串访问",
+      "Passwords",
+      "密码",
+      "1Password.exe",
+      "1Password 7",
+      "Bitwarden.exe",
+      "KeePass",
+      "KeePassXC.app",
+      "LastPass",
+      "Dashlane",
+      "WindowsSecurity",
+      "SecHealthUI.exe",
+      "regedit.exe",
+      "Registry Editor",
+      "注册表编辑器",
+      "powershell.exe",
+      "pwsh.exe",
+      "cmd.exe",
+      "taskmgr.exe",
+      "Task Manager",
+      "任务管理器",
+      "Activity Monitor.app",
+      "活动监视器",
+      "com.apple.keychainaccess",
+    ]) {
+      expect(isProtectedInstantAppTarget(protectedApp)).toBe(true);
+      expect(
+        matchStandaloneInstantCommand(`open_app "${protectedApp}"`, "windows"),
+      ).toBeUndefined();
+    }
+    expect(isProtectedInstantAppTarget("Calculator")).toBe(false);
   });
 });
 

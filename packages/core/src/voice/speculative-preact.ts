@@ -8,6 +8,8 @@
  * losing conversation history.
  */
 
+import { isProtectedBundleId } from "../protocol/types.js";
+
 export type SpeculativePlatform = "macos" | "windows";
 
 export type SpeculativeSafeVerb =
@@ -144,18 +146,79 @@ const OPEN_INTENT_EN_RE =
 const OPEN_INTENT_ZH_RE =
   /^(?:(?:\u8bf7|\u5e2e\u6211|\u8bf7\u5e2e\u6211|\u9ebb\u70e6|\u9ebb\u70e6\u5e2e\u6211)?)(?:\u6253\u5f00|\u542f\u52a8|\u5207\u6362\u5230)\s*(.+)$/u;
 
-const PROTECTED_APP_BLOCKLIST = new Set([
-  "keychain",
-  "keychain access",
-  "passwords",
+const PROTECTED_INSTANT_APP_BLOCKLIST = new Set<string>([
+  "settings",
+  "windows settings",
   "system settings",
   "system preferences",
+  "设置",
+  "系统设置",
+  "系统偏好设置",
+  "control panel",
+  "控制面板",
+  "keychain",
+  "keychain access",
+  "钥匙串",
+  "钥匙串访问",
+  "passwords",
+  "密码",
+  "1password",
+  "1password 7",
+  "bitwarden",
+  "keepass",
+  "keepassxc",
+  "lastpass",
+  "dashlane",
+  "windowssecurity",
+  "sechealthui",
   "regedit",
   "registry editor",
+  "注册表",
+  "注册表编辑器",
   "powershell",
+  "pwsh",
   "cmd",
-  "cmd.exe",
+  "taskmgr",
+  "task manager",
+  "任务管理器",
+  "activity monitor",
+  "活动监视器",
 ]);
+
+function normalizeInstantAppKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/\.(?:app|exe)$/i, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+export function isProtectedInstantAppTarget(rawApp: string): boolean {
+  const trimmed = rawApp.trim();
+  if (!trimmed) return false;
+  if (isProtectedBundleId(trimmed)) return true;
+  const normalized = normalizeInstantAppKey(trimmed);
+  if (
+    PROTECTED_INSTANT_APP_BLOCKLIST.has(normalized) ||
+    isProtectedBundleId(normalized)
+  ) {
+    return true;
+  }
+  const baseRaw =
+    trimmed
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .split("/")
+      .pop() ?? "";
+  if (!baseRaw) return false;
+  const baseNormalized = normalizeInstantAppKey(baseRaw);
+  return (
+    PROTECTED_INSTANT_APP_BLOCKLIST.has(baseNormalized) ||
+    isProtectedBundleId(baseRaw) ||
+    isProtectedBundleId(baseNormalized)
+  );
+}
 
 interface PlatformAppEntry {
   readonly macos?: string;
@@ -166,50 +229,54 @@ const SAFE_APP_CATALOG: Readonly<Record<string, PlatformAppEntry>> = {
   safari: { macos: "Safari" },
   finder: { macos: "Finder" },
   "\u8bbf\u8fbe": { macos: "Finder" },
-  explorer: { windows: "explorer.exe" },
-  "file explorer": { windows: "explorer.exe" },
-  "\u6587\u4ef6\u8d44\u6e90\u7ba1\u7406\u5668": { windows: "explorer.exe" },
-  "\u8d44\u6e90\u7ba1\u7406\u5668": { windows: "explorer.exe" },
-  chrome: { macos: "Google Chrome", windows: "chrome.exe" },
-  "google chrome": { macos: "Google Chrome", windows: "chrome.exe" },
+  explorer: { windows: "Explorer" },
+  "file explorer": { windows: "Explorer" },
+  "\u6587\u4ef6\u8d44\u6e90\u7ba1\u7406\u5668": { windows: "Explorer" },
+  "\u8d44\u6e90\u7ba1\u7406\u5668": { windows: "Explorer" },
+  chrome: { macos: "Google Chrome", windows: "Google Chrome" },
+  "google chrome": { macos: "Google Chrome", windows: "Google Chrome" },
   "\u8c37\u6b4c\u6d4f\u89c8\u5668": {
     macos: "Google Chrome",
-    windows: "chrome.exe",
+    windows: "Google Chrome",
   },
-  edge: { macos: "Microsoft Edge", windows: "msedge.exe" },
-  "microsoft edge": { macos: "Microsoft Edge", windows: "msedge.exe" },
-  notes: { macos: "Notes", windows: "notepad.exe" },
-  "\u5907\u5fd8\u5f55": { macos: "Notes", windows: "notepad.exe" },
-  notepad: { windows: "notepad.exe" },
-  "\u8bb0\u4e8b\u672c": { windows: "notepad.exe" },
-  calculator: { macos: "Calculator", windows: "calc.exe" },
-  "\u8ba1\u7b97\u5668": { macos: "Calculator", windows: "calc.exe" },
-  calendar: { macos: "Calendar", windows: "outlook.exe" },
-  "\u65e5\u5386": { macos: "Calendar", windows: "outlook.exe" },
-  slack: { macos: "Slack", windows: "Slack.exe" },
-  spotify: { macos: "Spotify", windows: "Spotify.exe" },
-  notion: { macos: "Notion", windows: "Notion.exe" },
-  wechat: { macos: "WeChat", windows: "WeChat.exe" },
-  "\u5fae\u4fe1": { macos: "WeChat", windows: "WeChat.exe" },
-  lark: { macos: "Lark", windows: "Lark.exe" },
-  feishu: { macos: "Feishu", windows: "Feishu.exe" },
-  "\u98de\u4e66": { macos: "Lark", windows: "Lark.exe" },
+  edge: { macos: "Microsoft Edge", windows: "Microsoft Edge" },
+  "microsoft edge": { macos: "Microsoft Edge", windows: "Microsoft Edge" },
+  notes: { macos: "Notes", windows: "Notepad" },
+  "\u5907\u5fd8\u5f55": { macos: "Notes", windows: "Notepad" },
+  notepad: { windows: "Notepad" },
+  "\u8bb0\u4e8b\u672c": { windows: "Notepad" },
+  calculator: { macos: "Calculator", windows: "Calculator" },
+  "\u8ba1\u7b97\u5668": { macos: "Calculator", windows: "Calculator" },
+  calendar: { macos: "Calendar", windows: "Outlook" },
+  "\u65e5\u5386": { macos: "Calendar", windows: "Outlook" },
+  slack: { macos: "Slack", windows: "Slack" },
+  spotify: { macos: "Spotify", windows: "Spotify" },
+  notion: { macos: "Notion", windows: "Notion" },
+  wechat: { macos: "WeChat", windows: "WeChat" },
+  "\u5fae\u4fe1": { macos: "WeChat", windows: "WeChat" },
+  lark: { macos: "Lark", windows: "Lark" },
+  feishu: { macos: "Feishu", windows: "Feishu" },
+  "\u98de\u4e66": { macos: "Lark", windows: "Lark" },
   freeform: { macos: "Freeform" },
   "\u65e0\u8fb9\u8bb0": { macos: "Freeform" },
-  paint: { windows: "mspaint.exe" },
-  "\u753b\u56fe": { windows: "mspaint.exe" },
-  "\u753b\u677f": { macos: "Freeform", windows: "mspaint.exe" },
-  browser: { macos: "Google Chrome", windows: "chrome.exe" },
-  "\u6d4f\u89c8\u5668": { macos: "Google Chrome", windows: "chrome.exe" },
-  vscode: { macos: "Visual Studio Code", windows: "Code.exe" },
-  "vs code": { macos: "Visual Studio Code", windows: "Code.exe" },
-  "visual studio code": { macos: "Visual Studio Code", windows: "Code.exe" },
-  mail: { macos: "Mail", windows: "olk.exe" },
-  "\u90ae\u4ef6": { macos: "Mail", windows: "olk.exe" },
+  paint: { windows: "Paint" },
+  "\u753b\u56fe": { windows: "Paint" },
+  "\u753b\u677f": { macos: "Freeform", windows: "Paint" },
+  browser: { macos: "Google Chrome", windows: "Google Chrome" },
+  "\u6d4f\u89c8\u5668": { macos: "Google Chrome", windows: "Google Chrome" },
+  vscode: { macos: "Visual Studio Code", windows: "Visual Studio Code" },
+  "vs code": { macos: "Visual Studio Code", windows: "Visual Studio Code" },
+  "visual studio code": {
+    macos: "Visual Studio Code",
+    windows: "Visual Studio Code",
+  },
+  mail: { macos: "Mail", windows: "Outlook" },
+  "\u90ae\u4ef6": { macos: "Mail", windows: "Outlook" },
   music: { macos: "Music" },
   messages: { macos: "Messages" },
-  terminal: { macos: "Terminal", windows: "wt.exe" },
-  "\u7ec8\u7aef": { macos: "Terminal", windows: "wt.exe" },
+  terminal: { macos: "Terminal", windows: "Windows Terminal" },
+  "windows terminal": { windows: "Windows Terminal" },
+  "\u7ec8\u7aef": { macos: "Terminal", windows: "Windows Terminal" },
 };
 
 const SAFE_SITE_CATALOG: Readonly<Record<string, string>> = {
@@ -310,10 +377,8 @@ export function filterSpeculativeActions(
       }
     }
     if (verb === "open_app") {
-      const appName = (action.target ?? action.args?.[0] ?? "")
-        .trim()
-        .toLowerCase();
-      if (!appName || PROTECTED_APP_BLOCKLIST.has(appName)) {
+      const appName = (action.target ?? action.args?.[0] ?? "").trim();
+      if (!appName || isProtectedInstantAppTarget(appName)) {
         deferred.push(action);
         continue;
       }
@@ -374,15 +439,17 @@ export function matchSpeculativeTier0(
     return undefined;
   }
 
-  const lowerTarget = rawTarget.toLowerCase();
-  if (PROTECTED_APP_BLOCKLIST.has(lowerTarget)) {
+  const lowerTarget = rawTarget.replace(/\s+/gu, " ").toLowerCase();
+  if (isProtectedInstantAppTarget(rawTarget)) {
     return undefined;
   }
 
   const appEntry = SAFE_APP_CATALOG[lowerTarget];
   if (appEntry) {
     const resolvedApp = appEntry[platform];
-    if (!resolvedApp) return undefined;
+    if (!resolvedApp || isProtectedInstantAppTarget(resolvedApp)) {
+      return undefined;
+    }
     return {
       key: `open_app:${platform}:${resolvedApp.toLowerCase()}`,
       kind: "open_app",

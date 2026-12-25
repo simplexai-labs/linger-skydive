@@ -247,6 +247,7 @@ final class ParityConvergenceFixesTests: XCTestCase {
         coordinator.connectSocketOnlyForTesting()
         try await Task.sleep(nanoseconds: 120_000_000)
 
+        coordinator.micStarterOverrideForTesting = { true }
         coordinator.setSessionAndMicActiveForTesting(
             sessionId: "sess-privacy",
             visible: true,
@@ -742,6 +743,235 @@ final class ParityConvergenceFixesTests: XCTestCase {
 
         overlay.setDrivingActuationActive(false)
         overlay.clearInk()
+        overlay.setVisibility(visible: false)
+    }
+
+    // MARK: - 6. User-Muted Privacy Exit, Rapid Off-Main Privacy Recovery Race, Native->Server Hold Clear & Thread-Safe Ink Flag
+
+    @MainActor
+    func testUserMutedMicNeverSilentlyUnmutesOnPasswordFieldExitAndRapidOffMainPrivacyRaceRecovers() async throws {
+        let server = try MockControlServer()
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-privacy-mute-race",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.micStarterOverrideForTesting = { true }
+        coordinator.connectSocketOnlyForTesting()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // (A) User-muted microphone entering & exiting a password field MUST stay off/not streaming (never silently unmute!).
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-muted-privacy",
+            visible: true,
+            streaming: true,
+            sttMode: .server,
+            micState: .listening
+        )
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "mic.control",
+            id: "mic-mute-1",
+            seq: 1,
+            ts: 10,
+            data: ["action": .string("mute")]
+        ))
+        XCTAssertEqual(coordinator.micCaptureStateForTesting(), .muted)
+
+        let mutedBlockedAt = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.suppressMicForPrivacyForTesting()
+        XCTAssertFalse(
+            coordinator.isMicSuspendedByPrivacyForTesting(),
+            "User-muted mic must never set micSuspendedByPrivacy = true"
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(coordinator.isMicStreamingForTesting())
+
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(mutedBlockedAt + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 70_000_000)
+        XCTAssertFalse(
+            coordinator.isMicStreamingForTesting(),
+            "Exiting password field after user mute must never silently unmute into live listening"
+        )
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+        let audioStartsAfterMute = server.snapshotEnvelopes().filter { $0.type == "input.audio.start" }
+        XCTAssertTrue(audioStartsAfterMute.isEmpty)
+
+        // (B) Rapid off-main `suppressMicForPrivacy()` vs `onFrameReady` recovery race BEFORE main queue drains `stopMicIfNeeded`:
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-race-privacy",
+            visible: true,
+            streaming: true,
+            sttMode: .server,
+            micState: .listening
+        )
+        let raceBlockedAt = SkydiveProtocolConstants.monotonicNowMs()
+        let offMainDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Both suppression and recovery arrive off-main while main thread is busy before `stopMicIfNeeded` runs!
+            coordinator.suppressMicForPrivacyForTesting()
+            coordinator.observePrivacyFrameMetadataForTesting([
+                "capture_monotonic_ms": .double(raceBlockedAt + 40.0),
+                "secure_input": .bool(false),
+                "tile_budget_tier": .string("standard"),
+            ])
+            offMainDone.signal()
+        }
+        XCTAssertEqual(offMainDone.wait(timeout: .now() + .seconds(2)), .success)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(
+            coordinator.isMicStreamingForTesting(),
+            "Rapid off-main privacy recovery before stopMicIfNeeded runs on main must cleanly resume hands-free mic"
+        )
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+
+        // (C) New `session.created` (`newSession == true`) clears `micSuspendedByPrivacy` and stops old session mic:
+        coordinator.suppressMicForPrivacyForTesting()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(coordinator.isMicSuspendedByPrivacyForTesting())
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-new",
+            seq: 5,
+            ts: 30,
+            data: [
+                "session_id": .string("sess-fresh-2"),
+                "mode": .string("dry-run"),
+                "visible": .bool(true),
+            ]
+        ))
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+        XCTAssertFalse(coordinator.isMicStreamingForTesting())
+
+        coordinator.stop(reason: "shutdown")
+    }
+
+    func testRuntimeNativeToServerVoiceSttModeSwitchClearsPendingClientSpeechHold() throws {
+        let server = try MockControlServer()
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-stt-switch",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.connectSocketOnlyForTesting()
+        Thread.sleep(forTimeInterval: 0.12)
+
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-native-hold",
+            seq: 1,
+            ts: 10,
+            data: [
+                "session_id": .string("s-native-hold"),
+                "mode": .string("dry-run"),
+                "visible": .bool(true),
+                "voice_stt_mode": .string("native"),
+                "capabilities": .array([.string("speech_hold_v2")]),
+            ]
+        ))
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "s-native-hold",
+            visible: true,
+            streaming: true,
+            sttMode: .native,
+            micState: .listening
+        )
+        XCTAssertEqual(coordinator.currentBuddyState(), .listening)
+
+        // Trigger speech onset in `.native` mode with `speech_hold_v2`: sets pending client speech hold!
+        for _ in 0..<4 { coordinator.feedMicLevelForTesting(0.55) }
+        XCTAssertTrue(coordinator.isHeldForVoiceForTesting())
+
+        // Switch at runtime from `.native` -> `.server` while streaming:
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-server-switch",
+            seq: 2,
+            ts: 11,
+            data: ["voice_stt_mode": .string("server")]
+        ))
+        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertEqual(coordinator.currentVoiceSttModeForTesting(), .server)
+        XCTAssertFalse(
+            coordinator.isHeldForVoiceForTesting(),
+            "Switching .native -> .server must clear unacknowledged client speech hold"
+        )
+        XCTAssertEqual(coordinator.currentBuddyState(), .idle)
+
+        // Subsequent server-owned `computer.hold` (without client `speech_seq`) is accepted cleanly:
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.hold",
+            id: "hold-srv-1",
+            seq: 3,
+            ts: 12,
+            data: ["held": .bool(true), "hold_epoch": .int(5)]
+        ))
+        XCTAssertTrue(coordinator.isHeldForVoiceForTesting())
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.hold",
+            id: "hold-srv-2",
+            seq: 4,
+            ts: 13,
+            data: ["held": .bool(false), "hold_epoch": .int(6)]
+        ))
+        XCTAssertFalse(coordinator.isHeldForVoiceForTesting())
+
+        coordinator.stop(reason: "shutdown")
+    }
+
+    @MainActor
+    func testHasActiveAnnotationsThreadSafeTracksInkLabelsAndStreamingOffMain() async throws {
+        _ = NSApplication.shared
+        let overlay = OverlayWindowController(allowDemoCapture: true)
+        overlay.setVisibility(visible: true)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(overlay.hasActiveAnnotationsThreadSafe)
+
+        // Draw a `no_bg` label annotation and read `hasActiveAnnotationsThreadSafe` from an off-main thread.
+        overlay.drawInk(payload: InkDrawPayload(
+            shape: "label",
+            rect: [180, 180, 120, 32],
+            end: nil,
+            color: "#FF3366",
+            text: "No background label",
+            ttlMs: 15_000,
+            clip: nil,
+            tool: "no_bg",
+            gesture: nil
+        ))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let offMainReadTrue: Bool = await Task.detached {
+            overlay.hasActiveAnnotationsThreadSafe
+        }.value
+        XCTAssertTrue(offMainReadTrue)
+
+        overlay.clearInk()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let offMainReadCleared: Bool = await Task.detached {
+            overlay.hasActiveAnnotationsThreadSafe
+        }.value
+        XCTAssertFalse(offMainReadCleared)
+
+        // Streaming preview delta (during an active turn) also updates `hasActiveAnnotationsThreadSafe` on main under lock.
+        overlay.updateState(.working, label: "Drawing", detail: nil)
+        overlay.applyStreamingDelta(
+            commandId: "stream-ink-1",
+            commandType: "arrow",
+            append: "Target",
+            points: [[120, 120], [180, 180]]
+        )
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(overlay.hasActiveAnnotationsThreadSafe)
+
+        overlay.cancelStreamingAnnotation(commandId: "stream-ink-1")
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(overlay.hasActiveAnnotationsThreadSafe)
+
         overlay.setVisibility(visible: false)
     }
 }

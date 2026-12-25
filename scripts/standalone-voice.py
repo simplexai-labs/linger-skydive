@@ -174,28 +174,56 @@ def model_dir_path(root: Path, explicit_model_dir: str = "") -> Path:
     if explicit_model_dir:
         return Path(explicit_model_dir).expanduser().resolve()
     primary = root / "models" / "sensevoice"
-    if all((primary / f).is_file() for f in SENSEVOICE_FILES):
-        return primary
-    fallback_candidates = (
-        Path.home() / "whi1597" / "models" / "speech" / "sensevoice-small",
-        Path.home() / ".cache" / "sherpa-onnx" / "sensevoice",
+    candidates: list[Path] = []
+    env_models_dir = os.environ.get("SKYDIVE_VOICE_MODELS_DIR", "").strip()
+    if env_models_dir:
+        env_base = Path(env_models_dir).expanduser().resolve()
+        candidates.extend(
+            (
+                env_base,
+                env_base / "sensevoice",
+                env_base / "sensevoice-small",
+            )
+        )
+    candidates.extend(
+        (
+            primary,
+            Path.home() / ".linger-skydive" / "models" / "sensevoice",
+            Path.home() / ".simplexai" / "models" / "sensevoice",
+            Path.home() / ".simplexai" / "models" / "speech" / "sensevoice-small",
+            Path.home() / ".cache" / "sherpa-onnx" / "sensevoice",
+        )
     )
-    for cand in fallback_candidates:
-        if all((cand / f).is_file() for f in SENSEVOICE_FILES):
+    for cand in candidates:
+        if all(
+            (cand / f).is_file() and (cand / f).stat().st_size > 0
+            for f in SENSEVOICE_FILES
+        ):
             return cand
     return primary
 
 
 def silero_vad_model_path(root: Path) -> Path:
     primary = root / "models" / "silero_vad" / "silero_vad.onnx"
-    if primary.is_file() and primary.stat().st_size > 0:
-        return primary
-    fallback_candidates = (
-        Path.home() / ".simplexai" / "models" / "silero_vad" / "silero_vad.onnx",
-        Path.home() / "whi1597" / "models" / "speech" / "silero_vad.onnx",
-        Path.home() / ".cache" / "sherpa-onnx" / "silero_vad.onnx",
+    candidates: list[Path] = []
+    env_models_dir = os.environ.get("SKYDIVE_VOICE_MODELS_DIR", "").strip()
+    if env_models_dir:
+        env_base = Path(env_models_dir).expanduser().resolve()
+        candidates.extend(
+            (
+                env_base / "silero_vad.onnx",
+                env_base / "silero_vad" / "silero_vad.onnx",
+            )
+        )
+    candidates.extend(
+        (
+            primary,
+            Path.home() / ".linger-skydive" / "models" / "silero_vad" / "silero_vad.onnx",
+            Path.home() / ".simplexai" / "models" / "silero_vad" / "silero_vad.onnx",
+            Path.home() / ".cache" / "sherpa-onnx" / "silero_vad.onnx",
+        )
     )
-    for cand in fallback_candidates:
+    for cand in candidates:
         if cand.is_file() and cand.stat().st_size > 0:
             return cand
     return primary
@@ -356,11 +384,6 @@ def extract_multipart_form(content_type: str, body: bytes) -> tuple[bytes, dict[
     if file_bytes is not None:
         return file_bytes, fields
     raise ValueError("Missing multipart file field")
-
-
-def extract_multipart_file(content_type: str, body: bytes) -> bytes:
-    payload, _ = extract_multipart_form(content_type, body)
-    return payload
 
 
 def decode_wav_float32_mono(wav_bytes: bytes):
@@ -647,33 +670,41 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             return True
 
         def do_GET(self):
-            if not self._enforce_local_origin_guard():
+            try:
+                if not self._enforce_local_origin_guard():
+                    return
+                if self.path.rstrip("/") in ("", "/health", "/v1/models"):
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "model": "sensevoice-small-int8",
+                            "sileroVad": has_vad,
+                            "tts": has_tts,
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
+            except (BrokenPipeError, ConnectionResetError):
                 return
-            if self.path.rstrip("/") in ("", "/health", "/v1/models"):
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "model": "sensevoice-small-int8",
-                        "sileroVad": has_vad,
-                        "tts": has_tts,
-                    },
-                )
-                return
-            self._send_json(404, {"error": "not_found"})
+            except Exception as exc:
+                try:
+                    self._send_json(500, {"error": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
         def do_POST(self):
-            if not self._enforce_local_origin_guard():
-                return
-            route = self.path.split("?")[0].rstrip("/")
-            if route not in (
-                "/v1/audio/transcriptions",
-                "/v1/audio/vad",
-                "/v1/audio/speech",
-            ):
-                self._send_json(404, {"error": "not_found"})
-                return
             try:
+                if not self._enforce_local_origin_guard():
+                    return
+                route = self.path.split("?")[0].rstrip("/")
+                if route not in (
+                    "/v1/audio/transcriptions",
+                    "/v1/audio/vad",
+                    "/v1/audio/speech",
+                ):
+                    self._send_json(404, {"error": "not_found"})
+                    return
                 length = int(self.headers.get("Content-Length") or "0")
                 if length <= 0 or length > 25 * 1024 * 1024:
                     self._send_json(400, {"error": "invalid_content_length"})
@@ -707,19 +738,34 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                         )
                     return
 
-                form_fields: dict[str, str] = {}
-                if "multipart/form-data" in ctype.lower():
-                    wav_bytes, form_fields = extract_multipart_form(ctype, body)
-                else:
-                    wav_bytes = body
-                samples, sr = decode_wav_float32_mono(wav_bytes)
+                try:
+                    form_fields: dict[str, str] = {}
+                    if "multipart/form-data" in ctype.lower():
+                        wav_bytes, form_fields = extract_multipart_form(ctype, body)
+                    else:
+                        wav_bytes = body
+                    samples, sr = decode_wav_float32_mono(wav_bytes)
+                except Exception:
+                    self._send_json(400, {"error": "invalid_wav_format"})
+                    return
+
+                if (
+                    isinstance(sr, bool)
+                    or not isinstance(sr, int)
+                    or not (800 <= sr <= 192000)
+                    or len(samples) > sr * 180
+                ):
+                    self._send_json(400, {"error": "invalid_wav_format"})
+                    return
 
                 if route == "/v1/audio/vad":
                     if not has_vad or vad_detector is None:
                         self._send_json(503, {"error": "silero_vad_model_missing"})
                         return
                     samples_16k = resample_float32(samples, sr, 16000)
-                    segments = run_silero_vad_segments(vad_detector, vad_lock, samples_16k)
+                    segments = run_silero_vad_segments(
+                        vad_detector, vad_lock, samples_16k
+                    )
                     self._send_json(
                         200,
                         {"hasSpeech": len(segments) > 0, "segments": segments},
@@ -728,7 +774,9 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
 
                 trimmed_samples = trim_edge_silence_float32(samples, sr)
                 samples_16k = resample_float32(trimmed_samples, sr, 16000)
-                req_lang = normalize_sensevoice_language(form_fields.get("language", ""))
+                req_lang = normalize_sensevoice_language(
+                    form_fields.get("language", "")
+                )
                 with recognizer_lock:
                     active_recognizer = recognizers.get(req_lang)
                     if active_recognizer is None:
@@ -748,7 +796,10 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                try:
+                    self._send_json(500, {"error": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
     server = ThreadingHTTPServer((host, port), Handler)
     actual_port = server.server_address[1]

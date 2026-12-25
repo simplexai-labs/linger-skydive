@@ -21,14 +21,8 @@ concurrency:
 
 jobs:
   node:
-    name: Node (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-15
+    name: Node (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -42,37 +36,34 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm check:brand
+      - run: bash -n scripts/e2e-macos-smoke.sh && bash -n scripts/package-macos-app.sh
       - run: node scripts/benchmark/desktop.mjs --smoke
       - run: pnpm linger-skydive demo
       - run: pnpm linger-skydive doctor
 
-  macos-swift:
-    name: macOS Swift Companion
-    runs-on: macos-15
+  macos-m5:
+    name: macOS Swift & Node (m5-119)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, m5-119]
     steps:
       - uses: actions/checkout@v4
-      - run: bash -n scripts/e2e-macos-smoke.sh
-      - name: Cache compiled SkydiveAEC3 static archive
-        uses: actions/cache@v4
+      - uses: actions/setup-node@v4
         with:
-          path: native/macos/.build/aec3-2.1
-          key: skydive-aec3-2.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/macos/AEC3/**') }}
-      - name: Build SkydiveAEC3 and run Swift unit tests (with AEC3 + fallback)
-        run: |
-          arch="$(uname -m)"
-          aec="native/macos/.build/aec3-2.1/${arch}"
-          /usr/bin/python3 -I native/macos/AEC3/build-aec3.py --arch "${arch}" --output "${aec}" --cache native/macos/.build/aec3-2.1/sources
-          swift test --package-path native/macos -Xswiftc -DSKYDIVE_REQUIRE_AEC3 -Xswiftc -I -Xswiftc "${PWD}/${aec}" -Xlinker "${PWD}/${aec}/libSkydiveAEC3.a" -Xlinker -lc++
-          swift test --package-path native/macos --filter WebRTCEchoCancellerTests
-      - run: swift build -c release --package-path native/macos
-      - name: Verify flat zero-dependency swiftc build
-        run: |
-          swiftc -O -package-name LingerSkydiveMacOS -target arm64-apple-macos14.0 \
-            native/macos/Sources/SkydiveKit/*.swift \
-            native/macos/Sources/SkydiveApp/main.swift \
-            -o "${RUNNER_TEMP}/linger-skydive-flat"
-          file "${RUNNER_TEMP}/linger-skydive-flat"
-      - name: Run macOS companion UDS smoke (headless CI mode)
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm check:brand
+      - run: node scripts/benchmark/desktop.mjs --smoke
+      - run: pnpm linger-skydive demo
+      - run: pnpm linger-skydive doctor
+      - name: Build SkydiveAEC3, run Swift XCTests, verify signed bundle & flat swiftc
+        env:
+          SKYDIVE_AEC3_CACHE_DIR: /Users/junwen/.cache/skydive-aec3-2.1
+          SWIFT_JOBS: "8"
         run: bash scripts/e2e-macos-smoke.sh --allow-no-tcc
 
   windows-rust:

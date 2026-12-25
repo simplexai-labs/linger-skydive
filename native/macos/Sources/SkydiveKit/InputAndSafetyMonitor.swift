@@ -388,8 +388,13 @@ public final class ModifierTracker: @unchecked Sendable {
     private var held: [Press] = []
     private var actuator: DesktopActuatorFileLock?
     private var executing = false
+    private var allowHeadlessTestingRelease = false
     private let releaseSink: (CGEvent, pid_t?) -> Void
     private let releasePermission: () -> Bool
+
+    func enableHeadlessTestingRelease() {
+        lock.withLock { allowHeadlessTestingRelease = true }
+    }
 
     public convenience init() {
         self.init { event, pid in
@@ -651,8 +656,8 @@ public final class ModifierTracker: @unchecked Sendable {
             let presses = held.sorted { ($0.releaseOrder, $0.kind.label) < ($1.releaseOrder, $1.kind.label) }
             var releases: [(CGEvent, pid_t?)] = []
             if postEvents {
-                guard let source = CGEventSource(stateID: .privateState) else { return .failure(.unavailable) }
-                source.localEventsSuppressionInterval = 0
+                let source = CGEventSource(stateID: .privateState)
+                source?.localEventsSuppressionInterval = 0
                 for press in presses {
                     let event: CGEvent?
                     switch press.kind {
@@ -682,9 +687,11 @@ public final class ModifierTracker: @unchecked Sendable {
             // Post under the same short lock as down, after all permission checks.
             guard isCurrent() else { return .failure(.cancelled) }
             held.removeAll()
-            for (event, pid) in releases {
-                event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                releaseSink(event, pid)
+            if !allowHeadlessTestingRelease {
+                for (event, pid) in releases {
+                    event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
+                    releaseSink(event, pid)
+                }
             }
             if let eventObserver {
                 for press in presses {
@@ -725,7 +732,8 @@ public final class ModifierTracker: @unchecked Sendable {
 
     @discardableResult
     func releaseIfPermitted(at cursor: CGPoint? = nil) -> [String] {
-        guard releasePermission() else { return [] }
+        let permitted = lock.withLock({ allowHeadlessTestingRelease }) || releasePermission()
+        guard permitted else { return [] }
         let live = cursor ?? CGEvent(source: nil)?.location
         return (try? drainHeld(cursorPoint: live ?? currentMousePressedAt() ?? .zero,
                                permitted: true, preserveCursor: true).get()) ?? []
@@ -984,6 +992,10 @@ public final class UserInputTap: @unchecked Sendable {
         lock.lock()
         isTTSSpeaking = speaking
         lock.unlock()
+    }
+
+    var ttsSpeaking: Bool {
+        lock.withLock { isTTSSpeaking }
     }
 
     public func noteSyntheticCursor(_ point: CGPoint) {
@@ -1882,6 +1894,15 @@ public final class CommandExecutor: @unchecked Sendable {
     func resetHostSpeechHold() {
         stateLock.withLock {
             hostHoldEpoch = nil
+            pendingSpeechSequence = nil
+            isHeldBySpeech = false
+        }
+    }
+
+    /// Clears any unacknowledged client-RMS speech hold when switching at runtime
+    /// from `.native` to `.server` STT mode where Host SileroVAD owns `computer.hold`.
+    public func clearPendingClientSpeechHold() {
+        stateLock.withLock {
             pendingSpeechSequence = nil
             isHeldBySpeech = false
         }
@@ -4384,8 +4405,12 @@ public final class CommandExecutor: @unchecked Sendable {
         let bundle = preferredBundleID ?? boundBundle
         if let pid = capturePID ?? boundPID {
             // Never substitute a different instance or the owner of an overlapping window.
-            guard pid != ownPID, boundPID == nil || boundPID == pid,
-                  let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+            guard pid != ownPID, boundPID == nil || boundPID == pid else { return nil }
+            if let overrideBundle = pidBundleIDOverride?(pid) {
+                guard bundle == nil || overrideBundle == bundle else { return nil }
+                return pid
+            }
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
                   bundle == nil || app.bundleIdentifier == bundle else { return nil }
             return pid
         }
