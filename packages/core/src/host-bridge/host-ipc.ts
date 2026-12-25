@@ -1,5 +1,5 @@
 import { createServer, type Socket } from "node:net";
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, rmSync, statSync } from "node:fs";
 import { once } from "node:events";
 import path from "node:path";
 import type { LiveSkydiveHost } from "../live/host.js";
@@ -21,11 +21,17 @@ import { OpenAiCompatibleTtsAdapter } from "../voice/tts-adapter.js";
 import type { SkydiveVoiceRuntimeConfig } from "../voice/voice-session.js";
 
 export type HostVisionModelSource = "byok" | "local-downloaded";
+export type HostVisionWireProtocol =
+  | "openai-chat"
+  | "openai-responses"
+  | "anthropic";
 
 export interface SkydiveHostProvisionVisionModel {
   readonly source: HostVisionModelSource;
   readonly provider: "openai-compatible" | "anthropic";
+  readonly protocol?: HostVisionWireProtocol;
   readonly baseUrl: string;
+  readonly endpoint?: string;
   readonly model: string;
   readonly apiKey?: string;
   readonly supportsVision: boolean;
@@ -83,12 +89,14 @@ export interface HostIpcStatusSnapshot {
   readonly activeModel?: {
     readonly source: HostVisionModelSource;
     readonly provider: "openai-compatible" | "anthropic";
+    readonly protocol?: HostVisionWireProtocol;
     readonly baseUrl: string;
     readonly model: string;
   };
   readonly speechEnabled: boolean;
   readonly speechReady: boolean;
   readonly permissions: SkydivePermissionsStatus;
+  readonly capabilities?: readonly string[];
   readonly activeTaskSummary?: string;
   readonly lastError?: string;
 }
@@ -154,10 +162,34 @@ export function parseHostProvisionPayload(
     if (!baseUrl || !model) {
       throw new Error("visionModel requires non-empty baseUrl and model");
     }
+    const rawProtocol =
+      typeof raw.visionModel.protocol === "string"
+        ? raw.visionModel.protocol.trim().toLowerCase()
+        : "";
+    const protocol: HostVisionWireProtocol | undefined =
+      rawProtocol === "openai-chat" ||
+      rawProtocol === "openai-responses" ||
+      rawProtocol === "anthropic"
+        ? rawProtocol
+        : provider === "anthropic"
+          ? "anthropic"
+          : undefined;
+    const rawEndpoint =
+      typeof raw.visionModel.endpoint === "string"
+        ? raw.visionModel.endpoint.trim()
+        : "";
+    const endpoint =
+      rawEndpoint.startsWith("/") &&
+      !/[?#\s\\]/.test(rawEndpoint) &&
+      rawEndpoint.length <= 256
+        ? rawEndpoint.replace(/\/+$/, "") || undefined
+        : undefined;
     visionModel = {
       source,
       provider,
+      ...(protocol ? { protocol } : {}),
       baseUrl,
+      ...(endpoint ? { endpoint } : {}),
       model,
       ...(typeof raw.visionModel.apiKey === "string" &&
       raw.visionModel.apiKey.trim()
@@ -279,8 +311,15 @@ export function buildProvisionModelConfig(
       supportsVision: true,
     };
   }
+  const wireProtocol =
+    payload.visionModel.protocol ??
+    (payload.visionModel.provider === "anthropic" ? "anthropic" : undefined);
   return {
     provider: payload.visionModel.provider,
+    ...(wireProtocol ? { wireProtocol } : {}),
+    ...(payload.visionModel.endpoint
+      ? { endpointPath: payload.visionModel.endpoint }
+      : {}),
     model: payload.visionModel.model,
     baseUrl: payload.visionModel.baseUrl,
     ...(payload.visionModel.apiKey
@@ -288,6 +327,33 @@ export function buildProvisionModelConfig(
       : {}),
     supportsVision: payload.visionModel.supportsVision,
   };
+}
+
+function isLoadableSileroExtraPath(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const ext = path.extname(trimmed).toLowerCase();
+  if (ext === ".node" || ext === ".js" || ext === ".cjs") {
+    return true;
+  }
+  if (
+    ext === ".onnx" ||
+    ext === ".ort" ||
+    ext === ".bin" ||
+    ext === ".json" ||
+    ext === ".wasm" ||
+    ext === ".mjs"
+  ) {
+    return false;
+  }
+  try {
+    if (existsSync(trimmed)) {
+      return statSync(trimmed).isDirectory();
+    }
+  } catch {
+    // Fall through when directory does not exist on disk yet.
+  }
+  return ext === "";
 }
 
 export function buildProvisionVoiceConfig(
@@ -325,12 +391,17 @@ export function buildProvisionVoiceConfig(
       })
     : undefined;
 
-  const extraPaths = payload.speech.sileroVadOnnxPath
+  const rawExtraPaths = payload.speech.sileroVadOnnxPath
     ? [
         payload.speech.sileroVadOnnxPath,
         path.dirname(payload.speech.sileroVadOnnxPath),
       ]
     : undefined;
+  const filteredExtraPaths = rawExtraPaths?.filter(isLoadableSileroExtraPath);
+  const extraPaths =
+    filteredExtraPaths && filteredExtraPaths.length > 0
+      ? filteredExtraPaths
+      : undefined;
 
   const neuralVadFactory = () =>
     tryLoadSileroVadBinding({
@@ -417,6 +488,9 @@ export function buildHostIpcStatusSnapshot(
           activeModel: {
             source: provision.visionModel.source,
             provider: provision.visionModel.provider,
+            ...(provision.visionModel.protocol
+              ? { protocol: provision.visionModel.protocol }
+              : {}),
             baseUrl: provision.visionModel.baseUrl,
             model: provision.visionModel.model,
           },
@@ -427,6 +501,7 @@ export function buildHostIpcStatusSnapshot(
       provision.speech.enabled &&
       Boolean(provision.speech.stt || provision.speech.realtime),
     permissions: engine.getPermissions(),
+    capabilities: engine.getCompanionCapabilities(),
     ...(status.error ? { lastError: status.error } : {}),
   };
 }
@@ -435,6 +510,7 @@ export interface StartHostIpcOptions {
   readonly initialProvision: SkydiveHostProvisionPayload;
   readonly onProvisionUpdated?: (next: SkydiveHostProvisionPayload) => void;
   readonly onOpenLauncher?: () => void;
+  readonly onShutdownRequested?: () => void;
   readonly authToken?: string;
 }
 
@@ -658,6 +734,17 @@ export async function startHostIpcServer(
             params.action === "open_settings" ? "open_settings" : "prompt";
           const result = await engine.requestPermission(permission, action);
           sendLine(sock, { id, ok: true, result });
+          return;
+        }
+        case "host.shutdown": {
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: { shuttingDown: true },
+          });
+          setImmediate(() => {
+            options.onShutdownRequested?.();
+          });
           return;
         }
         default: {

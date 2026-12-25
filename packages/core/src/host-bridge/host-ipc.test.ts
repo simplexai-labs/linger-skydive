@@ -1,10 +1,15 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { LiveSkydiveHost } from "../live/host.js";
+import { LiveModelClient } from "../live/model-client.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { StdioCompanionTransport } from "../transport/stdio-companion-transport.js";
 import { SLIDING_WINDOW_PARTIAL_STT_MS } from "../voice/voice-session.js";
 import {
+  buildProvisionModelConfig,
   buildProvisionVoiceConfig,
   parseHostProvisionPayload,
   startHostIpcServer,
@@ -245,6 +250,257 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
       expect(bin.len).toBe(4);
     } finally {
       await transport.close(500);
+    }
+  });
+
+  it("filters .onnx model paths out of tryLoadSileroVadBinding extraPaths in buildProvisionVoiceConfig", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "skydive-onnx-path-"));
+    const onnxPath = path.join(tmpDir, "silero_vad.onnx");
+    writeFileSync(onnxPath, "not-valid-javascript-{{{", "utf8");
+    try {
+      const parsed = parseHostProvisionPayload({
+        schemaVersion: 1,
+        storageDir: tmpDir,
+        speech: {
+          enabled: true,
+          sileroVadOnnxPath: onnxPath,
+          stt: {
+            baseUrl: "http://127.0.0.1:18101/v1",
+            model: "sensevoice-small",
+          },
+        },
+        preferences: {
+          mode: "drive",
+          launcherShortcut: "CommandOrControl+Shift+Space",
+        },
+      });
+      const cfg = buildProvisionVoiceConfig(parsed);
+      expect(typeof cfg.neuralVadFactory).toBe("function");
+      // Invoking neuralVadFactory must never attempt CJS require() on `.onnx` or throw SyntaxError
+      expect(() => {
+        if (typeof cfg.neuralVadFactory === "function") {
+          const maybeModel = cfg.neuralVadFactory();
+          if (maybeModel && "close" in maybeModel) {
+            maybeModel.close?.();
+          }
+        }
+      }).not.toThrow();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams custom-baseUrl Anthropic /messages and BYOK openai-responses /responses natively", async () => {
+    const seenRequests: Array<{
+      url: string;
+      headers: Record<string, string>;
+      body: Record<string, unknown>;
+    }> = [];
+
+    // 1. Custom baseUrl with provider: "anthropic" -> POST /messages (SSE + prefill)
+    const anthropicProvision = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: ":memory:",
+      visionModel: {
+        source: "byok",
+        provider: "anthropic",
+        protocol: "anthropic",
+        baseUrl: "https://anthropic-proxy.example.com/custom-v1",
+        endpoint: "/messages",
+        model: "claude-sonnet-4-20250514",
+        apiKey: "sk-ant-custom",
+        supportsVision: true,
+      },
+      speech: { enabled: false },
+      preferences: { mode: "drive", launcherShortcut: "Ctrl+Shift+Space" },
+    });
+
+    const anthropicClient = new LiveModelClient({
+      adapterConfig: buildProvisionModelConfig(anthropicProvision),
+      fetchFn: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as Record<
+          string,
+          unknown
+        >;
+        seenRequests.push({ url, headers, body });
+        const sse = [
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":80}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"click 500 500"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":6}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ].join("");
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    const ac = new AbortController();
+    await anthropicClient.prefill(
+      [{ role: "system", content: "Sys" }],
+      ac.signal,
+    );
+    let fastOut = "";
+    for await (const delta of anthropicClient.streamFast(
+      [
+        { role: "system", content: "Sys" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Click center" },
+            {
+              type: "image_url",
+              image_url: { url: "data:image/jpeg;base64,/9j/4AAQ" },
+            },
+          ],
+        },
+      ],
+      ac.signal,
+    )) {
+      fastOut += delta;
+    }
+    expect(fastOut).toBe("click 500 500");
+    expect(seenRequests[1]?.url).toBe(
+      "https://anthropic-proxy.example.com/custom-v1/messages",
+    );
+    expect(seenRequests[1]?.headers["x-api-key"]).toBe("sk-ant-custom");
+    expect(seenRequests[1]?.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(anthropicClient.lastUsage).toEqual({
+      promptTokens: 200,
+      completionTokens: 6,
+      cachedTokens: 80,
+    });
+
+    // 2. BYOK protocol: "openai-responses" -> POST /responses (SSE Fast + Slow JSON)
+    const responsesProvision = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: ":memory:",
+      visionModel: {
+        source: "byok",
+        provider: "openai-compatible",
+        protocol: "openai-responses",
+        baseUrl: "https://responses-gw.example.com/v1",
+        endpoint: "/responses",
+        model: "gpt-5.2",
+        apiKey: "sk-resp-key",
+        supportsVision: true,
+      },
+      speech: { enabled: false },
+      preferences: { mode: "drive", launcherShortcut: "Ctrl+Shift+Space" },
+    });
+
+    const responsesClient = new LiveModelClient({
+      adapterConfig: buildProvisionModelConfig(responsesProvision),
+      fetchFn: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as Record<
+          string,
+          unknown
+        >;
+        seenRequests.push({ url, headers, body });
+        const sse = [
+          'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"Checking screen"}\n\n',
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"{\\"goal_met\\":true,\\"keep_running\\":false,\\"next_plan\\":\\"\\",\\"user_reply\\":\\"Done\\"}"}\n\n',
+          'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":300,"output_tokens":24,"input_tokens_details":{"cached_tokens":192}}}}\n\n',
+        ].join("");
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    const slowRes = await responsesClient.completeSlow(
+      [
+        { role: "system", content: "Arbiter sys" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Verify done" },
+            {
+              type: "image_url",
+              image_url: { url: "data:image/jpeg;base64,/9j/4AAQ" },
+            },
+          ],
+        },
+      ],
+      ac.signal,
+    );
+    const lastReq = seenRequests[seenRequests.length - 1]!;
+    expect(lastReq.url).toBe("https://responses-gw.example.com/v1/responses");
+    expect(lastReq.body.instructions).toBe("Arbiter sys");
+    expect(JSON.parse(slowRes.content).goal_met).toBe(true);
+    expect(slowRes.reasoning).toContain("Checking screen");
+    expect(slowRes.usage).toEqual({
+      promptTokens: 300,
+      completionTokens: 24,
+      cachedTokens: 192,
+    });
+  });
+
+  it("exposes companion capabilities and triggers graceful onShutdownRequested on host.shutdown", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const initialProvision = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: ":memory:",
+      speech: { enabled: false },
+      preferences: { mode: "drive", launcherShortcut: "Ctrl+Shift+Space" },
+    });
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      transport: pair.hostTransport,
+      settings: { mode: "drive", provider: "fake", modelName: "fake-v1" },
+    });
+    await engine.start();
+    const companion = pair.createCompanionClient();
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: engine.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "0.3.0",
+      pid: 1234,
+      capabilities: ["capture", "input", "mic", "hotkey", "native_capsule"],
+    });
+
+    let shutdownCount = 0;
+    const ipc = await startHostIpcServer(engine, {
+      initialProvision,
+      onShutdownRequested: () => {
+        shutdownCount += 1;
+      },
+    });
+
+    try {
+      const { responses } = await sendHostRpc(ipc.socketPath, ipc.authToken, [
+        { id: "s1", method: "host.get_status" },
+        { id: "s2", method: "host.shutdown" },
+      ]);
+      const snap = responses[0]?.result as HostIpcStatusSnapshot;
+      expect(snap.capabilities).toContain("hotkey");
+      expect(snap.capabilities).toContain("native_capsule");
+      expect(responses[1]?.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(shutdownCount).toBe(1);
+    } finally {
+      await ipc.close();
+      await engine.stop("shutdown");
     }
   });
 });

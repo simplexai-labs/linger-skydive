@@ -7,7 +7,9 @@ import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js
 
 export interface LiveParams {
   readonly fastMaxTokens: number;
+  readonly fastTemperature: number;
   readonly slowMaxTokens: number;
+  readonly slowTemperature: number;
   readonly slowReasoningEffort: "low";
   readonly reflectMode: "smart" | "always";
   readonly maxStepsPerTask: number;
@@ -96,7 +98,9 @@ export interface LiveParams {
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
   fastMaxTokens: T.actionMaxTokens,
-  slowMaxTokens: 6144,
+  fastTemperature: T.fastTemperature,
+  slowMaxTokens: T.reflectMaxTokens,
+  slowTemperature: T.slowTemperature,
   slowReasoningEffort: "low",
   reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
@@ -119,10 +123,10 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   remoteImageKeepTurns: 4,
 
   frameMaxEdge: T.watchMaxEdge,
-  frameJpegQuality: 65,
+  frameJpegQuality: T.jpegQuality,
   motionFrameMaxEdge: 640,
   motionFrameJpegQuality: 50,
-  postActionSettleMs: 90,
+  postActionSettleMs: T.postActionSettleMs,
   postActionFreshTimeoutMs: T.postActionFreshTimeoutMs,
   instantDedupWindowMs: 12_000,
   maxConsecutiveStaleContextSteps: 2,
@@ -166,7 +170,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
 
   softPauseAutoResumeMs: 6000,
   cycleWindow: 8,
-  receiptTimeoutMs: 1500,
+  receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
 /** Test-only helper: merge overrides onto the frozen constants. */

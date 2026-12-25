@@ -56,6 +56,8 @@ export interface LiveLedgerOptions {
   readonly params?: LiveParams;
   /** Tokens reserved for the reply; defaults to the slow gear max output. */
   readonly reserveOutputTokens?: number;
+  /** Keep initial Turn-0 pinned across `0.85` idle context rollovers (defaults to `false`). */
+  readonly keepInitialFrame?: boolean;
   readonly clock?: LiveClock;
 }
 
@@ -65,7 +67,7 @@ interface Turn {
   images: LedgerImage[];
   readonly ts: number;
   readonly tag?: string;
-  readonly pinned: boolean;
+  pinned: boolean;
   wire?: ChatMessage;
 }
 
@@ -88,7 +90,7 @@ const MAX_SUMMARY_LINES_PER_TURN = 12;
 const CJK_RE =
   /[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
 
-/** Text token estimate: CJK char = 1 token, everything else chars / 3.5. */
+/** Text token estimate: CJK char = 1.2 tokens, everything else chars / 3.5. */
 export function estimateLiveTextTokens(text: string): number {
   let cjk = 0;
   let other = 0;
@@ -96,7 +98,31 @@ export function estimateLiveTextTokens(text: string): number {
     if (CJK_RE.test(ch)) cjk += 1;
     else other += 1;
   }
-  return Math.ceil(cjk + other / 3.5);
+  return Math.ceil(cjk * 1.2 + other / 3.5);
+}
+
+/**
+ * Resolution-aware vision token estimate: scales with `width * height` in
+ * `[512, 1600]` when positive dimensions are available, falling back to `fallbackTokens` (900).
+ */
+export function estimateLiveImageTokens(
+  image: Pick<LedgerImage, "width" | "height">,
+  fallbackTokens: number = LIVE_PARAMS.imageTokenEstimate,
+): number {
+  if (
+    typeof image.width === "number" &&
+    Number.isFinite(image.width) &&
+    image.width > 0 &&
+    typeof image.height === "number" &&
+    Number.isFinite(image.height) &&
+    image.height > 0
+  ) {
+    return Math.max(
+      512,
+      Math.min(1600, Math.floor((image.width * image.height) / 600)),
+    );
+  }
+  return fallbackTokens;
 }
 
 function toWire(
@@ -118,6 +144,7 @@ export class LiveLedger {
   #systemWire: ChatMessage;
   readonly #params: LiveParams;
   readonly #reserve: number;
+  readonly #keepInitialFrame: boolean;
   readonly #clock: LiveClock;
 
   #turns: Turn[] = [];
@@ -138,6 +165,7 @@ export class LiveLedger {
       0,
       options.reserveOutputTokens ?? this.#params.slowMaxTokens,
     );
+    this.#keepInitialFrame = options.keepInitialFrame === true;
     this.#clock = options.clock ?? Date.now;
   }
 
@@ -324,6 +352,13 @@ export class LiveLedger {
       this.estimateTokens() >=
       this.#params.rolloverIdleRatio * this.inputBudget
     ) {
+      if (!this.#keepInitialFrame) {
+        for (const turn of this.#turns) {
+          if (turn.pinned) {
+            turn.pinned = false;
+          }
+        }
+      }
       return this.#compact(false, 0);
     }
     if (
@@ -355,13 +390,15 @@ export class LiveLedger {
 
   /**
    * Remote endpoints: when more than `threshold` images are attached, keep
-   * images only in the `keepTurns` most recent image-bearing turns.
+   * images only in the `keepTurns` most recent unpinned image-bearing turns
+   * (preserving pinned Turn 0 by default and avoiding redundant WAN prefills).
    */
   stripImagesForRemote(
     threshold = this.#params.remoteImageStripThreshold,
     keepTurns = this.#params.remoteImageKeepTurns,
+    preservePinned = true,
   ): number {
-    return this.#pruneImages(threshold, keepTurns, false);
+    return this.#pruneImages(threshold, keepTurns, preservePinned);
   }
 
   #pruneImages(
@@ -400,7 +437,6 @@ export class LiveLedger {
     }
     if (stripped > 0) {
       this.#prefixEpoch += 1;
-      this.#needsPrefill = true;
     }
     return stripped;
   }
@@ -477,11 +513,16 @@ export class LiveLedger {
     return turn.wire;
   }
 
+  #estimateImageTokens(image: LedgerImage): number {
+    return estimateLiveImageTokens(image, this.#params.imageTokenEstimate);
+  }
+
   #turnTokens(turn: Turn): number {
-    return (
-      estimateLiveTextTokens(turn.text) +
-      turn.images.length * this.#params.imageTokenEstimate
-    );
+    let imgTokens = 0;
+    for (const img of turn.images) {
+      imgTokens += this.#estimateImageTokens(img);
+    }
+    return estimateLiveTextTokens(turn.text) + imgTokens;
   }
 
   #attachedImages(): number {
@@ -609,17 +650,26 @@ export class LiveLedger {
             (l) =>
               l.length > 0 &&
               !l.startsWith("[MODE:") &&
+              !l.startsWith("[GEAR:") &&
               !l.startsWith("Timestamp:") &&
+              !l.startsWith("Active surface mode:") &&
               !l.startsWith("Screen:") &&
+              !l.startsWith("Other connected displays") &&
               !l.startsWith("Initial frame seq:") &&
               !l.startsWith("Step:") &&
               !l.startsWith("Post-action frame") &&
               !l.startsWith("History available:") &&
+              !l.startsWith("Timeline window available:") &&
               !l.startsWith("Tools:") &&
+              !l.startsWith("Arbiter probes:") &&
               !l.startsWith("Emit exactly") &&
+              !l.startsWith("Emit EXACTLY ONE") &&
+              !l.startsWith("Emit at most ONE") &&
+              !l.startsWith("Check the red crosshair") &&
               !l.startsWith("Reply with") &&
               !l.startsWith("Inspect the latest") &&
-              !l.startsWith("Critically verify"),
+              !l.startsWith("Critically verify") &&
+              !l.startsWith("Audit the newest screenshot"),
           );
         const snippet = kept.join(" | ").slice(0, 220);
         if (snippet || imgTag) {

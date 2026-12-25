@@ -8,7 +8,7 @@ use skydive_proto::{Cancel, Frame, Result};
 use std::{
     mem::size_of,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -277,18 +277,28 @@ impl State {
 // Only remember successful downs. A concurrent monitor releases them on
 // disconnect, physical takeover or timeout even when the main loop is busy.
 #[derive(Clone, Default)]
-pub struct Held(Arc<Mutex<State>>);
+pub struct Held {
+    inner: Arc<Mutex<State>>,
+    active: Arc<AtomicBool>,
+}
 
 impl Held {
+    fn sync_active(&self, state: &State) {
+        self.active
+            .store(!state.down.is_empty(), Ordering::SeqCst);
+    }
+
     pub fn watchdog(&self, signal: &AtomicU8) {
         // Never block the pump on an in-flight SendInput that needs this hook.
-        if let Ok(mut state) = self.0.try_lock() {
+        if let Ok(mut state) = self.inner.try_lock() {
             if state.down.is_empty() {
+                self.sync_active(&state);
                 return;
             }
             // A host cancellation must not look like fresh physical input.
             if state.cancel.as_ref().is_none_or(|c| c.check().is_err()) {
                 state.clear();
+                self.sync_active(&state);
                 return;
             }
             if state
@@ -301,26 +311,26 @@ impl Held {
             }
             if signal.load(Ordering::SeqCst) != 0 {
                 state.clear();
+                self.sync_active(&state);
             }
         }
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.0.lock().map_err(|_| "release_unverified")?.unverified {
+        if self.inner.lock().map_err(|_| "release_unverified")?.unverified {
             return Err("release_unverified");
         }
         Ok(())
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.clear();
+        self.sync_active(&state);
     }
 
     pub fn has_active_holds(&self) -> bool {
-        self.0
-            .lock()
-            .map(|state| !state.down.is_empty())
-            .unwrap_or(true)
+        self.active.load(Ordering::SeqCst)
     }
 
     fn down(&self, b: Button, guard: &Guard<'_>, point: Option<POINT>) -> Result<()> {
@@ -328,7 +338,7 @@ impl Held {
         if let Some(pt) = point {
             guard.on_target(pt)?;
         }
-        let mut state = self.0.lock().map_err(|_| "effect_unknown")?;
+        let mut state = self.inner.lock().map_err(|_| "effect_unknown")?;
         if state.unverified {
             return Err("release_unverified");
         }
@@ -347,11 +357,12 @@ impl Held {
         };
         state.cancel = Some(guard.cancel.clone());
         state.since.get_or_insert_with(Instant::now);
+        self.sync_active(&state);
         Ok(())
     }
 
     fn up(&self, b: Button) -> Result<()> {
-        let mut state = self.0.lock().map_err(|_| "effect_unknown")?;
+        let mut state = self.inner.lock().map_err(|_| "effect_unknown")?;
         if state.unverified {
             return Err("release_unverified");
         }
@@ -359,11 +370,12 @@ impl Held {
         if state.down.is_empty() {
             state.since = None;
         }
+        self.sync_active(&state);
         Ok(())
     }
 
     fn prior(&self) -> Result<Vec<Button>> {
-        let state = self.0.lock().map_err(|_| "effect_unknown")?;
+        let state = self.inner.lock().map_err(|_| "effect_unknown")?;
         Ok(state.down.clone())
     }
 }
@@ -552,8 +564,8 @@ impl Guard<'_> {
             return Err("invalid_click_count");
         }
         self.move_to(p)?;
+        self.verify(Some(p), element)?;
         for _ in 0..count {
-            self.verify(Some(p), element)?;
             self.on_target(p)?;
             held.down(button, self, Some(p))?;
             held.up(button)?;
@@ -623,14 +635,11 @@ impl Guard<'_> {
             return Err("invalid_text");
         }
         let mut events = Vec::with_capacity(68);
-        for ch in text.chars() {
-            for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
-                events.push(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
-                events.push(keyboard(
-                    VIRTUAL_KEY(0),
-                    unit,
-                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                ));
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let consume_lf = append_text_char_events(&mut events, ch, chars.peek().copied());
+            if consume_lf {
+                let _ = chars.next();
             }
             if events.len() >= 64 {
                 self.verify(None, None)?;
@@ -643,6 +652,75 @@ impl Guard<'_> {
             inject(&events)?;
         }
         Ok(())
+    }
+}
+
+fn resolve_click_button(verb: &str, args: &[Value]) -> Button {
+    if verb == "right_click" {
+        return Button::Right;
+    }
+    let button_arg = args.get(2).and_then(Value::as_str).or_else(|| {
+        if args
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with('#'))
+        {
+            args.get(1).and_then(Value::as_str)
+        } else {
+            None
+        }
+    });
+    match button_arg {
+        Some(s) if s.eq_ignore_ascii_case("right") => Button::Right,
+        Some(s) if s.eq_ignore_ascii_case("middle") => Button::Middle,
+        _ => Button::Left,
+    }
+}
+
+fn normalize_wheel_delta(delta: i32, vertical: bool) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let scaled = if delta.abs() <= 20 {
+        delta * (WHEEL_DELTA as i32)
+    } else {
+        delta
+    };
+    if vertical {
+        -scaled
+    } else {
+        scaled
+    }
+}
+
+fn append_text_char_events(events: &mut Vec<INPUT>, ch: char, next: Option<char>) -> bool {
+    match ch {
+        '\r' => {
+            events.push(keyboard(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)));
+            events.push(keyboard(VK_RETURN, 0, KEYEVENTF_KEYUP));
+            next == Some('\n')
+        }
+        '\n' => {
+            events.push(keyboard(VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)));
+            events.push(keyboard(VK_RETURN, 0, KEYEVENTF_KEYUP));
+            false
+        }
+        '\t' => {
+            events.push(keyboard(VK_TAB, 0, KEYBD_EVENT_FLAGS(0)));
+            events.push(keyboard(VK_TAB, 0, KEYEVENTF_KEYUP));
+            false
+        }
+        _ => {
+            for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                events.push(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+                events.push(keyboard(
+                    VIRTUAL_KEY(0),
+                    unit,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                ));
+            }
+            false
+        }
     }
 }
 
@@ -758,11 +836,7 @@ pub fn execute(
                 held,
                 p()?,
                 element,
-                if verb == "right_click" {
-                    Button::Right
-                } else {
-                    Button::Left
-                },
+                resolve_click_button(verb, args),
                 count,
             )
         }
@@ -778,13 +852,17 @@ pub fn execute(
             let p = p()?;
             guard.move_to(p)?;
             guard.verify(Some(p), element)?;
-            for (i, flags) in [(2, MOUSEEVENTF_HWHEEL), (3, MOUSEEVENTF_WHEEL)] {
-                let delta = args
+            for (i, flags, vertical) in [
+                (2, MOUSEEVENTF_HWHEEL, false),
+                (3, MOUSEEVENTF_WHEEL, true),
+            ] {
+                let raw_delta = args
                     .get(i)
                     .and_then(Value::as_f64)
                     .filter(|v| v.abs() <= 5000.)
                     .ok_or("invalid_scroll")?
                     .round() as i32;
+                let delta = normalize_wheel_delta(raw_delta, vertical);
                 if delta != 0 {
                     guard.on_target(p)?;
                     inject(&[mouse(flags, 0, 0, delta)])?;
@@ -888,13 +966,91 @@ mod tests {
     fn unverified_release_prevents_new_input_and_blind_cleanup() {
         let held = Held::default();
         {
-            let mut state = held.0.lock().unwrap();
+            let mut state = held.inner.lock().unwrap();
             state.unverified = true;
             state.down.push(Button::Key(VK_F20));
+            held.sync_active(&state);
         }
         held.clear();
+        assert!(held.has_active_holds());
         assert_eq!(held.check(), Err("release_unverified"));
         assert_eq!(held.prior(), Ok(vec![Button::Key(VK_F20)]));
+    }
+
+    #[test]
+    fn click_button_resolves_verb_and_third_arg() {
+        assert_eq!(
+            resolve_click_button("right_click", &[serde_json::json!(10), serde_json::json!(20)]),
+            Button::Right
+        );
+        assert_eq!(
+            resolve_click_button(
+                "click",
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("right")]
+            ),
+            Button::Right
+        );
+        assert_eq!(
+            resolve_click_button(
+                "click",
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("middle")]
+            ),
+            Button::Middle
+        );
+        assert_eq!(
+            resolve_click_button(
+                "click",
+                &[serde_json::json!(10), serde_json::json!(20), serde_json::json!("left")]
+            ),
+            Button::Left
+        );
+        assert_eq!(
+            resolve_click_button("click", &[serde_json::json!(10), serde_json::json!(20)]),
+            Button::Left
+        );
+        let mid_down = unsafe { Button::Middle.event(true).Anonymous.mi };
+        let mid_up = unsafe { Button::Middle.event(false).Anonymous.mi };
+        assert_eq!(mid_down.dwFlags, MOUSEEVENTF_MIDDLEDOWN);
+        assert_eq!(mid_up.dwFlags, MOUSEEVENTF_MIDDLEUP);
+    }
+
+    #[test]
+    fn scroll_wheel_negates_vertical_and_scales_raw_notches_without_double_scaling() {
+        assert_eq!(normalize_wheel_delta(0, true), 0);
+        assert_eq!(normalize_wheel_delta(3, true), -360);
+        assert_eq!(normalize_wheel_delta(-2, true), 240);
+        assert_eq!(normalize_wheel_delta(120, true), -120);
+        assert_eq!(normalize_wheel_delta(240, true), -240);
+        assert_eq!(normalize_wheel_delta(-360, true), 360);
+        assert_eq!(normalize_wheel_delta(3, false), 360);
+        assert_eq!(normalize_wheel_delta(-1, false), -120);
+        assert_eq!(normalize_wheel_delta(120, false), 120);
+    }
+
+    #[test]
+    fn text_encoding_coalesces_crlf_and_emits_real_return_and_tab_keys() {
+        let mut events = Vec::new();
+        let sample = "a\r\nb\nc\rd\te";
+        let mut chars = sample.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if append_text_char_events(&mut events, ch, chars.peek().copied()) {
+                let _ = chars.next();
+            }
+        }
+        // 5 printable chars + 3 newlines (\r\n, \n, \r) + 1 tab = 9 key taps = 18 INPUT events
+        assert_eq!(events.len(), 18);
+        let vk_at = |idx: usize| unsafe { events[idx].Anonymous.ki };
+        assert_eq!(vk_at(0).wVk, VIRTUAL_KEY(0));
+        assert_eq!(vk_at(0).wScan, b'a' as u16);
+        assert_eq!(vk_at(2).wVk, VK_RETURN);
+        assert_eq!(vk_at(2).dwFlags, KEYBD_EVENT_FLAGS(0));
+        assert_eq!(vk_at(3).wVk, VK_RETURN);
+        assert_eq!(vk_at(3).dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(vk_at(6).wVk, VK_RETURN);
+        assert_eq!(vk_at(10).wVk, VK_RETURN);
+        assert_eq!(vk_at(14).wVk, VK_TAB);
+        assert_eq!(vk_at(15).wVk, VK_TAB);
+        assert_eq!(vk_at(15).dwFlags, KEYEVENTF_KEYUP);
     }
 
     #[test]

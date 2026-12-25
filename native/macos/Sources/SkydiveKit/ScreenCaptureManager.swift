@@ -1306,28 +1306,108 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     func peek(displayID: CGDirectDisplayID, generation: UInt64, requestID: String, allowSingleDisplay: Bool = true) -> Bool {
         let cursorDisplay = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
-        let allowed = stateLock.withLock { () -> Bool in
+        let outcome = stateLock.withLock { () -> (accepted: Bool, launchSwitch: Bool) in
             if let cursorDisplay {
                 lastCursorDisplayID = cursorDisplay
             }
-            guard isRunning, !isSwitchingStream, !pendingStreamSwitch,
-                  lastSuppressedReason == nil, snapshotSource != nil, backgroundTarget == nil,
+            guard isRunning, !isHibernatedState,
+                  lastSuppressedReason == nil, backgroundTarget == nil,
                   captureMode == .drive || captureMode == .guide,
-                  generation > 0, generation == frameFence.currentSnapshot().frameGen,
-                  activeDisplayID != displayID, (pendingPeek == nil || allowSingleDisplay),
-                  cachedDisplays.contains(where: { $0.displayId == displayID }) else { return false }
+                  generation > 0, !requestID.isEmpty,
+                  (pendingPeek == nil || allowSingleDisplay || pendingPeek?.request.hasPrefix("align-window-") == true) else {
+                return (false, false)
+            }
+            let displayKnown = cachedDisplays.contains(where: { $0.displayId == displayID }) ||
+                (cachedDisplays.isEmpty && CGDisplayIsActive(displayID) != 0)
+            guard displayKnown else { return (false, false) }
+
+            let currentGen = frameFence.currentSnapshot().frameGen
+            let switchingNow = isSwitchingStream || pendingStreamSwitch || snapshotSource == nil
+            if !switchingNow {
+                guard generation == currentGen, activeDisplayID != displayID else {
+                    return (false, false)
+                }
+                pendingPeek = (displayID, requestID)
+                peekCursorDisplay = cursorDisplay
+                snapshotSource = nil
+                clearFrameLocked()
+                _ = frameFence.bumpGeneration()
+                return (true, true)
+            }
+
+            // Stream switch is already in flight (e.g. cold-start or turn-start window alignment):
+            // accept either the current fence generation or the immediately preceding generation
+            // before any frame of the in-flight switch has published, latch `pendingPeek`, and coalesce!
+            guard generation == currentGen || (latestSnapshot == nil && currentGen == generation + 1) else {
+                return (false, false)
+            }
             pendingPeek = (displayID, requestID)
             peekCursorDisplay = cursorDisplay
             snapshotSource = nil
             clearFrameLocked()
-            _ = frameFence.bumpGeneration()
-            return true
+            if generation == currentGen {
+                _ = frameFence.bumpGeneration()
+            }
+            if isSwitchingStream {
+                pendingStreamSwitch = true
+                return (true, false)
+            }
+            return (true, true)
         }
-        if allowed {
+        if outcome.accepted {
             onDisplayInvalidated?()
-            Task { [weak self] in await self?.startOrSwitchStream(preferredDisplayID: displayID, peekRequest: requestID) }
+            if outcome.launchSwitch {
+                Task { [weak self] in
+                    await self?.startOrSwitchStream(preferredDisplayID: displayID, peekRequest: requestID)
+                }
+            }
         }
-        return allowed
+        return outcome.accepted
+    }
+
+    func configureForPeekCoalescingTesting(
+        isRunning: Bool = true,
+        mode: SkydiveMode = .drive,
+        activeDisplayID: CGDirectDisplayID,
+        knownDisplayIDs: [CGDirectDisplayID],
+        isSwitching: Bool,
+        pendingSwitch: Bool = false,
+        frameGen: UInt64
+    ) {
+        stateLock.withLock {
+            self.isRunning = isRunning
+            self.isHibernatedState = false
+            self.captureMode = mode
+            self.backgroundTarget = nil
+            self.lastSuppressedReason = nil
+            self.activeDisplayID = activeDisplayID
+            self.isSwitchingStream = isSwitching
+            self.pendingStreamSwitch = pendingSwitch
+            self.snapshotSource = nil
+            self.latestSnapshot = nil
+            self.pendingPeek = nil
+            self.cachedDisplays = knownDisplayIDs.map { id in
+                DisplayDescriptor(
+                    displayId: id,
+                    rect: [0, 0, 1440, 900],
+                    scale: 2.0,
+                    isActive: id == activeDisplayID
+                )
+            }
+            while self.frameFence.currentSnapshot().frameGen < frameGen {
+                _ = self.frameFence.bumpGeneration()
+            }
+        }
+    }
+
+    func currentPeekStateForTesting() -> (pendingPeek: (id: CGDirectDisplayID, request: String)?, pendingStreamSwitch: Bool, frameGen: UInt64) {
+        stateLock.withLock {
+            (
+                pendingPeek: pendingPeek,
+                pendingStreamSwitch: pendingStreamSwitch,
+                frameGen: frameFence.currentSnapshot().frameGen
+            )
+        }
     }
 
     // A stationary SCStream has no callbacks when cursor pixels are disabled.
@@ -1695,6 +1775,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                   let front = NSWorkspace.shared.frontmostApplication, !front.isTerminated,
                   front.processIdentifier == pid, front.bundleIdentifier == bundle, !bundle.isEmpty,
                   !self.privacyPolicy.isProtectedAppName(front.localizedName) else { return }
+            for window in app.windows where window is NSPanel &&
+                window.accessibilityIdentifier() == InkPresentation.closePanelAccessibilityIdentifier {
+                window.ignoresMouseEvents = true
+                if window.isVisible { window.orderOut(nil) }
+            }
             let panels = app.windows.compactMap { window -> CGWindowID? in
                 guard window is NSPanel, window.isVisible, window.ignoresMouseEvents, !window.isOpaque,
                       window.level.rawValue > NSWindow.Level.normal.rawValue,
@@ -2803,7 +2888,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         guard acquired else { return }
         defer {
-            let shouldRetry = stateLock.withLock { () -> Bool in
+            let retryTarget = stateLock.withLock { () -> (displayID: CGDirectDisplayID?, peekRequest: String?)? in
                 isSwitchingStream = false
                 let peekFailed = peekRequest != nil && pendingPeek?.request == peekRequest && snapshotSource == nil
                 if peekFailed {
@@ -2812,16 +2897,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
                 if (pendingStreamSwitch || peekFailed) && isRunning {
                     pendingStreamSwitch = false
-                    return true
+                    return (pendingPeek?.id, pendingPeek?.request)
                 }
                 if stream == nil {
                     pendingWakeInspectClosures.removeAll()
                 }
-                return false
+                return nil
             }
-            if shouldRetry {
+            if let retryTarget {
                 Task { [weak self] in
-                    await self?.startOrSwitchStream(preferredDisplayID: nil)
+                    await self?.startOrSwitchStream(
+                        preferredDisplayID: retryTarget.displayID,
+                        peekRequest: retryTarget.peekRequest
+                    )
                 }
             }
         }
@@ -2853,8 +2941,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
             guard mode != .background || target != nil else { return }
             var targetDisplay: SCDisplay
-            let usePreference = peekRequest == nil || stateLock.withLock { pendingPeek?.request == peekRequest }
-            let desiredID = (usePreference ? preferredDisplayID : nil)
+            let latchedPeek = stateLock.withLock { pendingPeek }
+            let preferredTargetID: CGDirectDisplayID? = {
+                if let peekRequest {
+                    return latchedPeek?.request == peekRequest ? preferredDisplayID : latchedPeek?.id
+                }
+                return latchedPeek?.id ?? preferredDisplayID
+            }()
+            let usePreference = preferredTargetID != nil
+            let desiredID = preferredTargetID
                 ?? frontmostWindowDisplayID()
                 ?? CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
             if let desiredID, let match = displays.first(where: { $0.displayID == desiredID }) {
@@ -3000,7 +3095,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let stillRunning = stateLock.withLock { () -> Bool in
                 guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
-                if let peekRequest, usePreference && pendingPeek?.request != peekRequest {
+                if let currentPending = pendingPeek, currentPending.id != targetDisplay.displayID {
+                    pendingStreamSwitch = true
+                    return false
+                }
+                if let peekRequest, usePreference, pendingPeek != nil,
+                   pendingPeek?.request != peekRequest, pendingPeek?.id != targetDisplay.displayID {
                     pendingStreamSwitch = true
                     return false
                 }

@@ -272,10 +272,14 @@ function header(
 function stepLine(
   step: number,
   maxSteps: number,
-  _burst?: number,
-  _maxBurst?: number,
+  burst?: number,
+  maxBurst?: number,
 ): string {
-  return `Step: ${String(step)}/${String(maxSteps)}`;
+  const base = `Step: ${String(step)}/${String(maxSteps)}`;
+  if (burst !== undefined && maxBurst !== undefined) {
+    return `${base} (fast ${String(burst)}/${String(maxBurst)})`;
+  }
+  return base;
 }
 
 function formatExecuted(line: ExecutedLineInfo): string {
@@ -471,7 +475,7 @@ export function watchTurn(input: {
 }
 
 export const SLOW_TOOLS_DESCRIPTION =
-  "Arbiter probes: recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (read-only / bounded 30 s timeout).";
+  "Arbiter probes: roi_zoom X Y W H | recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (read-only / bounded 30 s timeout).";
 
 const ARBITER_JSON_CONTRACT =
   'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string}.';

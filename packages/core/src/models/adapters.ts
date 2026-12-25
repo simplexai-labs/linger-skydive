@@ -4313,6 +4313,8 @@ export class CodexCliModelAdapter implements ModelAdapter {
 
 export interface ModelAdapterConfig {
   readonly provider: SkydiveModelProvider;
+  readonly wireProtocol?: "openai-chat" | "openai-responses" | "anthropic";
+  readonly endpointPath?: string;
   readonly model?: string;
   readonly apiKey?: string;
   readonly baseUrl?: string;
