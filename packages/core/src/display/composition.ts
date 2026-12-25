@@ -9,15 +9,15 @@ import {
 } from "../protocol/index.js";
 import { AXTreeDiffer } from "./ax-differ.js";
 
-type FrameGeometry = Pick<MediaFrameMetaData, "width" | "height" | "tiles">;
+type FrameGeometry = Pick<MediaFrameMetaData, "width" | "height">;
 
-/** The first tile is the working view. The remaining JPEG area is never desktop input. */
+/** Active display screenshot width (always 1:1 full image). */
 export function activeImageWidth(meta: FrameGeometry): number {
-  return meta.tiles?.[0]?.pixel_rect[2] ?? meta.width;
+  return meta.width;
 }
 
 export function activeImageHeight(meta: FrameGeometry): number {
-  return meta.tiles?.[0]?.pixel_rect[3] ?? meta.height;
+  return meta.height;
 }
 
 export function activeImageExtent(
@@ -26,12 +26,7 @@ export function activeImageExtent(
 ): readonly [number, number] {
   const w = activeImageWidth(meta),
     h = activeImageHeight(meta);
-  return space === "pixels"
-    ? [w, h]
-    : [
-        (1000 * w) / Math.max(1, meta.width),
-        (1000 * h) / Math.max(1, meta.height),
-      ];
+  return space === "pixels" ? [w, h] : [1000, 1000];
 }
 
 /** Convert fractions of the active display to the model's full JPEG grid. */
@@ -42,35 +37,9 @@ export function projectActivePoint(
   space: ResolvedCoordinateSpace,
 ): readonly [number, number] {
   const [w, h] = activeImageExtent(meta, space);
-  // A rounded edge on the smaller view could otherwise navigate to a thumbnail.
   const project = (n: number, extent: number) =>
     Math.max(0, Math.min(Math.ceil(extent) - 1, Math.round(n * extent)));
   return [project(nx, w), project(ny, h)];
-}
-
-export function thumbnailAt(
-  meta: MediaFrameMetaData,
-  x: number,
-  y: number,
-  space: ResolvedCoordinateSpace,
-): number | undefined {
-  if (!meta.tiles) return undefined;
-  const px = space === "norm1000" ? (x * meta.width) / 1000 : x;
-  const py = space === "norm1000" ? (y * meta.height) / 1000 : y;
-  if (
-    px >= 0 &&
-    px < activeImageWidth(meta) &&
-    py >= 0 &&
-    py < activeImageHeight(meta)
-  )
-    return undefined;
-  for (const tile of meta.tiles.slice(1)) {
-    const [left, top, width, height] = tile.pixel_rect;
-    if (px >= left && px < left + width && py >= top && py < top + height)
-      return tile.display_id === meta.display_id ? 0 : tile.display_id;
-  }
-  // A gap between thumbnails isn't a point on the desktop either.
-  return 0;
 }
 
 // Hidden rows can share a zero-height rectangle at a scroll boundary.
@@ -270,7 +239,6 @@ export class MultiDisplayComposition {
       this.#image = {
         width: Math.max(1, meta.width),
         height: Math.max(1, meta.height),
-        tiles: meta.tiles,
       };
     }
     this.#scale = meta.scale > 0 ? meta.scale : 1;
@@ -320,11 +288,8 @@ export class MultiDisplayComposition {
     const safeH = Math.max(1, rh);
     const nx = Math.max(0, Math.min(1, (gx - rx) / safeW));
     const ny = Math.max(0, Math.min(1, (gy - ry) / safeH));
-    if (!this.#image.tiles) {
-      const [w, h] = activeImageExtent(this.#image, space);
-      return [Math.round(nx * w), Math.round(ny * h)];
-    }
-    return projectActivePoint(this.#image, nx, ny, space);
+    const [w, h] = activeImageExtent(this.#image, space);
+    return [Math.round(nx * w), Math.round(ny * h)];
   }
 
   toGlobalRect(
@@ -536,10 +501,7 @@ export class IdlePersistentMotionFilter {
       };
     }
 
-    if (
-      this.#lastScopeKey !== undefined &&
-      this.#lastScopeKey !== scopeKey
-    ) {
+    if (this.#lastScopeKey !== undefined && this.#lastScopeKey !== scopeKey) {
       this.reset();
       if (candidate.lumaGrid.length === totalCells) {
         this.#previousGrid = Uint8Array.from(candidate.lumaGrid);

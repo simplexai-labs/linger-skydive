@@ -20,6 +20,7 @@ public final class KeyboardLayout: @unchecked Sendable {
 
     private let lock = NSLock()
     private var table: [String: ResolvedKeyStroke] = [:]
+    private var asciiTable: [String: ResolvedKeyStroke] = [:]
     private var activeLayoutData: Data?
     private var asciiFallbackLayoutData: Data?
     private var keyboardType: UInt32 = 40 // ANSI default fallback
@@ -79,17 +80,36 @@ public final class KeyboardLayout: @unchecked Sendable {
         } else {
             built = Self.staticANSIFallbackTable()
         }
+        let asciiBuilt: [String: ResolvedKeyStroke]
+        if let asciiData {
+            asciiBuilt = Self.buildTable(
+                from: asciiData,
+                keyboardType: kbdType
+            )
+        } else {
+            asciiBuilt = Self.staticANSIFallbackTable()
+        }
 
         lock.withLock {
             self.activeLayoutData = currentData ?? asciiData
             self.asciiFallbackLayoutData = asciiData
             self.keyboardType = kbdType
             self.table = built
+            self.asciiTable = asciiBuilt
         }
     }
 
     /// Resolves a named key or single character into its hardware `CGKeyCode` and required flags.
     public func resolveStroke(_ rawKey: String) -> ResolvedKeyStroke? {
+        if rawKey == " " {
+            return ResolvedKeyStroke(code: CGKeyCode(kVK_Space))
+        }
+        if rawKey == "\t" {
+            return ResolvedKeyStroke(code: CGKeyCode(kVK_Tab))
+        }
+        if rawKey == "\n" || rawKey == "\r" {
+            return ResolvedKeyStroke(code: CGKeyCode(kVK_Return))
+        }
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
@@ -125,6 +145,34 @@ public final class KeyboardLayout: @unchecked Sendable {
         return Self.staticANSIFallbackTable()[trimmed]
             ?? Self.punctuationAlias(lower).flatMap { Self.staticANSIFallbackTable()[$0] }
             ?? Self.staticANSIFallbackTable()[lower]
+    }
+
+    /// Resolves any single printable ASCII character (`0x20..0x7E`) into its authentic
+    /// hardware `CGKeyCode` and required `.maskShift` / `.maskAlternate` flags against
+    /// the ASCII-capable keyboard layout (with a complete 95-character ANSI fallback).
+    public func resolveASCIIPrintable(_ ch: Character) -> ResolvedKeyStroke? {
+        guard ch.unicodeScalars.count == 1,
+              let scalar = ch.unicodeScalars.first,
+              scalar.value >= 0x20,
+              scalar.value <= 0x7E else {
+            return nil
+        }
+        if scalar.value == 0x20 {
+            return ResolvedKeyStroke(code: CGKeyCode(kVK_Space))
+        }
+        let needsInit = lock.withLock { asciiTable.isEmpty }
+        if needsInit {
+            if Thread.isMainThread {
+                reloadOnMainThread()
+            } else {
+                DispatchQueue.main.sync { [weak self] in
+                    self?.reloadOnMainThread()
+                }
+            }
+        }
+        let key = String(ch)
+        let hit: ResolvedKeyStroke? = lock.withLock { asciiTable[key] }
+        return hit ?? Self.staticANSIFallbackTable()[key]
     }
 
     /// Translates a physical `CGKeyCode` and modifier flags into UTF-8 characters
@@ -336,19 +384,29 @@ public final class KeyboardLayout: @unchecked Sendable {
 
     private static func staticANSIFallbackTable() -> [String: ResolvedKeyStroke] {
         [
+            " ": ResolvedKeyStroke(code: CGKeyCode(kVK_Space)),
             "-": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Minus)),
             "_": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Minus), flags: .maskShift),
             "=": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Equal)),
             "+": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Equal), flags: .maskShift),
             "[": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_LeftBracket)),
+            "{": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_LeftBracket), flags: .maskShift),
             "]": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_RightBracket)),
+            "}": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_RightBracket), flags: .maskShift),
             "\\": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Backslash)),
+            "|": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Backslash), flags: .maskShift),
             ";": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Semicolon)),
+            ":": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Semicolon), flags: .maskShift),
             "'": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Quote)),
+            "\"": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Quote), flags: .maskShift),
             ",": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Comma)),
+            "<": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Comma), flags: .maskShift),
             ".": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Period)),
+            ">": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Period), flags: .maskShift),
             "/": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Slash)),
+            "?": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Slash), flags: .maskShift),
             "`": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Grave)),
+            "~": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Grave), flags: .maskShift),
             "a": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_A)),
             "b": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_B)),
             "c": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_C)),
@@ -375,16 +433,52 @@ public final class KeyboardLayout: @unchecked Sendable {
             "x": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_X)),
             "y": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Y)),
             "z": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Z)),
+            "A": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_A), flags: .maskShift),
+            "B": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_B), flags: .maskShift),
+            "C": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_C), flags: .maskShift),
+            "D": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_D), flags: .maskShift),
+            "E": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_E), flags: .maskShift),
+            "F": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_F), flags: .maskShift),
+            "G": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_G), flags: .maskShift),
+            "H": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_H), flags: .maskShift),
+            "I": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_I), flags: .maskShift),
+            "J": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_J), flags: .maskShift),
+            "K": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_K), flags: .maskShift),
+            "L": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_L), flags: .maskShift),
+            "M": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_M), flags: .maskShift),
+            "N": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_N), flags: .maskShift),
+            "O": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_O), flags: .maskShift),
+            "P": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_P), flags: .maskShift),
+            "Q": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Q), flags: .maskShift),
+            "R": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_R), flags: .maskShift),
+            "S": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_S), flags: .maskShift),
+            "T": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_T), flags: .maskShift),
+            "U": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_U), flags: .maskShift),
+            "V": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_V), flags: .maskShift),
+            "W": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_W), flags: .maskShift),
+            "X": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_X), flags: .maskShift),
+            "Y": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Y), flags: .maskShift),
+            "Z": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_Z), flags: .maskShift),
             "0": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_0)),
+            ")": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_0), flags: .maskShift),
             "1": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_1)),
+            "!": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_1), flags: .maskShift),
             "2": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_2)),
+            "@": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_2), flags: .maskShift),
             "3": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_3)),
+            "#": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_3), flags: .maskShift),
             "4": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_4)),
+            "$": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_4), flags: .maskShift),
             "5": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_5)),
+            "%": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_5), flags: .maskShift),
             "6": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_6)),
+            "^": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_6), flags: .maskShift),
             "7": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_7)),
+            "&": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_7), flags: .maskShift),
             "8": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_8)),
+            "*": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_8), flags: .maskShift),
             "9": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_9)),
+            "(": ResolvedKeyStroke(code: CGKeyCode(kVK_ANSI_9), flags: .maskShift),
         ]
     }
 }

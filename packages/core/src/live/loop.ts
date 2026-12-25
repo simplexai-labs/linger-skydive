@@ -30,11 +30,7 @@ import {
   type LedgerAppendOptions,
   type LedgerImage,
 } from "./ledger.js";
-import {
-  clampWaitMs,
-  resolveLiveParams,
-  type LiveParams,
-} from "./params.js";
+import { clampWaitMs, resolveLiveParams, type LiveParams } from "./params.js";
 import {
   MODE_FAST,
   afterSlowTurn,
@@ -272,7 +268,6 @@ function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
     ...(frame.activeDisplayId !== undefined
       ? { activeDisplayId: frame.activeDisplayId }
       : {}),
-    ...(frame.tiles && frame.tiles.length > 0 ? { tiles: frame.tiles } : {}),
     ...(frame.displays && frame.displays.length > 0
       ? { displays: frame.displays }
       : {}),
@@ -433,7 +428,9 @@ export class LiveLoop {
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
 
-    this.#os = options.os ? normalizeLiveTargetOs(options.os) : defaultTargetOs();
+    this.#os = options.os
+      ? normalizeLiveTargetOs(options.os)
+      : defaultTargetOs();
     this.#customInstructions = options.customInstructions;
     this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
 
@@ -908,9 +905,7 @@ export class LiveLoop {
     }
 
     // Idle watch archive-only backoff after 6 consecutive watch `noop`s (§3).
-    if (
-      this.#consecutiveWatchNoops >= this.#params.idleWatchArchiveOnlyNoops
-    ) {
+    if (this.#consecutiveWatchNoops >= this.#params.idleWatchArchiveOnlyNoops) {
       const now = this.#clock();
       if (
         ratio >= this.#params.idleWatchArchiveOnlyRatio &&
@@ -1048,10 +1043,7 @@ export class LiveLoop {
     };
   }
 
-  #dropQueuedPartial(
-    status: "cancelled" | "superseded",
-    reason: string,
-  ): void {
+  #dropQueuedPartial(status: "cancelled" | "superseded", reason: string): void {
     const queued = this.#queuedPartial;
     if (!queued) return;
     this.#queuedPartial = undefined;
@@ -1533,10 +1525,7 @@ export class LiveLoop {
 
     if (kind === "speculative") {
       const cached = this.#frames.latest();
-      if (
-        cached &&
-        now - cached.ts < this.#params.speculativeFrameReuseMs
-      ) {
+      if (cached && now - cached.ts < this.#params.speculativeFrameReuseMs) {
         return { frame: cached, alreadyAttachedInLedger: false };
       }
       const captured = (await this.#frames.capture()) ?? cached;
@@ -1582,8 +1571,7 @@ export class LiveLoop {
     reason?: string;
   }> {
     const ts = this.#clock();
-    const attachable =
-      frame && frame.secureInput !== true ? [frame] : [];
+    const attachable = frame && frame.secureInput !== true ? [frame] : [];
     const prompt = speculativeTurn({
       ts,
       partial: partialText,
@@ -1669,8 +1657,7 @@ export class LiveLoop {
   }> {
     const ts = this.#clock();
     const watchesSnapshot = [...this.#watches];
-    const attachable =
-      frame && frame.secureInput !== true ? [frame] : [];
+    const attachable = frame && frame.secureInput !== true ? [frame] : [];
     const prompt = watchTurn({
       ts,
       ratio,
@@ -1730,9 +1717,7 @@ export class LiveLoop {
 
     // Proactive `say`-only alerts run low-think watch cleanup when prior user
     // requests exist in the session (spec §9.7).
-    const isSayOnly = stepRes.results.every(
-      (r) => r.command.verb === "say",
-    );
+    const isSayOnly = stepRes.results.every((r) => r.command.verb === "say");
     const hasPriorRequests =
       this.#hasUserRequests || this.#history.hasUserRequests;
     if (
@@ -1801,7 +1786,8 @@ export class LiveLoop {
       }
     }
 
-    this.#watches = cleanup.shouldKeepWatching || concurrentAdditions ? next : [];
+    this.#watches =
+      cleanup.shouldKeepWatching || concurrentAdditions ? next : [];
     this.#emit({ type: "watch_list", items: [...this.#watches] });
   }
 
@@ -1831,14 +1817,13 @@ export class LiveLoop {
     let consecutiveWaitSteps = 0;
     let consecutiveStaleContextSteps = 0;
     let firstStepTtftMs: number | undefined;
-    const standaloneInstantGoal = matchStandaloneInstantCommand(
-      goal,
-      this.#os,
-    );
+    const standaloneInstantGoal = matchStandaloneInstantCommand(goal, this.#os);
 
     let currentFrame = initialFrame;
     let pendingFrames: LiveFrame[] =
-      initialFrame && !initialAlreadyAttached && initialFrame.secureInput !== true
+      initialFrame &&
+      !initialAlreadyAttached &&
+      initialFrame.secureInput !== true
         ? [initialFrame]
         : [];
 
@@ -2013,9 +1998,7 @@ export class LiveLoop {
         }
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: handle.interruptStatus ?? "cancelled",
           ...(handle.interruptReason !== undefined
             ? { reason: handle.interruptReason }
@@ -2026,9 +2009,7 @@ export class LiveLoop {
       if (stepRes.fatalErrorReason !== undefined) {
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: stepRes.fatalErrorReason,
         };
@@ -2098,8 +2079,7 @@ export class LiveLoop {
               reason: staleReason,
             };
           }
-          pendingFrames =
-            recovered.secureInput === true ? [] : [recovered];
+          pendingFrames = recovered.secureInput === true ? [] : [recovered];
           continue;
         }
         consecutiveStaleContextSteps += 1;
@@ -2154,9 +2134,7 @@ export class LiveLoop {
         }
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "completed",
         };
       }
@@ -2383,10 +2361,14 @@ export class LiveLoop {
         !stepRes.sawEscalate &&
         currentFrame !== undefined &&
         currentFrame.secureInput !== true;
+      const stepHadPreempted =
+        this.#model.lastStepPreempted === true ||
+        stepRes.results.some((r) => r.preempted === true);
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
         !taskHadAnyError &&
+        !stepHadPreempted &&
         !stepRes.sawEscalate &&
         (stepRes.sawDone ||
           (!hasGuiAction &&
@@ -2394,6 +2376,7 @@ export class LiveLoop {
       const shouldCallSlow =
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         taskHadAnyGuiAction ||
+        stepHadPreempted ||
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
         bareDoneWithoutAction ||
@@ -2406,13 +2389,16 @@ export class LiveLoop {
       if (!shouldCallSlow) {
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "completed",
         };
       }
 
+      if (stepHadPreempted) {
+        slowWarnings.push(
+          "Fast step was preempted before completing all planned actions — verify progress on the screenshot and continue any remaining items.",
+        );
+      }
       if (stepRes.sawEscalate) {
         slowWarnings.push(
           stepRes.escalateReason
@@ -2460,7 +2446,9 @@ export class LiveLoop {
       };
       signal.addEventListener("abort", onParentAbort, { once: true });
 
-      const collectThinkCandidate = (candidate: LiveFrame | undefined): void => {
+      const collectThinkCandidate = (
+        candidate: LiveFrame | undefined,
+      ): void => {
         if (!candidate || candidate.seq === lastKeptThinkFrame?.seq) return;
         const diff = lastKeptThinkFrame
           ? this.#diffRatio(lastKeptThinkFrame.jpeg, candidate.jpeg)
@@ -2537,9 +2525,7 @@ export class LiveLoop {
       if (signal.aborted) {
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: handle.interruptStatus ?? "cancelled",
           ...(handle.interruptReason !== undefined
             ? { reason: handle.interruptReason }
@@ -2602,9 +2588,7 @@ export class LiveLoop {
         }
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "completed",
         };
       }
@@ -2636,9 +2620,7 @@ export class LiveLoop {
         }
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "paused",
         };
       }
@@ -2646,9 +2628,7 @@ export class LiveLoop {
       if (step >= maxSteps) {
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "max_steps",
         };
       }
@@ -2660,9 +2640,7 @@ export class LiveLoop {
       cycleWindow.clear();
       justReflected = true;
 
-      const attachableThink = thinkFrames.filter(
-        (f) => f.secureInput !== true,
-      );
+      const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
       pendingFrames =
         attachableThink.length > 1
           ? this.#sampleMotionFrames(attachableThink)
@@ -2705,9 +2683,7 @@ export class LiveLoop {
     const { handle, step } = input;
     const signal = handle.abortController.signal;
 
-    const safeFrames = input.attachFrames.filter(
-      (f) => f.secureInput !== true,
-    );
+    const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
     const images = safeFrames.map(frameToLedgerImage);
 
     let requestMessages: ChatMessage[];
@@ -2940,7 +2916,9 @@ export class LiveLoop {
         );
         this.#lastActionFinishedAt = res.finishedAt;
 
-        const rawInferred = res.landing ? undefined : inferCommandTargetPoint(cmd);
+        const rawInferred = res.landing
+          ? undefined
+          : inferCommandTargetPoint(cmd);
         const targetPoint: readonly [number, number] | undefined =
           res.landing ??
           (rawInferred &&
@@ -2949,8 +2927,12 @@ export class LiveLoop {
           input.executionFrame.width > 0 &&
           input.executionFrame.height > 0
             ? [
-                Math.round((rawInferred[0] / 1000) * input.executionFrame.width),
-                Math.round((rawInferred[1] / 1000) * input.executionFrame.height),
+                Math.round(
+                  (rawInferred[0] / 1000) * input.executionFrame.width,
+                ),
+                Math.round(
+                  (rawInferred[1] / 1000) * input.executionFrame.height,
+                ),
               ]
             : rawInferred);
         if (targetPoint && isLiveGuiCommand(cmd)) {

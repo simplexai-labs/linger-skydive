@@ -747,36 +747,29 @@ non-hold local STT).
 
 ---
 
-## 20. Multi-Display Composite Mosaic, Timed Key Hold & Static-Screen Inspect Refresh
+## 20. Active-Display 1:1 Capture, Timed Key Hold & Static-Screen Inspect Refresh
 
 Pure TypeScript `packages/core/src/live/*` additions; no new user toggles or
 Swift companion changes.
 
-### 20.1 Full Multi-Display Composite Mosaic Support
+### 20.1 Single Active-Display 1:1 Capture & Multi-Monitor Navigation
 * **`live/types.ts` & `live/frames.ts`**:
-  * Preserve multi-display mosaic layout on `LiveFrame` (`tiles?: readonly DisplayTile[]`,
-    `displays?: readonly DisplayInfo[]`, `activeDisplayId?: number`,
+  * Every attached frame represents a 1:1 full screenshot of the currently
+    active display (`displays?: readonly DisplayInfo[]`,
+    `otherDisplayWindows?: readonly OtherDisplayWindowInfo[]`,
+    `activeDisplayId?: number`,
     `activeDisplayRect?: readonly [number, number, number, number]`,
-    `sourceWidth?: number`, `sourceHeight?: number`), scaling each tile's
-    `pixel_rect` proportionally when a composite frame is downscaled to
-    `<= 1280 px` so frame-pixel coordinates map back without drift to the
-    companion's composite pixel space.
+    `sourceWidth?: number`, `sourceHeight?: number`).
 * **`live/companion-executor.ts`**:
-  * Reuse `thumbnailAt` / tile projection logic from `display/composition.ts`:
-    * When a target coordinate `(x, y)` falls inside `tiles[0]` (active
-      display), project proportionally onto `active_display_rect` (`tiles[0]`)
-      and set `target.display = activeDisplayId`.
-    * When `(x, y)` falls inside a secondary display thumbnail `tiles[1..n]`,
-      project proportionally from that tile's `pixel_rect` onto that secondary
-      display's global `rect` (`displays` match by `display_id` or tile global
-      bounds) — **never clamp to `tiles[0]`** — and set
-      `target.display = tile.display_id`, enabling cross-display click / move /
-      activation directly from the thumbnail.
+  * Project target coordinates `(x, y)` 1:1 onto `active_display_rect` and set
+    `target.display = activeDisplayId`, supporting negative multi-monitor
+    coordinates and mixed `2x`/`1x` backing scales.
+  * Support `switch_display <id>` and automatic display follow after
+    `open_app` / `open_url`.
 * **`live/prompts.ts`**:
-  * When `frame.tiles && frame.tiles.length > 1`, `resolutionNote` appends a
-    concise multi-display region line listing the active display pixel region
-    and each secondary display thumbnail pixel region in the attached image,
-    noting that clicking a secondary thumbnail switches/acts on that display.
+  * When multiple displays are connected, `resolutionNote` lists the other
+    connected displays and visible window inventory, instructing the model to
+    call `switch_display <id>` (or `open_app`) to bring another display into view.
 
 ### 20.2 Timed Key Hold (`hold_key KEY MS`) & Split `key_down` / `key_up`
 * **`live/grammar.ts`**:

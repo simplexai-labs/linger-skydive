@@ -373,7 +373,7 @@ final class ComposerPresentationTests: XCTestCase {
                         .object(["label": .string("Dry-run"), "value": .string("dry-run")]),
                         .object(["label": .string("Guide"), "value": .string("guide")])
                      ])]),
-            .object(["id": .string("singleDisplay"), "label": .string("Active Display Only"),
+            .object(["id": .string("compositeVideoCursor"), "label": .string("Composite Virtual Cursor"),
                      "enabled": .bool(true), "value": .string("true")]),
             .object(["id": .string("systemPrompt"), "label": .string("Prompt"), "value": .string("hidden")])
         ])])]
@@ -391,13 +391,13 @@ final class ComposerPresentationTests: XCTestCase {
         owner.menuWillOpen(menu)
         owner.menuDidClose(owner.menu)
         owner.menuNeedsUpdate(menu)
-        XCTAssertEqual(menu.items.map(\.title), ["Mode", "Active Display Only"])
+        XCTAssertEqual(menu.items.map(\.title), ["Mode", "Composite Virtual Cursor"])
         let mode = try XCTUnwrap(menu.items.first?.submenu)
         XCTAssertEqual(mode.items.first?.state, .on)
         mode.performActionForItem(at: 1)
         menu.performActionForItem(at: 1)
         owner.menuDidClose(menu)
-        XCTAssertEqual(updates, [["mode", "guide"], ["singleDisplay", "false"]])
+        XCTAssertEqual(updates, [["mode", "guide"], ["compositeVideoCursor", "false"]])
         XCTAssertEqual(pauses, [true, false])
     }
 

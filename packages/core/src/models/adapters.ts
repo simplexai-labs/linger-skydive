@@ -13,8 +13,6 @@ import {
   isPressTarget,
   activeImageHeight,
   isInActiveImage,
-  projectActivePoint,
-  thumbnailAt,
 } from "../display/composition.js";
 import { LineParser } from "../parser/line-parser.js";
 import { reportedTokens, tokenCount, type TokenUsage } from "./token-usage.js";
@@ -541,7 +539,7 @@ export function resolveModelCapabilities(
     (overrides?.supportsCandidateLogprobs ??
       adapter.supportsCandidateLogprobs ??
       false) &&
-      typeof adapter.scoreCandidateLogprobs === "function",
+    typeof adapter.scoreCandidateLogprobs === "function",
   );
 
   return {
@@ -601,7 +599,6 @@ function projectGlobalToSpace(
   const safeH = Math.max(1, rh);
   const nx = Math.max(0, Math.min(1, (gx - rx) / safeW));
   const ny = Math.max(0, Math.min(1, (gy - ry) / safeH));
-  if (frameMeta?.tiles) return projectActivePoint(frameMeta, nx, ny, space);
   const fw =
     space === "norm1000" ? 1000 : Math.max(1, frameMeta?.width ?? safeW);
   const fh =
@@ -1349,42 +1346,10 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
       scaleHint,
       tierHint,
       `Frontmost app: ${input.frameMeta.frontmost_app ?? "unknown"} (${input.frameMeta.frontmost_bundle_id ?? "unknown"})`,
-      input.frameMeta.tiles && !isCursorInView(input.frameMeta)
-        ? "The physical cursor is on another display. Move inside the large view to work here."
+      input.frameMeta.displays.length > 1 && !isCursorInView(input.frameMeta)
+        ? "The physical cursor is on another display. Move or click inside this screenshot to work here."
         : `Cursor at: ${cx} ${cy} (${effectiveSpace === "norm1000" ? "0-1000 grid" : "px"})`,
     ];
-    if (input.frameMeta.tiles) {
-      const view = input.frameMeta;
-      const sx = effectiveSpace === "pixels" ? 1 : 1000 / view.width;
-      const sy = effectiveSpace === "pixels" ? 1 : 1000 / view.height;
-      const targets = input.frameMeta.tiles
-        .slice(1)
-        .flatMap(({ display_id, pixel_rect: [x, y, w, h] }) => {
-          // Rounding the center of a small slot can reach an adjacent display on a coarse grid.
-          const cx = Math.min(
-            Math.round((x + w / 2) * sx),
-            Math.ceil((x + w) * sx) - 1,
-          );
-          const cy = Math.min(
-            Math.round((y + h / 2) * sy),
-            Math.ceil((y + h) * sy) - 1,
-          );
-          return thumbnailAt(view, cx, cy, effectiveSpace) === display_id
-            ? [display_id + " at " + cx + " " + cy]
-            : [];
-        });
-      if (targets.length) {
-        screenLines.push(
-          (activeImageWidth(view) < view.width ? "Right" : "Bottom") +
-            " thumbnails may be stale or gray: " +
-            targets.join(", ") +
-            ". A red outline marks the current display when present. To peek, use only move X Y at a listed center. This changes your view without moving the mouse. Wait for a fresh picture.",
-        );
-      }
-      screenLines.push(
-        "Work or draw only inside the large view. Do not mention this internal view.",
-      );
-    }
     if (input.frameMeta.last_pointer_marker) {
       const [mpx, mpy] = input.frameMeta.last_pointer_marker;
       const mx =
@@ -2063,7 +2028,10 @@ export function extractCandidateLogprobsFromCompletion(
   if (!inspectEntry) return {};
 
   const out: Record<string, number> = {};
-  const recordScore = (rawToken: string | undefined, lp: number | undefined) => {
+  const recordScore = (
+    rawToken: string | undefined,
+    lp: number | undefined,
+  ) => {
     if (typeof rawToken !== "string" || typeof lp !== "number") return;
     if (!Number.isFinite(lp) || lp > 1e-6) return;
     const clampedLp = Math.min(0, lp);
@@ -2116,7 +2084,9 @@ export function parseConstrainedCandidateToken(
   }
   const cleaned = trimmed.replace(/^`+|`+$/g, "").trim();
   if (/\s/.test(cleaned)) {
-    const hasTrailingNumber = /\d/.test(cleaned.split(/\s+/).slice(1).join(" "));
+    const hasTrailingNumber = /\d/.test(
+      cleaned.split(/\s+/).slice(1).join(" "),
+    );
     return {
       selectedToken: undefined,
       rejectedSelfReportedConfidence: hasTrailingNumber,
@@ -3903,8 +3873,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
       thread.instructions !== instructions ||
       Boolean(
         thread.task &&
-          (thread.task !== task ||
-            thread.memoryTaskId !== options?.memoryTaskId),
+        (thread.task !== task || thread.memoryTaskId !== options?.memoryTaskId),
       ) ||
       appSwitched;
     const hasUnsettled =
@@ -3918,11 +3887,11 @@ export class CodexCliModelAdapter implements ModelAdapter {
       !hardScopeChanged &&
       Boolean(
         (thread?.turnCount ?? 0) > 0 &&
-          (options?.forceRotate === true ||
-            hitRotationCap ||
-            (summaryReopenPolicy &&
-              (options?.didCompactThisStep === true ||
-                this.#deferredSummaryReopen))),
+        (options?.forceRotate === true ||
+          hitRotationCap ||
+          (summaryReopenPolicy &&
+            (options?.didCompactThisStep === true ||
+              this.#deferredSummaryReopen))),
       );
     let shouldRotateForCompaction = false;
     if (wantsSummaryOrCapRotate) {

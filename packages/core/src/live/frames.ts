@@ -13,7 +13,7 @@ import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,
 } from "../perception/temporal-frame-pipeline.js";
-import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
+import type { MediaFrameMetaData } from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -42,50 +42,6 @@ const WALL_CLOCK_EPOCH_THRESHOLD_MS = 100_000_000_000;
 const DEFAULT_PERSISTENT_MOTION_MIN_MS = 3000;
 const MAX_PERSISTENT_MOTION_FRACTION = 0.25;
 const DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS = 600;
-
-/**
- * Scales composite mosaic `DisplayTile` pixel rectangles proportionally from
- * `srcW × srcH` into `dstW × dstH` without seam gaps.
- */
-export function scaleDisplayTiles(
-  tiles: readonly DisplayTile[] | undefined,
-  srcW: number,
-  srcH: number,
-  dstW: number,
-  dstH: number,
-): readonly DisplayTile[] | undefined {
-  if (!tiles || tiles.length === 0) return undefined;
-  if (
-    srcW <= 0 ||
-    srcH <= 0 ||
-    dstW <= 0 ||
-    dstH <= 0 ||
-    (srcW === dstW && srcH === dstH)
-  ) {
-    return tiles.map((tile) => ({
-      display_id: tile.display_id,
-      pixel_rect: [
-        tile.pixel_rect[0],
-        tile.pixel_rect[1],
-        tile.pixel_rect[2],
-        tile.pixel_rect[3],
-      ] as const,
-    }));
-  }
-  const sx = dstW / srcW;
-  const sy = dstH / srcH;
-  return tiles.map((tile) => {
-    const [tx, ty, tw, th] = tile.pixel_rect;
-    const x0 = Math.max(0, Math.min(dstW - 1, Math.round(tx * sx)));
-    const y0 = Math.max(0, Math.min(dstH - 1, Math.round(ty * sy)));
-    const x1 = Math.max(x0 + 1, Math.min(dstW, Math.round((tx + tw) * sx)));
-    const y1 = Math.max(y0 + 1, Math.min(dstH, Math.round((ty + th) * sy)));
-    return {
-      display_id: tile.display_id,
-      pixel_rect: [x0, y0, x1 - x0, y1 - y0] as const,
-    };
-  });
-}
 
 interface DecodedRgbaImage {
   readonly width: number;
@@ -294,10 +250,15 @@ export function cropJpegRegion(
   );
   const maxEdge = options?.maxEdge ?? 2048;
   if (Math.max(cropW, cropH) > maxEdge) {
-    const scaled = downscaleJpegWithDimensions(encoded, maxEdge, options?.quality ?? 90, {
-      width: cropW,
-      height: cropH,
-    });
+    const scaled = downscaleJpegWithDimensions(
+      encoded,
+      maxEdge,
+      options?.quality ?? 90,
+      {
+        width: cropW,
+        height: cropH,
+      },
+    );
     return {
       jpeg: scaled.jpeg,
       width: scaled.width,
@@ -335,7 +296,10 @@ function lanczosKernel3(x: number): number {
   return (Math.sin(pix) / pix) * (Math.sin(pixOverA) / pixOverA);
 }
 
-function buildLanczosTapTable(srcSize: number, dstSize: number): LanczosTapTable {
+function buildLanczosTapTable(
+  srcSize: number,
+  dstSize: number,
+): LanczosTapTable {
   const scale = srcSize / dstSize;
   const filterScale = Math.max(1, scale);
   const support = LANCZOS_A * filterScale;
@@ -569,7 +533,8 @@ export function drawPointerCrosshair(
     minDim >= 64 ? 14 : Math.max(4, Math.min(14, Math.floor(minDim * 0.24)));
   const armRadius =
     minDim >= 64 ? ringRadius + 7 : Math.max(6, Math.round(ringRadius * 1.45));
-  const dotRadius = minDim >= 64 ? 3 : Math.max(2, Math.round(ringRadius * 0.2));
+  const dotRadius =
+    minDim >= 64 ? 3 : Math.max(2, Math.round(ringRadius * 0.2));
 
   const bound = armRadius + 2;
   const ringHaloInner = ringRadius - 2.0;
@@ -870,12 +835,14 @@ function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
  * and downscales it to `maxEdge`, returning a `LiveFrame` for fallback use
  * when the Swift companion hasn't delivered a live frame yet.
  */
-export async function captureMacLocalScreenFrame(options: {
-  readonly maxEdge?: number;
-  readonly quality?: number;
-  readonly seq?: number;
-  readonly clock?: LiveClock;
-} = {}): Promise<LiveFrame | undefined> {
+export async function captureMacLocalScreenFrame(
+  options: {
+    readonly maxEdge?: number;
+    readonly quality?: number;
+    readonly seq?: number;
+    readonly clock?: LiveClock;
+  } = {},
+): Promise<LiveFrame | undefined> {
   if (process.platform !== "darwin") return undefined;
   const tmpPath = path.join(
     os.tmpdir(),
@@ -904,7 +871,14 @@ export async function captureMacLocalScreenFrame(options: {
     const sipsOk = await new Promise<boolean>((resolve) => {
       execFile(
         "/usr/bin/sips",
-        ["-Z", String(maxEdge), "-s", "formatOptions", String(quality), tmpPath],
+        [
+          "-Z",
+          String(maxEdge),
+          "-s",
+          "formatOptions",
+          String(quality),
+          tmpPath,
+        ],
         { timeout: 3_000 },
         (err) => resolve(err === null),
       );
@@ -1174,9 +1148,7 @@ export class LiveFrameStore implements LiveFrameSource {
     let scaledHeight: number;
     let currGrid: Float32Array | undefined;
 
-    const precomputedGrid = parseLumaGrid64x36Base64(
-      meta.luma_grid_64x36_b64,
-    );
+    const precomputedGrid = parseLumaGrid64x36Base64(meta.luma_grid_64x36_b64);
     const metaFitsMaxEdge =
       meta.width > 0 &&
       meta.height > 0 &&
@@ -1199,7 +1171,11 @@ export class LiveFrameStore implements LiveFrameSource {
           const scale = this.#params.frameMaxEdge / longest;
           scaledWidth = Math.max(1, Math.round(decoded.width * scale));
           scaledHeight = Math.max(1, Math.round(decoded.height * scale));
-          const resized = resizeRgbaLanczos3(decoded, scaledWidth, scaledHeight);
+          const resized = resizeRgbaLanczos3(
+            decoded,
+            scaledWidth,
+            scaledHeight,
+          );
           scaledJpeg = encodeRgbaToJpeg(resized, this.#params.frameJpegQuality);
           currGrid = buildLumaGrid(resized);
         } else {
@@ -1246,7 +1222,9 @@ export class LiveFrameStore implements LiveFrameSource {
       ? [
           Math.round(
             pointerMarker[0] *
-              (meta.width > 0 && scaledWidth > 0 ? scaledWidth / meta.width : 1),
+              (meta.width > 0 && scaledWidth > 0
+                ? scaledWidth / meta.width
+                : 1),
           ),
           Math.round(
             pointerMarker[1] *
@@ -1295,14 +1273,6 @@ export class LiveFrameStore implements LiveFrameSource {
     const seq = this.#nextSeq;
     this.#nextSeq += 1;
 
-    const scaledTiles = scaleDisplayTiles(
-      meta.tiles,
-      meta.width,
-      meta.height,
-      scaledWidth,
-      scaledHeight,
-    );
-
     const frame: LiveFrame = {
       seq,
       ts,
@@ -1315,8 +1285,6 @@ export class LiveFrameStore implements LiveFrameSource {
       sourceHeight: meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
-      ...(scaledTiles ? { tiles: scaledTiles } : {}),
-      ...(meta.tiles && meta.tiles.length > 0 ? { rawTiles: meta.tiles } : {}),
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
       ...(meta.other_display_windows && meta.other_display_windows.length > 0
         ? { otherDisplayWindows: meta.other_display_windows }
@@ -1370,8 +1338,7 @@ export class LiveFrameStore implements LiveFrameSource {
   ): CroppedJpegRegionResult | undefined {
     const refFrame = fallbackFrame ?? this.#latestFrame;
     if (refFrame?.secureInput === true) return undefined;
-    const sourceJpeg =
-      this.#lastRawCompanionJpeg ?? refFrame?.jpeg;
+    const sourceJpeg = this.#lastRawCompanionJpeg ?? refFrame?.jpeg;
     if (!sourceJpeg) return undefined;
     return cropJpegRegion(sourceJpeg, rect, space, {
       quality: 90,
@@ -1414,26 +1381,11 @@ export class LiveFrameStore implements LiveFrameSource {
         this.#params.motionFrameJpegQuality,
         { width: frame.width, height: frame.height },
       );
-      const baseTiles = frame.rawTiles ?? frame.tiles;
-      const baseW = frame.rawTiles
-        ? (frame.sourceWidth ?? frame.width)
-        : frame.width;
-      const baseH = frame.rawTiles
-        ? (frame.sourceHeight ?? frame.height)
-        : frame.height;
-      const motionTiles = scaleDisplayTiles(
-        baseTiles,
-        baseW,
-        baseH,
-        scaled.width,
-        scaled.height,
-      );
       return {
         ...frame,
         jpeg: scaled.jpeg,
         width: scaled.width,
         height: scaled.height,
-        ...(motionTiles ? { tiles: motionTiles } : {}),
       };
     });
 
@@ -1467,14 +1419,6 @@ export class LiveFrameStore implements LiveFrameSource {
         ]
       : undefined;
 
-    const scaledTiles = scaleDisplayTiles(
-      meta.tiles,
-      meta.width,
-      meta.height,
-      prevFrame.width,
-      prevFrame.height,
-    );
-
     return {
       ...prevFrame,
       ts,
@@ -1484,8 +1428,6 @@ export class LiveFrameStore implements LiveFrameSource {
       sourceHeight: meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
-      tiles: scaledTiles,
-      rawTiles: meta.tiles && meta.tiles.length > 0 ? meta.tiles : undefined,
       displays: meta.displays.length > 0 ? meta.displays : undefined,
       otherDisplayWindows:
         meta.other_display_windows && meta.other_display_windows.length > 0

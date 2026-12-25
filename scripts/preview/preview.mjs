@@ -918,12 +918,6 @@ export async function launchPreview({
           ]),
       },
       {
-        label: "只观察主屏",
-        type: "checkbox",
-        checked: s.singleDisplay,
-        click: update("singleDisplay", String(!s.singleDisplay)),
-      },
-      {
         label: "唤起快捷键",
         submenu: [previewShortcut, "Option+Space", "Control+Option+S"].map(
           (key) => ({

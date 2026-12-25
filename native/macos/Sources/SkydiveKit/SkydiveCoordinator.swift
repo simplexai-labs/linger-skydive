@@ -1214,10 +1214,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.axObserverMonitor.observe(pid: pid)
                 if case .allowed = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
                     if self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
-                            guard let self,
-                                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                            _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
+                        for delayMs in [180, 450] {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                                guard let self,
+                                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                                _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
+                            }
                         }
                     }
                 }
@@ -1611,6 +1613,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     inputTap.setDrivingTurn(false)
                 } else if activeMode == .drive && (state == .thinking || state == .working) {
                     inputTap.setDrivingTurn(true)
+                }
+                if stateChanged && (state == .thinking || state == .working) {
+                    captureManager.alignWithFrontmostWindowIfUnpeeked()
                 }
                 let visible = update.forDisplay(allowText: mayPresentReply)
                 overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
@@ -2562,8 +2567,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let fps = data["frame_rate"]?.intValue {
             captureManager.setFrameRate(fps)
         }
-        if let singleDisplay = data["single_display"]?.boolValue {
-            captureManager.setSingleDisplay(singleDisplay)
+        if data["single_display"]?.boolValue == false {
+            FileHandle.standardError.write(
+                Data("[Skydive] Deprecated setting single_display=false ignored; active-display 1:1 capture is always enabled.\n".utf8)
+            )
         }
         if let showsCursor = data["shows_cursor"]?.boolValue {
             captureManager.setShowsCursor(showsCursor)

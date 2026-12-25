@@ -851,9 +851,7 @@ describe("protocol binary & envelope codecs", () => {
 
 describe("Display navigation and annotation payloads", () => {
   const envelope = { id: "test", ts: 1, seq: 1 };
-  const active = { display_id: 2, pixel_rect: [0, 0, 1000, 500] };
-  const other = { display_id: 3, pixel_rect: [360, 510, 180, 80] };
-  const frame = (tiles: unknown[], visual_labels?: unknown[]) =>
+  const frame = (visual_labels?: unknown[]) =>
     validateCompanionMessage({
       ...envelope,
       type: "media.frame.meta",
@@ -864,10 +862,9 @@ describe("Display navigation and annotation payloads", () => {
         width: 1000,
         height: 600,
         scale: 1,
-        active_display_rect: [0, 0, 1000, 500],
+        active_display_rect: [0, 0, 1000, 600],
         cursor: { x: 20, y: 40 },
         displays: [{ display_id: 2 }, { display_id: 3 }, { display_id: 4 }],
-        tiles,
         visual_labels,
       },
     });
@@ -889,8 +886,7 @@ describe("Display navigation and annotation payloads", () => {
       in_dialog: false,
       shortcut: "",
     };
-    const read = (ax_target: unknown) =>
-      frame([active, other], [{ ...label, ax_target }]);
+    const read = (ax_target: unknown) => frame([{ ...label, ax_target }]);
     expect(read(undefined).type).toBe("media.frame.meta");
     expect(read(hit).type).toBe("media.frame.meta");
     for (const key of Object.keys(hit))
@@ -905,37 +901,29 @@ describe("Display navigation and annotation payloads", () => {
       expect(() => read({ ...hit, ...state })).toThrow();
     }
   });
-  it("rejects a thumbnail that overlaps the primary image, escapes the frame or repeats an id", () => {
-    expect(frame([active, other]).type).toBe("media.frame.meta");
-    expect(
-      frame([active, { ...other, pixel_rect: [360.5, 510, 180, 80] }]).type,
-    ).toBe("media.frame.meta");
-    for (const bad of [
-      [active, { ...other, pixel_rect: [360, 490, 180, 80] }],
-      [active, { ...other, pixel_rect: [960, 510, 180, 80] }],
-      [active, other, { ...other, display_id: 4 }],
-      [active, { ...other, display_id: 2 }],
-      [active, { ...other, display_id: 99 }],
-      [other, active],
-    ]) {
-      expect(() => frame(bad)).toThrow(ProtocolValidationError);
-    }
-  });
 
-  it("accepts ordered right-strip targets and rejects overlap or an ambiguous working view", () => {
-    const main = { display_id: 2, pixel_rect: [0, 0, 888, 600] };
-    const first = { display_id: 3, pixel_rect: [894, 12, 100, 80] };
-    const last = { display_id: 4, pixel_rect: [900, 232, 88, 96] };
-    expect(frame([main, first, last]).type).toBe("media.frame.meta");
-    for (const bad of [
-      [main, { ...first, pixel_rect: [887, 12, 100, 80] }],
-      [main, first, { ...last, pixel_rect: [894, 91, 100, 80] }],
-      [main, last, first],
-      [{ ...main, pixel_rect: [0, 0, 888, 588] }, first],
-      [{ ...main, pixel_rect: [0, 0, Number.NaN, 600] }, first],
-    ]) {
-      expect(() => frame(bad)).toThrow(ProtocolValidationError);
+  it("accepts optional wire single_display boolean for legacy thin-host compatibility", () => {
+    for (const val of [true, false, undefined]) {
+      const msg = validateHostMessage({
+        ...envelope,
+        type: "settings.response",
+        data: {
+          request_id: "compat-1",
+          ...(val !== undefined ? { single_display: val } : {}),
+        },
+      });
+      expect(msg.type).toBe("settings.response");
     }
+    expect(() =>
+      validateHostMessage({
+        ...envelope,
+        type: "settings.response",
+        data: {
+          request_id: "compat-bad",
+          single_display: "false",
+        },
+      }),
+    ).toThrow(ProtocolValidationError);
   });
 
   it("binds a peek to one source generation and a standard-tier frame", () => {

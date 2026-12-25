@@ -103,7 +103,7 @@ it("returns an isolated diagnostic to the control request without saving it or r
     expect(engine.getSettingsState()).toBe(state);
     expect(updated).not.toHaveBeenCalled();
     expect(effects).toEqual([]);
-    const normal = await set("normal", "singleDisplay", "false");
+    const normal = await set("normal", "compositeVideoCursor", "false");
     expect(control(normal.sections, "runDryRunCheck")?.value).toBe("ready");
     expect(updated).toHaveBeenCalledTimes(1);
     expect(check).toHaveBeenCalledTimes(1);
@@ -198,13 +198,13 @@ it("serves standalone settings for the original click and defers to a desktop ho
     client.sendJson("ui.action", { action: "open_settings" }, "host");
     client.sendJson("settings.set", {
       request_id: "apply",
-      id: "singleDisplay",
+      id: "compositeVideoCursor",
       value: "false",
     });
     await vi.waitFor(() => expect(replies).toContain("apply"));
     expect(replies).not.toContain("host");
     expect(hosted).toHaveBeenCalledWith({ action: "open_settings" });
-    expect(engine.getSettingsState().singleDisplay).toBe(false);
+    expect(engine.getSettingsState().compositeVideoCursor).toBe(false);
   } finally {
     await client.close();
     await engine.stop("shutdown");
@@ -361,9 +361,10 @@ it("advertises standaloneSettings only when explicitly enabled on settings socke
     const peer = createConnection(channel.environment.SKYDIVE_SETTINGS_SOCKET);
     const lines = createInterface({ input: peer })[Symbol.asyncIterator]();
     peer.write(`${channel.environment.SKYDIVE_SETTINGS_TOKEN}\n`);
-    const snapshot = JSON.parse(
-      (await lines.next()).value as string,
-    ) as Record<string, unknown>;
+    const snapshot = JSON.parse((await lines.next()).value as string) as Record<
+      string,
+      unknown
+    >;
     expect(snapshot).toMatchObject({
       refresh: true,
       hasSettingsWindow: false,

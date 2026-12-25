@@ -149,69 +149,6 @@ function validRasterInk(d: Record<string, unknown>): boolean {
   );
 }
 
-function validDisplayTiles(d: Record<string, unknown>): boolean {
-  if (d.tiles === undefined) return true;
-  if (
-    !Array.isArray(d.tiles) ||
-    d.tiles.length < 2 ||
-    d.tiles.length > 32 ||
-    !isFiniteNumber(d.width) ||
-    !isFiniteNumber(d.height) ||
-    !Number.isSafeInteger(d.width) ||
-    !Number.isSafeInteger(d.height) ||
-    !Array.isArray(d.displays)
-  )
-    return false;
-  const ids = new Set<number>();
-  let rightStrip = false;
-  let boundary = 0;
-  let previousEnd = 0;
-  for (const [i, tile] of d.tiles.entries()) {
-    if (
-      !isRecord(tile) ||
-      !isFiniteNumber(tile.display_id) ||
-      !Number.isInteger(tile.display_id) ||
-      tile.display_id <= 0 ||
-      tile.display_id > 0xffffffff ||
-      ids.has(tile.display_id) ||
-      !isTuple4Numbers(tile.pixel_rect) ||
-      !d.displays.some(
-        (display: unknown) =>
-          isRecord(display) && display.display_id === tile.display_id,
-      )
-    )
-      return false;
-    ids.add(tile.display_id);
-    const [x, y, w, h] = tile.pixel_rect;
-    if (
-      w <= 0 ||
-      h <= 0 ||
-      x < 0 ||
-      y < 0 ||
-      x + w > d.width ||
-      y + h > d.height
-    )
-      return false;
-    if (i === 0) {
-      if (
-        tile.display_id !== d.display_id ||
-        x !== 0 ||
-        y !== 0 ||
-        // Older clients always place the strip below, even for landscape screens.
-        (w === d.width) === (h === d.height)
-      )
-        return false;
-      rightStrip = h === d.height;
-      boundary = rightStrip ? w : h;
-    } else {
-      if ((rightStrip ? x : y) < boundary || (rightStrip ? y : x) < previousEnd)
-        return false;
-      previousEnd = rightStrip ? y + h : x + w;
-    }
-  }
-  return true;
-}
-
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
@@ -805,7 +742,6 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
                   isNonEmptyString(w.app) &&
                   (w.title === undefined || typeof w.title === "string"),
               ))) &&
-          validDisplayTiles(d) &&
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&
           isFiniteNumber(d.cursor.y) &&
