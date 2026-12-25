@@ -326,10 +326,7 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
               : input.url;
         const headers = (init?.headers ?? {}) as Record<string, string>;
         const rawBody = typeof init?.body === "string" ? init.body : "{}";
-        const body = JSON.parse(rawBody) as Record<
-          string,
-          unknown
-        >;
+        const body = JSON.parse(rawBody) as Record<string, unknown>;
         seenRequests.push({ url, headers, body });
         const sse = [
           'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":80}}}\n\n',
@@ -409,10 +406,7 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
               : input.url;
         const headers = (init?.headers ?? {}) as Record<string, string>;
         const rawBody = typeof init?.body === "string" ? init.body : "{}";
-        const body = JSON.parse(rawBody) as Record<
-          string,
-          unknown
-        >;
+        const body = JSON.parse(rawBody) as Record<string, unknown>;
         seenRequests.push({ url, headers, body });
         const sse = [
           'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"Checking screen"}\n\n',
@@ -498,6 +492,90 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
       expect(responses[1]?.ok).toBe(true);
       await new Promise((r) => setTimeout(r, 25));
       expect(shutdownCount).toBe(1);
+    } finally {
+      await ipc.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("propagates customInstructions, pointerSpeedMode, disabled hotkey ('none'), and session.clear_memory over Host IPC", async () => {
+    const initialProvision = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: ":memory:",
+      speech: { enabled: false },
+      preferences: {
+        mode: "drive",
+        launcherShortcut: "",
+        pointerSpeedMode: "fast",
+        customInstructions: "Always confirm before sending email.",
+      },
+    });
+    expect(initialProvision.preferences.launcherShortcut).toBe("none");
+    expect(initialProvision.preferences.pointerSpeedMode).toBe("fast");
+    expect(initialProvision.preferences.customInstructions).toBe(
+      "Always confirm before sending email.",
+    );
+
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        modelName: "fake-v1",
+        launcherShortcut: initialProvision.preferences.launcherShortcut,
+        pointerSpeedMode: initialProvision.preferences.pointerSpeedMode,
+        systemPrompt: initialProvision.preferences.customInstructions,
+      },
+    });
+    await engine.start();
+
+    // Seed a task memory entry so we can verify session.clear_memory wipes it while preserving settings.
+    const turn = engine.memory?.beginTurn("Seeded task");
+    if (turn !== undefined) engine.memory?.endTurn(turn, "completed");
+
+    const ipc = await startHostIpcServer(engine, { initialProvision });
+    try {
+      const updatedProvision = parseHostProvisionPayload({
+        schemaVersion: 1,
+        storageDir: ":memory:",
+        speech: { enabled: false },
+        preferences: {
+          mode: "drive",
+          launcherShortcut: "none",
+          pointerSpeedMode: "deliberate",
+          customInstructions: "Prefer keyboard shortcuts whenever available.",
+        },
+      });
+
+      const { responses } = await sendHostRpc(ipc.socketPath, ipc.authToken, [
+        {
+          id: "u1",
+          method: "host.update_provision",
+          params: { provision: updatedProvision },
+        },
+        { id: "c1", method: "session.clear_memory" },
+      ]);
+
+      const afterUpdate = responses[0]?.result as HostIpcStatusSnapshot;
+      expect(responses[0]?.ok).toBe(true);
+      expect(afterUpdate.launcherShortcut).toBe("none");
+      expect(afterUpdate.pointerSpeedMode).toBe("deliberate");
+      expect(afterUpdate.customInstructions).toBe(
+        "Prefer keyboard shortcuts whenever available.",
+      );
+      expect(engine.getSettingsState().systemPrompt).toBe(
+        "Prefer keyboard shortcuts whenever available.",
+      );
+      expect(engine.getSettingsState().pointerSpeedMode).toBe("deliberate");
+
+      expect(responses[1]?.ok).toBe(true);
+      const afterClear = responses[1]?.result as HostIpcStatusSnapshot;
+      // Clear task memory must preserve user settings while wiping task history!
+      expect(afterClear.customInstructions).toBe(
+        "Prefer keyboard shortcuts whenever available.",
+      );
+      expect(afterClear.pointerSpeedMode).toBe("deliberate");
+      expect(engine.listTasks()).toHaveLength(0);
     } finally {
       await ipc.close();
       await engine.stop("shutdown");

@@ -676,11 +676,16 @@ unsafe fn pump(
                         let _ = UnregisterHotKey(None, 1);
                     }
                     pressed = None;
-                    let result = accelerator(&text).and_then(|(mods, vk)| {
-                        RegisterHotKey(None, 1, mods, vk).map_err(|_| "shortcut_conflict")?;
-                        shortcut = Some(vk);
+                    let trimmed = text.trim();
+                    let result = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                         Ok(())
-                    });
+                    } else {
+                        accelerator(trimmed).and_then(|(mods, vk)| {
+                            RegisterHotKey(None, 1, mods, vk).map_err(|_| "shortcut_conflict")?;
+                            shortcut = Some(vk);
+                            Ok(())
+                        })
+                    };
                     let _ = reply.send(result);
                 }
             }

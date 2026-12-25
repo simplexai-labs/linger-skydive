@@ -56,6 +56,7 @@ mod win_platform {
         bounds: Option<[i32; 4]>,
         peek_display_id: Option<u32>,
         hotkey: bool,
+        pointer_speed_mode: input::PointerSpeedMode,
         host: Option<u32>,
         recent: table::Recent,
     }
@@ -102,6 +103,7 @@ mod win_platform {
                 bounds: None,
                 peek_display_id: None,
                 hotkey: false,
+                pointer_speed_mode: input::PointerSpeedMode::Balanced,
                 host: None,
                 recent: table::Recent::default(),
             })
@@ -446,6 +448,7 @@ mod win_platform {
                 &self.automation,
                 &self.held,
                 self.restricted.is_none(),
+                self.pointer_speed_mode,
             );
             if let Err(reason) = result {
                 if matches!(reason, "user_takeover" | "escape_killswitch") {
@@ -475,8 +478,13 @@ mod win_platform {
         }
         fn shortcut(&mut self, text: &str) -> Result<()> {
             let result = self.hooks.shortcut(text);
-            self.hotkey = result.is_ok();
+            let trimmed = text.trim();
+            let disabled = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none");
+            self.hotkey = result.is_ok() && !disabled;
             result
+        }
+        fn set_pointer_speed_mode(&mut self, mode: &str) {
+            self.pointer_speed_mode = input::PointerSpeedMode::from_str_lossy(mode);
         }
     }
 

@@ -83,6 +83,7 @@ pub trait Backend: Sized {
     fn shortcut(&mut self, _accelerator: &str) -> Result<()> {
         Ok(())
     }
+    fn set_pointer_speed_mode(&mut self, _mode: &str) {}
     fn set_confirm_pending(&mut self, _pending: bool) {}
     fn mic_control(&mut self, _action: &str) -> Result<&'static str> {
         Ok("unavailable")
