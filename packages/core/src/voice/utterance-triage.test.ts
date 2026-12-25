@@ -204,6 +204,20 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         }),
       ).toEqual({ decision: "drop", reason: "ambient_backchannel" });
     }
+    // Legitimate idle commands containing narrative words must NEVER be falsely dropped!
+    for (const validIdleCmd of [
+      "帮我查一下很多人喜欢用的开源笔记软件",
+      "search for where people browse vintage keyboards",
+      "打开淘宝搜索无线鼠标",
+    ]) {
+      expect(
+        triageUtterance(validIdleCmd, {
+          activeTaskRunning: false,
+          mode: "drive",
+          nowMs: 20_000,
+        }),
+      ).toEqual({ decision: "new_task", reason: "inactive_or_non_drive" });
+    }
     expect(
       triageUtterance("打开计算器", {
         activeTaskRunning: false,
@@ -905,6 +919,153 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     expect(snap.speechGateQueuedCount).toBeGreaterThanOrEqual(1);
     expect(snap.partialStopLatencyMs).toBeDefined();
 
+    await host.stop();
+  });
+
+  it("arms the 2.5s anti-starvation cap timer when mid-utterance correction partial re-engages #speechHeld", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://p0-mid-utterance-rehold-cap",
+    });
+    const dispatched: string[] = [];
+    let releaseStep1: (() => void) | undefined;
+    let step1EnteredResolve: (() => void) | undefined;
+    const step1Entered = new Promise<void>((r) => {
+      step1EnteredResolve = r;
+    });
+    let step = 0;
+
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      enableLocalScreenCaptureFallback: false,
+      settings: { mode: "drive" },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+      },
+      liveModel: {
+        async *streamFast() {
+          step += 1;
+          if (step === 1) {
+            step1EnteredResolve?.();
+            await new Promise<void>((r) => {
+              releaseStep1 = r;
+            });
+            yield "press Enter\n";
+            return;
+          }
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+    });
+    await host.start();
+
+    const comp = pair.createCompanionClient();
+    let seq = 1;
+    const pushFrame = (): void => {
+      const s = seq++;
+      comp.sendEnvelope("media.frame.meta", {
+        seq: s,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1000,
+        height: 800,
+        scale: 1,
+        active_display_rect: [0, 0, 1000, 800],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1000, 800],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        frontmost_bundle_id: "com.apple.Safari",
+        frontmost_app: "Safari",
+        capture_pid: 6262,
+        cursor: { x: 100, y: 100 },
+        capture_monotonic_ms: s * 100,
+      });
+      comp.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        s,
+        new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      );
+    };
+    comp.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        for (const c of msg.data.cmds) dispatched.push(c.line);
+        comp.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+          lease_epoch: msg.data.lease_epoch,
+        });
+        pushFrame();
+      }
+    });
+    comp.connect();
+    comp.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 6262,
+      capabilities: ["protocol.v1.1", "speech_gate_ts_v1"],
+    });
+    comp.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    pushFrame();
+
+    const turnP = host.runTurn("按回车提交");
+    await step1Entered;
+
+    vi.useFakeTimers();
+    try {
+      // 1) Initial speech onset arms hold, then non-correction partial releases it.
+      comp.sendEnvelope("voice.speech_onset", { seq: 1 });
+      comp.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: "今天中午",
+      });
+      // 2) Mid-utterance correction pivot re-engages `#speechHeld = true` — MUST arm 2.5s cap timer!
+      comp.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: "今天中午不对",
+      });
+
+      // 3) Release Step 1 (`press Enter`): blocked by re-engaged TS speech gate.
+      releaseStep1?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dispatched).toEqual([]);
+
+      // 4) Even if no final transcript ever arrives, the 2.5s anti-starvation cap MUST unblock `press Enter`!
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(dispatched).toEqual(["press enter"]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const res = await turnP;
+    expect(res.ok).toBe(true);
     await host.stop();
   });
 });
