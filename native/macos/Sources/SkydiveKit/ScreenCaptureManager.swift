@@ -1098,6 +1098,18 @@ struct CaptureWindowExclusions: Equatable, Sendable {
     }
 }
 
+// A stationary screen is healthy if a requested still arrives. Coalesce
+// wake notifications and expire the probe on any stream or power transition.
+struct CaptureWakeProbe: Equatable, Sendable {
+    let power: UInt64
+    let displayGeneration: UInt64
+    let frame: UInt32
+
+    func needsRestart(current: Self, allowed: Bool, switching: Bool) -> Bool {
+        allowed && !switching && self == current
+    }
+}
+
 @available(macOS 14.0, *)
 public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStreamDelegate, SCStreamOutput {
     public typealias FrameHandler = @Sendable (_ jpeg: Data, _ meta: [String: JSONValue], _ seq: UInt32) -> Void
@@ -1184,6 +1196,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var pendingWakeInspectClosures: [@Sendable () -> Void] = []
     private var pendingStreamStopTask: Task<Bool, Never>?
     private var unstoppedStreams: [SCStream] = []
+    private var pendingWakeProbe: CaptureWakeProbe?
+    private var stoppedByUser = false
     private let roiPublishGate = NSLock()
     /// Test hook simulating an active `SCStream.stopCapture()` invocation in headless unit tests [Round-2 P1-7].
     var simulatedStreamStopHookForTesting: (@Sendable () async throws -> Void)?
@@ -2185,6 +2199,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         powerGeneration &+= 1
         isHibernatedState = false
         isRunning = false
+        pendingWakeProbe = nil
+        stoppedByUser = false
         updateDisplayMonitorLocked()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
@@ -2222,6 +2238,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    // A detached stream can already have ended during screen sleep. Keeping
+    // that instance in unstoppedStreams would block every future stream start.
+    static func canRetireStream(after error: Error, detached: Bool, replacing: Bool) -> Bool {
+        // Invalid state isn't proof of a clean stop for a hibernate/drain acknowledgement.
+        let e = error as NSError
+        return detached && replacing && e.domain == SCStreamErrorDomain &&
+            e.code == SCStreamError.Code.attemptToStopStreamState.rawValue
+    }
+
     @discardableResult
     private func launchStreamStopTask(
         _ oldStream: SCStream?,
@@ -2246,6 +2271,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 do {
                     try await candidate.stopCapture()
                 } catch {
+                    if let self, self.stateLock.withLock({
+                        Self.canRetireStream(after: error, detached: self.stream !== candidate,
+                                             replacing: self.isRunning && !self.isHibernatedState && !self.stoppedByUser)
+                    }) {
+                        try? candidate.removeStreamOutput(self, type: .screen)
+                        continue
+                    }
                     stillUnstopped.append(candidate)
                     self?.onError?("scstream_stop_failed: \(error.localizedDescription)")
                     allStopped = false
@@ -2273,6 +2305,56 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             pendingStreamStopTask = task
         }
         return task
+    }
+
+    private func wakeProbeLocked() -> CaptureWakeProbe {
+        CaptureWakeProbe(power: powerGeneration, displayGeneration: frameFence.currentSnapshot().frameGen,
+                         frame: frameSeq)
+    }
+
+    private var canProbeLocked: Bool {
+        isRunning && !isHibernatedState && !stoppedByUser && backgroundTarget == nil &&
+            lastSuppressedReason == nil && pendingPeek == nil
+    }
+
+    func checkCaptureAfterWake(allowed: @escaping @Sendable () -> Bool) {
+        guard allowed() else { return }
+        let probe = stateLock.withLock { () -> CaptureWakeProbe? in
+            guard canProbeLocked, !isSwitchingStream else { return nil }
+            let next = wakeProbeLocked()
+            guard pendingWakeProbe != next else { return nil }
+            pendingWakeProbe = next
+            return next
+        }
+        guard let probe else { return }
+        requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(550)) { [weak self] in
+            guard let self, self.stateLock.withLock({
+                guard self.pendingWakeProbe == probe else { return false }
+                guard self.canProbeLocked, self.wakeProbeLocked() == probe else {
+                    self.pendingWakeProbe = nil
+                    return false
+                }
+                return true
+            }) else { return }
+            let permitted = allowed() && CGPreflightScreenCaptureAccess() &&
+                self.captureAllowed(frontBundle: self.readFrontmostAndCursor().bundleID)
+            let restart = self.stateLock.withLock { () -> (Bool, CGDirectDisplayID?) in
+                guard self.pendingWakeProbe == probe else { return (false, nil) }
+                self.pendingWakeProbe = nil
+                guard probe.needsRestart(current: self.wakeProbeLocked(),
+                                         allowed: permitted && self.canProbeLocked,
+                                         switching: self.isSwitchingStream || self.pendingStreamSwitch)
+                    else { return (false, nil) }
+                self.snapshotSource = nil
+                self.clearFrameLocked()
+                _ = self.frameFence.bumpGeneration()
+                return (true, self.activeDisplayID == 0 ? nil : self.activeDisplayID)
+            }
+            guard restart.0 else { return }
+            self.onDisplayInvalidated?()
+            Task { [weak self] in await self?.startOrSwitchStream(preferredDisplayID: restart.1) }
+        }
     }
 
     public var isHibernated: Bool {
@@ -2808,7 +2890,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
 
         let acquired = stateLock.withLock { () -> Bool in
-            guard isRunning else { return false }
+            guard isRunning, !stoppedByUser else { return false }
             if let peekRequest, pendingPeek?.request != peekRequest, snapshotSource != nil { return false }
             if isSwitchingStream {
                 pendingStreamSwitch = true
@@ -3005,7 +3087,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 guard stopped else { return }
             }
 
-            guard stateLock.withLock({ isRunning }) else { return }
+            guard stateLock.withLock({ isRunning && !stoppedByUser }) else { return }
 
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
@@ -3013,7 +3095,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
             let cursorAtStart = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) } ?? targetDisplay.displayID
             let stillRunning = stateLock.withLock { () -> Bool in
-                guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
+                guard isRunning, !stoppedByUser, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
                 if let peekRequest, usePreference && pendingPeek?.request != peekRequest {
                     pendingStreamSwitch = true
@@ -3370,6 +3452,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         if let target = stateLock.withLock({ backgroundTarget }) {
             markTargetUnavailable(target, source: stream)
+        } else {
+            // Do not let a delayed delegate callback retire a replacement.
+            let retired = stateLock.withLock { () -> Bool in
+                guard self.stream === stream else { return false }
+                let e = error as NSError
+                stoppedByUser = e.domain == SCStreamErrorDomain &&
+                    e.code == SCStreamError.Code.userStopped.rawValue
+                self.stream = nil
+                snapshotSource = nil
+                clearFrameLocked()
+                _ = frameFence.bumpGeneration()
+                return true
+            }
+            if retired { onDisplayInvalidated?() }
         }
         onError?(error.localizedDescription)
     }

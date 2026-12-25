@@ -109,6 +109,11 @@ export interface LiveLoopOptions {
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
+  /** Re-probe a silent native capture before using a cached desktop image. */
+  readonly recoverStaleFrame?: (
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ) => Promise<LiveFrame>;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -194,6 +199,8 @@ interface RecentInstantEntry {
 const FATAL_PERMISSION_ERROR_RE =
   /\b(?:tcc_denied|permission_denied|screen_recording_denied|screen_capture_denied|screen_recording_not_granted|accessibility_denied|accessibility_not_granted|not_authorized|assistive_access)\b|nack:tcc_denied|not allowed (?:to send keystrokes|assistive access)|osascript[\s\S]*\berror\s*1002\b|\(1002\)/i;
 
+export const MAX_CAPTURE_AGE_MS = 1_500;
+
 const STALE_CONTEXT_ERROR_RE =
   /\b(?:stale_context|stale_display_frame|no_frame_mapping)\b/i;
 
@@ -206,7 +213,7 @@ function classifyFatalPermissionError(
   return FATAL_PERMISSION_ERROR_RE.test(trimmed) ? trimmed : undefined;
 }
 
-function isStaleContextError(error: string | undefined): boolean {
+export function isStaleContextError(error: string | undefined): boolean {
   return Boolean(error && STALE_CONTEXT_ERROR_RE.test(error));
 }
 
@@ -402,6 +409,7 @@ export class LiveLoop {
   readonly #beginCascadeStep?: () => void;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
+  readonly #recoverStaleFrame: LiveLoopOptions["recoverStaleFrame"];
   readonly #params: LiveParams;
   readonly #ledger: LiveLedger;
   readonly #history: LiveHistory;
@@ -462,6 +470,7 @@ export class LiveLoop {
     this.#model = options.model;
     this.#executor = options.executor;
     this.#frames = options.frames;
+    this.#recoverStaleFrame = options.recoverStaleFrame;
     this.#cascade = options.cascade;
     this.#controlEnabled = options.controlEnabled ?? (() => true);
     this.#beginCascadeStep = options.beginCascadeStep;
@@ -1456,6 +1465,19 @@ export class LiveLoop {
           input.source,
           input.watchFrame,
         );
+        signal.throwIfAborted();
+        // capture() may return the old cached image on timeout. A speculative
+        // utterance must not delay the final one or dispatch on a stalled feed.
+        if (
+          this.#recoverStaleFrame &&
+          initial.frame &&
+          this.#clock() - initial.frame.ts > MAX_CAPTURE_AGE_MS
+        ) {
+          if (kind !== "task") throw new Error("screen_capture_stalled");
+          initial.frame = await this.#recoverStaleFrame(initial.frame, signal);
+          initial.alreadyAttachedInLedger = false;
+          signal.throwIfAborted();
+        }
         if (initial.frame) {
           this.#history.recordFrame(initial.frame, `initial_${kind}`);
         }
@@ -2587,6 +2609,17 @@ export class LiveLoop {
         guiResults.every((r) => !r.ok && isStaleContextError(r.error));
       if (allGuiFailedStale) {
         const staleReason = guiResults[0]?.error ?? "stale_context";
+        // An action may already have taken effect. Do not replay it when
+        // capture stopped mid-turn, even if a new stream becomes available.
+        const last = this.#frames.latest();
+        if (
+          this.#recoverStaleFrame &&
+          last &&
+          this.#clock() - last.ts > MAX_CAPTURE_AGE_MS
+        ) {
+          await this.#recoverStaleFrame(last, signal);
+          return { steps: step, status: "failed", reason: staleReason };
+        }
         if (
           currentFrame === undefined &&
           this.#frames.latest() === undefined &&

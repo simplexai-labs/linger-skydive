@@ -1047,7 +1047,9 @@ export class LiveFrameStore implements LiveFrameSource {
   waitFresh(
     afterTs: number,
     timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<LiveFreshFrameResult> {
+    if (signal?.aborted) return Promise.resolve({ fresh: false });
     const current = this.#latestFrame;
     if (current && isFrameFreshAfter(current, afterTs)) {
       return Promise.resolve({ frame: current, fresh: true });
@@ -1057,13 +1059,22 @@ export class LiveFrameStore implements LiveFrameSource {
     return new Promise<LiveFreshFrameResult>((resolve) => {
       const waiter: FreshFrameWaiter = {
         afterTs,
-        resolve,
+        resolve: (result) => {
+          signal?.removeEventListener("abort", cancel);
+          resolve(result);
+        },
         timer: setTimeout(() => {
           this.#waiters.delete(waiter);
-          resolve({ frame: this.#latestFrame, fresh: false });
+          waiter.resolve({ frame: this.#latestFrame, fresh: false });
         }, boundedTimeout),
       };
+      const cancel = () => {
+        this.#waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ fresh: false });
+      };
       this.#waiters.add(waiter);
+      signal?.addEventListener("abort", cancel, { once: true });
     });
   }
 

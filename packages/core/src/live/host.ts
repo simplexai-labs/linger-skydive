@@ -139,7 +139,7 @@ import type {
   LiveTurnParseError,
   SkydivePermissionBlockInfo,
 } from "./host/types.js";
-import { LiveLoop } from "./loop.js";
+import { isStaleContextError, LiveLoop, MAX_CAPTURE_AGE_MS } from "./loop.js";
 import {
   LiveMetrics,
   type FullDuplexRuntimeSnapshot,
@@ -867,27 +867,11 @@ export class LiveSkydiveHost extends EventEmitter {
         const now = this.#clock();
         const needsInspect =
           latest === undefined ||
-          now - latest.ts > 1_500 ||
+          now - latest.ts > MAX_CAPTURE_AGE_MS ||
           this.#needsPostWakeInspect ||
           this.#capturePowerState !== "active";
         if (!needsInspect) {
           return false;
-        }
-        // A native stream can be inactive while the host still believes it
-        // is awake. Native wake is idempotent and checks screen permission.
-        if (
-          latest &&
-          now - latest.ts > 1800 &&
-          this.#capturePowerState === "active" &&
-          this.#negotiatedCapabilities.supportsCaptureIdleHibernate &&
-          !this.#privacyHoldActive &&
-          !this.#screenSuspended &&
-          !this.#composition.secureInput
-        ) {
-          this.#server.sendJson("capture.power", {
-            state: "active",
-            reason: "stale_capture",
-          });
         }
         this.#requestImmediateCompanionFrame("frame_capture_requested");
         return true;
@@ -956,6 +940,12 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#customExecutor ?? this.#executor,
       ),
       frames: this.#frameStore,
+      ...(this.#targetOs === "macos" && !this.#customExecutor
+        ? {
+            recoverStaleFrame: (frame: LiveFrame, signal: AbortSignal) =>
+              this.#recoverStaleFrame(frame, signal),
+          }
+        : {}),
       ...(options.navigation && !this.#customExecutor
         ? {
             cascade: new DecisionCascade(
@@ -1996,6 +1986,60 @@ export class LiveSkydiveHost extends EventEmitter {
         reason,
       });
     }
+  }
+
+  async #recoverStaleFrame(
+    old: LiveFrame,
+    signal: AbortSignal,
+  ): Promise<LiveFrame> {
+    const available = () =>
+      !this.#retiring &&
+      this.#companionConnected &&
+      this.#server.isClientConnected &&
+      this.#capturePowerState === "active" &&
+      !this.#privacyHoldActive &&
+      !this.#screenSuspended &&
+      !this.#composition.secureInput;
+    const current = (f?: LiveFrame): f is LiveFrame =>
+      !!f &&
+      !f.secureInput &&
+      f.companionSeq > 0 &&
+      (f.frameGen > old.frameGen ||
+        (f.frameGen === old.frameGen && f.companionSeq > old.companionSeq)) &&
+      (old.captureMonotonicMs === undefined ||
+        f.captureMonotonicMs === undefined ||
+        f.captureMonotonicMs > old.captureMonotonicMs) &&
+      f.ts > old.ts &&
+      this.#clock() - f.ts <= MAX_CAPTURE_AGE_MS;
+
+    signal.throwIfAborted();
+    if (!available() || old.secureInput) throw new Error("screen_capture_stalled");
+    const latest = this.#frameStore.latest();
+    if (current(latest)) return latest;
+    this.#logger.info("skydive.live.capture_recovering", {
+      frameAgeMs: this.#clock() - old.ts,
+    });
+    this.#server.sendJson("computer.label.updated", {
+      state: "thinking",
+      label: "正在恢复屏幕采集…",
+    });
+    if (this.#negotiatedCapabilities.supportsCaptureIdleHibernate) {
+      this.#server.sendJson("capture.power", {
+        state: "active",
+        reason: "stale_capture",
+      });
+    }
+    this.#requestImmediateCompanionFrame("stale_capture");
+    // An identical still refreshes companionSeq even if the image store
+    // deduplicates the JPEG. Never authorize a cached or local fallback image.
+    const result = await this.#frameStore.waitFresh(old.ts, 1_500, signal);
+    signal.throwIfAborted();
+    if (!available() || !result.fresh || !current(result.frame))
+      throw new Error("screen_capture_stalled");
+    this.#logger.info("skydive.live.capture_recovered", {
+      generationChanged: result.frame.frameGen !== old.frameGen,
+    });
+    return result.frame;
   }
 
   #requestImmediateCompanionFrame(reason: string): void {
@@ -3722,7 +3766,13 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#lastError = error;
       if (this.#server.isClientConnected && !this.#retiring) {
         const label =
-          error.length > 64 ? `${error.slice(0, 61)}...` : error;
+          error === "screen_capture_stalled"
+            ? "屏幕采集暂未恢复，任务已停止，请稍后重试"
+            : isStaleContextError(error)
+              ? "画面或操作目标已变化，请确认当前窗口后重试"
+              : error.length > 64
+                ? `${error.slice(0, 61)}...`
+                : error;
         this.#server.sendJson("computer.label.updated", {
           state: "error",
           label,

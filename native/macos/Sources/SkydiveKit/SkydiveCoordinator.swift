@@ -283,6 +283,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var shouldExitOnStop = true
 
     public init(
@@ -345,6 +346,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let obs = lockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = sessionActiveObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         inputTap.stop()
         hotKeyManager.unregister()
         stopHotKey.unregister()
@@ -1150,6 +1152,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func probeCaptureAfterWake() {
+        captureManager.checkCaptureAfterWake { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock {
+                self.isStarted && self.captureEnabledFromSession && self.sessionId != nil &&
+                    !self.voicePrivacy.awaitingUnlock
+            }
+        }
+    }
+
     private func observeWorkspaceActivation() {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
@@ -1172,6 +1184,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                                         at: SkydiveProtocolConstants.monotonicNowMs())
             }
             self.scheduleTextPrivacyProbe()
+            self.probeCaptureAfterWake()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.probeCaptureAfterWake() })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -3478,6 +3496,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
         } else {
             wakeCaptureIfNeeded(reason: reason ?? "host_request", requestId: requestId)
+            if reason == "stale_capture" { probeCaptureAfterWake() }
         }
     }
 
