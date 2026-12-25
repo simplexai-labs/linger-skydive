@@ -210,6 +210,27 @@ export function normalizeUtterancePcm16ForStt(pcm16: Uint8Array): Uint8Array {
   return out;
 }
 
+type SpeculativeSttOutcome =
+  | { readonly status: "ok"; readonly text: string }
+  | {
+      readonly status: "empty";
+      readonly rawText: string;
+      readonly echoGated?: boolean;
+    }
+  | { readonly status: "stop_handled" }
+  | { readonly status: "aborted" };
+
+interface PendingSpeculativeStt {
+  readonly gen: number;
+  readonly voiceGen: number;
+  readonly pcmByteLength: number;
+  readonly slidingWindow: boolean;
+  readonly voicedMs?: number;
+  readonly controller: AbortController;
+  promoted: boolean;
+  promise: Promise<SpeculativeSttOutcome>;
+}
+
 export class VoiceSessionController {
   readonly #vadOptions?: SileroVadOptions;
   #vad: EnergyVAD;
@@ -296,19 +317,16 @@ export class VoiceSessionController {
   #lastAudioSeq = 0;
   #maxTalkCapLogged = false;
   #watchdogTimer?: ReturnType<typeof setTimeout>;
-  readonly #inFlightSttControllers = new Set<AbortController>();
+  #utteranceDispatchSeq = 0;
+  #lastDispatchedUtteranceSeq = 0;
+  #audioStartEpoch = 0;
+  #drainingPause = false;
+  readonly #inFlightSttControllers = new Map<AbortController, number>();
   #speculativePrefetchEnabled: boolean;
   readonly #explicitNoSpeculative: boolean;
   #speculativeGen = 0;
   #speculativeAbort?: AbortController;
-  #speculativePending?: {
-    readonly gen: number;
-    readonly voiceGen: number;
-    readonly pcmByteLength: number;
-    readonly slidingWindow: boolean;
-    readonly voicedMs?: number;
-    readonly promise: Promise<string | undefined>;
-  };
+  #speculativePending?: PendingSpeculativeStt;
   #pauseSignalsReceived = 0;
   #speculativeSttStarted = 0;
   #speculativeTranscriptsEmitted = 0;
@@ -792,8 +810,10 @@ export class VoiceSessionController {
     }
     const nextSampleRate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
     const nextUntilRelease = untilRelease && this.#voiceMode !== "xai-live";
+    this.#audioStartEpoch += 1;
     if (
       this.#recording &&
+      !this.#drainingPause &&
       this.isHandsFree &&
       !nextUntilRelease &&
       this.#sampleRate === nextSampleRate
@@ -803,6 +823,7 @@ export class VoiceSessionController {
       }
       return;
     }
+    this.#drainingPause = false;
     this.#untilRelease = nextUntilRelease;
     this.resetPartialStopState();
     if (!this.#speculativePending?.slidingWindow) {
@@ -1579,9 +1600,21 @@ export class VoiceSessionController {
       return undefined;
     }
 
+    const startEpoch = this.#audioStartEpoch;
     if (!this.#insideMicVadWorker && this.#pendingAsyncVadOps > 0) {
-      await this.#micVadQueue;
-      if (this.#disposed || this.#generation !== captureGen) {
+      this.#drainingPause = true;
+      try {
+        await this.#micVadQueue;
+      } finally {
+        if (this.#audioStartEpoch === startEpoch) {
+          this.#drainingPause = false;
+        }
+      }
+      if (
+        this.#disposed ||
+        this.#generation !== captureGen ||
+        this.#audioStartEpoch !== startEpoch
+      ) {
         return undefined;
       }
     }
@@ -1654,6 +1687,7 @@ export class VoiceSessionController {
       return;
     }
     this.#untilRelease = false;
+    this.#drainingPause = false;
     // A final VAD dispatch may already be awaiting a prefetch. Invalidate its
     // generation before aborting so it cannot retry the discarded recording.
     if (this.#voiceMode === "xai-live") this.#cancelSpeculativePrefetch();
@@ -1707,11 +1741,23 @@ export class VoiceSessionController {
       return undefined;
     }
 
+    const startEpoch = this.#audioStartEpoch;
     // Drain any in-flight async Silero VAD predictions before flushing so
     // trailing mic PCM chunks queued right before `handleAudioEnd` are never lost.
     if (!this.#insideMicVadWorker && this.#pendingAsyncVadOps > 0) {
-      await this.#micVadQueue;
-      if (this.#disposed || this.#generation !== captureGen) {
+      this.#drainingPause = true;
+      try {
+        await this.#micVadQueue;
+      } finally {
+        if (this.#audioStartEpoch === startEpoch) {
+          this.#drainingPause = false;
+        }
+      }
+      if (
+        this.#disposed ||
+        this.#generation !== captureGen ||
+        this.#audioStartEpoch !== startEpoch
+      ) {
         return undefined;
       }
     }
@@ -1857,6 +1903,9 @@ export class VoiceSessionController {
     this.#cancelSpeculativePrefetch();
     this.#generation += 1;
     this.#sessionId = nextSessionId ?? `voice-${this.#generation}`;
+    this.#utteranceDispatchSeq = 0;
+    this.#lastDispatchedUtteranceSeq = 0;
+    this.#drainingPause = false;
     this.resetPartialStopState();
     this.#clearWatchdog();
     this.#untilRelease = false;
@@ -1880,10 +1929,19 @@ export class VoiceSessionController {
   }
 
   #abortAllInFlightStt(reason?: Error): void {
-    for (const ctrl of this.#inFlightSttControllers) {
+    for (const ctrl of this.#inFlightSttControllers.keys()) {
       ctrl.abort(reason);
     }
     this.#inFlightSttControllers.clear();
+  }
+
+  #abortOlderInFlightStt(newerSeq: number): void {
+    for (const [ctrl, seq] of [...this.#inFlightSttControllers.entries()]) {
+      if (seq < newerSeq) {
+        this.#inFlightSttControllers.delete(ctrl);
+        ctrl.abort(new Error("superseded_by_newer_utterance"));
+      }
+    }
   }
 
   #zeroAndClearManualChunks(): void {
@@ -2259,7 +2317,20 @@ export class VoiceSessionController {
     const controller = new AbortController();
     this.#speculativeAbort = controller;
 
-    const promise = (async (): Promise<string | undefined> => {
+    const entry: PendingSpeculativeStt = {
+      gen: specGen,
+      voiceGen: expectedVoiceGen,
+      pcmByteLength,
+      slidingWindow,
+      ...(options?.voicedMs !== undefined
+        ? { voicedMs: options.voicedMs }
+        : {}),
+      controller,
+      promoted: false,
+      promise: Promise.resolve({ status: "aborted" }),
+    };
+
+    entry.promise = (async () => {
       try {
         const targetRate = adapter.preferredSampleRate ?? this.#sampleRate;
         const resampledPcm =
@@ -2275,13 +2346,24 @@ export class VoiceSessionController {
           controller.signal.aborted ||
           this.#disposed ||
           this.#generation !== expectedVoiceGen ||
-          this.#speculativeGen !== specGen
+          (!entry.promoted && this.#speculativeGen !== specGen)
         ) {
-          return undefined;
+          return { status: "aborted" as const };
         }
         const text = stripSenseVoiceTags(res.text);
-        if (text.length === 0 || this.#isSpeakerEchoGated()) {
-          return undefined;
+        if (
+          text.length === 0 ||
+          !/[\p{L}\p{N}]/u.test(text) ||
+          (text.length <= 12 && !CJK_OR_ASCII_ALNUM_RE.test(text))
+        ) {
+          return { status: "empty" as const, rawText: res.text };
+        }
+        if (this.#isSpeakerEchoGated()) {
+          return {
+            status: "empty" as const,
+            rawText: res.text,
+            echoGated: true,
+          };
         }
         if (slidingWindow && this.#busyPeekCount === 1) {
           const compact = text
@@ -2292,19 +2374,21 @@ export class VoiceSessionController {
             isSpokenStop(text, true) ||
             isSpokenStop(text, false);
         }
-        this.#speculativeTranscriptsEmitted += 1;
-        this.#onSpeculativeTranscript?.(text, specGen);
         if (this.handleStopPartial(text)) {
-          return undefined;
+          return { status: "stop_handled" as const };
         }
         if (!this.#isAgentBusy() && isSpokenStop(text, false)) {
           this.#speculativeStopPreemptions += 1;
           this.#onSpeculativeCancelled?.(specGen, "spoken_stop");
-          return text;
+          return { status: "ok" as const, text };
         }
-        return text;
+        if (!entry.promoted) {
+          this.#speculativeTranscriptsEmitted += 1;
+          this.#onSpeculativeTranscript?.(text, specGen);
+        }
+        return { status: "ok" as const, text };
       } catch {
-        return undefined;
+        return { status: "aborted" as const };
       } finally {
         if (this.#speculativeAbort === controller) {
           this.#speculativeAbort = undefined;
@@ -2312,16 +2396,7 @@ export class VoiceSessionController {
       }
     })();
 
-    this.#speculativePending = {
-      gen: specGen,
-      voiceGen: expectedVoiceGen,
-      pcmByteLength,
-      slidingWindow,
-      ...(options?.voicedMs !== undefined
-        ? { voicedMs: options.voicedMs }
-        : {}),
-      promise,
-    };
+    this.#speculativePending = entry;
   }
 
   #sanitizeFinalTranscript(
@@ -2364,6 +2439,7 @@ export class VoiceSessionController {
     if (!adapter || pcm.byteLength < 2) {
       return undefined;
     }
+    const utteranceSeq = ++this.#utteranceDispatchSeq;
 
     // Full-utterance finalization guard (§18.1):
     // - Mid-speech sliding-window snapshots (`slidingWindow === true`) are ONLY
@@ -2398,7 +2474,18 @@ export class VoiceSessionController {
 
       if (canReuse) {
         this.#speculativePending = undefined;
-        const specRaw = await pendingSpec.promise;
+        pendingSpec.promoted = true;
+        const promotedController = pendingSpec.controller;
+        if (this.#speculativeAbort === promotedController) {
+          this.#speculativeAbort = undefined;
+        }
+        this.#inFlightSttControllers.set(promotedController, utteranceSeq);
+        let specOutcome: SpeculativeSttOutcome;
+        try {
+          specOutcome = await pendingSpec.promise;
+        } finally {
+          this.#inFlightSttControllers.delete(promotedController);
+        }
         if (this.#disposed || this.#generation !== expectedGen) {
           this.#logger.info("skydive.voice.final_discarded", {
             reason: this.#disposed ? "disposed" : "generation_mismatch",
@@ -2407,11 +2494,42 @@ export class VoiceSessionController {
           });
           return undefined;
         }
-        if (specRaw !== undefined && pendingSpec.gen === this.#speculativeGen) {
-          const specText = this.#sanitizeFinalTranscript(specRaw, expectedGen);
+        if (utteranceSeq < this.#lastDispatchedUtteranceSeq) {
+          this.#logger.info("skydive.voice.final_discarded", {
+            reason: "superseded_by_newer_utterance",
+            utteranceSeq,
+            lastDispatchedSeq: this.#lastDispatchedUtteranceSeq,
+            expectedGen,
+            currentGen: this.#generation,
+          });
+          return undefined;
+        }
+        if (specOutcome.status === "stop_handled") {
+          this.#lastDispatchedUtteranceSeq = utteranceSeq;
+          this.#abortOlderInFlightStt(utteranceSeq);
+          return undefined;
+        }
+        if (specOutcome.status === "empty") {
+          if (!specOutcome.echoGated) {
+            this.#sanitizeFinalTranscript(specOutcome.rawText, expectedGen);
+          } else {
+            this.#onNoSpeech?.("empty_transcript");
+          }
+          return undefined;
+        }
+        if (
+          specOutcome.status === "ok" &&
+          (pendingSpec.promoted || pendingSpec.gen === this.#speculativeGen)
+        ) {
+          const specText = this.#sanitizeFinalTranscript(
+            specOutcome.text,
+            expectedGen,
+          );
           if (!specText) {
             return undefined;
           }
+          this.#lastDispatchedUtteranceSeq = utteranceSeq;
+          this.#abortOlderInFlightStt(utteranceSeq);
           if (isSpokenStop(specText, this.#isAgentBusy())) {
             this.#onStopRequested("user_stop");
             return specText;
@@ -2419,13 +2537,24 @@ export class VoiceSessionController {
           this.#onTranscript(specText);
           return specText;
         }
+        if (promotedController.signal.aborted) {
+          this.#logger.info("skydive.voice.final_discarded", {
+            reason:
+              utteranceSeq < this.#lastDispatchedUtteranceSeq
+                ? "superseded_by_newer_utterance"
+                : "stt_aborted",
+            expectedGen,
+            currentGen: this.#generation,
+          });
+          return undefined;
+        }
       } else {
         this.#cancelSpeculativePrefetch(false, "superseded");
       }
     }
 
     const controller = new AbortController();
-    this.#inFlightSttControllers.add(controller);
+    this.#inFlightSttControllers.set(controller, utteranceSeq);
     try {
       const targetRate = adapter.preferredSampleRate ?? this.#sampleRate;
       const resampledPcm =
@@ -2437,17 +2566,28 @@ export class VoiceSessionController {
       const res = await adapter.transcribe(wav, {
         signal: controller.signal,
       });
-      if (
-        controller.signal.aborted ||
-        this.#disposed ||
-        this.#generation !== expectedGen
-      ) {
+      this.#inFlightSttControllers.delete(controller);
+      if (this.#disposed || this.#generation !== expectedGen) {
         this.#logger.info("skydive.voice.final_discarded", {
-          reason: this.#disposed
-            ? "disposed"
-            : controller.signal.aborted
-              ? "stt_aborted"
-              : "generation_mismatch",
+          reason: this.#disposed ? "disposed" : "generation_mismatch",
+          expectedGen,
+          currentGen: this.#generation,
+        });
+        return undefined;
+      }
+      if (utteranceSeq < this.#lastDispatchedUtteranceSeq) {
+        this.#logger.info("skydive.voice.final_discarded", {
+          reason: "superseded_by_newer_utterance",
+          utteranceSeq,
+          lastDispatchedSeq: this.#lastDispatchedUtteranceSeq,
+          expectedGen,
+          currentGen: this.#generation,
+        });
+        return undefined;
+      }
+      if (controller.signal.aborted) {
+        this.#logger.info("skydive.voice.final_discarded", {
+          reason: "stt_aborted",
           expectedGen,
           currentGen: this.#generation,
         });
@@ -2458,6 +2598,8 @@ export class VoiceSessionController {
         return undefined;
       }
 
+      this.#lastDispatchedUtteranceSeq = utteranceSeq;
+      this.#abortOlderInFlightStt(utteranceSeq);
       if (isSpokenStop(text, this.#isAgentBusy())) {
         this.#onStopRequested("user_stop");
         return text;
@@ -2465,7 +2607,20 @@ export class VoiceSessionController {
       this.#onTranscript(text);
       return text;
     } catch {
+      this.#inFlightSttControllers.delete(controller);
       if (
+        !this.#disposed &&
+        this.#generation === expectedGen &&
+        utteranceSeq < this.#lastDispatchedUtteranceSeq
+      ) {
+        this.#logger.info("skydive.voice.final_discarded", {
+          reason: "superseded_by_newer_utterance",
+          utteranceSeq,
+          lastDispatchedSeq: this.#lastDispatchedUtteranceSeq,
+          expectedGen,
+          currentGen: this.#generation,
+        });
+      } else if (
         controller.signal.aborted ||
         this.#disposed ||
         this.#generation !== expectedGen

@@ -117,17 +117,114 @@ export const MAC_APP_ALIASES: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const PROTECTED_MAC_OPEN_NAMES = new Set([
+  "keychain",
   "keychain access",
+  "钥匙串",
   "钥匙串访问",
   "passwords",
   "密码",
+  "system settings",
+  "system preferences",
+  "settings",
+  "系统设置",
+  "系统偏好设置",
+  "设置",
   "1password",
   "1password 7",
   "bitwarden",
+  "keepass",
   "keepassxc",
   "lastpass",
   "dashlane",
 ]);
+
+export const WINDOWS_APP_ALIASES: Readonly<Record<string, string>> =
+  Object.freeze({
+    calc: "Calculator",
+    calculator: "Calculator",
+    计算器: "Calculator",
+    notepad: "Notepad",
+    记事本: "Notepad",
+    备忘录: "Notepad",
+    notes: "Notepad",
+    mspaint: "Paint",
+    paint: "Paint",
+    "ms paint": "Paint",
+    画图: "Paint",
+    画板: "Paint",
+    白板: "Paint",
+    explorer: "Explorer",
+    "file explorer": "Explorer",
+    "windows explorer": "Explorer",
+    文件资源管理器: "Explorer",
+    资源管理器: "Explorer",
+    访达: "Explorer",
+    finder: "Explorer",
+    chrome: "Google Chrome",
+    "google chrome": "Google Chrome",
+    谷歌浏览器: "Google Chrome",
+    浏览器: "Google Chrome",
+    browser: "Google Chrome",
+    msedge: "Microsoft Edge",
+    edge: "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+    code: "Visual Studio Code",
+    vscode: "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    wt: "Windows Terminal",
+    "windows terminal": "Windows Terminal",
+    终端: "Windows Terminal",
+    terminal: "Windows Terminal",
+    微信: "WeChat",
+    wechat: "WeChat",
+    飞书: "Lark",
+    lark: "Lark",
+    feishu: "Feishu",
+    钉钉: "DingTalk",
+    dingtalk: "DingTalk",
+    slack: "Slack",
+    spotify: "Spotify",
+    notion: "Notion",
+    outlook: "Outlook",
+    olk: "Outlook",
+    mail: "Outlook",
+    邮件: "Outlook",
+    calendar: "Outlook",
+    日历: "Outlook",
+    settings: "Settings",
+    "windows settings": "Settings",
+    "system settings": "Settings",
+    "system preferences": "Settings",
+    系统设置: "Settings",
+    系统偏好设置: "Settings",
+    设置: "Settings",
+    control: "Control Panel",
+    "control panel": "Control Panel",
+    控制面板: "Control Panel",
+  });
+
+export function resolveWindowsAppName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return trimmed;
+  const collapsed = trimmed.replace(/\s+/gu, " ");
+  const lower = collapsed.toLowerCase();
+  const direct = WINDOWS_APP_ALIASES[collapsed] ?? WINDOWS_APP_ALIASES[lower];
+  if (direct) return direct;
+  const noSuffix = collapsed.replace(/\.(?:exe|app)$/i, "").trim();
+  const lowerNoSuffix = noSuffix.toLowerCase();
+  const mapped =
+    WINDOWS_APP_ALIASES[noSuffix] ?? WINDOWS_APP_ALIASES[lowerNoSuffix];
+  if (mapped) return mapped;
+  if (
+    /\.(?:exe|app)$/i.test(collapsed) &&
+    !/[/\\:]/.test(collapsed) &&
+    noSuffix.length > 0
+  ) {
+    return noSuffix;
+  }
+  return trimmed;
+}
 
 export function resolveMacAppName(rawName: string): string {
   const trimmed = rawName.trim();
@@ -881,13 +978,6 @@ export class CompanionExecutor implements LiveExecutor {
 
   get inFlightReceiptCount(): number {
     return this.#pendingReceipts.size;
-  }
-
-  hasPendingReceipt(cmdId?: string): boolean {
-    if (cmdId === undefined) {
-      return this.#pendingReceipts.size > 0;
-    }
-    return this.#pendingReceipts.has(cmdId);
   }
 
   get hasPendingConfirmation(): boolean {
@@ -1983,6 +2073,7 @@ export class CompanionExecutor implements LiveExecutor {
     let approvedGrant: ApprovedGuardianGrant | undefined;
     const isHostDirectOpen =
       this.#enableHostDirectOpen &&
+      this.#targetOs === "macos" &&
       process.platform === "darwin" &&
       mode !== "dry-run" &&
       (cmd.verb === "open_app" || cmd.verb === "open_url");
@@ -2030,6 +2121,7 @@ export class CompanionExecutor implements LiveExecutor {
 
     if (
       this.#enableHostDirectOpen &&
+      this.#targetOs === "macos" &&
       process.platform === "darwin" &&
       mode !== "dry-run" &&
       (cmd.verb === "open_app" || cmd.verb === "open_url")
@@ -2945,7 +3037,9 @@ export class CompanionExecutor implements LiveExecutor {
       case "open_app": {
         const rawApp = String(cmd.args.app ?? "").trim();
         const app =
-          process.platform === "darwin" ? resolveMacAppName(rawApp) : rawApp;
+          this.#targetOs === "windows"
+            ? resolveWindowsAppName(rawApp)
+            : resolveMacAppName(rawApp);
         return {
           cmds: [
             {
@@ -4109,7 +4203,9 @@ export class CompanionExecutor implements LiveExecutor {
       case "open_app": {
         const rawApp = String(cmd.args.app ?? "").trim();
         const text =
-          process.platform === "darwin" ? resolveMacAppName(rawApp) : rawApp;
+          this.#targetOs === "windows"
+            ? resolveWindowsAppName(rawApp)
+            : resolveMacAppName(rawApp);
         parsed = {
           line: cmd.raw,
           verb: "open",

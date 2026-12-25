@@ -6,9 +6,18 @@ import { encodeWebSocketFrame, OPCODE_TEXT } from "../transport/rfc6455.js";
 import {
   DEFAULT_GEMINI_LIVE_INSTRUCTIONS,
   GeminiLiveVoiceProvider,
+  liveCommandToParsedOutcome,
+  splitKeyCombo,
   type GeminiGatedActionLineEvent,
   type GeminiLiveSocket,
 } from "./gemini-live-provider.js";
+import { LiveSkydiveHost } from "../live/host.js";
+import {
+  BINARY_KIND_MIC_PCM16,
+  type HostToCompanionMessage,
+  type SkydiveMode,
+} from "../protocol/types.js";
+import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "./realtime-provider.js";
 import { SILERO_VAD_WINDOW_SAMPLES, SileroVAD } from "./silero-vad.js";
 import { SonioxRealtimeSttAdapter } from "./soniox-stt-adapter.js";
@@ -469,5 +478,543 @@ describe("VoiceSessionController onNoSpeech release guard", () => {
       "clear",
     ]);
     await gemProvider.close();
+  });
+
+  it("rejects out-of-order late STT completions, updates hasInFlightStt before callbacks, preserves recording on pause-drain restart, and promotes pendingSpec without duplicate STT calls", async () => {
+    // A. Out-of-order STT completion rejection + hasInFlightStt cleared before callbacks
+    const infoLogs: Array<{ event: string; fields?: Record<string, unknown> }> =
+      [];
+    const transcripts: string[] = [];
+    const inFlightDuringTranscript: boolean[] = [];
+    const inFlightDuringNoSpeech: boolean[] = [];
+    let callNum = 0;
+    let resolveFirst!: (val: { text: string; durationMs: number }) => void;
+    let firstSignalAborted = false;
+
+    const ctrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      useNeuralVad: false,
+      speculativePrefetchEnabled: false,
+      vadOptions: { startMs: 40, hangoverMs: 80, speculativePauseMs: 0 },
+      logger: {
+        info: (event, fields) => infoLogs.push({ event, fields }),
+        warn: () => {},
+        error: () => {},
+      },
+      sttAdapter: {
+        id: "ooo-stt",
+        async transcribe(_wav, opts) {
+          callNum += 1;
+          if (callNum === 1) {
+            opts?.signal?.addEventListener("abort", () => {
+              firstSignalAborted = true;
+            });
+            // Intentionally ignore signal rejection so we also verify the monotonic seq guard!
+            return new Promise((resolve) => {
+              resolveFirst = resolve;
+            });
+          }
+          if (callNum === 2) {
+            return { text: "打开日历", durationMs: 10 };
+          }
+          return { text: "。", durationMs: 5 };
+        },
+      },
+      isAgentBusy: () => false,
+      onSpeculativeTranscript: () => {},
+      onSendAudioClear: () => {},
+      onTranscript: (t) => {
+        inFlightDuringTranscript.push(ctrl.hasInFlightStt);
+        transcripts.push(t);
+      },
+      onNoSpeech: () => {
+        inFlightDuringNoSpeech.push(ctrl.hasInFlightStt);
+      },
+      onStopRequested: () => {},
+    });
+
+    ctrl.handleAudioStart(24_000, false);
+    let seq = 1;
+    // Utterance 1 (160ms tone + 120ms silence) -> callNum 1 (slow)
+    for (let i = 0; i < 4; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    expect(callNum).toBe(1);
+    expect(ctrl.hasInFlightStt).toBe(true);
+
+    // Utterance 2 (160ms tone + 120ms silence) -> callNum 2 (resolves immediately!)
+    for (let i = 0; i < 4; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Utterance 2 dispatched, aborted Utterance 1's controller BEFORE onTranscript, so hasInFlightStt was false!
+    expect(transcripts).toEqual(["打开日历"]);
+    expect(firstSignalAborted).toBe(true);
+    expect(inFlightDuringTranscript).toEqual([false]);
+
+    // Late resolution of Utterance 1 MUST be discarded as superseded_by_newer_utterance!
+    resolveFirst({ text: "打开计算器", durationMs: 500 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(transcripts).toEqual(["打开日历"]);
+    expect(
+      infoLogs.some(
+        (l) =>
+          l.event === "skydive.voice.final_discarded" &&
+          l.fields?.reason === "superseded_by_newer_utterance",
+      ),
+    ).toBe(true);
+
+    // Utterance 3 (empty punctuation transcript) -> hasInFlightStt is false inside onNoSpeech!
+    for (let i = 0; i < 4; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(inFlightDuringNoSpeech).toEqual([false]);
+    ctrl.dispose();
+
+    // B. pendingSpec promotion + "empty" prefetch avoids duplicate HTTP STT POST
+    let specCalls = 0;
+    let releasePromotedSpec!: () => void;
+    const specTranscripts: string[] = [];
+    const specNoSpeech: string[] = [];
+    const specResponses = ["打开备忘录", "<|BGM|>"];
+
+    const specCtrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      useNeuralVad: false,
+      speculativePrefetchEnabled: true,
+      slidingWindowPartialSttMs: 10_000, // isolate pause-based speculative prefetch
+      vadOptions: {
+        startMs: 40,
+        speculativePauseMs: 80,
+        hangoverMs: 160,
+      },
+      sttAdapter: {
+        id: "spec-promote-stt",
+        async transcribe(_wav, opts) {
+          specCalls += 1;
+          const reply = specResponses.shift() ?? "";
+          if (specCalls === 1) {
+            await new Promise<void>((resolve, reject) => {
+              releasePromotedSpec = resolve;
+              opts?.signal?.addEventListener("abort", () =>
+                reject(new Error("aborted")),
+              );
+            });
+          }
+          return { text: reply, durationMs: 10 };
+        },
+      },
+      isAgentBusy: () => false,
+      onSpeculativeTranscript: () => {},
+      onSendAudioClear: () => {},
+      onTranscript: (t) => specTranscripts.push(t),
+      onNoSpeech: (r) => specNoSpeech.push(r),
+      onStopRequested: () => {},
+    });
+
+    specCtrl.handleAudioStart(24_000, false);
+    seq = 1;
+    for (let i = 0; i < 4; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    // 80ms silence triggers speculative_pause (#1)
+    for (let i = 0; i < 2; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    expect(specCalls).toBe(1);
+    // Another 80ms silence triggers VAD end -> promotes in-flight speculative STT!
+    for (let i = 0; i < 2; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    expect(specCtrl.hasInFlightStt).toBe(true);
+    // handleSpeechResumed MUST NOT abort the promoted final STT!
+    specCtrl.handleSpeechResumed();
+    releasePromotedSpec();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(specCalls).toBe(1);
+    expect(specTranscripts).toEqual(["打开备忘录"]);
+
+    // Second utterance: pause prefetch resolves to "<|BGM|>" ("empty") -> VAD end MUST NOT re-POST!
+    for (let i = 0; i < 4; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    for (let i = 0; i < 2; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(specCalls).toBe(2);
+    for (let i = 0; i < 2; i += 1) {
+      specCtrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(specCalls).toBe(2); // zero duplicate HTTP STT POST!
+    expect(specNoSpeech).toEqual(["empty_transcript"]);
+    specCtrl.dispose();
+
+    // C. #audioStartEpoch pause-drain guard: handleAudioStart during async flushActiveUtteranceOnPause
+    let releasePredict!: () => void;
+    let blockNextPredict = false;
+    const asyncCtrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      neuralVadFactory: () => ({
+        async predict() {
+          if (blockNextPredict) {
+            await new Promise<void>((r) => {
+              releasePredict = r;
+            });
+          }
+          return 0.05;
+        },
+        reset() {},
+      }),
+      sttAdapter: {
+        id: "pause-drain-stt",
+        async transcribe() {
+          return { text: "ok", durationMs: 5 };
+        },
+      },
+      isAgentBusy: () => false,
+      onSpeculativeTranscript: () => {},
+      onSendAudioClear: () => {},
+      onTranscript: () => {},
+      onStopRequested: () => {},
+    });
+    await asyncCtrl.waitForVadIdle();
+    asyncCtrl.handleAudioStart(24_000, false);
+    blockNextPredict = true;
+    asyncCtrl.handleMicPcm16(makeToneChunk(8000, 40), 1);
+    await new Promise((r) => setTimeout(r, 5));
+    const pausePromise = asyncCtrl.flushActiveUtteranceOnPause();
+    // Restart audio BEFORE async VAD queue finishes draining
+    asyncCtrl.handleAudioStart(24_000, false);
+    blockNextPredict = false;
+    releasePredict();
+    await pausePromise;
+    expect(asyncCtrl.isRecording).toBe(true);
+    asyncCtrl.dispose();
+  });
+
+  it("blocks uncolored circle in Guide mode on Gemini Live, validates ellipse/circle/box bounds, handles literal + keys, and permits Guide-mode switch_display", async () => {
+    // 1. splitKeyCombo literal "+" handling & empty rejection
+    expect(splitKeyCombo("+")).toEqual(["+"]);
+    expect(splitKeyCombo("cmd++")).toEqual(["cmd", "+"]);
+    expect(splitKeyCombo("ctrl + shift + +")).toEqual(["ctrl", "shift", "+"]);
+    expect(() => splitKeyCombo("   ")).toThrow("key combo must not be empty");
+    expect(() => splitKeyCombo("cmd+")).toThrow(/Malformed key combo/);
+
+    // 2. Direct liveCommandToParsedOutcome dimension & perimeter checks
+    const badBox = liveCommandToParsedOutcome({
+      verb: "box",
+      kind: "overlay",
+      args: { x: 100, y: 100, w: 0, h: 200, color: "sky" },
+      raw: "box 100 100 0 200 color=sky",
+    });
+    expect(badBox.ok).toBe(false);
+    if (!badBox.ok) expect(badBox.code).toBe("COORDINATE_OUT_OF_RANGE");
+
+    // 3. GeminiLiveVoiceProvider end-to-end SafetyGate + dual-parser parity
+    let wsTextListener: ((data: string) => void) | undefined;
+    const mockGemWs: GeminiLiveSocket = {
+      isOpen: true,
+      sendText() {},
+      on(evt: string, cb: (arg: never) => void) {
+        if (evt === "text") wsTextListener = cb as (data: string) => void;
+        return mockGemWs;
+      },
+      async close() {},
+      abort() {},
+    };
+
+    let currentMode: SkydiveMode = "guide";
+    const events: GeminiGatedActionLineEvent[] = [];
+    const gemProvider = new GeminiLiveVoiceProvider(
+      {
+        apiKey: "gem-key",
+        webSocketUrl: "ws://127.0.0.1:19889/gem",
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+        socketFactory: async () => mockGemWs,
+      },
+      {
+        sessionId: "s-gem-parity",
+        generation: 1,
+        getUserMode: () => currentMode,
+        onAudioDelta: () => {},
+        onSpeechStarted: () => {},
+        onTranscript: () => {},
+        onAssistantText: () => {},
+        onStopRequested: () => {},
+        onError: () => {},
+        onModelActionLine: (evt) => {
+          events.push(evt);
+        },
+      },
+    );
+    await gemProvider.connect();
+
+    // In Guide mode: uncolored 3-arg `circle 500 500 80` is GUI acting -> MUST BE BLOCKED!
+    // Colored `circle 500 500 80 color=sky` and `switch_display next` -> MUST BE ALLOWED!
+    wsTextListener?.(
+      JSON.stringify({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                text: [
+                  "circle 500 500 80",
+                  "circle 500 500 80 color=sky",
+                  "switch_display next",
+                ].join("\n"),
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      }),
+    );
+    await gemProvider.waitForActionQueue();
+    expect(events).toHaveLength(3);
+    expect(events[0]!.parsed.ok).toBe(true);
+    if (events[0]!.parsed.ok) {
+      expect(events[0]!.parsed.command.category).toBe("acting");
+    }
+    expect(events[0]!.allowed).toBe(false);
+    expect(events[0]!.blockedReason).toBe("guide_mode_acting_denied");
+    expect(events[1]!.allowed).toBe(true);
+    expect(events[2]!.allowed).toBe(true);
+
+    // Switch to Drive mode: test `press "+"`, `hotkey "cmd++"`, valid `ellipse 500 500 80 40`,
+    // and out-of-bounds `ellipse 950 500 80 40` / `circle 30 500 80`!
+    events.length = 0;
+    currentMode = "drive";
+    wsTextListener?.(
+      JSON.stringify({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                text: [
+                  'press "+"',
+                  'hotkey "cmd++"',
+                  "ellipse 500 500 80 40",
+                  "ellipse 950 500 80 40",
+                  "circle 30 500 80",
+                ].join("\n"),
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      }),
+    );
+    await gemProvider.waitForActionQueue();
+    expect(events).toHaveLength(5);
+    expect(events[0]!.parsed.ok && events[0]!.parsed.command.keys).toEqual([
+      "+",
+    ]);
+    expect(events[0]!.allowed).toBe(true);
+    expect(events[1]!.parsed.ok && events[1]!.parsed.command.keys).toEqual([
+      "cmd",
+      "+",
+    ]);
+    expect(events[1]!.allowed).toBe(true);
+    expect(events[2]!.parsed.ok).toBe(true);
+    expect(events[2]!.allowed).toBe(true);
+    expect(events[3]!.parsed.ok).toBe(false);
+    expect(events[3]!.blockedReason).toBe("COORDINATE_OUT_OF_RANGE");
+    expect(events[4]!.parsed.ok).toBe(false);
+    expect(events[4]!.blockedReason).toBe("COORDINATE_OUT_OF_RANGE");
+    await gemProvider.close();
+
+    // 4. LiveSkydiveHost: Guide-mode executeDirectActionLine permits switch_display while blocking click
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      settings: { mode: "guide", voiceMode: "off" },
+    });
+    await host.start();
+    const blockedClick = await host.executeDirectActionLine("click 500 500");
+    expect(blockedClick).toEqual({
+      ok: false,
+      verb: "click",
+      error: "guide_mode_readonly",
+    });
+    const switchRes = await host.executeDirectActionLine("switch_display next");
+    expect(switchRes.error).not.toBe("guide_mode_readonly");
+    expect(switchRes.verb).toBe("switch_display");
+    await host.stop("shutdown");
+  });
+
+  it("keeps speech_hold_v2 epoch synced on server-hands-free speech_onset while held, interrupts cloud realtime on single-Escape without escPaused, and stops session-wide stale_lease_epoch", async () => {
+    // 1. Server hands-free speech_hold_v2 epoch sync when host speech hold is ALREADY true
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    let releaseStt!: () => void;
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      settings: {
+        mode: "drive",
+        voiceMode: "local-live",
+        speculativeVoicePrefetch: false,
+      },
+      neuralVadFactory: false,
+      sttAdapter: {
+        id: "hold-sync-stt",
+        async transcribe() {
+          await new Promise<void>((r) => {
+            releaseStt = r;
+          });
+          return { text: "嗯", durationMs: 20 }; // ambient backchannel -> triage "drop"
+        },
+      },
+      liveModel: {
+        get lastTtftMs() {
+          return 5;
+        },
+        get lastUsage() {
+          return undefined;
+        },
+        async *streamFast() {
+          await new Promise((r) => setTimeout(r, 200));
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          return { content: "{}", elapsedMs: 5 };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+
+    await host.start();
+    const companion = createCompanionClient();
+    const holdMsgs: Array<{
+      readonly hold_epoch: number;
+      readonly held: boolean;
+      readonly speech_seq?: number;
+    }> = [];
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.hold") {
+        holdMsgs.push(msg.data);
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 4242,
+      capabilities: ["protocol.v1.1", "speech_hold_v2", "mic_control"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+
+    // Start an active Drive task so host is busy (enabling barge-in -> #holdForSpeech)
+    const turnPromise = host.runTurn("keep watching");
+    await new Promise((r) => setTimeout(r, 15));
+
+    companion.sendEnvelope("input.audio.start", {
+      sample_rate: 24_000,
+      commit: false,
+      until_release: false,
+    });
+    let seq = 1;
+    for (let i = 0; i < 4; i += 1) {
+      companion.sendBinary(
+        BINARY_KIND_MIC_PCM16,
+        Date.now(),
+        seq++,
+        makeToneChunk(9000, 40),
+      );
+    }
+    // Track U3: host Silero barge-in activates TS-side speech gate without locking companion via computer.hold(true).
+    expect(holdMsgs.some((h) => h.held === true)).toBe(false);
+
+    // Companion RMS speech_onset arrives while host.#speechHeld is ALREADY true:
+    // MUST immediately acknowledge held:false WITHOUT incrementing/desyncing active hold_epoch / capEpoch!
+    companion.sendEnvelope("voice.speech_onset", {
+      seq: 99,
+      monotonic_ms: 1200,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(holdMsgs.length).toBeGreaterThanOrEqual(1);
+    const activeHoldEpoch = holdMsgs.at(-1)!.hold_epoch;
+    expect(holdMsgs.at(-1)).toEqual({
+      hold_epoch: activeHoldEpoch,
+      held: false,
+      speech_seq: 99,
+    });
+
+    companion.sendEnvelope("voice.speech_onset", {
+      seq: 100,
+      monotonic_ms: 1250,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(holdMsgs.at(-1)).toEqual({
+      hold_epoch: activeHoldEpoch,
+      held: false,
+      speech_seq: 100,
+    });
+
+    // End utterance -> STT in flight; finish STT with backchannel ("drop") -> releases TS speech gate cleanly!
+    for (let i = 0; i < 12; i += 1) {
+      companion.sendBinary(
+        BINARY_KIND_MIC_PCM16,
+        Date.now(),
+        seq++,
+        makeToneChunk(0, 40),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    releaseStt();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Single-Escape via audio.clear(reason="escape") in server hands-free mode keeps escPaused === false!
+    companion.sendEnvelope("audio.clear", { reason: "escape" });
+    await turnPromise.catch(() => undefined);
+    expect(host.triggerRouter.isEscPaused).toBe(false);
+
+    // Command-scoped stale_lease_epoch (cmd_id present) is ignored by host loop,
+    // whereas session-wide stale_lease_epoch (cmd_id undefined) stops active loop!
+    const turn2 = host.runTurn("second task");
+    await new Promise((r) => setTimeout(r, 15));
+    companion.sendEnvelope("computer.input.nack", {
+      cmd_id: "cmd-stale-1",
+      reason: "stale_lease_epoch",
+      scope: "command",
+      held_released: [],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(host.isRunning).toBe(true);
+
+    companion.sendEnvelope("computer.input.nack", {
+      reason: "stale_lease_epoch",
+      scope: "session",
+      held_released: [],
+    });
+    const res2 = await turn2;
+    expect(res2.cancelledReason).toBe("nack:stale_lease_epoch");
+
+    await host.stop("shutdown");
   });
 });

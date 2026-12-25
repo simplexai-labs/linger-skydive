@@ -165,9 +165,6 @@ final class InkPresentation: NSObject {
     var isCloseButtonVisibleForTesting: Bool {
         closePanel?.isVisible == true
     }
-    var closeButtonIgnoresMouseEventsForTesting: Bool {
-        closePanel?.ignoresMouseEvents ?? true
-    }
 
     func hideCloseButtonForActuation() {
         closePanel?.ignoresMouseEvents = true
@@ -180,6 +177,7 @@ final class InkPresentation: NSObject {
         refreshCloseButton(cursorOverride: cursorOverride)
     }
     var onReplyFramesChanged: (() -> Void)?
+    var onActiveAnnotationsChanged: (() -> Void)?
     var activeAnnotationCount: Int {
         active.filter { $0.container.name != "compactReply" && !$0.container.isHidden }.count
     }
@@ -237,6 +235,7 @@ final class InkPresentation: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + min(300, max(0.3, ttl))) { [weak self] in
             self?.remove(id)
         }
+        onActiveAnnotationsChanged?()
     }
 
     func background(in owner: NSView, display: CGRect, enabled: Bool, color: NSColor?, ttl: TimeInterval) {
@@ -352,12 +351,17 @@ final class InkPresentation: NSObject {
     @objc private func refreshVisibility() {
         let previous = replyFrames
         let windows = active.contains(where: { $0.tracking != nil }) ? InkWindow.visible() : nil
+        var visibilityChanged = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for mark in active {
             guard let tracking = mark.tracking else { continue }
             let offset = windows.flatMap { tracking.translation(in: $0) }
-            mark.container.isHidden = offset == nil
+            let nextHidden = (offset == nil)
+            if mark.container.isHidden != nextHidden {
+                mark.container.isHidden = nextHidden
+                visibilityChanged = true
+            }
             if let offset {
                 mark.container.setAffineTransform(CGAffineTransform(translationX: offset.x, y: offset.y))
             }
@@ -365,6 +369,7 @@ final class InkPresentation: NSObject {
             mark.selection?.move(with: offset)
         }
         CATransaction.commit()
+        if visibilityChanged { onActiveAnnotationsChanged?() }
         if previous != replyFrames { onReplyFramesChanged?() }
         refreshCloseButton()
     }
@@ -432,6 +437,7 @@ final class InkPresentation: NSObject {
             link?.invalidate()
             link = nil
         }
+        onActiveAnnotationsChanged?()
     }
 
     func clear() {

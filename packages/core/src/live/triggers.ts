@@ -4,23 +4,11 @@
  */
 import {
   isDestructiveOrIrreversibleUtterance,
+  isProtectedInstantAppTarget,
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
-
-const PROTECTED_INSTANT_APP_TARGETS = new Set([
-  "keychain",
-  "keychain access",
-  "passwords",
-  "system settings",
-  "system preferences",
-  "regedit",
-  "registry editor",
-  "powershell",
-  "cmd",
-  "cmd.exe",
-]);
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -313,7 +301,7 @@ export function matchInstantLiveCommand(
         };
       case "open_app": {
         const app = match.action.target ?? match.action.args?.[0];
-        if (!app) return undefined;
+        if (!app || isProtectedInstantAppTarget(app)) return undefined;
         return {
           key: match.key,
           command: {
@@ -351,10 +339,11 @@ export function matchInstantLiveCommand(
     return { key: "clear:overlay", command: prep };
   }
   if (prep.verb === "open_app" && typeof prep.args.app === "string") {
-    const normalizedApp = prep.args.app.trim().toLowerCase();
-    if (PROTECTED_INSTANT_APP_TARGETS.has(normalizedApp)) {
+    const rawApp = prep.args.app.trim();
+    if (!rawApp || isProtectedInstantAppTarget(rawApp)) {
       return undefined;
     }
+    const normalizedApp = rawApp.toLowerCase();
     return {
       key: `open_app:${platform}:${normalizedApp}`,
       command: prep,
@@ -434,6 +423,10 @@ export class LiveTriggerRouter {
 
   setEscPaused(paused: boolean): void {
     this.#escPaused = Boolean(paused);
+  }
+
+  get isEscPaused(): boolean {
+    return this.#escPaused || this.#queryEscPaused?.() === true;
   }
 
   get consecutiveWatchNoops(): number {

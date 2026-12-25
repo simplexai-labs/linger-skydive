@@ -51,7 +51,7 @@ case "$arch" in
   arm64|x86_64) ;;
   *) echo "Unsupported --arch: $arch (expected arm64 or x86_64)" >&2; exit 2;;
 esac
-aec_root="$native/.build/aec3-2.1"
+aec_root="${SKYDIVE_AEC3_CACHE_DIR:-$native/.build/aec3-2.1}"
 aec="$aec_root/$arch"
 /usr/bin/python3 -I "$native/AEC3/build-aec3.py" --arch "$arch" --output "$aec" --cache "$aec_root/sources"
 lab_flags=()

@@ -119,7 +119,7 @@ final class PortCOverlayAndInterruptionTests: XCTestCase {
         controller.updateSpeakingState(true)
         controller.showReplyBubble("98 × 98 = 9604")
         controller.updateState(.done, label: "Done", detail: nil)
-        try await Task.sleep(nanoseconds: 240_000_000)
+        try await Task.sleep(nanoseconds: 420_000_000)
         XCTAssertFalse(controller.isReplyBubbleVisible)
     }
 

@@ -9,7 +9,10 @@
  * CRLF, reasoning blocks) is tolerated.
  */
 
+import { isProtectedInstantAppTarget } from "../voice/speculative-preact.js";
 import { normalizeLiveTargetOs, type LiveTargetOs } from "./prompts.js";
+
+export { isProtectedInstantAppTarget };
 import type {
   LiveCommand,
   LiveCommandArgValue,
@@ -316,11 +319,8 @@ const TOOL_CALL_JSON_RE = /^\{.*\}$/;
 const STRING_ARG_VERBS: ReadonlySet<LiveGrammarVerb> = new Set<LiveGrammarVerb>([
   "type",
   "say",
-  "open_app",
-  "open_url",
   "done",
   "escalate",
-  "caption",
 ]);
 
 function isContractionWordChar(ch: string | undefined): boolean {
@@ -341,12 +341,7 @@ function findClosingSingleQuote(src: string, start: number): number {
       i += 2;
       continue;
     }
-    if (
-      ch === "'" &&
-      !(
-        isContractionWordChar(src[i - 1]) && isContractionWordChar(src[i + 1])
-      )
-    ) {
+    if (ch === "'" && !isContractionWordChar(src[i + 1])) {
       return i;
     }
     i += 1;
@@ -515,10 +510,7 @@ function readQuoted(
     }
     if (
       ch === quote &&
-      (quote !== "'" ||
-        !(
-          isContractionWordChar(src[i - 1]) && isContractionWordChar(src[i + 1])
-        ))
+      (quote !== "'" || !isContractionWordChar(src[i + 1]))
     ) {
       return { value, end: i + 1, terminated: true };
     }
@@ -811,6 +803,10 @@ function applyOptions(
         if (ttl !== undefined) args.ttlMs = ttl;
         break;
       }
+      case "text":
+      case "label":
+        args.text = value;
+        break;
       default: {
         const numeric = parseNumberToken(value);
         args[key] = numeric !== undefined ? numeric : value;
@@ -1371,13 +1367,23 @@ function parseVerbArgs(
       const [lx, ly] = coordPairAt(coords, 0, 1, "x", "y");
       args.x = lx;
       args.y = ly;
-      args.text = requiredTextArg(positionalRaw, textStart, "text");
+      args.text =
+        textStart < positionalRaw.length
+          ? requiredTextArg(positionalRaw, textStart, "text")
+          : (optMap.get("text")?.text ??
+            optMap.get("label")?.text ??
+            requiredTextArg(positionalRaw, textStart, "text"));
       applyOptions(args, options);
       args.color ??= LIVE_DEFAULT_COLOR;
       return { kind: "overlay", args };
     }
     case "caption":
-      args.text = requiredTextArg(positionalRaw, 0, "text");
+      args.text =
+        positionalRaw.length > 0
+          ? requiredTextArg(positionalRaw, 0, "text")
+          : (optMap.get("text")?.text ??
+            optMap.get("label")?.text ??
+            requiredTextArg(positionalRaw, 0, "text"));
       applyOptions(args, options);
       return { kind: "overlay", args };
     case "clear":
@@ -1893,21 +1899,19 @@ const INSTANT_APPS_BY_TARGET: Readonly<
     [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
     [/(?:无边记|画板|白板|\bfreeform\b)/i, "Freeform"],
     [/(?:访达|\bfinder\b)/i, "Finder"],
-    [/(?:系统设置|\bsettings\b)/i, "System Settings"],
     [/(?:邮件|\bmail\b)/i, "Mail"],
     [/(?:日历|\bcalendar\b)/i, "Calendar"],
   ],
   windows: [
     [/(?:vs\s*code|visual\s*studio\s*code)/i, "Visual Studio Code"],
     [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
-    [/(?:终端|\bterminal\b)/i, "Terminal"],
+    [/(?:终端|\bterminal\b)/i, "Windows Terminal"],
     [/(?:记事本|备忘录|\bnotepad\b|\bnotes\b)/i, "Notepad"],
     [/(?:计算器|\bcalculator\b)/i, "Calculator"],
     [/(?:微信|\bwechat\b)/i, "WeChat"],
     [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
     [/(?:画板|白板|画图|\bmspaint\b|\bpaint\b)/i, "Paint"],
     [/(?:访达|\bfinder\b)/i, "Explorer"],
-    [/(?:系统设置|\bsettings\b)/i, "Settings"],
   ],
   linux: [
     [/(?:vs\s*code|visual\s*studio\s*code)/i, "Visual Studio Code"],
@@ -1917,14 +1921,12 @@ const INSTANT_APPS_BY_TARGET: Readonly<
     [/(?:微信|\bwechat\b)/i, "WeChat"],
     [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
     [/(?:访达|\bfinder\b)/i, "Files"],
-    [/(?:系统设置|\bsettings\b)/i, "Settings"],
   ],
   android: [
     [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
     [/(?:计算器|\bcalculator\b)/i, "Calculator"],
     [/(?:微信|\bwechat\b)/i, "WeChat"],
     [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
-    [/(?:系统设置|\bsettings\b)/i, "Settings"],
     [/(?:日历|\bcalendar\b)/i, "Calendar"],
     [/(?<![a-z])qq(?![a-z]|音乐)/i, "QQ"],
     [/(?:淘宝|\btaobao\b)/i, "Taobao"],
@@ -1979,7 +1981,7 @@ export function matchInstantPartialPrep(
   const resolvedTarget =
     target !== undefined ? normalizeLiveTargetOs(target) : "macos";
   for (const [pattern, app] of INSTANT_APPS_BY_TARGET[resolvedTarget]) {
-    if (pattern.test(text)) {
+    if (pattern.test(text) && !isProtectedInstantAppTarget(app)) {
       return {
         verb: "open_app",
         kind: "gui",
@@ -2008,27 +2010,6 @@ const STANDALONE_OPEN_ZH_RE =
 
 const STANDALONE_OPEN_BA_ZH_RE =
   /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*把\s*(.+?)\s*(?:打开|启动)(?:一下)?[吧啊呢哦呀嘛]?$/iu;
-
-const STANDALONE_PROTECTED_TARGETS = new Set<string>([
-  "keychain",
-  "keychain access",
-  "钥匙串",
-  "钥匙串访问",
-  "passwords",
-  "密码",
-  "system settings",
-  "system preferences",
-  "系统设置",
-  "系统偏好设置",
-  "settings",
-  "设置",
-  "regedit",
-  "registry editor",
-  "注册表",
-  "powershell",
-  "cmd",
-  "cmd.exe",
-]);
 
 const STANDALONE_SITE_ALIASES: Readonly<Record<string, string>> = Object.freeze(
   {
@@ -2110,12 +2091,15 @@ const STANDALONE_APPS_BY_TARGET: Readonly<
     "msedge.exe": "Microsoft Edge",
     "microsoft edge": "Microsoft Edge",
     vscode: "Visual Studio Code",
+    code: "Visual Studio Code",
     "code.exe": "Visual Studio Code",
     "vs code": "Visual Studio Code",
     "visual studio code": "Visual Studio Code",
-    terminal: "Terminal",
-    "wt.exe": "Terminal",
-    终端: "Terminal",
+    terminal: "Windows Terminal",
+    "windows terminal": "Windows Terminal",
+    wt: "Windows Terminal",
+    "wt.exe": "Windows Terminal",
+    终端: "Windows Terminal",
     notepad: "Notepad",
     "notepad.exe": "Notepad",
     notes: "Notepad",
@@ -2259,8 +2243,8 @@ export function matchStandaloneInstantCommand(
   if (/^(?:open_app|open_url)\s+/i.test(trimmed)) {
     const direct = parseLiveCommand(trimmed);
     if (direct?.verb === "open_app" && typeof direct.args.app === "string") {
-      const lowerApp = direct.args.app.trim().toLowerCase();
-      if (!lowerApp || STANDALONE_PROTECTED_TARGETS.has(lowerApp)) {
+      const rawApp = direct.args.app.trim();
+      if (!rawApp || isProtectedInstantAppTarget(rawApp)) {
         return undefined;
       }
       return direct;
@@ -2297,14 +2281,14 @@ export function matchStandaloneInstantCommand(
   }
 
   const lowerTarget = rawTarget.toLowerCase();
-  if (STANDALONE_PROTECTED_TARGETS.has(lowerTarget)) {
+  if (isProtectedInstantAppTarget(rawTarget)) {
     return undefined;
   }
 
   const resolvedTarget =
     target !== undefined ? normalizeLiveTargetOs(target) : "macos";
   const app = STANDALONE_APPS_BY_TARGET[resolvedTarget][lowerTarget];
-  if (app) {
+  if (app && !isProtectedInstantAppTarget(app)) {
     return {
       verb: "open_app",
       kind: "gui",

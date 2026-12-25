@@ -478,6 +478,7 @@ final class InputOwnershipTests: XCTestCase {
             modifierTracker: ModifierTracker(), inputTap: UserInputTap(),
             visuals: overlay, frontmostPIDProvider: { 51 }
         )
+        executor.pointerBoundaryOverride = { point, _, _ in point }
         let gen = executor.currentCancellationGeneration()
         let point = CGPoint(x: 18, y: 43)
         XCTAssertEqual(executor.preparePointer(at: point, targetPID: nil, inputPID: 51, generation: gen)?.code, .staleContext)

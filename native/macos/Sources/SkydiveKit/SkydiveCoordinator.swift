@@ -614,7 +614,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.voicePrivacy.observe(meta)
                 let didRecover = wasBlocked && !self.voicePrivacy.blocked
                 let resume = didRecover && self.micSuspendedByPrivacy && self.isStarted &&
-                    self.sessionId != nil && self.isVisible && !self.isMicStreaming
+                    self.sessionId != nil && self.isVisible
+                if didRecover && !resume && !self.voicePrivacy.blocked && !self.isMicStreaming {
+                    self.micSuspendedByPrivacy = false
+                    self.micSuspendedManual = false
+                }
                 return (!self.voicePrivacy.blocked, didRecover, resume)
             }
             guard allowed else { return }
@@ -900,10 +904,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let (started, task, streaming, vis) = self.stateLock.withLock {
                 (self.isStarted, self.taskState, self.isMicStreaming, self.isVisible)
             }
-            let speaking = self.speechManager.isSpeaking
-            let hudVis = vis || self.overlayController.isHudVisible
+            let speaking = self.inputTap.ttsSpeaking || self.speechManager.isSpeakingThreadSafe
             let taskActive = (!Self.isTerminalTurnState(task) && task != .listening) || pendingConfirmOrReview
-            let engaged = started && (taskActive || streaming || speaking || hudVis)
+            let engaged = started && (taskActive || streaming || speaking || vis)
             return (engaged: engaged, taskActive: taskActive)
         }
 
@@ -1244,7 +1247,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     self.voicePrivacy.clearIfUnlockedAndAllowed()
                     let didClear = !self.voicePrivacy.blocked
                     let resume = didClear && self.micSuspendedByPrivacy && self.isStarted &&
-                        self.sessionId != nil && self.isVisible && !self.isMicStreaming
+                        self.sessionId != nil && self.isVisible
+                    if didClear && !resume && !self.voicePrivacy.blocked && !self.isMicStreaming {
+                        self.micSuspendedByPrivacy = false
+                        self.micSuspendedManual = false
+                    }
                     return (didClear, resume)
                 }
                 if clearedPrivacy {
@@ -1957,14 +1964,23 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let capabilities = data["negotiated_capabilities"]?.arrayValue ?? data["capabilities"]?.arrayValue
         let hostReservation = data["host_mic_reservation_id"]?.stringValue
         let (changed, newSession) = stateLock.withLock { () -> (Bool, Bool) in
+            let isNewSession = sessionId != sid
+            if isNewSession {
+                micSuspendedByPrivacy = false
+                micSuspendedManual = false
+            }
             hostMicrophone.configure(owner: hostReservation)
             let wasLeased = actuatorLease.snapshot != nil
             actuatorLease.configure(sessionId: data["session_id"]?.stringValue, capabilities: capabilities)
             let replacing = (sessionId != nil && sessionId != sid) || (wasLeased && actuatorLease.snapshot == nil)
             if replacing { pointerLeaseEpoch = nil }
-            return (replacing, sessionId != sid)
+            return (replacing, isNewSession)
         }
         if changed { cancelActiveExecutionFromHost() }
+        if newSession {
+            commandExecutor.resetHostSpeechHold()
+            stopMicIfNeeded(commit: false)
+        }
         captureManager.setExcludedWindowIDs(config.ids, exclusionEpoch: config.epoch, newSession: newSession)
         if hostReservation != nil { stopMicIfNeeded(commit: false) }
         let rawMode = data["mode"]?.stringValue ?? "dry-run"
@@ -2104,28 +2120,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func invalidateSpeechFocusLocked() {
         speechFocusEpoch &+= 1
         speechFocus = nil
-    }
-
-    private func rememberSpeechFocus(sequence: UInt64) {
-        let epoch = stateLock.withLock { () -> UInt64 in
-            invalidateSpeechFocusLocked()
-            return speechFocusEpoch
-        }
-        // Never wait for Accessibility on the audio callback.
-        commandQueue.async { [weak self] in
-            guard let self,
-                  self.stateLock.withLock({ self.speechFocusEpoch == epoch && self.isMicStreaming &&
-                      !self.voicePrivacy.blocked && self.currentMode == .drive }),
-                  let app = NSWorkspace.shared.frontmostApplication,
-                  self.privacyPolicy.evaluate(frontmostBundleID: app.bundleIdentifier) == .allowed,
-                  let target = self.axBuilder.focusedControl(pid: app.processIdentifier)?.target,
-                  !target.secure, target.window != nil else { return }
-            self.stateLock.withLock {
-                if self.speechFocusEpoch == epoch && !self.voicePrivacy.blocked {
-                    self.speechFocus = SpeechFocus(sequence: sequence, target: target)
-                }
-            }
-        }
     }
 
     private func speechTargetMatches(_ payload: ComputerCommandsPayload) -> Bool {
@@ -2722,7 +2716,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let pauseNative = didChange && isMicStreaming && newMode == .native && gatedNow
             return (didChange, isMicStreaming, unpause, pauseNative)
         }
-        if changed { nativeTranscriber.cancelPendingRelease() }
+        if changed {
+            nativeTranscriber.cancelPendingRelease()
+            if newMode == .server {
+                commandExecutor.clearPendingClientSpeechHold()
+            }
+        }
         guard changed, streaming else { return }
         if shouldUnpauseMic {
             if !WebRTCEchoCanceller.isAvailable { micCapture.setPaused(false) }
@@ -2749,6 +2748,19 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     "commit": .bool(true),
                 ]
             )
+        }
+        runOnMain { [weak self] in
+            guard let self else { return }
+            let stateToSync = self.stateLock.withLock { () -> (BuddyState, String)? in
+                guard self.isMicStreaming, Self.isTerminalTurnState(self.taskState) else { return nil }
+                let st = self.currentState
+                let lbl = (st == .listening) ? "Listening…" : ""
+                return (st, lbl)
+            }
+            if let (st, lbl) = stateToSync {
+                self.overlayController.updateState(st, label: lbl, detail: nil)
+            }
+            self.emitLauncherState()
         }
     }
 
@@ -3038,12 +3050,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func suppressMicForPrivacy() {
+        let currentMicState = micCapture.state
         let wasActive = stateLock.withLock { () -> Bool in
+            let wasAlreadyBlocked = voicePrivacy.blocked
             voicePrivacy.suppress(at: SkydiveProtocolConstants.monotonicNowMs())
             hostMicrophone.cancelStart()
             if isMicStreaming {
-                micSuspendedByPrivacy = true
-                micSuspendedManual = manualMic
+                if currentMicState == .listening {
+                    micSuspendedByPrivacy = true
+                    micSuspendedManual = manualMic
+                } else {
+                    micSuspendedByPrivacy = false
+                    micSuspendedManual = false
+                }
+            } else if !wasAlreadyBlocked {
+                micSuspendedByPrivacy = false
+                micSuspendedManual = false
             }
             return isMicStreaming
         }
@@ -3062,7 +3084,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func resumeMicAfterPrivacyClearanceIfEligible() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            guard !IsSecureEventInputEnabled(), !PrivacyPolicy.desktopUnavailable(), self.micAllowed() else {
+            defer {
+                self.stateLock.withLock {
+                    if !self.voicePrivacy.blocked && !self.isMicStreaming {
+                        self.micSuspendedByPrivacy = false
+                        self.micSuspendedManual = false
+                    }
+                }
+            }
+            let desktopOk = self.micStarterOverrideForTesting != nil || !PrivacyPolicy.desktopUnavailable()
+            guard !IsSecureEventInputEnabled(), desktopOk, self.micAllowed() else {
                 return
             }
             let claim = self.stateLock.withLock { () -> (sttMode: VoiceSttMode, restoreManual: Bool)? in
@@ -3079,7 +3110,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard let claim else { return }
             defer { self.stateLock.withLock { self.hostMicrophone.endStart() } }
 
-            let startedCapture = self.micStarterOverrideForTesting?() ?? self.micCapture.start()
+            let startedCapture: Bool
+            if let override = self.micStarterOverrideForTesting {
+                startedCapture = override()
+                if startedCapture {
+                    self.micCapture.setStateForTesting(.listening)
+                }
+            } else {
+                startedCapture = self.micCapture.start()
+            }
             guard startedCapture else { return }
             let gatedAtStart = self.speechManager.isEchoGated()
             let curGen = self.speechManager.currentPlaybackGeneration
@@ -3124,7 +3163,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func micAllowed() -> Bool {
         guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
+        if micStarterOverrideForTesting != nil {
+            if privacyPolicy.isProtectedBundleID(bundle) {
+                suppressDesktop(.protectedApp, bundle: bundle)
+                return false
+            }
+            if IsSecureEventInputEnabled() {
+                suppressDesktop(.secureInput, bundle: bundle)
+                return false
+            }
+        } else if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
             suppressDesktop(reason, bundle: bundle)
             return false
         }
@@ -3133,7 +3181,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             voicePrivacy.clearIfUnlockedAndAllowed()
             let didClear = !voicePrivacy.blocked
             let resume = didClear && micSuspendedByPrivacy && isStarted &&
-                sessionId != nil && isVisible && !isMicStreaming
+                sessionId != nil && isVisible
+            if didClear && !resume && !voicePrivacy.blocked && !isMicStreaming {
+                micSuspendedByPrivacy = false
+                micSuspendedManual = false
+            }
             return (didClear, resume)
         }
         if recovered {
@@ -3515,13 +3567,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func stopMicIfNeeded(commit: Bool, preservePrivacySuspension: Bool = false) {
         if !commit { nativeTranscriber.cancelPendingRelease() }
-        let (wasStreaming, sttMode, userStarted, complete, consumed) = stateLock.withLock {
+        let (wasStreaming, sttMode, userStarted, complete, consumed, shouldResumeAfterStop) = stateLock.withLock {
+            () -> (Bool, VoiceSttMode, Bool, Bool, Bool, Bool) in
             hostMicrophone.cancelStart()
+            let prev = isMicStreaming
+            var scheduleResume = false
             if !preservePrivacySuspension {
                 micSuspendedByPrivacy = false
                 micSuspendedManual = false
+            } else if !voicePrivacy.blocked {
+                if prev && micSuspendedByPrivacy && isStarted && sessionId != nil && isVisible {
+                    scheduleResume = true
+                } else {
+                    micSuspendedByPrivacy = false
+                    micSuspendedManual = false
+                }
             }
-            let prev = isMicStreaming
             let consumed = speechStop.consumed
             let complete = commit && prev && !consumed && !micPausedForTTS && micCapture.sealInput()
             defer { manualMic = false }
@@ -3530,9 +3591,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             micPausedForTTS = false
             micPausedPlaybackGeneration = 0
             vadDetector.reset()
-            return (prev, voiceSttMode, manualMic, complete, consumed)
+            return (prev, voiceSttMode, manualMic, complete, consumed, scheduleResume)
         }
         guard wasStreaming else { return }
+        defer {
+            if shouldResumeAfterStop {
+                resumeMicAfterPrivacyClearanceIfEligible()
+            }
+        }
         defer { emitLauncherState() }
         defer { if userStarted { voiceCues.play(start: false) } }
         // Ordinary delivery is sealed. Accept a short tail only if the same owner
@@ -3647,7 +3713,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     public func handleEscapeDismiss(fromComposer: Bool) {
-        let hasActiveInk = overlayController.totalActiveAnnotationCount > 0
+        let hasActiveInk = overlayController.hasActiveAnnotationsThreadSafe
         if !fromComposer && hasActiveInk {
             overlayController.clearInk()
             return
@@ -3692,8 +3758,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         sessionId: String = "test-session",
         visible: Bool = true,
         streaming: Bool = true,
-        sttMode: VoiceSttMode = .server
+        sttMode: VoiceSttMode = .server,
+        micState: MicAudioState? = nil
     ) {
+        let targetMicState = micState ?? (streaming ? .listening : .off)
+        micCapture.setStateForTesting(targetMicState)
         stateLock.withLock {
             self.isStarted = true
             self.sessionId = sessionId
@@ -3701,6 +3770,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.isMicStreaming = streaming
             self.voiceSttMode = sttMode
         }
+    }
+
+    func micCaptureStateForTesting() -> MicAudioState {
+        micCapture.state
     }
 
     func suppressMicForPrivacyForTesting() {
@@ -3713,7 +3786,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             voicePrivacy.observe(meta)
             let didRecover = wasBlocked && !voicePrivacy.blocked
             let resume = didRecover && micSuspendedByPrivacy && isStarted &&
-                sessionId != nil && isVisible && !isMicStreaming
+                sessionId != nil && isVisible
+            if didRecover && !resume && !voicePrivacy.blocked && !isMicStreaming {
+                micSuspendedByPrivacy = false
+                micSuspendedManual = false
+            }
             return (didRecover, resume)
         }
         if recovered {
@@ -3958,6 +4035,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     public func markKeyDownForTesting(_ key: String, code: CGKeyCode) {
+        modifierTracker.enableHeadlessTestingRelease()
         modifierTracker.markKeyDown(key, code: code)
     }
 
