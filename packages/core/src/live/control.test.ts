@@ -3,6 +3,7 @@ import * as jpeg from "jpeg-js";
 import {
   ControlSession,
   controlIntent,
+  controlRequest,
   physicalDirection,
   type ControlIO,
 } from "./control.js";
@@ -527,6 +528,97 @@ describe("bounded control through ordinary desktop inputs", () => {
     };
     return test;
   }
+  it("classifies a spoken handoff after local redaction and requires a live owner", async () => {
+    for (const invalidate of ["none", "stop", "window"]) {
+      const { io, run, events, session, change } = rig();
+      let captured = "";
+      io.score = async (q) => {
+        captured = q.state.goal;
+        if (invalidate === "stop") session.yieldControl();
+        if (invalidate === "window") change();
+        return { choice: "auto", probabilities: { auto: 1, plan: 0 } };
+      };
+      await run("能不能全程由你来操控这个场景啊？");
+      expect(captured).toContain("操控");
+      expect(events).toEqual(
+        invalidate === "none" ? ["fast", "hold_key left 350", "fast"] : [],
+      );
+    }
+    for (const phrase of [
+      "别自己操控",
+      "他说你自己选",
+      "你控制应用窗口",
+      "请代选我的私人联系人",
+      "输入你自己来移动吧",
+      "我来选",
+    ])
+      expect(controlRequest(phrase, true)).toBeUndefined();
+  });
+  it("limits a semantic movement to the spoken direction and reuses the actuator", async () => {
+    const { io, run, events } = rig();
+    io.score = async (q) => {
+      expect(Object.keys(q.criteria)).toEqual(["move", "plan"]);
+      return { choice: "move", probabilities: { move: 1, plan: 0 } };
+    };
+    await run("请你稍微往左边挪一点吧");
+    expect(events).toEqual(["hold_key left 220"]);
+  });
+  it("accepts ASR hesitation and repeated direction tokens without granting a lasting goal", async () => {
+    const { events, run } = rig();
+    await run("往右往右继续往右");
+    expect(events).toEqual(["hold_key right 550"]);
+  });
+  it("chooses once on manual takeover even if another menu opens", async () => {
+    const another = { ...menu, names: ["focus", "build", "speed", "dash"] };
+    const { run, session, events } = menuRig([menu, menu, another]);
+    expect(await run("我来操作，你随便挑一个")).toMatchObject({
+      status: "completed",
+      steps: 1,
+    });
+    expect(session.mode).toBe("directed");
+    expect(events).toEqual(["hold_key 2 90"]);
+  });
+  it("declines unverified choices and cannot transform a selection into movement", async () => {
+    const active = { surface: "interactive", scene: "active", axis: "left" };
+    for (const plans of [
+      [menu, menu, menu],
+      [active],
+      [{ ...menu, free: false }],
+    ]) {
+      const { run, events } = menuRig(plans);
+      const expected = plans.length === 3 ? 1 : 0;
+      expect((await run("我来操作，你选一项"))?.status).toBe("paused");
+      expect(events).toEqual(Array(expected).fill("hold_key 2 90"));
+    }
+  });
+  it("continues a delegated goal after a steering request and distinct foreground choices", async () => {
+    const next = { ...menu, names: ["focus", "build", "speed", "dash"] };
+    const { io, events, run, session } = menuRig([
+      menu,
+      menu,
+      next,
+      next,
+      { surface: "interactive", scene: "active", axis: "right", ms: 250 },
+    ]);
+    const stream = io.model.streamFast;
+    let first = true;
+    io.model.streamFast = async function* (...args) {
+      if (first) {
+        first = false;
+        session.interrupt();
+        return;
+      }
+      yield* stream(...args);
+    };
+    expect((await run("你自己玩"))?.status).toBe("superseded");
+    await run("往左走");
+    expect(events).toEqual([
+      "hold_key left 550",
+      "hold_key 2 90",
+      "hold_key 2 90",
+      "hold_key right 250",
+    ]);
+  });
   it("verifies a free in-run menu across frames and resumes movement", async () => {
     const { events, run } = menuRig([
       menu,
@@ -535,6 +627,25 @@ describe("bounded control through ordinary desktop inputs", () => {
     ]);
     await run("开始玩");
     expect(events).toEqual(["hold_key 2 90", "hold_key left 230"]);
+  });
+  it("permits one fresh Slow check on missing evidence but never overrides a contrary foreground", async () => {
+    for (const missing of [true, false]) {
+      const { run, io, events } = menuRig([
+        menu,
+        missing
+          ? { surface: "interactive", scene: "unknown" }
+          : { scene: "dialog" },
+        { scene: "ended" },
+      ]);
+      const slow = vi.fn(async () => ({
+        content: JSON.stringify(menu),
+        elapsedMs: 1,
+      }));
+      io.model.completeSlow = slow;
+      await run("自己玩");
+      expect(slow).toHaveBeenCalledTimes(missing ? 1 : 0);
+      expect(events).toEqual(missing ? ["hold_key 2 90"] : []);
+    }
   });
   it("allows back-to-back rewards only for confirmed distinct menus", async () => {
     const next = { ...menu, names: ["dash", "speed", "power", "luck"] };

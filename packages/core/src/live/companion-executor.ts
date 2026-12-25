@@ -1802,6 +1802,7 @@ export class CompanionExecutor implements LiveExecutor {
       const bound = cmd.observation;
       if (bound) {
         const hit = built.cmds[0]?.element;
+        const focus = built.cmds[0]?.input_focus;
         if (
           this.#isSecureInputActive(frame) ||
           mode !== "drive" ||
@@ -1811,6 +1812,12 @@ export class CompanionExecutor implements LiveExecutor {
           bound.seq !== this.#latestAx?.frame_seq ||
           bound.pid !== this.#latestAx.target_pid ||
           bound.tableId !== this.#latestAx.table_id ||
+          (bound.inputIndex !== undefined &&
+            (!this.#latestAx.elements.some(
+              (e) => e.n === bound.inputIndex && e.is_focused_editable,
+            ) ||
+              focus?.table_id !== bound.tableId ||
+              focus.index !== bound.inputIndex)) ||
           (bound.index !== undefined &&
             (hit?.table_id !== bound.tableId || hit.index !== bound.index))
         ) {
@@ -1875,7 +1882,8 @@ export class CompanionExecutor implements LiveExecutor {
           : {}),
         ...(approvedGrant?.targetBundleId
           ? { target_bundle_id: approvedGrant.targetBundleId }
-          : mode === "background" && this.#latestMeta?.frontmost_bundle_id
+          : (mode === "background" || bound?.inputIndex !== undefined) &&
+              this.#latestMeta?.frontmost_bundle_id
             ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
             : {}),
         cmds: cmdsToSend,
@@ -2925,6 +2933,14 @@ export class CompanionExecutor implements LiveExecutor {
             {
               line: `type ${JSON.stringify(text)}`,
               verb: "type",
+              ...(cmd.observation?.inputIndex !== undefined
+                ? {
+                    input_focus: {
+                      table_id: cmd.observation.tableId,
+                      index: cmd.observation.inputIndex,
+                    },
+                  }
+                : {}),
               args: [text],
             },
           ],
@@ -2942,6 +2958,14 @@ export class CompanionExecutor implements LiveExecutor {
             {
               line: `press ${key}`,
               verb: "press",
+              ...(cmd.observation?.inputIndex !== undefined
+                ? {
+                    input_focus: {
+                      table_id: cmd.observation.tableId,
+                      index: cmd.observation.inputIndex,
+                    },
+                  }
+                : {}),
               args: [key],
             },
           ],

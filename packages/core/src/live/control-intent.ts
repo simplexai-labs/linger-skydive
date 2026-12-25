@@ -7,6 +7,14 @@ type Intent =
   | { kind: "directed" | "resume" | "auto" | "ignore" | "stop" }
   | { kind: "strategy"; text: string }
   | { kind: "handoff"; cue: string }
+  | { kind: "choose"; manual: boolean }
+  | {
+      kind: "semantic";
+      cue: string;
+      allowAuto: boolean;
+      allowChoice: boolean;
+      axis?: Direction;
+    }
   | { kind: "layout"; keys: string; auto: boolean }
   | {
       kind: "move";
@@ -158,6 +166,163 @@ export function controlIntent(raw: string, active = false): Intent | undefined {
   };
 }
 
+// Local words describe capabilities, never an application or a script.
+// Order and repetitions are preserved for semantic disambiguation. Unknown
+// nouns are not sent to the scorer or treated as permission to drive.
+const vocabulary = [
+  "往 向 朝 左 右 上 下 边 方向 走 去 挪",
+  "移 一点点 一点 一下子 稍微 再来 能不能帮忙 先 要 可以帮忙 交由 接手",
+  "处理 自个儿 任意 任意一个 继续下去 你能不能 可不可以 能否 能不能 请问 可以 请",
+  "帮我 麻烦 现在 然后 接下来 接着 再 继续 恢复 开始 由 交给",
+  "负责 全程 全部 全都 都 来 让 我来 我 你 自己 自主",
+  "自动 主动 独立 直接 随便 随意 自由 灵活 持续 一直 慢慢 帮忙",
+  "一下 一个 一项 这个 那个 当前 游戏 场景 界面 模拟 任务 操作",
+  "操控 控制 接管 执行 移动 走动 走位 驾驶 行驶 前进 玩 选择",
+  "挑选 决定 选 挑 选项 奖励 的 地 吧 啊 呀 呢",
+  "了 下去 起来 好 吗",
+]
+  .join(" ")
+  .split(" ")
+  .sort((a, b) => b.length - a.length);
+
+export function controlRequest(
+  raw: string,
+  active = false,
+): Intent | undefined {
+  const explicit = controlIntent(raw, active);
+  if (explicit || raw.length > 120 || /[\r\n]/u.test(raw)) return explicit;
+  const text = raw
+    .normalize("NFKC")
+    .trim()
+    .replace(/[。!！]+$/u, "");
+  const question =
+    text.startsWith("你能不能") ||
+    text.startsWith("能不能") ||
+    text.startsWith("可不可以");
+  const compact = (question ? text.replace(/[?？]$/u, "") : text).replace(
+    /[，, \t呃嗯哦]/gu,
+    "",
+  );
+  if (!compact) return;
+  // Treat a continuation between direction tokens as a connector. Never
+  // infer a direction from a homophone or an unparsed trailing clause.
+  const gesture = compact.replace(/([上下左右])继续(?=[往向朝])/gu, "$1");
+  if (gesture !== text) {
+    const move = controlIntent(gesture, active);
+    if (move?.kind === "move") return move;
+  }
+  const tokens: string[] = [];
+  for (let i = 0; i < compact.length; ) {
+    const term = vocabulary.find((t) => compact.startsWith(t, i));
+    if (!term) return;
+    tokens.push(term);
+    i += term.length;
+  }
+  const has = (...terms: string[]) => terms.some((t) => tokens.includes(t));
+  const manual = has("我", "我来");
+  const directions = tokens.map(direction).filter((d): d is Direction => !!d);
+  const axis =
+    directions.length === 1 &&
+    (active || has("走", "移动", "挪", "移")) &&
+    has("往", "向", "朝")
+      ? directions[0]
+      : undefined;
+  if (directions.length && !axis) return;
+  const allowChoice =
+    has("选择", "选", "决定", "挑", "挑选") &&
+    (active || has("你", "随便", "随意"));
+  const allowAuto =
+    !manual &&
+    !allowChoice &&
+    !axis &&
+    has(
+      "操作",
+      "操控",
+      "控制",
+      "移动",
+      "走动",
+      "走位",
+      "行驶",
+      "驾驶",
+      "玩",
+      "执行",
+      "接管",
+      "接手",
+      "前进",
+    ) &&
+    (has("自主", "自动", "全程", "交由") ||
+      (has("你", "你能不能") &&
+        has(
+          "自己",
+          "由",
+          "交给",
+          "负责",
+          "来",
+          "继续",
+          "接管",
+          "独立",
+          "全都",
+        )) ||
+      (active && has("继续", "接着", "恢复")));
+  if ((!allowAuto && !allowChoice && !axis) || (axis && allowChoice)) return;
+  if (!question && has("吗", "呢", "请问")) return;
+  // A one-off selection never grants a continuing goal. A speaker handing
+  // the controls back to themselves may delegate just this one choice.
+  if (
+    allowChoice &&
+    manual &&
+    !has("我") &&
+    tokens.includes("我来") &&
+    tokens.lastIndexOf("你") > tokens.lastIndexOf("我来") &&
+    !has("自主", "自动")
+  )
+    return { kind: "choose", manual: true };
+  if (manual) return;
+  const cue = tokens
+    .map((t) =>
+      t === "你能不能"
+        ? "请你"
+        : t === "游戏"
+          ? "场景"
+          : t === "奖励"
+            ? "选项"
+            : t,
+    )
+    .join("");
+  return { kind: "semantic", cue, allowAuto, allowChoice, axis };
+}
+
+export async function resolveOperator(
+  intent: Extract<Intent, { kind: "semantic" }>,
+  score: JevScorer | undefined,
+  model: LiveModel,
+  signal: AbortSignal,
+) {
+  const choices: Record<string, string> = {};
+  if (intent.allowAuto) choices.auto = "让你自己控制，接管，继续操作或移动";
+  if (intent.axis) choices.move = "用户要求往指定方向移动一次";
+  if (intent.allowChoice)
+    choices.choose = "让你自己挑选，代替用户做一次选择或决定";
+  choices.plan = "用户明确不要你操作、取消或缺少意图";
+  const instructions =
+    "判断这句话表达的意图，不需要知道具体环境。请求、祈使句以及委托都算明确要求。只有没说完、否定、用户要自己操作时选 plan。";
+  const result = await classify(
+    intent.cue,
+    choices,
+    instructions,
+    score,
+    model,
+    signal,
+    "助手",
+  );
+  if (result?.choice === "move" && intent.axis)
+    return { kind: "move", axis: intent.axis, route: result.route } as const;
+  if (result?.choice === "auto" && intent.allowAuto)
+    return { kind: "auto", route: result.route } as const;
+  if (result?.choice === "choose" && intent.allowChoice)
+    return { kind: "choose", route: result.route } as const;
+}
+
 // A possible handoff has already passed the local grammar. The only
 // available capability is a bounded, visually verified control session.
 // No classifier response is a command or a source of key names.
@@ -169,28 +334,48 @@ export async function confirmHandoff(
 ): Promise<"jev" | "fast" | "slow" | undefined> {
   const instructions =
     "仅判断明确的操作意图。用户把持续操控或移动交给助手时选 auto。单次操作、其他请求、不确定时选 plan。";
+  const result = await classify(
+    cue,
+    { auto: "授权助手持续自主操控或移动", plan: "无持续控制授权，交还规划" },
+    instructions,
+    score,
+    model,
+    signal,
+  );
+  return result?.choice === "auto" ? result.route : undefined;
+}
+
+async function classify(
+  cue: string,
+  criteria: Record<string, string>,
+  instructions: string,
+  score: JevScorer | undefined,
+  model: LiveModel,
+  signal: AbortSignal,
+  app = "连续控制",
+) {
   if (score) {
-    const criteria = {
-      auto: "授权助手持续自主操控或移动",
-      plan: "无持续控制授权，交还规划",
-    };
     const budget = AbortSignal.any([signal, AbortSignal.timeout(450)]);
     try {
       const { choice, probabilities } = await score(
-        { instructions, state: { app: "连续控制", goal: cue }, criteria },
+        { instructions, state: { app, goal: cue }, criteria },
         budget,
       );
       signal.throwIfAborted();
       if (!budget.aborted && validDistribution(criteria, probabilities)) {
-        if (choice === "auto" && probabilities.auto! >= 0.9) return "jev";
-        if (choice === "plan" && probabilities.plan! >= 0.9) return;
+        if (Object.hasOwn(criteria, choice) && probabilities[choice]! >= 0.9)
+          return { choice, route: "jev" as const };
       }
     } catch {
       signal.throwIfAborted();
     }
   }
   const messages: ChatMessage[] = [
-    { role: "system", content: instructions + "只输出 auto 或 plan。" },
+    {
+      role: "system",
+      content:
+        instructions + JSON.stringify(criteria) + "只输出所选的英文键名。",
+    },
     { role: "user", content: cue },
   ];
   for (const route of ["fast", "slow"] as const) {
@@ -211,8 +396,8 @@ export async function confirmHandoff(
       } else text = (await model.completeSlow(messages, budget)).content;
       signal.throwIfAborted();
       if (budget.aborted) continue;
-      if (text.trim() === "plan") return;
-      if (text.trim() === "auto") return route;
+      if (Object.hasOwn(criteria, text.trim()))
+        return { choice: text.trim(), route };
     } catch {
       signal.throwIfAborted();
     }

@@ -10,6 +10,7 @@ import {
   type JevQuestion,
   type JevScorer,
 } from "./decision-cascade.js";
+import { InputFeedback } from "./action-session.js";
 import { LiveLedger } from "./ledger.js";
 import { LiveLoop } from "./loop.js";
 import { CompanionExecutor } from "./companion-executor.js";
@@ -1504,3 +1505,277 @@ it.each(["complete", "still-partial", "abort"])(
     }
   },
 );
+
+describe("bind each input primitive to current AX evidence", () => {
+  const ac = new AbortController();
+  const win: AxElementEntry = {
+    n: 1,
+    role: "AXWindow",
+    name: "Example",
+    bounds: [0, 0, 900, 750],
+    actions: [],
+    ax_identifier: "win",
+  };
+  const bar: AxElementEntry = {
+    n: 2,
+    role: "AXTextField",
+    name: "Address and search bar",
+    bounds: [50, 25, 650, 30],
+    actions: [],
+    ax_identifier: "bar",
+  };
+  function page(
+    seq: number,
+    field: Partial<AxElementEntry> = {},
+    owner: Partial<AxElementEntry> = {},
+    bundle = "com.google.Chrome",
+  ) {
+    const v = snapshot(seq, [
+      { ...win, ...owner },
+      { ...bar, ...field },
+    ]);
+    v.ax = { ...v.ax, target_bundle_id: bundle };
+    v.meta = {
+      ...v.meta,
+      frontmost_bundle_id: bundle,
+      capture_bundle_id: bundle,
+    };
+    return v;
+  }
+  it("grounds a restarted operator, observes exact values and guards focus changes", async () => {
+    let v = page(1);
+    const score = vi.fn();
+    const cascade = new DecisionCascade(() => v, score);
+    const plan = () =>
+      cascade.plan(
+        "嗯，打开呃，帮我搜索一下那个呃海边风景吧。",
+        v.frame,
+        "norm1000",
+        ac.signal,
+      );
+    const focus = await plan();
+    expect(focus).toMatchObject({ stage: "focus", continues: true });
+    v = page(
+      2,
+      { is_focused_editable: true, value: "" },
+      { ax_identifier: "other" },
+    );
+    expect(await focus?.verified(v.frame)).toBe(false);
+    v = page(3, { is_focused_editable: true, value: "" });
+    expect(await focus?.verified(v.frame)).toBe(true);
+    const insert = await plan();
+    expect(insert).toMatchObject({
+      stage: "insert",
+      continues: true,
+      command: {
+        args: { text: "海边风景" },
+        observation: { inputIndex: 2, seq: 3 },
+      },
+    });
+    v = page(4, { is_focused_editable: true, value: "海边" });
+    expect(await insert?.verified(v.frame)).toBe(false);
+    expect(await plan()).toBeUndefined();
+    v = page(5, { is_focused_editable: true, value: "海边风景" });
+    expect(await insert?.verified(v.frame)).toBe(true);
+    const submit = await plan();
+    expect(submit).toMatchObject({
+      stage: "commit",
+      continues: false,
+      command: { args: { key: "enter" } },
+    });
+    v = page(
+      6,
+      { value: "https://example.test/?q=wrong" },
+      { name: "海边风景" },
+    );
+    expect(await submit?.verified(v.frame)).toBe(false);
+    v = page(
+      7,
+      { value: "https://example.test/?q=海边风景" },
+      { name: "海边风景" },
+    );
+    expect(await submit?.verified(v.frame)).toBe(true);
+    expect(score).not.toHaveBeenCalled();
+  });
+  it("can fill an editor without implying submit and refuses missing, ambiguous or protected targets", async () => {
+    const editor = { is_focused_editable: true, value: "", name: "Title" };
+    const v = page(2, editor, {}, "com.apple.reminders");
+    const c = new DecisionCascade(() => v);
+    const plan = (text = "填写周末计划") =>
+      c.plan(text, v.frame, "norm1000", ac.signal);
+    expect(await plan()).toMatchObject({ stage: "insert", continues: false });
+    for (const text of [
+      "搜索周末计划",
+      "不要输入周末计划",
+      "输入密码",
+      "填写内容然后发送",
+      "打开文件，帮我填写标题",
+    ])
+      expect(await plan(text)).toBeUndefined();
+    v.ax = { ...v.ax, truncated: true };
+    expect(await plan()).toBeUndefined();
+    v.ax = {
+      ...v.ax,
+      truncated: false,
+      elements: [...v.ax.elements, { ...bar, ...editor, n: 3 }],
+    };
+    expect(await plan()).toBeUndefined();
+    v.frame = { ...v.frame, secureInput: true };
+    expect(await plan()).toBeUndefined();
+  });
+  it.each(["", "blue sky"])(
+    "sends native input_focus and rejects a stale table for %s",
+    async (value) => {
+      const v = page(3, { is_focused_editable: true, value });
+      const cascade = new DecisionCascade(() => v);
+      const proposal = await cascade.plan(
+        "搜索blue sky",
+        v.frame,
+        "norm1000",
+        ac.signal,
+      );
+      const sent: ComputerCommandsData[] = [];
+      const executor: CompanionExecutor = new CompanionExecutor({
+        getMode: () => "drive",
+        getCoordinateSpace: () => "norm1000",
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type === "computer.commands") {
+              const payload = data as unknown as ComputerCommandsData;
+              sent.push(payload);
+              queueMicrotask(() =>
+                executor.onCommandResult({ cmd_id: payload.cmd_id, ok: true }),
+              );
+            }
+            return true;
+          },
+        },
+      });
+      executor.beginTask();
+      try {
+        executor.onFrameMeta(v.meta);
+        const align = executor.alignNavigationFrame(v.frame, ac.signal);
+        executor.onAxElements(v.ax);
+        await align;
+        const r = await executor.execute(proposal!.command, v.frame, ac.signal);
+        expect(r.error).toBeUndefined();
+        expect(sent[0]).toMatchObject({
+          target_bundle_id: "com.google.Chrome",
+          input_capture_pid: 7,
+          cmds: [
+            {
+              verb: value ? "press" : "type",
+              input_focus: { table_id: "t3", index: 2 },
+            },
+          ],
+        });
+        executor.onAxElements({ ...v.ax, table_id: "changed" });
+        expect(
+          (await executor.execute(proposal!.command, v.frame, ac.signal)).ok,
+        ).toBe(false);
+        expect(sent).toHaveLength(1);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+  it.each(["ok", "missing", "changed", "late", "blocked"])(
+    "selects exactly one capability per observation with a %s receipt",
+    async (scenario) => {
+      let v = page(1);
+      const calls: string[] = [];
+      const focus = { is_focused_editable: true, value: "" };
+      const arrived = () =>
+        page(
+          5,
+          { value: "https://example.org/?q=sunrise" },
+          { name: "sunrise results" },
+        );
+      const cascade = new DecisionCascade(() => v);
+      const loop = new LiveLoop({
+        os: "macos",
+        cascade,
+        frames: {
+          latest: () => v.frame,
+          capture: async () => v.frame,
+          waitFresh: async () => {
+            if (scenario === "late" && v.frame.seq === 4) v = arrived();
+            return { frame: v.frame, fresh: true };
+          },
+        },
+        model: {
+          async *streamFast() {
+            calls.push("fast");
+            yield "press enter\n";
+          },
+          async completeSlow() {
+            calls.push("slow");
+            return {
+              content:
+                '{"task_completed":false,"should_continue":true,"next_action_plan":"try again"}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(command) {
+            const startedAt = Date.now();
+            calls.push(command.verb);
+            if (command.verb === "hotkey") v = page(2, focus);
+            else if (command.verb === "type")
+              v = page(
+                3,
+                { ...focus, value: scenario === "missing" ? "" : "sunrise" },
+                scenario === "changed" ? { ax_identifier: "other" } : {},
+              );
+            else if (command.verb === "press")
+              v =
+                scenario === "ok"
+                  ? arrived()
+                  : page(4, { ...focus, value: "sunrise" });
+            return { command, ok: true, startedAt, finishedAt: v.frame.ts };
+          },
+        },
+      });
+      try {
+        const result = await loop.submitTask("搜索sunrise", "voice");
+        if (scenario === "changed" || scenario === "missing") {
+          expect(calls).toEqual(["hotkey", "type"]);
+          expect(result.status).toBe("paused");
+        } else if (scenario === "blocked") {
+          expect(calls).toEqual(["hotkey", "type", "press", "slow"]);
+          expect(result.status).toBe("paused");
+        } else {
+          expect(calls).toEqual(["hotkey", "type", "press"]);
+          expect(result.status).toBe("completed");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("does not retry ineffective input after a planner switch and never blocks releases", () => {
+    const guard = new InputFeedback();
+    const cmd: LiveCommand = {
+      kind: "gui",
+      verb: "hold_key",
+      raw: "hold_key left 200",
+      args: { key: "left", ms: 200 },
+    };
+    expect(guard.record(cmd, "unchanged")).toBe(true);
+    expect(guard.allows({ ...cmd, verb: "press" })).toBe(false);
+    expect(guard.allows({ ...cmd, verb: "key_up" })).toBe(true);
+    expect(guard.allows({ ...cmd, args: { key: "right" } })).toBe(true);
+    guard.record(cmd, "verified");
+    expect(guard.allows(cmd)).toBe(true);
+  });
+});

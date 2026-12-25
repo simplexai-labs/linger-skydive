@@ -72,6 +72,7 @@ export interface LiveCommand {
   observation?: {
     tableId: string;
     destinationDisplay?: number;
+    inputIndex?: number;
     seq: number;
     frameGen: number;
     pid: number;

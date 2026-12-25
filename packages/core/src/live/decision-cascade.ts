@@ -10,6 +10,7 @@ import type {
   AxElementsData,
   MediaFrameMetaData,
 } from "../protocol/types.js";
+import { spokenOperation, valueGoal, valueStep } from "./value-actions.js";
 import { searchRequest } from "./search-request.js";
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
@@ -53,7 +54,13 @@ export type JevScorer = (
 }>;
 
 export interface CascadeProposal {
+  // A value primitive must prove its own postcondition before another
+  // capability can be selected. Absent on ordinary one-shot commands.
+  continues?: boolean;
   stage:
+    | "focus"
+    | "insert"
+    | "commit"
     | "search"
     | "peek"
     | "activate-browser"
@@ -531,6 +538,8 @@ export class DecisionCascade {
   ) {}
 
   explicitWebQuery(goal: string) {
+    if (/[\r\n]/u.test(goal)) return;
+    goal = spokenOperation(withoutFillers(goal));
     const request = searchRequest(goal);
     return request?.web ? searchTerm(request.text) : undefined;
   }
@@ -778,6 +787,7 @@ export class DecisionCascade {
     { text: string; accepts?: (x: number, y: number) => boolean } | undefined
   > {
     if (signal.aborted || frame.secureInput || /[\r\n]/u.test(goal)) return;
+    goal = spokenOperation(withoutFillers(goal));
     const text = navigationText(goal);
     const snapshot = this.read();
     if (snapshot?.meta.secure_input || excluded.test(text)) return;
@@ -968,6 +978,10 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<CascadeProposal | undefined> {
     if (!frame || signal.aborted || frame.secureInput) return;
+    if (/[\r\n]/u.test(goal)) return;
+    const plain = withoutFillers(goal);
+    const operation = spokenOperation(plain);
+    if (operation !== plain) goal = operation;
     const text = navigationText(goal);
     const instant = searchRequest(goal)
       ? undefined
@@ -1080,14 +1094,11 @@ export class DecisionCascade {
         return;
       return aligned(live, after, request?.name ?? style ?? text);
     };
-    const query = searchTerm(searchRequest(goal)?.text ?? withoutFillers(goal));
-    if (query) {
-      const surface = searchSurface(table);
-      if (
-        !surface ||
-        !current() ||
-        normal(surface.field.value ?? "") === normal(query)
-      )
+    const lookup = searchRequest(goal);
+    const query = searchTerm(lookup?.text ?? operation);
+    const surface = query && searchSurface(table);
+    if (query && surface) {
+      if (!current() || normal(surface.field.value ?? "") === normal(query))
         return;
       const url = new URL(
         "https://" + surface.engine.host + surface.engine.path,
@@ -1121,6 +1132,35 @@ export class DecisionCascade {
       };
     }
 
+    const value = valueGoal(operation, query, lookup?.web);
+    if (value && current()) {
+      const action = valueStep(value, table, obs.meta.active_display_rect);
+      if (!action) return;
+      const command = parseLiveCommand(action.line);
+      if (
+        !command ||
+        (action.action === "insert" && command.args.text !== value.value)
+      )
+        return;
+      command.observation = {
+        tableId: obs.ax.table_id,
+        seq: obs.meta.seq,
+        pid: obs.ax.target_pid,
+        frameGen: obs.meta.frame_gen,
+        inputIndex: action.inputIndex,
+      };
+      return {
+        stage: action.action,
+        command,
+        current,
+        continues: action.continues,
+        verified: async (after) => {
+          const fresh = await freshTable(after);
+          return !!fresh && action.verified(fresh);
+        },
+      };
+    }
+    if (query) return;
     if (indirect && (excluded.test(text) || !request)) return;
     if (instant?.verb === "open_app" && !request) {
       // LiveLoop already handles a successful standalone app launch.

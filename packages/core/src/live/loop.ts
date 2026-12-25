@@ -8,8 +8,13 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
-import { ActionSession, observeEffect, sameSurface } from "./action-session.js";
-import { ControlSession, controlIntent } from "./control.js";
+import {
+  ActionSession,
+  InputFeedback,
+  observeEffect,
+  sameSurface,
+} from "./action-session.js";
+import { ControlSession, controlIntent, controlRequest } from "./control.js";
 import { resolveMacAppName } from "./companion-executor.js";
 import {
   viewRequest,
@@ -397,7 +402,7 @@ export class LiveLoop {
       (this.#os === "macos" &&
         !!this.#cascade &&
         this.#controlEnabled() &&
-        (!!controlIntent(text) ||
+        (!!controlRequest(text) ||
           /^(?:往|向|朝)[上下左右](?:走|移动|跑)?/u.test(text.trim())))
     );
   }
@@ -2163,6 +2168,10 @@ export class LiveLoop {
     const attempts: PriorClick[] = [];
     let reflected = false;
     let afterHandoff = false;
+    let continuationWindow: string | undefined;
+    const primitives = new Set<CascadeProposal["stage"]>();
+    const feedback =
+      this.#cascade && !explicitRepeat ? new InputFeedback() : undefined;
     let appRebound = false;
     let pendingSelection = false;
     const view =
@@ -2358,12 +2367,37 @@ export class LiveLoop {
         !explicitRepeat
       ) {
         this.#beginCascadeStep?.();
+        const owner = this.#cascade.windowIdentity();
         proposal = await this.#cascade.plan(
           goal,
           currentFrame,
           coordSpace,
           signal,
         );
+        if (
+          !proposal &&
+          owner &&
+          currentFrame &&
+          !signal.aborted &&
+          this.#cascade.observationStatus(currentFrame) === "newer_capture"
+        ) {
+          const latest = this.#frames.latest();
+          if (
+            latest &&
+            sameSurface(currentFrame, latest) &&
+            latest.companionSeq > currentFrame.companionSeq &&
+            latest.companionSeq - currentFrame.companionSeq <= 3 &&
+            this.#cascade.windowIdentity() === owner
+          ) {
+            currentFrame = latest;
+            proposal = await this.#cascade.plan(
+              goal,
+              latest,
+              coordSpace,
+              signal,
+            );
+          }
+        }
         if (signal.aborted)
           return { steps: 0, status: handle.interruptStatus ?? "cancelled" };
         if (
@@ -2375,6 +2409,15 @@ export class LiveLoop {
               proposal.stage === "activate-browser"))
         )
           proposal = undefined;
+        if (
+          continuationWindow !== undefined &&
+          (this.#cascade.windowIdentity() !== continuationWindow ||
+            !proposal ||
+            proposal.continues === undefined ||
+            primitives.has(proposal.stage))
+        ) {
+          return { steps: step, status: "paused", reason: "target_focus_lost" };
+        }
         if (
           !proposal &&
           currentFrame &&
@@ -2405,6 +2448,7 @@ export class LiveLoop {
       }
 
       afterHandoff = false;
+      continuationWindow = undefined;
       if (revision !== this.#goalRevision) continue;
       if (
         proposal?.satisfied &&
@@ -2429,6 +2473,7 @@ export class LiveLoop {
       const executionFrame = currentFrame;
       const stepRes = await this.#runFastStep({
         annotationOnly,
+        feedback,
         preventReopen: appRebound && view,
         clickGuard,
         proposal,
@@ -2489,7 +2534,10 @@ export class LiveLoop {
         return {
           steps: step,
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "failed",
+          status:
+            stepRes.fatalErrorReason === "action_unconfirmed"
+              ? "paused"
+              : "failed",
           reason: stepRes.fatalErrorReason,
         };
       }
@@ -2755,11 +2803,11 @@ export class LiveLoop {
       refreshedClick = false;
 
       // Identical pixels share the same cached image seq. A later native
-      // capture can still carry a changed AX query. Only the search verifier
-      // may use this, with exact owner, provider and query checks below.
+      // capture can still carry a changed AX value. Only a verifier with
+      // owner and value checks may accept it as evidence.
       const freshForStep = (frame: LiveFrame) =>
         frame.seq > preStepLatestSeq ||
-        (proposal?.stage === "search" &&
+        ((proposal?.stage === "search" || proposal?.continues !== undefined) &&
           !!beforeAction &&
           frame.companionSeq > beforeAction.companionSeq);
       // Post-action settle + fresh-frame wait (§9.5).
@@ -3004,6 +3052,7 @@ export class LiveLoop {
       }
       // A receipt alone only proves dispatch. Require positive evidence
       // on a fresh, matching surface before skipping the visual reflection.
+      let needsEvidence = false;
       if (this.#cascade && acted && !proposal) {
         const effect = observeEffect(beforeAction, postFrame, acted);
         this.#logger?.info("skydive.live.action_effect", {
@@ -3011,6 +3060,11 @@ export class LiveLoop {
           step,
           effect,
         });
+        needsEvidence = !!feedback?.record(acted.command, effect);
+        if (needsEvidence)
+          slowWarnings.push(
+            "Input had no confirmed effect. Check focus and the latest screen. Do not repeat that input or report success without evidence.",
+          );
         if (effect === "protected")
           return { steps: step, status: "paused", reason: "secure_input" };
         if (effect === "focus_changed" && acted.command.verb === "click")
@@ -3031,7 +3085,7 @@ export class LiveLoop {
       if (proposal && proposal.command.kind === "gui") {
         // A live frame difference is expected here. Only new speech changes
         // the goal. The AX check below must still match the most recent frame.
-        const verified =
+        let verified =
           !signal.aborted &&
           !taskHadAnyError &&
           !this.#hasPendingLiveSpeech &&
@@ -3044,6 +3098,38 @@ export class LiveLoop {
           (await proposal.verified(postFrame)) &&
           !this.#hasPendingLiveSpeech &&
           !signal.aborted;
+        // Focus and navigation often settle after the first frame. Observe
+        // again without sending another shortcut, insertion or submission.
+        if (
+          !verified &&
+          proposal.continues !== undefined &&
+          acted?.ok &&
+          !taskHadAnyError &&
+          !signal.aborted &&
+          !this.#hasPendingLiveSpeech &&
+          beforeAction &&
+          postFrame &&
+          sameSurface(beforeAction, postFrame)
+        ) {
+          const fresh = await this.#frames.waitFresh(postFrame.ts, 450);
+          const next = fresh.frame;
+          if (
+            fresh.fresh &&
+            next &&
+            next.ts >= acted.finishedAt &&
+            sameSurface(beforeAction, next) &&
+            next.companionSeq > postFrame.companionSeq &&
+            !signal.aborted &&
+            !this.#hasPendingLiveSpeech &&
+            !next.secureInput &&
+            (await proposal.verified(next)) &&
+            !signal.aborted &&
+            !this.#hasPendingLiveSpeech
+          ) {
+            currentFrame = postFrame = next;
+            verified = true;
+          }
+        }
         if (acted) {
           const effect = observeEffect(
             beforeAction,
@@ -3057,6 +3143,7 @@ export class LiveLoop {
             step,
             effect,
           });
+          feedback?.record(acted.command, effect);
           if (
             effect === "protected" ||
             (effect === "focus_changed" &&
@@ -3087,6 +3174,44 @@ export class LiveLoop {
           afterHandoff = true;
           pendingFrames = [postFrame];
           continue;
+        }
+        if (
+          proposal.stage === "commit" &&
+          !verified &&
+          acted?.ok &&
+          beforeAction
+        ) {
+          // Loading may outlast AX verification. Allow a single read-only
+          // reflection on new pixels but never send another Enter.
+          pendingNavigation = beforeAction;
+          slowWarnings.push(
+            "Submission already sent. Inspect the resulting page for the requested value. Do not resubmit or infer completion from text remaining in the field.",
+          );
+        } else if (
+          proposal.continues !== undefined &&
+          !this.#hasPendingLiveSpeech
+        ) {
+          // An acknowledgement is not proof of focus, text or submission.
+          // Re-read the field after every primitive. Never retry an insertion.
+          if (!verified || !postFrame)
+            return {
+              steps: step,
+              status: "paused",
+              reason: "input_unconfirmed",
+            };
+          if (proposal.continues) {
+            continuationWindow = this.#cascade?.windowIdentity();
+            if (!continuationWindow || primitives.has(proposal.stage))
+              return {
+                steps: step,
+                status: "paused",
+                reason: "target_focus_lost",
+              };
+            primitives.add(proposal.stage);
+            afterHandoff = true;
+            pendingFrames = [postFrame];
+            continue;
+          }
         }
         if (proposal.selection)
           pendingSelection = !verified && !this.#hasPendingLiveSpeech;
@@ -3125,6 +3250,7 @@ export class LiveLoop {
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
+        needsEvidence ||
         proposal !== undefined ||
         noCommands ||
         stepRes.sawDone ||
@@ -3371,6 +3497,12 @@ export class LiveLoop {
             status: "paused",
             reason: "search_unconfirmed",
           };
+        if (feedback?.pending)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "action_unconfirmed",
+          };
         if (pendingSelection)
           return {
             steps: step,
@@ -3430,6 +3562,8 @@ export class LiveLoop {
         };
       }
 
+      if (proposal?.stage === "commit" && succeededGuiResults.length > 0)
+        return { steps: step, status: "paused", reason: "input_unconfirmed" };
       if (proposal?.stage === "search" && succeededGuiResults.length > 0) {
         // A submitted navigation might still be loading. Never turn a
         // missing result into permission to retype or rewrite the query.
@@ -3566,6 +3700,7 @@ export class LiveLoop {
 
   async #runFastStep(input: {
     readonly annotationOnly?: boolean;
+    readonly feedback?: InputFeedback;
     readonly preventReopen?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
@@ -3808,6 +3943,11 @@ export class LiveLoop {
           continue;
         }
 
+        if (input.feedback && !input.feedback.allows(cmd)) {
+          fatalErrorReason = "action_unconfirmed";
+          stopStepCommands = true;
+          break;
+        }
         if (input.preventReopen && cmd.verb === "open_app") {
           fatalErrorReason = "target_reopen_blocked";
           stopStepCommands = true;

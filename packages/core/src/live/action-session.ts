@@ -1,5 +1,5 @@
 import { computeVisualDiffRatio, estimateTranslation } from "./frames.js";
-import type { LiveActionResult, LiveFrame } from "./types.js";
+import type { LiveActionResult, LiveFrame, LiveCommand } from "./types.js";
 
 // Both desktop and continuous input use a revocable turn. A takeover
 // suppresses background work until a subsequent explicit user request.
@@ -76,4 +76,49 @@ export function observeEffect(
   return computeVisualDiffRatio(before.jpeg, after.jpeg) < 0.012
     ? "unchanged"
     : "changed";
+}
+
+// A failed delivery or missing result invalidates the proposed operation,
+// even when the next attempt comes from a different planner. Releases must
+// always get through. Clicks have a separate spatial guard in the loop.
+function inputSignature(command: LiveCommand) {
+  const { verb, args } = command;
+  if (verb === "scroll")
+    return (
+      "scroll:" +
+      Math.sign(Number(args.dx ?? 0)) +
+      "," +
+      Math.sign(Number(args.dy ?? 0))
+    );
+  if (["press", "hold_key", "hotkey", "key_down"].includes(verb))
+    return "key:" + String(args.key ?? args.keys).toLowerCase();
+  if (verb === "type" || verb === "drag") return verb;
+  return;
+}
+
+export class InputFeedback {
+  #blocked = new Set<string>();
+  get pending() {
+    return this.#blocked.size > 0;
+  }
+  allows(command: LiveCommand) {
+    const signature = inputSignature(command);
+    return !signature || !this.#blocked.has(signature);
+  }
+  record(command: LiveCommand, evidence: Evidence) {
+    const signature = inputSignature(command);
+    if (
+      evidence === "verified" ||
+      evidence === "moved" ||
+      (evidence === "changed" &&
+        command.verb !== "key_up" &&
+        command.verb !== "mouse_up")
+    ) {
+      this.#blocked.clear();
+      return false;
+    }
+    if (!signature || evidence === "focus_changed") return false;
+    this.#blocked.add(signature);
+    return true;
+  }
 }

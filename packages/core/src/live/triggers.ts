@@ -16,7 +16,7 @@ import {
 } from "../voice/launch-guard.js";
 import { isSpokenStop } from "../voice/voice-intent-router.js";
 import type { JevScorer } from "./decision-cascade.js";
-import { controlIntent } from "./control.js";
+import { controlRequest } from "./control.js";
 import { searchRequest } from "./search-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
@@ -494,7 +494,7 @@ export class LiveTriggerRouter {
   ) {
     this.#cancelClassification();
     const raw = text.trim().replace(/[。！!.]+$/u, "");
-    const control = controlIntent(raw, true);
+    const control = controlRequest(raw, true);
     if (
       (spokenStop ?? isSpokenStop(text, this.#loop?.state === "running")) ||
       control?.kind === "stop"
@@ -646,7 +646,7 @@ export class LiveTriggerRouter {
       !/\p{L}/u.test(raw) ||
       (!topic && /^open\b/iu.test(raw)) ||
       !!searchRequest(raw) ||
-      !!controlIntent(raw, true) ||
+      !!controlRequest(raw, true) ||
       uncertain.test(raw) ||
       independentNavigation.test(raw) ||
       isIncompletePartialLeadIn(raw) ||
