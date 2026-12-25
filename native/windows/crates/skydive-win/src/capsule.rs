@@ -77,6 +77,7 @@ enum HitZone {
     ActionBtn,
 }
 
+#[derive(Clone, Copy)]
 struct UiLayout {
     width: i32,
     height: i32,
@@ -347,12 +348,88 @@ unsafe fn read_edit_text(edit_hwnd: HWND) -> String {
         .to_owned()
 }
 
-unsafe fn submit_from_state(st: &mut CapsuleWindowState) {
-    let text = read_edit_text(st.edit_hwnd);
-    if text.is_empty() {
-        return;
+#[derive(Default)]
+struct PendingWin32Ops {
+    hwnd: HWND,
+    edit_hwnd: HWND,
+    clear_edit: bool,
+    show: Option<bool>,
+    focus_edit: bool,
+    invalidate: bool,
+    capture: Option<bool>,
+    move_to: Option<(i32, i32)>,
+}
+
+struct PaintSnapshot {
+    layout: UiLayout,
+    dpi: u32,
+    font_ui: HFONT,
+    font_bold: HFONT,
+    mic_listening: bool,
+    working: bool,
+    is_guide: bool,
+    state: String,
+    display_status: String,
+    muted_status: bool,
+}
+
+/// Executes Win32 windowing calls strictly outside any `CAPSULE_STATE` `RefCell` borrow
+/// so synchronous `WndProc` re-entrancy (`WM_SHOWWINDOW`, `WM_SETFOCUS`, `WM_CTLCOLOREDIT`,
+/// `WM_COMMAND`, `WM_CAPTURECHANGED`, `WM_PAINT`) can never conflict with an active borrow.
+unsafe fn execute_win32_ops(ops: PendingWin32Ops) {
+    if ops.clear_edit && !ops.edit_hwnd.is_invalid() {
+        let _ = SetWindowTextW(ops.edit_hwnd, w!(""));
     }
-    let _ = SetWindowTextW(st.edit_hwnd, w!(""));
+    if let Some(vis) = ops.show {
+        if vis {
+            let _ = ShowWindow(ops.hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                ops.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = ShowWindow(ops.hwnd, SW_HIDE);
+        }
+    }
+    if ops.focus_edit {
+        let _ = SetForegroundWindow(ops.hwnd);
+        let _ = SetActiveWindow(ops.hwnd);
+        if !ops.edit_hwnd.is_invalid() {
+            let _ = SetFocus(Some(ops.edit_hwnd));
+        }
+    }
+    if let Some(cap) = ops.capture {
+        if cap {
+            let _ = SetCapture(ops.hwnd);
+        } else {
+            let _ = ReleaseCapture();
+        }
+    }
+    if let Some((nx, ny)) = ops.move_to {
+        let _ = SetWindowPos(
+            ops.hwnd,
+            Some(HWND_TOPMOST),
+            nx,
+            ny,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    if ops.invalidate && !ops.hwnd.is_invalid() {
+        let _ = InvalidateRect(Some(ops.hwnd), None, false);
+    }
+}
+
+fn record_submit_in_state(st: &mut CapsuleWindowState, text: String) -> PendingWin32Ops {
+    if text.is_empty() {
+        return PendingWin32Ops::default();
+    }
     st.working = true;
     st.state = "thinking".to_owned();
     st.status_text = format!("Thinking: {text}");
@@ -364,14 +441,26 @@ unsafe fn submit_from_state(st: &mut CapsuleWindowState) {
             "mode": st.mode,
         }),
     ));
-    let _ = InvalidateRect(Some(st.hwnd), None, false);
+    PendingWin32Ops {
+        hwnd: st.hwnd,
+        edit_hwnd: st.edit_hwnd,
+        clear_edit: true,
+        invalidate: true,
+        ..Default::default()
+    }
 }
 
-unsafe fn hide_from_state(st: &mut CapsuleWindowState) {
+fn record_hide_in_state(st: &mut CapsuleWindowState) -> PendingWin32Ops {
     if st.visible {
         st.visible = false;
-        let _ = ShowWindow(st.hwnd, SW_HIDE);
         let _ = st.out_tx.try_send(("capsule.hidden", json!({})));
+        PendingWin32Ops {
+            hwnd: st.hwnd,
+            show: Some(false),
+            ..Default::default()
+        }
+    } else {
+        PendingWin32Ops::default()
     }
 }
 
@@ -384,19 +473,22 @@ unsafe extern "system" fn edit_subclass_proc(
     if msg == WM_KEYDOWN {
         let vk = wparam.0 as u16;
         if vk == VK_RETURN.0 {
-            CAPSULE_STATE.with_borrow_mut(|slot| {
-                if let Some(st) = slot.as_mut() {
-                    submit_from_state(st);
-                }
+            let text = read_edit_text(hwnd);
+            let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .map(|st| record_submit_in_state(st, text))
+                    .unwrap_or_default()
             });
+            execute_win32_ops(ops);
             return LRESULT(0);
         }
         if vk == VK_ESCAPE.0 {
-            CAPSULE_STATE.with_borrow_mut(|slot| {
-                if let Some(st) = slot.as_mut() {
-                    hide_from_state(st);
-                }
+            let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .map(record_hide_in_state)
+                    .unwrap_or_default()
             });
+            execute_win32_ops(ops);
             return LRESULT(0);
         }
     } else if msg == WM_CHAR && (wparam.0 as u16 == 13 || wparam.0 as u16 == 27) {
@@ -442,7 +534,29 @@ unsafe fn draw_centered_text(hdc: HDC, mut rc: RECT, text: &str, color: COLORREF
     let _ = SelectObject(hdc, old_f);
 }
 
-unsafe fn paint_capsule(st: &CapsuleWindowState, hdc: HDC) {
+fn snapshot_for_paint(st: &CapsuleWindowState) -> PaintSnapshot {
+    let display_status = if !st.status_text.is_empty() {
+        st.status_text.clone()
+    } else if st.mic_listening {
+        "Listening (24 kHz Live Mic) · Speak or type below".to_owned()
+    } else {
+        st.shortcut_hint.clone()
+    };
+    PaintSnapshot {
+        layout: st.layout,
+        dpi: st.dpi,
+        font_ui: st.font_ui,
+        font_bold: st.font_bold,
+        mic_listening: st.mic_listening,
+        working: st.working,
+        is_guide: st.mode == "guide",
+        state: st.state.clone(),
+        display_status,
+        muted_status: st.status_text.is_empty() && !st.mic_listening,
+    }
+}
+
+unsafe fn paint_capsule(st: &PaintSnapshot, hdc: HDC) {
     let w = st.layout.width;
     let h = st.layout.height;
     let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -479,39 +593,27 @@ unsafe fn paint_capsule(st: &CapsuleWindowState, hdc: HDC) {
     fill_round_pill(mem_dc, dot_rc, r * 2, dot_color, None);
 
     // Status / live caption text
-    let display_status = if !st.status_text.is_empty() {
-        st.status_text.as_str()
-    } else if st.mic_listening {
-        "Listening (24 kHz Live Mic) · Speak or type below"
-    } else {
-        st.shortcut_hint.as_str()
-    };
     draw_centered_text(
         mem_dc,
         st.layout.status_rect,
-        display_status,
-        if st.status_text.is_empty() && !st.mic_listening {
-            COL_MUTED
-        } else {
-            COL_TEXT
-        },
+        st.display_status.as_str(),
+        if st.muted_status { COL_MUTED } else { COL_TEXT },
         st.font_ui,
         true,
     );
 
     // Mode pill ([Drive] / [Guide])
-    let is_guide = st.mode == "guide";
     fill_round_pill(
         mem_dc,
         st.layout.mode_rect,
         s(10),
-        if is_guide { COL_GUIDE_BG } else { COL_DRIVE_BG },
+        if st.is_guide { COL_GUIDE_BG } else { COL_DRIVE_BG },
         None,
     );
     draw_centered_text(
         mem_dc,
         st.layout.mode_rect,
-        if is_guide { "Guide" } else { "Drive" },
+        if st.is_guide { "Guide" } else { "Drive" },
         COL_TEXT,
         st.font_bold,
         false,
@@ -580,11 +682,10 @@ unsafe extern "system" fn capsule_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            CAPSULE_STATE.with_borrow(|slot| {
-                if let Some(st) = slot.as_ref() {
-                    paint_capsule(st, hdc);
-                }
-            });
+            let snap = CAPSULE_STATE.with_borrow(|slot| slot.as_ref().map(snapshot_for_paint));
+            if let Some(ref s) = snap {
+                paint_capsule(s, hdc);
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -603,11 +704,33 @@ unsafe extern "system" fn capsule_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            CAPSULE_STATE.with_borrow_mut(|slot| {
+            let (hit, edit_hwnd, is_working) = CAPSULE_STATE.with_borrow(|slot| {
+                slot.as_ref()
+                    .map(|st| (st.layout.hit_test(x, y), st.edit_hwnd, st.working))
+                    .unwrap_or((HitZone::None, HWND::default(), false))
+            });
+            let typed_text = if hit == HitZone::ActionBtn && !is_working && !edit_hwnd.is_invalid() {
+                read_edit_text(edit_hwnd)
+            } else {
+                String::new()
+            };
+            let drag_seed = if hit == HitZone::DragArea {
+                let mut cur = POINT::default();
+                let mut wr = RECT::default();
+                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
+                    Some((cur, wr))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
                 let Some(st) = slot.as_mut() else {
-                    return;
+                    return PendingWin32Ops::default();
                 };
-                match st.layout.hit_test(x, y) {
+                match hit {
                     HitZone::ActionBtn => {
                         if st.working {
                             st.working = false;
@@ -616,77 +739,90 @@ unsafe extern "system" fn capsule_wnd_proc(
                             let _ = st
                                 .out_tx
                                 .try_send(("ui.action", json!({"action": "stop"})));
-                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            PendingWin32Ops {
+                                hwnd,
+                                invalidate: true,
+                                ..Default::default()
+                            }
                         } else {
-                            submit_from_state(st);
+                            record_submit_in_state(st, typed_text)
                         }
                     }
                     HitZone::MicBtn => {
                         let _ = st.out_tx.try_send(("capsule.toggle_mic", json!({})));
+                        PendingWin32Ops::default()
                     }
                     HitZone::ModeBtn => {
                         let _ = st
                             .out_tx
                             .try_send(("ui.action", json!({"action": "toggle_mode"})));
+                        PendingWin32Ops::default()
                     }
-                    HitZone::CloseBtn => {
-                        hide_from_state(st);
-                    }
+                    HitZone::CloseBtn => record_hide_in_state(st),
                     HitZone::DragArea => {
-                        let mut cur = POINT::default();
-                        let mut wr = RECT::default();
-                        if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
-                            st.dragging = Some((cur, wr));
-                            let _ = SetCapture(hwnd);
+                        if let Some(seed) = drag_seed {
+                            st.dragging = Some(seed);
+                            PendingWin32Ops {
+                                hwnd,
+                                capture: Some(true),
+                                ..Default::default()
+                            }
+                        } else {
+                            PendingWin32Ops::default()
                         }
                     }
-                    HitZone::None => {
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetActiveWindow(hwnd);
-                        let _ = SetFocus(Some(st.edit_hwnd));
-                    }
+                    HitZone::None => PendingWin32Ops {
+                        hwnd,
+                        edit_hwnd: st.edit_hwnd,
+                        focus_edit: true,
+                        ..Default::default()
+                    },
                 }
             });
+            execute_win32_ops(ops);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            CAPSULE_STATE.with_borrow(|slot| {
-                if let Some(st) = slot.as_ref() {
-                    if let Some((start_pt, start_rc)) = st.dragging {
-                        let mut cur = POINT::default();
-                        if GetCursorPos(&mut cur).is_ok() {
-                            let nx = start_rc.left + (cur.x - start_pt.x);
-                            let ny = start_rc.top + (cur.y - start_pt.y);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                Some(HWND_TOPMOST),
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
+            let drag = CAPSULE_STATE
+                .with_borrow(|slot| slot.as_ref().and_then(|st| st.dragging));
+            if let Some((start_pt, start_rc)) = drag {
+                let mut cur = POINT::default();
+                if GetCursorPos(&mut cur).is_ok() {
+                    let nx = start_rc.left + (cur.x - start_pt.x);
+                    let ny = start_rc.top + (cur.y - start_pt.y);
+                    execute_win32_ops(PendingWin32Ops {
+                        hwnd,
+                        move_to: Some((nx, ny)),
+                        ..Default::default()
+                    });
                 }
-            });
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            CAPSULE_STATE.with_borrow_mut(|slot| {
-                if let Some(st) = slot.as_mut() {
-                    if st.dragging.take().is_some() {
-                        let _ = ReleaseCapture();
-                    }
-                }
+            let release = CAPSULE_STATE.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .map(|st| st.dragging.take().is_some())
+                    .unwrap_or(false)
             });
+            if release {
+                execute_win32_ops(PendingWin32Ops {
+                    hwnd,
+                    capture: Some(false),
+                    ..Default::default()
+                });
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn apply_capsule_event(st: &mut CapsuleWindowState, kind: &str, d: &Value) {
+fn apply_capsule_event_state(
+    st: &mut CapsuleWindowState,
+    kind: &str,
+    d: &Value,
+) -> PendingWin32Ops {
     match kind {
         "session.created" | "settings.response" => {
             if let Some(m) = d["mode"].as_str() {
@@ -695,22 +831,42 @@ unsafe fn apply_capsule_event(st: &mut CapsuleWindowState, kind: &str, d: &Value
             if let Some(sc) = d["launcher_shortcut"].as_str() {
                 st.shortcut_hint = format!("Linger Skydive · {sc}");
             }
-            let _ = InvalidateRect(Some(st.hwnd), None, false);
+            PendingWin32Ops {
+                hwnd: st.hwnd,
+                invalidate: true,
+                ..Default::default()
+            }
         }
         "mic.state" => {
             st.mic_listening = d["state"].as_str() == Some("listening");
-            let _ = InvalidateRect(Some(st.hwnd), None, false);
+            PendingWin32Ops {
+                hwnd: st.hwnd,
+                invalidate: true,
+                ..Default::default()
+            }
         }
         "user.caption" => {
             if let Some(text) = d["text"].as_str().filter(|s| !s.trim().is_empty()) {
                 st.status_text = format!("🎙 {text}");
-                let _ = InvalidateRect(Some(st.hwnd), None, false);
+                PendingWin32Ops {
+                    hwnd: st.hwnd,
+                    invalidate: true,
+                    ..Default::default()
+                }
+            } else {
+                PendingWin32Ops::default()
             }
         }
         "say" => {
             if let Some(text) = d["text"].as_str().filter(|s| !s.trim().is_empty()) {
                 st.status_text = text.to_owned();
-                let _ = InvalidateRect(Some(st.hwnd), None, false);
+                PendingWin32Ops {
+                    hwnd: st.hwnd,
+                    invalidate: true,
+                    ..Default::default()
+                }
+            } else {
+                PendingWin32Ops::default()
             }
         }
         "computer.label.updated" => {
@@ -720,7 +876,11 @@ unsafe fn apply_capsule_event(st: &mut CapsuleWindowState, kind: &str, d: &Value
             if let Some(lbl) = d["label"].as_str() {
                 st.status_text = lbl.to_owned();
             }
-            let _ = InvalidateRect(Some(st.hwnd), None, false);
+            PendingWin32Ops {
+                hwnd: st.hwnd,
+                invalidate: true,
+                ..Default::default()
+            }
         }
         "ui.visibility" | "capsule.visibility" => {
             let want_vis = d["visible"].as_bool().unwrap_or(true);
@@ -728,27 +888,23 @@ unsafe fn apply_capsule_event(st: &mut CapsuleWindowState, kind: &str, d: &Value
                 && d["open_composer"].as_bool().unwrap_or(true);
             st.visible = want_vis;
             if want_vis {
-                let _ = ShowWindow(st.hwnd, SW_SHOW);
-                let _ = SetWindowPos(
-                    st.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                if want_focus {
-                    let _ = SetForegroundWindow(st.hwnd);
-                    let _ = SetActiveWindow(st.hwnd);
-                    let _ = SetFocus(Some(st.edit_hwnd));
+                PendingWin32Ops {
+                    hwnd: st.hwnd,
+                    edit_hwnd: st.edit_hwnd,
+                    show: Some(true),
+                    focus_edit: want_focus,
+                    invalidate: true,
+                    ..Default::default()
                 }
-                let _ = InvalidateRect(Some(st.hwnd), None, false);
             } else {
-                let _ = ShowWindow(st.hwnd, SW_HIDE);
+                PendingWin32Ops {
+                    hwnd: st.hwnd,
+                    show: Some(false),
+                    ..Default::default()
+                }
             }
         }
-        _ => {}
+        _ => PendingWin32Ops::default(),
     }
 }
 
@@ -918,11 +1074,12 @@ unsafe fn run_capsule_thread(
                     break;
                 }
                 CapsuleCmd::Event(kind, data) => {
-                    CAPSULE_STATE.with_borrow_mut(|slot| {
-                        if let Some(st) = slot.as_mut() {
-                            apply_capsule_event(st, &kind, &data);
-                        }
+                    let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+                        slot.as_mut()
+                            .map(|st| apply_capsule_event_state(st, &kind, &data))
+                            .unwrap_or_default()
                     });
+                    execute_win32_ops(ops);
                 }
             }
         }
@@ -952,6 +1109,126 @@ unsafe fn run_capsule_thread(
         }
         if !st.font_bold.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(st.font_bold.0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_lparam_xy(x: i32, y: i32) -> LPARAM {
+        let lx = (x as i16 as u16 as usize) & 0xFFFF;
+        let ly = ((y as i16 as u16 as usize) & 0xFFFF) << 16;
+        LPARAM((lx | ly) as isize)
+    }
+
+    #[test]
+    fn capsule_ui_survives_reentrant_win32_show_focus_paint_click_enter_and_escape() {
+        let ui = CapsuleUi::new();
+        let raw_hwnd = ui.hwnd();
+        assert_ne!(raw_hwnd, 0, "CapsuleUi should create a real Win32 HWND");
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+
+        // Exercise re-entrant ShowWindow + SetFocus + WM_CTLCOLOREDIT + WM_PAINT path
+        ui.event(
+            "session.created",
+            &json!({"mode": "drive", "launcher_shortcut": "Ctrl+Shift+Space"}),
+        );
+        ui.event(
+            "ui.visibility",
+            &json!({"visible": true, "open_composer": true, "focus_composer": true}),
+        );
+        ui.event("mic.state", &json!({"state": "listening"}));
+        thread::sleep(Duration::from_millis(80));
+
+        unsafe {
+            assert!(
+                IsWindowVisible(hwnd).as_bool(),
+                "Capsule HWND must be visible without RefCell re-entrancy panic"
+            );
+            let _ = UpdateWindow(hwnd);
+
+            let edit_hwnd = FindWindowExW(Some(hwnd), None, w!("EDIT"), None)
+                .expect("Capsule child EDIT control exists");
+            assert!(!edit_hwnd.is_invalid());
+
+            // Populate Chinese text and trigger Enter submission via subclassed EDIT WndProc
+            let prompt: Vec<u16> = "打开记事本 输入你好"
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let _ = SetWindowTextW(edit_hwnd, PCWSTR(prompt.as_ptr()));
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(read_edit_text(edit_hwnd), "");
+
+            let events = ui.poll();
+            assert!(
+                events.iter().any(|(k, v)| *k == "input.text"
+                    && v["text"] == "打开记事本 输入你好"
+                    && v["mode"] == "drive"),
+                "Expected input.text event after Enter, got: {events:?}"
+            );
+
+            // Click [停止] (ActionBtn while working == true), [Drive/Guide] pill, and [语音] pill
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let layout = UiLayout::compute(dpi);
+            let click_center = |rc: RECT| {
+                let cx = (rc.left + rc.right) / 2;
+                let cy = (rc.top + rc.bottom) / 2;
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_LBUTTONDOWN,
+                    Some(WPARAM(1)),
+                    Some(pack_lparam_xy(cx, cy)),
+                );
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_LBUTTONUP,
+                    Some(WPARAM(0)),
+                    Some(pack_lparam_xy(cx, cy)),
+                );
+            };
+            click_center(layout.action_rect);
+            click_center(layout.mode_rect);
+            click_center(layout.mic_rect);
+
+            let btn_events = ui.poll();
+            assert!(
+                btn_events
+                    .iter()
+                    .any(|(k, v)| *k == "ui.action" && v["action"] == "stop"),
+                "Expected stop action, got: {btn_events:?}"
+            );
+            assert!(
+                btn_events
+                    .iter()
+                    .any(|(k, v)| *k == "ui.action" && v["action"] == "toggle_mode"),
+                "Expected toggle_mode action, got: {btn_events:?}"
+            );
+            assert!(
+                btn_events.iter().any(|(k, _)| *k == "capsule.toggle_mic"),
+                "Expected capsule.toggle_mic, got: {btn_events:?}"
+            );
+
+            // Press Escape inside EDIT control -> hides window cleanly without panic
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_ESCAPE.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let hide_events = ui.poll();
+            assert!(
+                hide_events.iter().any(|(k, _)| *k == "capsule.hidden"),
+                "Expected capsule.hidden, got: {hide_events:?}"
+            );
         }
     }
 }
