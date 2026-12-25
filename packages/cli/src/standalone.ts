@@ -1,10 +1,19 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcess,
+} from "node:child_process";
+import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -31,6 +40,10 @@ import {
   wakeLingerSpeechSidecar,
   type LingerHomeInventory,
 } from "./linger-home.js";
+import {
+  bindStdioCompanionLifecycle,
+  openLauncherUi,
+} from "./companion-launcher.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BUNDLE_ROOT = path.resolve(HERE, "..");
@@ -47,24 +60,24 @@ export function resolveStandaloneVoiceScript(): string {
 export function resolveStandalonePythonBin(
   lingerHomeDir = defaultLingerHomeDir(),
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
 ): string {
   const toolsPyRoot = path.join(lingerHomeDir, "tools", "python");
   if (existsSync(toolsPyRoot)) {
     try {
-      for (const entry of readdirSync(toolsPyRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+      const dirs = readdirSync(toolsPyRoot, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort((a, b) =>
+          b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }),
+        );
+      for (const name of dirs) {
         const candidates =
           platform === "win32"
-            ? [path.join(toolsPyRoot, entry.name, "python", "python.exe")]
+            ? [path.join(toolsPyRoot, name, "python", "python.exe")]
             : [
-                path.join(
-                  toolsPyRoot,
-                  entry.name,
-                  "python",
-                  "bin",
-                  "python3.12",
-                ),
-                path.join(toolsPyRoot, entry.name, "python", "bin", "python3"),
+                path.join(toolsPyRoot, name, "python", "bin", "python3.12"),
+                path.join(toolsPyRoot, name, "python", "bin", "python3"),
               ];
         const found = candidates.find((p) => existsSync(p));
         if (found) return found;
@@ -73,7 +86,36 @@ export function resolveStandalonePythonBin(
       // ignore and fall back to system python
     }
   }
-  return platform === "win32" ? "python" : "python3";
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      const pyRoot = path.join(localAppData, "Programs", "Python");
+      if (existsSync(pyRoot)) {
+        try {
+          const versions = readdirSync(pyRoot, { withFileTypes: true })
+            .filter((e) => e.isDirectory() && /^Python3\d+$/i.test(e.name))
+            .map((e) => e.name)
+            .sort((a, b) =>
+              b.localeCompare(a, undefined, {
+                numeric: true,
+                sensitivity: "base",
+              }),
+            );
+          for (const ver of versions) {
+            const candidate = path.join(pyRoot, ver, "python.exe");
+            if (existsSync(candidate)) return candidate;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const systemRoot = env.SystemRoot?.trim() || "C:\\Windows";
+    const pyLauncher = path.join(systemRoot, "py.exe");
+    if (existsSync(pyLauncher)) return pyLauncher;
+    return "python.exe";
+  }
+  return "python3";
 }
 
 export type StandaloneSourceMode = "linger-home" | "standalone";
@@ -202,6 +244,24 @@ export function saveStandaloneConfig(
   });
   if (process.platform !== "win32") {
     chmodSync(configPath, 0o600);
+  } else {
+    // Tighten NTFS ACL on Windows so stored API keys are readable only by the current user.
+    const user = process.env.USERNAME?.trim();
+    if (user && /^[a-zA-Z0-9._-]+$/.test(user)) {
+      try {
+        execFileSync(
+          path.join(
+            process.env.SystemRoot || "C:\\Windows",
+            "System32",
+            "icacls.exe",
+          ),
+          [configPath, "/inheritance:r", "/grant:r", `${user}:F`],
+          { stdio: "ignore", windowsHide: true, timeout: 3000 },
+        );
+      } catch {
+        // Best-effort hardening on restricted environments.
+      }
+    }
   }
 }
 
@@ -425,24 +485,16 @@ export async function startManagedStandaloneAsr(
     [scriptPath, "--root", root, "--serve", "--port", "0"],
     { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
+  // Always drain stderr so onnxruntime/Python warnings can never fill Windows' 4 KB pipe buffer and deadlock the ASR sidecar.
+  child.stderr?.resume();
   return await new Promise<ManagedLocalAsr | undefined>((resolve) => {
     let buf = "";
     let settled = false;
-    const done = (val: ManagedLocalAsr | undefined) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(val);
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      done(undefined);
-    }, 20_000);
-    child.once("error", () => done(undefined));
-    child.once("exit", () => done(undefined));
-    child.stdout?.on("data", (d: Buffer) => {
+    const onStdoutData = (d: Buffer): void => {
       buf += d.toString("utf8");
-      for (const line of buf.split("\n")) {
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
         const t = line.trim();
         if (!t.startsWith("{")) continue;
         try {
@@ -465,7 +517,26 @@ export async function startManagedStandaloneAsr(
           // ignore
         }
       }
-    });
+      if (buf.length > 64 * 1024) {
+        buf = buf.slice(-4096);
+      }
+    };
+    const done = (val: ManagedLocalAsr | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off("data", onStdoutData);
+      buf = "";
+      child.stdout?.resume();
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      done(undefined);
+    }, 20_000);
+    child.once("error", () => done(undefined));
+    child.once("exit", () => done(undefined));
+    child.stdout?.on("data", onStdoutData);
   });
 }
 
@@ -794,6 +865,7 @@ export async function runStandalone(
   let watchEnabled: boolean = config.preferences.proactiveWatch ?? true;
   let launchApp: string | undefined;
   let launchWinHelper: string | undefined;
+  let logFilePath: string | undefined;
   let noCompanion = false;
   let configMutated = false;
 
@@ -874,9 +946,48 @@ export async function runStandalone(
     } else if (arg === "--launch-win" && next) {
       launchWinHelper = next;
       i += 1;
+    } else if (arg === "--log-file" && next) {
+      logFilePath = path.resolve(next);
+      i += 1;
     } else if (arg === "--no-companion") {
       noCompanion = true;
     }
+  }
+
+  if (logFilePath) {
+    try {
+      mkdirSync(path.dirname(logFilePath), { recursive: true, mode: 0o700 });
+      if (existsSync(logFilePath) && statSync(logFilePath).size > 10 * 1024 * 1024) {
+        renameSync(logFilePath, `${logFilePath}.1`);
+      }
+    } catch {
+      // ignore log dir/rotation errors
+    }
+  }
+  const writeOut = (text: string, stream: "stdout" | "stderr"): void => {
+    if (logFilePath) {
+      try {
+        appendFileSync(logFilePath, text, "utf8");
+      } catch {
+        // ignore log write errors
+      }
+    }
+    if (stream === "stdout") {
+      process.stdout.write(text);
+    } else {
+      process.stderr.write(text);
+    }
+  };
+
+  const pidFilePath = path.join(root, "standalone.pid");
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(pidFilePath, `${process.pid}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch {
+    // ignore pidfile errors
   }
 
   let inventory = discoverLingerHomeInventory(config.lingerHomeDir);
@@ -961,7 +1072,7 @@ export async function runStandalone(
     managedAsr,
   });
 
-  process.stderr.write(
+  writeOut(
     `${formatStartupSummary({
       sourceMode,
       inventory,
@@ -969,20 +1080,24 @@ export async function runStandalone(
       voiceBackend: config.voice.backend,
       managedAsrUrl: managedAsr?.baseUrl,
     })}\n`,
+    "stderr",
   );
 
   const logger: SkydiveLogger = {
     info: (event, fields) =>
-      process.stderr.write(
+      writeOut(
         `${JSON.stringify({ ts: new Date().toISOString(), level: "info", event, ...(fields ?? {}) })}\n`,
+        "stderr",
       ),
     warn: (event, fields) =>
-      process.stderr.write(
+      writeOut(
         `${JSON.stringify({ ts: new Date().toISOString(), level: "warn", event, ...(fields ?? {}) })}\n`,
+        "stderr",
       ),
     error: (event, fields) =>
-      process.stderr.write(
+      writeOut(
         `${JSON.stringify({ ts: new Date().toISOString(), level: "error", event, ...(fields ?? {}) })}\n`,
+        "stderr",
       ),
   };
 
@@ -1088,67 +1203,72 @@ export async function runStandalone(
 
   try {
     const socketPath = await engine.start();
-    bridge = await startSettingsSocket(engine, {
-      standaloneSettings: true,
-      reloadStandaloneConfig: async () => {
-        const refreshedConfig = loadStandaloneConfig(configPath);
-        config = refreshedConfig;
-        const nextInv = discoverLingerHomeInventory(
-          refreshedConfig.lingerHomeDir,
-        );
-        const nextSource = resolveStandaloneSourceMode({
-          explicitMode,
-          inventory: nextInv,
-        });
-        provision = buildStandaloneProvision({
-          sourceMode: nextSource,
-          config: refreshedConfig,
-          env,
-          storageDir,
-          inventory: nextInv,
-          managedAsr,
-        });
-        engine.updateSetting("mode", refreshedConfig.preferences.mode);
-        engine.updateSetting(
-          "launcherShortcut",
-          refreshedConfig.preferences.launcherShortcut,
-        );
-        engine.updateSetting(
-          "opensWithVoice",
-          String(
-            refreshedConfig.voice.backend !== "off" &&
-              (refreshedConfig.preferences.opensWithVoice ?? true),
-          ),
-        );
-        engine.updateSetting(
-          "spokenRepliesEnabled",
-          String(refreshedConfig.preferences.spokenReplies ?? false),
-        );
-        engine.setProactiveWatchEnabled(
-          refreshedConfig.preferences.proactiveWatch ?? false,
-        );
-        if (provision.visionModel) {
-          engine.updateSetting("provider", provision.visionModel.provider);
-          engine.updateSetting("modelName", provision.visionModel.model);
-          engine.updateSetting("baseUrl", provision.visionModel.baseUrl);
-        }
-        await engine.reconfigureModelAdapter();
-        await engine.reconfigureVoice(buildProvisionVoiceConfig(provision));
-        logger.info("skydive.standalone.config_reloaded", {
-          visionModel: provision.visionModel?.model ?? null,
-          visionBaseUrl: provision.visionModel?.baseUrl ?? null,
-          voiceBackend: refreshedConfig.voice.backend,
-          mode: refreshedConfig.preferences.mode,
-        });
-      },
-    });
+    if (
+      env.SKYDIVE_SETTINGS_ENABLED === "1" ||
+      (companion && env.SKYDIVE_SETTINGS_ENABLED !== "0")
+    ) {
+      bridge = await startSettingsSocket(engine, {
+        standaloneSettings: true,
+        reloadStandaloneConfig: async () => {
+          const refreshedConfig = loadStandaloneConfig(configPath);
+          config = refreshedConfig;
+          const nextInv = discoverLingerHomeInventory(
+            refreshedConfig.lingerHomeDir,
+          );
+          const nextSource = resolveStandaloneSourceMode({
+            explicitMode,
+            inventory: nextInv,
+          });
+          provision = buildStandaloneProvision({
+            sourceMode: nextSource,
+            config: refreshedConfig,
+            env,
+            storageDir,
+            inventory: nextInv,
+            managedAsr,
+          });
+          engine.updateSetting("mode", refreshedConfig.preferences.mode);
+          engine.updateSetting(
+            "launcherShortcut",
+            refreshedConfig.preferences.launcherShortcut,
+          );
+          engine.updateSetting(
+            "opensWithVoice",
+            String(
+              refreshedConfig.voice.backend !== "off" &&
+                (refreshedConfig.preferences.opensWithVoice ?? true),
+            ),
+          );
+          engine.updateSetting(
+            "spokenRepliesEnabled",
+            String(refreshedConfig.preferences.spokenReplies ?? false),
+          );
+          engine.setProactiveWatchEnabled(
+            refreshedConfig.preferences.proactiveWatch ?? false,
+          );
+          if (provision.visionModel) {
+            engine.updateSetting("provider", provision.visionModel.provider);
+            engine.updateSetting("modelName", provision.visionModel.model);
+            engine.updateSetting("baseUrl", provision.visionModel.baseUrl);
+          }
+          await engine.reconfigureModelAdapter();
+          await engine.reconfigureVoice(buildProvisionVoiceConfig(provision));
+          logger.info("skydive.standalone.config_reloaded", {
+            visionModel: provision.visionModel?.model ?? null,
+            visionBaseUrl: provision.visionModel?.baseUrl ?? null,
+            voiceBackend: refreshedConfig.voice.backend,
+            mode: refreshedConfig.preferences.mode,
+          });
+        },
+      });
+    }
     hostIpc = await startHostIpcServer(engine, {
       initialProvision: provision,
       onProvisionUpdated: (next) => {
         provision = next;
       },
       onOpenLauncher: () => {
-        bridge?.open();
+        openLauncherUi(bridge, engine);
       },
     });
 
@@ -1157,7 +1277,7 @@ export async function runStandalone(
       if (hasManagedCompanion) {
         engine.open();
       }
-      process.stdout.write(
+      writeOut(
         `${JSON.stringify({
           event: "ready",
           mode: sourceMode,
@@ -1172,15 +1292,21 @@ export async function runStandalone(
           companion_pid: child?.pid ?? stdioTransport?.pid ?? null,
           host_ipc_socket: hostIpc?.socketPath,
         })}\n`,
+        "stdout",
       );
     };
 
     await new Promise<void>((done, fail) => {
+      let detachStdio: (() => void) | undefined;
+      let stopped = false;
       const stop = (error?: Error) => {
+        if (stopped) return;
+        stopped = true;
         clearTimeout(timer);
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
         engine.off("companionAuthenticated", connected);
+        detachStdio?.();
         if (error) fail(error);
         else done();
       };
@@ -1202,12 +1328,13 @@ export async function runStandalone(
         return;
       }
       if (stdioTransport) {
-        stdioTransport.once("clientDisconnected", () => stop());
-        if (stdioTransport.isClientConnected) {
-          connected();
-        } else {
-          engine.once("companionAuthenticated", connected);
-        }
+        detachStdio = bindStdioCompanionLifecycle({
+          transport: stdioTransport,
+          engine,
+          onConnected: connected,
+          onDisconnect: () => stop(),
+          onError: (err) => stop(err),
+        });
         return;
       }
       child = spawn(companion!, [], {
@@ -1246,5 +1373,10 @@ export async function runStandalone(
       child.kill("SIGTERM");
     }
     closeAllCodexAppServers();
+    try {
+      rmSync(pidFilePath, { force: true });
+    } catch {
+      // ignore
+    }
   }
 }

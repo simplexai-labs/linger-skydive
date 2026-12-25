@@ -1,8 +1,15 @@
+import { EventEmitter } from "node:events";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildProvisionVoiceConfig } from "@linger-skydive/core";
+import {
+  bindStdioCompanionLifecycle,
+  openLauncherUi,
+} from "./companion-launcher.js";
 import {
   buildProvisionFromLingerHome,
   discoverLingerHomeInventory,
@@ -176,13 +183,119 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
       fakeHelper,
     );
 
-    const pyDir = path.join(dir, "tools", "python", "3.12", "python");
-    mkdirSync(pyDir, { recursive: true });
-    const winPy = path.join(pyDir, "python.exe");
-    writeFileSync(winPy, "MZ", "utf8");
-    expect(resolveStandalonePythonBin(dir, "win32")).toBe(winPy);
+    const pyDir10 = path.join(dir, "tools", "python", "3.10", "python");
+    const pyDir12 = path.join(dir, "tools", "python", "3.12", "python");
+    mkdirSync(pyDir10, { recursive: true });
+    mkdirSync(pyDir12, { recursive: true });
+    const winPy10 = path.join(pyDir10, "python.exe");
+    const winPy12 = path.join(pyDir12, "python.exe");
+    writeFileSync(winPy10, "MZ", "utf8");
+    writeFileSync(winPy12, "MZ", "utf8");
+    // Picks newest Python version deterministically
+    expect(resolveStandalonePythonBin(dir, "win32", {})).toBe(winPy12);
     expect(
-      resolveStandalonePythonBin(makeTempDir("skydive-nopy-"), "win32"),
-    ).toBe("python");
+      resolveStandalonePythonBin(makeTempDir("skydive-nopy-"), "win32", {}),
+    ).toBe("python.exe");
+  });
+
+  it("handles real StdioCompanionTransport disconnected, error, and clientRejected events cleanly", () => {
+    const transport = Object.assign(new EventEmitter(), {
+      isClientConnected: false,
+      pid: 1234,
+    });
+    const engine = new EventEmitter();
+    let connectedCount = 0;
+    let disconnectedCount = 0;
+    const errors: string[] = [];
+
+    const detach = bindStdioCompanionLifecycle({
+      transport,
+      engine,
+      onConnected: () => {
+        connectedCount += 1;
+      },
+      onDisconnect: () => {
+        disconnectedCount += 1;
+      },
+      onError: (err) => {
+        errors.push(err.message);
+      },
+    });
+
+    engine.emit("companionAuthenticated");
+    expect(connectedCount).toBe(1);
+
+    // Must subscribe to real "disconnected" (not nonexistent "clientDisconnected")
+    transport.emit("disconnected");
+    expect(disconnectedCount).toBe(1);
+    detach();
+
+    // Verify error and clientRejected propagate instead of throwing ERR_UNHANDLED_ERROR
+    const transport2 = Object.assign(new EventEmitter(), {
+      isClientConnected: true,
+      pid: 5678,
+    });
+    const errors2: string[] = [];
+    const detach2 = bindStdioCompanionLifecycle({
+      transport: transport2,
+      engine: new EventEmitter(),
+      onConnected: () => {
+        connectedCount += 1;
+      },
+      onDisconnect: () => {
+        disconnectedCount += 1;
+      },
+      onError: (err) => {
+        errors2.push(err.message);
+      },
+    });
+    expect(connectedCount).toBe(2);
+    transport2.emit("error", new Error("ENOENT spawn"));
+    transport2.emit("clientRejected", { reason: "bad_token" });
+    expect(errors2).toEqual([
+      "ENOENT spawn",
+      "Windows companion rejected: bad_token",
+    ]);
+    detach2();
+    expect(transport2.listenerCount("disconnected")).toBe(0);
+    expect(transport2.listenerCount("error")).toBe(0);
+    expect(transport2.listenerCount("clientRejected")).toBe(0);
+
+    // Verify openLauncherUi falls back to engine.open() when bridge is undefined (Windows)
+    let engineOpened = 0;
+    let bridgeOpened = 0;
+    openLauncherUi(undefined, {
+      open: () => {
+        engineOpened += 1;
+      },
+    });
+    openLauncherUi(
+      {
+        open: () => {
+          bridgeOpened += 1;
+        },
+      },
+      {
+        open: () => {
+          engineOpened += 1;
+        },
+      },
+    );
+    expect(engineOpened).toBe(1);
+    expect(bridgeOpened).toBe(1);
+  });
+
+  it("emits complete untruncated JSON on piped stdout for CLI doctor without forced exit truncation", () => {
+    const cliBin = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../bin/linger-skydive.mjs",
+    );
+    const out = execFileSync(process.execPath, [cliBin, "doctor"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(out) as { ok?: boolean; checks?: unknown[] };
+    expect(parsed.ok).toBe(true);
+    expect(Array.isArray(parsed.checks)).toBe(true);
   });
 });
