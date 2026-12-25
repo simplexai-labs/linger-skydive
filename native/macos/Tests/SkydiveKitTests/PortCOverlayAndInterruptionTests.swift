@@ -108,9 +108,17 @@ final class PortCOverlayAndInterruptionTests: XCTestCase {
         XCTAssertTrue(controller.isReplyBubbleVisible, "Reply bubble must remain visible throughout TTS playback")
         XCTAssertEqual(controller.displayedReplyBubbleText, "98 × 98 = 9604")
 
-        // Transition `isSpeaking` back to `false`: auto-hide reschedules and dismisses cleanly!
+        // Auto-hide starts after the queued presentation and text reveal.
+        // Wait for the observable transition without assuming a run-loop speed.
+        func waitForDismissal() async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while controller.isReplyBubbleVisible && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
         controller.updateSpeakingState(false)
-        try await Task.sleep(nanoseconds: 450_000_000)
+        try await waitForDismissal()
         XCTAssertFalse(controller.isReplyBubbleVisible, "Reply bubble should auto-hide after TTS finishes")
 
         // Rollback verification (`deferReplyAutoHideWhileSpeaking = false`): auto-hides even if speaking
@@ -119,8 +127,14 @@ final class PortCOverlayAndInterruptionTests: XCTestCase {
         controller.updateSpeakingState(true)
         controller.showReplyBubble("98 × 98 = 9604")
         controller.updateState(.done, label: "Done", detail: nil)
-        try await Task.sleep(nanoseconds: 420_000_000)
-        XCTAssertFalse(controller.isReplyBubbleVisible)
+        // Both calls above enqueue main-queue work. Observe the presentation
+        // before testing dismissal so a bubble that never appeared cannot pass.
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { ready.resume() }
+        }
+        XCTAssertTrue(controller.isReplyBubbleVisible)
+        try await waitForDismissal()
+        XCTAssertFalse(controller.isReplyBubbleVisible, "Rollback must still dismiss the bubble during speech")
     }
 
     @MainActor
