@@ -1,5 +1,5 @@
 import { createServer, type Socket } from "node:net";
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, rmSync, statSync } from "node:fs";
 import { once } from "node:events";
 import path from "node:path";
 import type { LiveSkydiveHost } from "../live/host.js";
@@ -290,6 +290,33 @@ export function buildProvisionModelConfig(
   };
 }
 
+function isLoadableSileroExtraPath(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const ext = path.extname(trimmed).toLowerCase();
+  if (ext === ".node" || ext === ".js" || ext === ".cjs") {
+    return true;
+  }
+  if (
+    ext === ".onnx" ||
+    ext === ".ort" ||
+    ext === ".bin" ||
+    ext === ".json" ||
+    ext === ".wasm" ||
+    ext === ".mjs"
+  ) {
+    return false;
+  }
+  try {
+    if (existsSync(trimmed)) {
+      return statSync(trimmed).isDirectory();
+    }
+  } catch {
+    // Fall through when directory does not exist on disk yet.
+  }
+  return ext === "";
+}
+
 export function buildProvisionVoiceConfig(
   payload: SkydiveHostProvisionPayload,
 ): SkydiveVoiceRuntimeConfig {
@@ -321,12 +348,17 @@ export function buildProvisionVoiceConfig(
       })
     : undefined;
 
-  const extraPaths = payload.speech.sileroVadOnnxPath
+  const rawExtraPaths = payload.speech.sileroVadOnnxPath
     ? [
         payload.speech.sileroVadOnnxPath,
         path.dirname(payload.speech.sileroVadOnnxPath),
       ]
     : undefined;
+  const filteredExtraPaths = rawExtraPaths?.filter(isLoadableSileroExtraPath);
+  const extraPaths =
+    filteredExtraPaths && filteredExtraPaths.length > 0
+      ? filteredExtraPaths
+      : undefined;
 
   const neuralVadFactory = () =>
     tryLoadSileroVadBinding({

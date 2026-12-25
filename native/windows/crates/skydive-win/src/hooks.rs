@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
-        Arc,
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         UI::{
             Input::{KeyboardAndMouse::*, *},
             WindowsAndMessaging::*,
@@ -30,15 +31,55 @@ const KEYBOARD: u8 = 1;
 const POINTER: u8 = 2;
 const CLICK: u8 = 3;
 const ESCAPE: u8 = 4;
+const POINTER_MOVE_THRESHOLD: u32 = 12;
+
+fn hook_monotonic_ms() -> f64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
 
 thread_local! {
-    static SIGNAL:RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
-    static PREVIOUS:Cell<Option<(POINT,Instant)>> = const {Cell::new(None)};
-    static ANCHOR:Cell<Option<POINT>> = const {Cell::new(None)};
+    static SIGNAL: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+    static TAKEOVER: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+    static DRIVING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static HELD_STATE: RefCell<Option<Held>> = const { RefCell::new(None) };
+    static PREVIOUS: Cell<Option<(POINT, Instant)>> = const { Cell::new(None) };
+    static ANCHOR: Cell<Option<POINT>> = const { Cell::new(None) };
 }
 
 fn moved(a: POINT, b: POINT) -> bool {
-    a.x.abs_diff(b.x) > 6 || a.y.abs_diff(b.y) > 6
+    a.x.abs_diff(b.x) > POINTER_MOVE_THRESHOLD || a.y.abs_diff(b.y) > POINTER_MOVE_THRESHOLD
+}
+
+fn clamp_point_to_rect(pt: POINT, left: i32, top: i32, right: i32, bottom: i32) -> POINT {
+    let max_x = (right - 1).max(left);
+    let max_y = (bottom - 1).max(top);
+    POINT {
+        x: pt.x.clamp(left, max_x),
+        y: pt.y.clamp(top, max_y),
+    }
+}
+
+unsafe fn clamp_to_nearest_monitor(pt: POINT) -> POINT {
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !mon.is_invalid() && GetMonitorInfoW(mon, &mut info).as_bool() {
+        let r = info.rcMonitor;
+        clamp_point_to_rect(pt, r.left, r.top, r.right, r.bottom)
+    } else {
+        pt
+    }
+}
+
+fn hook_is_driving() -> bool {
+    let in_cmd = DRIVING.with_borrow(|d| d.as_ref().is_some_and(|v| v.load(Ordering::SeqCst)));
+    if in_cmd {
+        return true;
+    }
+    HELD_STATE.with_borrow(|h| h.as_ref().is_some_and(Held::has_down))
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -48,15 +89,17 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             // If physical input won the race with a queued synthetic down,
             // discard our own down only. Releases always pass through.
             if matches!(w.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+                && hook_is_driving()
                 && SIGNAL.with_borrow(|s| s.as_ref().is_some_and(|v| v.load(Ordering::SeqCst) != 0))
             {
                 return LRESULT(1);
             }
             // The callback runs before Windows publishes the new cursor position.
-            // Accept only the previous exact point during this transition.
+            // Clamp to the nearest monitor bounds so edge clipping never false-triggers takeover.
             if w.0 as u32 == WM_MOUSEMOVE {
+                let clamped = clamp_to_nearest_monitor(event.pt);
                 PREVIOUS.set(ANCHOR.get().map(|p| (p, Instant::now())));
-                ANCHOR.set(Some(event.pt));
+                ANCHOR.set(Some(clamped));
             }
         } else {
             let kind = if w.0 as u32 != WM_MOUSEMOVE {
@@ -69,11 +112,18 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if kind != 0 {
                 PREVIOUS.set(None);
                 ANCHOR.set(Some(event.pt));
-                SIGNAL.with_borrow(|signal| {
-                    if let Some(signal) = signal {
-                        signal.fetch_max(kind, Ordering::SeqCst);
+                TAKEOVER.with_borrow(|tk| {
+                    if let Some(tk) = tk {
+                        tk.fetch_max(kind, Ordering::SeqCst);
                     }
                 });
+                if hook_is_driving() {
+                    SIGNAL.with_borrow(|signal| {
+                        if let Some(signal) = signal {
+                            signal.fetch_max(kind, Ordering::SeqCst);
+                        }
+                    });
+                }
             }
         }
     }
@@ -82,7 +132,11 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 unsafe fn keyboard(
     l: LPARAM,
+    esc_down: &mut bool,
+    driving: &AtomicBool,
+    held: &Held,
     signal: &AtomicU8,
+    takeover: &AtomicU8,
     confirm_pending: &AtomicBool,
     tx: &SyncSender<Event>,
 ) {
@@ -99,15 +153,27 @@ unsafe fn keyboard(
         || received < (size_of::<RAWINPUTHEADER>() + size_of::<RAWKEYBOARD>()) as u32
         || data.header.dwType != RIM_TYPEKEYBOARD.0
     {
-        signal.fetch_max(KEYBOARD, Ordering::SeqCst);
+        takeover.fetch_max(KEYBOARD, Ordering::SeqCst);
+        if driving.load(Ordering::SeqCst) || held.has_down() {
+            signal.fetch_max(KEYBOARD, Ordering::SeqCst);
+        }
         return;
     }
     let info = data.data.keyboard;
     if info.Flags & RI_KEY_BREAK as u16 != 0 {
+        if info.VKey == VK_ESCAPE.0 {
+            *esc_down = false;
+        }
         return;
     }
     if info.ExtraInformation == TAG as u32 && data.header.hDevice.is_invalid() {
         return;
+    }
+    if info.VKey == VK_ESCAPE.0 {
+        if *esc_down {
+            return;
+        }
+        *esc_down = true;
     }
     if matches!(info.VKey, k if k == VK_TAB.0 || k == VK_ESCAPE.0)
         && confirm_pending.swap(false, Ordering::SeqCst)
@@ -117,15 +183,19 @@ unsafe fn keyboard(
             return;
         }
         let _ = tx.try_send(("guardian.key", json!({"key":"escape"})));
-        signal.fetch_max(ESCAPE, Ordering::SeqCst);
         return;
     }
-    let kind = if info.VKey == VK_ESCAPE.0 {
-        ESCAPE
-    } else {
-        KEYBOARD
-    };
-    signal.fetch_max(kind, Ordering::SeqCst);
+    if info.VKey == VK_ESCAPE.0 {
+        if driving.load(Ordering::SeqCst) || held.has_down() {
+            signal.fetch_max(ESCAPE, Ordering::SeqCst);
+        }
+        let _ = tx.try_send(("input.escape", json!({"mono_ms": hook_monotonic_ms()})));
+        return;
+    }
+    takeover.fetch_max(KEYBOARD, Ordering::SeqCst);
+    if driving.load(Ordering::SeqCst) || held.has_down() {
+        signal.fetch_max(KEYBOARD, Ordering::SeqCst);
+    }
 }
 
 fn register(window: HWND, enable: bool) -> Result<()> {
@@ -171,10 +241,21 @@ enum Task {
 type Reply = SyncSender<Result<()>>;
 type Event = (&'static str, Value);
 
+pub struct DrivingGuard<'a>(&'a Hooks);
+
+impl Drop for DrivingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.driving.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct Hooks {
     tasks: SyncSender<(Task, Reply)>,
     events: Receiver<Event>,
     signal: Arc<AtomicU8>,
+    takeover: Arc<AtomicU8>,
+    driving: Arc<AtomicBool>,
+    held: Held,
     confirm_pending: Arc<AtomicBool>,
     pump_hwnd: Arc<AtomicIsize>,
     worker: Option<JoinHandle<()>>,
@@ -183,27 +264,58 @@ pub struct Hooks {
 impl Hooks {
     pub fn new(held: Held) -> Result<Self> {
         let (tasks, rx) = sync_channel(4);
-        let (tx, events) = sync_channel(16);
+        let (tx, events) = sync_channel(64);
         let signal = Arc::new(AtomicU8::new(0));
+        let takeover = Arc::new(AtomicU8::new(0));
+        let driving = Arc::new(AtomicBool::new(false));
         let confirm_pending = Arc::new(AtomicBool::new(false));
         let pump_hwnd = Arc::new(AtomicIsize::new(0));
         let state = signal.clone();
+        let takeover_slot = takeover.clone();
+        let driving_slot = driving.clone();
+        let held_for_pump = held.clone();
         let pending = confirm_pending.clone();
         let hwnd_slot = pump_hwnd.clone();
         let worker = thread::Builder::new()
             .name("input-guard".into())
-            .spawn(move || unsafe { pump(rx, tx, state, pending, hwnd_slot, held) })
+            .spawn(move || unsafe {
+                pump(
+                    rx,
+                    tx,
+                    state,
+                    takeover_slot,
+                    driving_slot,
+                    pending,
+                    hwnd_slot,
+                    held_for_pump,
+                )
+            })
             .map_err(|_| "takeover_unavailable")?;
         let hooks = Self {
             tasks,
             events,
             signal,
+            takeover,
+            driving,
+            held,
             confirm_pending,
             pump_hwnd,
             worker: Some(worker),
         };
         hooks.active(false)?;
         Ok(hooks)
+    }
+
+    pub fn is_driving(&self) -> bool {
+        self.driving.load(Ordering::SeqCst) || self.held.has_down()
+    }
+
+    pub fn enter_driving(&self) -> DrivingGuard<'_> {
+        if !self.is_driving() {
+            self.signal.store(0, Ordering::SeqCst);
+        }
+        self.driving.store(true, Ordering::SeqCst);
+        DrivingGuard(self)
     }
 
     pub fn set_confirm_pending(&self, pending: bool) {
@@ -240,29 +352,36 @@ impl Hooks {
         if self.worker.as_ref().is_none_or(|t| t.is_finished()) {
             return Err("takeover_unavailable");
         }
+        if !self.is_driving() {
+            return Ok(());
+        }
         match self.signal.load(Ordering::SeqCst) {
             0 => Ok(()),
-            ESCAPE => Err("escape_killswitch"),
+            ESCAPE => Err("user_stop"),
             _ => Err("user_takeover"),
         }
     }
 
     pub fn poll(&self) -> Vec<Event> {
         let mut events: Vec<_> = self.events.try_iter().collect();
-        let signal = self.signal.swap(0, Ordering::SeqCst);
-        if signal != 0 {
-            let scope = match signal {
+        let active_signal = if self.is_driving() {
+            self.signal.load(Ordering::SeqCst)
+        } else {
+            self.signal.swap(0, Ordering::SeqCst)
+        };
+        let mut tk = self.takeover.swap(0, Ordering::SeqCst);
+        if matches!(active_signal, KEYBOARD | POINTER | CLICK) {
+            tk = tk.max(active_signal);
+        }
+        if tk != 0 {
+            let scope = match tk {
                 KEYBOARD => "keyboard",
                 POINTER => "pointer",
                 CLICK => "click",
                 _ => "all",
             };
-            events.push((
-                "computer.input.nack",
-                json!({"reason":if signal==ESCAPE {"escape_killswitch"} else {"user_takeover"},
-                "scope":scope,"held_released":[]}),
-            ));
-        } else if self.worker.as_ref().is_none_or(|t| t.is_finished()) {
+            events.push(("input.takeover", json!({"scope": scope})));
+        } else if events.is_empty() && self.worker.as_ref().is_none_or(|t| t.is_finished()) {
             events.push(("session.revoked", json!({"reason":"takeover_unavailable"})));
         }
         events
@@ -282,6 +401,8 @@ unsafe fn pump(
     rx: Receiver<(Task, Reply)>,
     tx: SyncSender<Event>,
     signal: Arc<AtomicU8>,
+    takeover: Arc<AtomicU8>,
+    driving: Arc<AtomicBool>,
     confirm_pending: Arc<AtomicBool>,
     pump_hwnd: Arc<AtomicIsize>,
     held: Held,
@@ -304,8 +425,12 @@ unsafe fn pump(
     };
     pump_hwnd.store(window.0 as isize, Ordering::SeqCst);
     SIGNAL.set(Some(signal.clone()));
+    TAKEOVER.set(Some(takeover.clone()));
+    DRIVING.set(Some(driving.clone()));
+    HELD_STATE.set(Some(held.clone()));
     let mut shortcut = None;
     let mut pressed = None;
+    let mut esc_down = false;
     let mut id = 0u64;
     let mut hook = None;
     let launch = |action: &str, id: u64| {
@@ -334,7 +459,9 @@ unsafe fn pump(
                         let _ = UnhookWindowsHookEx(h);
                         let _ = register(window, false);
                     }
+                    esc_down = false;
                     signal.store(0, Ordering::SeqCst);
+                    takeover.store(0, Ordering::SeqCst);
                     let result = if enabled {
                         let mut pt = POINT::default();
                         PREVIOUS.set(None);
@@ -379,7 +506,16 @@ unsafe fn pump(
                 id = id.wrapping_add(1);
                 pressed = Some((Instant::now(), false));
             } else if msg.message == WM_INPUT && hook.is_some() {
-                keyboard(msg.lParam, &signal, &confirm_pending, &tx);
+                keyboard(
+                    msg.lParam,
+                    &mut esc_down,
+                    &driving,
+                    &held,
+                    &signal,
+                    &takeover,
+                    &confirm_pending,
+                    &tx,
+                );
             }
             DispatchMessageW(&msg);
         }
@@ -401,9 +537,12 @@ unsafe fn pump(
             }
             let transitioning = PREVIOUS
                 .get()
-                .is_some_and(|(old, at)| old == pt && at.elapsed() < Duration::from_millis(30));
+                .is_some_and(|(old, at)| old == pt && at.elapsed() < Duration::from_millis(50));
             if !accessible || (!arrived && !transitioning) {
-                signal.fetch_max(POINTER, Ordering::SeqCst);
+                takeover.fetch_max(POINTER, Ordering::SeqCst);
+                if driving.load(Ordering::SeqCst) || held.has_down() {
+                    signal.fetch_max(POINTER, Ordering::SeqCst);
+                }
                 if accessible {
                     PREVIOUS.set(None);
                     ANCHOR.set(Some(pt));
@@ -445,10 +584,12 @@ mod tests {
     }
 
     #[test]
-    fn quiet_zone_is_relative_to_last_known_position() {
+    fn quiet_zone_is_relative_to_last_known_position_and_clamps_monitor_edges() {
         let anchor = POINT { x: -50, y: 0 };
-        assert!(!moved(anchor, POINT { x: -44, y: 6 }));
-        assert!(moved(anchor, POINT { x: -43, y: 6 }));
+        assert!(!moved(anchor, POINT { x: -38, y: 12 }));
+        assert!(moved(anchor, POINT { x: -37, y: 12 }));
         assert!(moved(anchor, POINT { x: -49, y: -13 }));
+        let clamped = clamp_point_to_rect(POINT { x: 1925, y: -4 }, 0, 0, 1920, 1080);
+        assert_eq!(clamped, POINT { x: 1919, y: 0 });
     }
 }

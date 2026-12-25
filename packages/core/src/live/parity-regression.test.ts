@@ -587,23 +587,18 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       monotonic_ms: 2000,
     });
 
-    await vi.waitFor(
-      () => {
-        expect(holds.some((h) => h.held === true && h.speech_seq === 42)).toBe(
-          true,
-        );
-      },
-      { timeout: 1_000 },
-    );
-
-    // Watchdog auto-releases the speech hold (~1.2s) because host VAD never saw speech.
+    // In server hands-free mode, host Silero VAD is the sole speech authority:
+    // residual companion RMS speech_onset must NEVER lock held=true and immediately releases speech_hold_v2.
     await vi.waitFor(
       () => {
         expect(holds.some((h) => h.held === false && h.speech_seq === 42)).toBe(
           true,
         );
       },
-      { timeout: 3_000 },
+      { timeout: 1_000 },
+    );
+    expect(holds.some((h) => h.held === true && h.speech_seq === 42)).toBe(
+      false,
     );
 
     await host.stop();

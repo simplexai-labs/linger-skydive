@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { LiveSkydiveHost } from "../live/host.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
@@ -236,6 +239,43 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
       expect(bin.len).toBe(4);
     } finally {
       await transport.close(500);
+    }
+  });
+
+  it("filters .onnx model paths out of tryLoadSileroVadBinding extraPaths in buildProvisionVoiceConfig", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "skydive-onnx-path-"));
+    const onnxPath = path.join(tmpDir, "silero_vad.onnx");
+    writeFileSync(onnxPath, "not-valid-javascript-{{{", "utf8");
+    try {
+      const parsed = parseHostProvisionPayload({
+        schemaVersion: 1,
+        storageDir: tmpDir,
+        speech: {
+          enabled: true,
+          sileroVadOnnxPath: onnxPath,
+          stt: {
+            baseUrl: "http://127.0.0.1:18101/v1",
+            model: "sensevoice-small",
+          },
+        },
+        preferences: {
+          mode: "drive",
+          launcherShortcut: "CommandOrControl+Shift+Space",
+        },
+      });
+      const cfg = buildProvisionVoiceConfig(parsed);
+      expect(typeof cfg.neuralVadFactory).toBe("function");
+      // Invoking neuralVadFactory must never attempt CJS require() on `.onnx` or throw SyntaxError
+      expect(() => {
+        if (typeof cfg.neuralVadFactory === "function") {
+          const maybeModel = cfg.neuralVadFactory();
+          if (maybeModel && "close" in maybeModel) {
+            maybeModel.close?.();
+          }
+        }
+      }).not.toThrow();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

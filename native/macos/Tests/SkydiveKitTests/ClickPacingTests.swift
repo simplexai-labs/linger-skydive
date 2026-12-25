@@ -20,9 +20,9 @@ final class ClickPacingTests: XCTestCase {
         XCTAssertEqual(detector.recordEscape(at: 12, ttsSpeaking: false), .none)
         XCTAssertEqual(detector.recordEscape(at: 11, ttsSpeaking: false), .none)
         XCTAssertEqual(detector.recordEscape(at: 12, ttsSpeaking: true), .none)
-        XCTAssertEqual(detector.recordEscape(at: 13, ttsSpeaking: false), .doubleEscapeKillswitch)
+        XCTAssertEqual(detector.recordEscape(at: 12.45, ttsSpeaking: false), .doubleEscapeKillswitch)
         XCTAssertEqual(detector.recordEscape(at: 20, ttsSpeaking: false), .none)
-        XCTAssertEqual(detector.recordEscape(at: 21.01, ttsSpeaking: false), .none)
+        XCTAssertEqual(detector.recordEscape(at: 20.46, ttsSpeaking: false), .none)
     }
 
     func testTabIsIgnoredUntilVisibleAndNeverAcceptedAfterExpiry() throws {

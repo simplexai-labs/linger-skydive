@@ -1,0 +1,747 @@
+import AppKit
+import Carbon
+import CryptoKit
+import Darwin
+import Foundation
+import XCTest
+@testable import SkydiveKit
+
+@available(macOS 14.0, *)
+final class ParityConvergenceFixesTests: XCTestCase {
+    private static func wsAcceptKey(for clientKey: String) -> String {
+        let magic = clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let digest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        return Data(digest).base64EncodedString()
+    }
+
+    private final class MockControlServer: @unchecked Sendable {
+        let sockPath: String
+        private let dir: URL
+        private let listenFD: Int32
+        private let lock = NSLock()
+        private var envelopes: [WireEnvelope] = []
+        private var binaryFrames: [MediaFrame] = []
+        private var onEnvelope: (@Sendable (WireEnvelope) -> Void)?
+
+        init(onEnvelope: (@Sendable (WireEnvelope) -> Void)? = nil) throws {
+            self.onEnvelope = onEnvelope
+            self.dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sd-parity-\(UUID().uuidString.prefix(8))")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.sockPath = dir.appendingPathComponent("c.sock").path
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            self.listenFD = fd
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(sockPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                    for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+                }
+            }
+            let bindRes = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            XCTAssertEqual(bindRes, 0)
+            XCTAssertEqual(Darwin.listen(fd, 2), 0)
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptAndServe()
+            }
+        }
+
+        deinit {
+            Darwin.close(listenFD)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        func snapshotEnvelopes() -> [WireEnvelope] {
+            lock.lock()
+            defer { lock.unlock() }
+            return envelopes
+        }
+
+        func snapshotBinaryFrames() -> [MediaFrame] {
+            lock.lock()
+            defer { lock.unlock() }
+            return binaryFrames
+        }
+
+        private func acceptAndServe() {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { Darwin.close(clientFD) }
+
+            var reqBuf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+            guard n > 0,
+                  let req = String(bytes: reqBuf[0..<n], encoding: .utf8),
+                  let keyLine = req.split(separator: "\r\n")
+                    .first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) else {
+                return
+            }
+            let key = keyLine.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
+            let accept = ParityConvergenceFixesTests.wsAcceptKey(for: key)
+            let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            _ = response.utf8CString.withUnsafeBufferPointer { ptr in
+                Darwin.write(clientFD, ptr.baseAddress, ptr.count - 1)
+            }
+
+            var pending = Data()
+            while true {
+                var buf = [UInt8](repeating: 0, count: 8192)
+                let rn = Darwin.read(clientFD, &buf, buf.count)
+                if rn <= 0 { break }
+                pending.append(contentsOf: buf[0..<rn])
+                while pending.count >= 2 {
+                    let opcode = pending[0] & 0x0F
+                    let b1 = pending[1]
+                    var offset = 2
+                    var len = Int(b1 & 0x7F)
+                    if len == 126 {
+                        guard pending.count >= 4 else { break }
+                        len = (Int(pending[2]) << 8) | Int(pending[3])
+                        offset = 4
+                    } else if len == 127 {
+                        guard pending.count >= 10 else { break }
+                        var l64: UInt64 = 0
+                        for i in 2..<10 { l64 = (l64 << 8) | UInt64(pending[i]) }
+                        len = Int(l64)
+                        offset = 10
+                    }
+                    let masked = (b1 & 0x80) != 0
+                    let maskLen = masked ? 4 : 0
+                    let total = offset + maskLen + len
+                    guard pending.count >= total else { break }
+                    var payload = pending.subdata(in: (offset + maskLen)..<total)
+                    if masked {
+                        let mask = Array(pending[offset..<(offset + 4)])
+                        for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
+                    }
+                    pending.removeSubrange(0..<total)
+                    if opcode == 0x01, let env = try? WireEnvelope.decode(payload) {
+                        let cb: (@Sendable (WireEnvelope) -> Void)? = lock.withLock {
+                            envelopes.append(env)
+                            return onEnvelope
+                        }
+                        cb?(env)
+                    } else if opcode == 0x02, let media = try? MediaFrameCodec.decode(payload) {
+                        lock.withLock {
+                            binaryFrames.append(media)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 1. Server Mode Emits Zero Companion RMS `voice.*` While Native Still Endpoints + Speech Unconfirmed + Reversible Privacy Mic
+
+    func testServerSttModeEmitsZeroClientRmsVoiceSignalsWhileNativeModeEndpointsCleanly() throws {
+        let nativeSignalsArrived = expectation(description: "native mode emits onset, pause, resumed")
+        final class FulfillOnce: @unchecked Sendable {
+            let lock = NSLock()
+            var nativeCount = 0
+            var fulfilled = false
+        }
+        let state = FulfillOnce()
+        let server = try MockControlServer { env in
+            guard env.type.hasPrefix("voice.") else { return }
+            let done = state.lock.withLock { () -> Bool in
+                state.nativeCount += 1
+                guard state.nativeCount >= 3, !state.fulfilled else { return false }
+                state.fulfilled = true
+                return true
+            }
+            if done { nativeSignalsArrived.fulfill() }
+        }
+
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-server-vad",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.connectSocketOnlyForTesting()
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Configure `.server` STT mode (Host SileroVAD is sole authority).
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-1",
+            seq: 1,
+            ts: 10,
+            data: [
+                "session_id": .string("s-server-vad"),
+                "mode": .string("dry-run"),
+                "voice_stt_mode": .string("server"),
+                "capabilities": .array([.string("speech_hold_v2")]),
+            ]
+        ))
+        XCTAssertEqual(coordinator.currentVoiceSttModeForTesting(), .server)
+
+        let cancelGenBefore = coordinator.currentCancelGenerationForTesting()
+        // Feed speech -> pause -> resumed in `.server` mode:
+        for _ in 0..<4 { coordinator.feedMicLevelForTesting(0.55) }
+        for _ in 0..<12 { coordinator.feedMicLevelForTesting(0.01) }
+        for _ in 0..<3 { coordinator.feedMicLevelForTesting(0.55) }
+        Thread.sleep(forTimeInterval: 0.12)
+
+        let serverModeVoiceEvents = server.snapshotEnvelopes().filter { $0.type.hasPrefix("voice.") }
+        XCTAssertTrue(serverModeVoiceEvents.isEmpty, "Expected zero client RMS voice.* events in .server mode, got \(serverModeVoiceEvents.map(\.type))")
+        XCTAssertEqual(coordinator.currentCancelGenerationForTesting(), cancelGenBefore, "Client RMS must not bump hold epoch in .server mode")
+        let pcmFrames = server.snapshotBinaryFrames().filter { $0.kind == .micPCM16 }
+        XCTAssertEqual(pcmFrames.count, 19, "All 24 kHz PCM16 chunks must stream to Host in .server mode")
+
+        // Switch to `.native` STT mode: VoiceActivityEndpointDetector must remain active for Apple SFSpeechRecognizer.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-native",
+            seq: 2,
+            ts: 11,
+            data: ["voice_stt_mode": .string("native")]
+        ))
+        XCTAssertEqual(coordinator.currentVoiceSttModeForTesting(), .native)
+        for _ in 0..<3 { coordinator.feedMicLevelForTesting(0.50) }
+        for _ in 0..<12 { coordinator.feedMicLevelForTesting(0.02) }
+        for _ in 0..<2 { coordinator.feedMicLevelForTesting(0.50) }
+
+        wait(for: [nativeSignalsArrived], timeout: 3.0)
+        let nativeEvents = server.snapshotEnvelopes().filter { $0.type.hasPrefix("voice.") }.map(\.type)
+        XCTAssertEqual(nativeEvents, ["voice.speech_onset", "voice.speculative_pause", "voice.speech_resumed"])
+
+        // `speech_unconfirmed` must NOT emit `ui.action: stop` or kill active GUI work.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-working",
+            seq: 3,
+            ts: 12,
+            data: ["state": .string("working"), "label": .string("Working")]
+        ))
+        XCTAssertEqual(coordinator.currentBuddyState(), .working)
+        coordinator.triggerNativeTranscriberUnavailableForTesting(reason: "speech_unconfirmed")
+        Thread.sleep(forTimeInterval: 0.08)
+        let uiStops = server.snapshotEnvelopes().filter {
+            $0.type == "ui.action" && $0.data["action"]?.stringValue == "stop"
+        }
+        XCTAssertTrue(uiStops.isEmpty, "speech_unconfirmed must never send ui.action stop")
+        XCTAssertEqual(coordinator.currentBuddyState(), .working)
+
+        coordinator.stop(reason: "shutdown")
+    }
+
+    @MainActor
+    func testReversiblePrivacyMicSuppressionAutoResumesAfterFocusLeavesPasswordField() async throws {
+        let server = try MockControlServer()
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-privacy-mic",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.micStarterOverrideForTesting = { true }
+        coordinator.connectSocketOnlyForTesting()
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-privacy",
+            visible: true,
+            streaming: true,
+            sttMode: .server
+        )
+        XCTAssertTrue(coordinator.isMicStreamingForTesting())
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+
+        // Focus enters password field -> mic is suspended for privacy without forgetting hands-free intent.
+        let blockedAt = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.suppressMicForPrivacyForTesting()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(coordinator.isMicStreamingForTesting())
+        XCTAssertTrue(coordinator.isMicSuspendedByPrivacyForTesting())
+
+        // Focus leaves password field -> fresh non-secure frame clears privacy and automatically resumes mic streaming!
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(blockedAt + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting())
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+        let audioStarts = server.snapshotEnvelopes().filter { $0.type == "input.audio.start" }
+        XCTAssertEqual(audioStarts.count, 1)
+
+        // If user explicitly stops/hides while suspended, privacy clearance must NOT resurrect mic.
+        let blockedAgain = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.suppressMicForPrivacyForTesting()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(coordinator.isMicSuspendedByPrivacyForTesting())
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "mic.control",
+            id: "mic-stop",
+            seq: 2,
+            ts: 20,
+            data: ["action": .string("stop"), "commit": .bool(false)]
+        ))
+        XCTAssertFalse(coordinator.isMicSuspendedByPrivacyForTesting())
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(blockedAgain + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(coordinator.isMicStreamingForTesting())
+
+        coordinator.stop(reason: "shutdown")
+    }
+
+    // MARK: - 2. Unified 2-Tier Escape State Table (`0.45s` window, single-Esc silent task stop, idle+hidden no-op)
+
+    func testTwoTierEscKillswitchDetectorAndCoordinatorSingleVsDoubleEscape() throws {
+        let detector = EscKillswitchDetector()
+        XCTAssertEqual(EscKillswitchDetector.defaultWindowSeconds, 0.45, accuracy: 0.0001)
+
+        // Tier 0: Completely idle + hidden + silent + mic off (`engaged == false`) -> single AND double Esc are 100% no-op!
+        XCTAssertEqual(
+            detector.recordEscape(at: 10.0, ttsSpeaking: false, taskActive: false, engaged: false),
+            .none
+        )
+        XCTAssertEqual(
+            detector.recordEscape(at: 10.15, ttsSpeaking: false, taskActive: false, engaged: false),
+            .none,
+            "Double Esc while completely idle and hidden must be 100% no-op for Vim users"
+        )
+
+        // Tier 1: Active silent GUI task (`taskActive == true, ttsSpeaking == false`) -> single Esc interrupts immediately!
+        XCTAssertEqual(
+            detector.recordEscape(at: 20.0, ttsSpeaking: false, taskActive: true, engaged: true),
+            .singleEscapeInterrupt
+        )
+        // Normal Vim Esc > 0.45s later (`20.60 - 20.0 = 0.60s > 0.45s`) when idle does NOT false-fire killswitch!
+        XCTAssertEqual(
+            detector.recordEscape(at: 20.60, ttsSpeaking: false, taskActive: false, engaged: true),
+            .none
+        )
+        // Double Esc within 0.45s (`20.90 - 20.60 = 0.30s <= 0.45s`) while engaged fires killswitch!
+        XCTAssertEqual(
+            detector.recordEscape(at: 20.90, ttsSpeaking: false, taskActive: false, engaged: true),
+            .doubleEscapeKillswitch
+        )
+
+        // Verify live SkydiveCoordinator single-Esc (`user_stop` NACK preserving hands-free mic) vs double-Esc (`escape_killswitch` stopping mic).
+        let gotUserStopNack = expectation(description: "single Esc sends user_stop nack")
+        let gotKillswitchNack = expectation(description: "double Esc sends escape_killswitch nack")
+        let server = try MockControlServer { env in
+            guard env.type == "computer.input.nack" else { return }
+            if env.data["reason"]?.stringValue == "user_stop" {
+                gotUserStopNack.fulfill()
+            } else if env.data["reason"]?.stringValue == "escape_killswitch" {
+                gotKillswitchNack.fulfill()
+            }
+        }
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-esc",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.connectSocketOnlyForTesting()
+        Thread.sleep(forTimeInterval: 0.12)
+
+        // Initially started=false / hidden / idle / silent / mic off -> not engaged!
+        XCTAssertEqual(coordinator.escapeContextForTesting().engaged, false)
+        XCTAssertEqual(coordinator.escapeContextForTesting().taskActive, false)
+
+        // Activate hands-free Live mic + active `.working` silent task:
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-esc",
+            visible: true,
+            streaming: true,
+            sttMode: .server
+        )
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-work",
+            seq: 1,
+            ts: 10,
+            data: ["state": .string("working"), "label": .string("Clicking button")]
+        ))
+        XCTAssertEqual(coordinator.escapeContextForTesting().engaged, true)
+        XCTAssertEqual(coordinator.escapeContextForTesting().taskActive, true)
+
+        // Single Esc while silent task is active -> sends `user_stop` NACK, resets task to `.idle`, KEEPS `isMicStreaming == true`!
+        coordinator.triggerSingleEscapeInterrupt()
+        wait(for: [gotUserStopNack], timeout: 2.0)
+        XCTAssertEqual(coordinator.currentBuddyState(), .idle)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting(), "Single Esc must NOT stop hands-free isMicStreaming")
+        XCTAssertTrue(coordinator.isOverlayVisibleForTesting())
+
+        // Single Esc when idle while `isMicStreaming == true` (composer or global) must ALSO preserve `isMicStreaming`!
+        coordinator.handleEscapeDismiss(fromComposer: true)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting())
+        XCTAssertTrue(coordinator.isOverlayVisibleForTesting())
+        coordinator.handleEscapeDismiss(fromComposer: false)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting())
+        XCTAssertTrue(coordinator.isOverlayVisibleForTesting())
+
+        // Double Esc killswitch -> sends `escape_killswitch` NACK AND pauses/stops Live mic!
+        coordinator.triggerKillswitch()
+        wait(for: [gotKillswitchNack], timeout: 2.0)
+        XCTAssertFalse(coordinator.isMicStreamingForTesting(), "Double-Esc killswitch must stop hands-free mic")
+
+        coordinator.stop(reason: "shutdown")
+    }
+
+    // MARK: - 3. CRLF `\r\n` Single Return & Pure-CJK IME Temporary ASCII Input Source Gate
+
+    func testCRLFEmitSingleReturnAndPureCJKTriggersTemporaryASCIISwitchWhenIMEActive() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1440,
+            frameHeight: 900,
+            scale: 2.0
+        )
+        let exec = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.Editor" },
+            frontmostPIDProvider: { 42 },
+            secureInputChecker: { false },
+            backgroundSecureFieldChecker: { _ in false }
+        )
+
+        // 1. `chunkUnicodeForCGEvent` coalesces `\r\n` into a single `.controlKey("\n")`
+        let unicodePieces = CommandExecutor.chunkUnicodeForCGEvent("你好\r\n世界\r\n")
+        let controlCount = unicodePieces.filter {
+            if case .controlKey("\n") = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(controlCount, 2, "Two CRLF line breaks must produce exactly 2 controlKey newlines, got \(unicodePieces)")
+
+        // 2. `postUnicodeText` presses `kVK_Return` ONCE for `\r\n` (never twice and never 0xFF UTF-16 [13, 10])
+        var keyDownCodes: [CGKeyCode] = []
+        let delivery = exec.postUnicodeText(
+            "a\r\nb",
+            targetPID: nil,
+            inputPID: 42,
+            generation: exec.currentCancellationGeneration(),
+            send: { event, _ in
+                if event.type == .keyDown {
+                    keyDownCodes.append(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
+                }
+            }
+        )
+        XCTAssertEqual(delivery, .complete)
+        XCTAssertEqual(
+            keyDownCodes,
+            [CGKeyCode(kVK_ANSI_A), CGKeyCode(kVK_Return), CGKeyCode(kVK_ANSI_B)],
+            "CRLF must emit single kVK_Return between 'a' and 'b'"
+        )
+
+        // 3. Pure-CJK non-AX fallback typing switches temporarily to ASCII input source when IME is active
+        XCTAssertTrue(
+            CommandExecutor.shouldTemporarilySwitchToASCIIInputSource(
+                allowTemporaryInputSourceSwitch: true,
+                isVirtualSend: false,
+                targetPID: nil,
+                piecesEmpty: false,
+                hasASCII: false,
+                imeActive: true
+            ),
+            "Pure-CJK fallback typing must temporarily switch away from active IME so Pinyin preedit cannot swallow text"
+        )
+        XCTAssertFalse(
+            CommandExecutor.shouldTemporarilySwitchToASCIIInputSource(
+                allowTemporaryInputSourceSwitch: false,
+                isVirtualSend: false,
+                targetPID: nil,
+                piecesEmpty: false,
+                hasASCII: false,
+                imeActive: true
+            )
+        )
+        XCTAssertFalse(
+            CommandExecutor.shouldTemporarilySwitchToASCIIInputSource(
+                allowTemporaryInputSourceSwitch: true,
+                isVirtualSend: false,
+                targetPID: 99,
+                piecesEmpty: false,
+                hasASCII: true,
+                imeActive: true
+            ),
+            "Background PID typing must never mutate global TIS input source"
+        )
+    }
+
+    // MARK: - 4. ActionSettlerStateMachine `< 1%` Localized Checkbox Change Detection
+
+    func testActionSettlerDetectsSubOnePercentLocalizedCheckboxChangeWithoutTimingOut() {
+        let gridCount = 256 * 160 // 40,960 cells
+        let baseline = [UInt8](repeating: 235, count: gridCount)
+
+        // Case A: Tiny 16-cell (4x4 = 0.039% < 0.1% << 1%) checkbox toggle on a 256x160 grid (luma 235 -> 85, whole-screen meanDelta = 0.058 << 2.0)
+        var checkboxToggled = baseline
+        for row in 40..<44 {
+            for col in 60..<64 {
+                checkboxToggled[row * 256 + col] = 85
+            }
+        }
+        XCTAssertLessThan(ActionSettlerStateMachine.meanAbsoluteDelta(baseline, checkboxToggled), 0.1)
+
+        var checkboxSettler = ActionSettlerStateMachine(
+            baselineGrid: baseline,
+            targetPID: 55,
+            startedAtMs: 1_000.0,
+            timeoutMs: 380.0,
+            requiredStableFrames: 2
+        )
+        XCTAssertEqual(checkboxSettler.ingestFrame(grid: checkboxToggled, frameSeq: 2, nowMs: 1_035.0), .pending)
+        XCTAssertTrue(checkboxSettler.sawBaselineChange, "< 1% localized checkbox toggle must set sawBaselineChange on Frame 1")
+        let settledCheckbox = checkboxSettler.ingestFrame(grid: checkboxToggled, frameSeq: 3, nowMs: 1_070.0)
+        XCTAssertEqual(settledCheckbox, .settled(reason: .framesStable, settledFrameSeq: 3, settleMs: 70.0))
+
+        // Case B: Subtle 0.25% (`100` cells out of `40,960`, delta = 16 luma >= 14) caret/focus highlight
+        var subtleFocus = baseline
+        for i in 1_000..<1_100 {
+            subtleFocus[i] = 219
+        }
+        XCTAssertLessThan(ActionSettlerStateMachine.meanAbsoluteDelta(baseline, subtleFocus), 0.05)
+        var focusSettler = ActionSettlerStateMachine(
+            baselineGrid: baseline,
+            targetPID: 55,
+            startedAtMs: 2_000.0,
+            timeoutMs: 380.0,
+            requiredStableFrames: 2
+        )
+        XCTAssertEqual(focusSettler.ingestFrame(grid: subtleFocus, frameSeq: 11, nowMs: 2_030.0), .pending)
+        XCTAssertTrue(focusSettler.sawBaselineChange)
+        XCTAssertEqual(
+            focusSettler.ingestFrame(grid: subtleFocus, frameSeq: 12, nowMs: 2_060.0),
+            .settled(reason: .framesStable, settledFrameSeq: 12, settleMs: 60.0)
+        )
+
+        // Case C: Sub-threshold 1-2 LSB compression dither with zero AX events MUST NOT falsely settle (`quiet != success`)
+        var noisyUnchanged = baseline
+        for i in stride(from: 0, to: gridCount, by: 4) {
+            noisyUnchanged[i] = 233
+        }
+        var noOpSettler = ActionSettlerStateMachine(
+            baselineGrid: baseline,
+            targetPID: 55,
+            startedAtMs: 3_000.0,
+            timeoutMs: 180.0,
+            requiredStableFrames: 2
+        )
+        XCTAssertEqual(noOpSettler.ingestFrame(grid: noisyUnchanged, frameSeq: 21, nowMs: 3_040.0), .pending)
+        XCTAssertEqual(noOpSettler.ingestFrame(grid: noisyUnchanged, frameSeq: 22, nowMs: 3_080.0), .pending)
+        XCTAssertFalse(noOpSettler.sawBaselineChange)
+        XCTAssertEqual(noOpSettler.ingestFrame(grid: noisyUnchanged, frameSeq: 23, nowMs: 3_190.0), .timedOut(elapsed: 190.0))
+    }
+
+    // MARK: - 5. Mic Zero-Buffer Warning, Route-Change Deduplication, Peek Coalescing, InkClosePanel & Hidden-Capsule Confirm
+
+    func testMicZeroBufferDetectionAndHotSwapRouteDeduplication() {
+        final class ZeroEventsBox: @unchecked Sendable {
+            let lock = NSLock()
+            var transitions: [Bool] = []
+        }
+        let zeroBox = ZeroEventsBox()
+        let mic = MicAudioCapture(
+            authorizationProvider: { true },
+            tapStarterOverride: { true },
+            hotSwapRetryDelays: [0.02],
+            startRetryDelaySeconds: 0.0
+        )
+        mic.onZeroSilenceChanged = { isSilent in
+            zeroBox.lock.withLock { zeroBox.transitions.append(isSilent) }
+        }
+
+        let zeroChunk = Data(repeating: 0, count: PCMChunker.defaultChunkBytes)
+        var nonZeroSamples = [Int16](repeating: 0, count: PCMChunker.defaultChunkSamples)
+        nonZeroSamples[10] = 420
+        let nonZeroChunk = nonZeroSamples.withUnsafeBufferPointer { Data(buffer: $0) }
+
+        for _ in 0..<74 {
+            mic.ingestPCMChunkForZeroSilenceTesting(zeroChunk)
+        }
+        XCTAssertFalse(mic.isDeliveringZeroSilence)
+        XCTAssertEqual(mic.consecutiveZeroBuffersForTesting, 74)
+
+        // 75th consecutive zero buffer triggers warning once per episode
+        mic.ingestPCMChunkForZeroSilenceTesting(zeroChunk)
+        XCTAssertTrue(mic.isDeliveringZeroSilence)
+        XCTAssertEqual(zeroBox.lock.withLock { zeroBox.transitions }, [true])
+
+        // Additional zero buffers in same episode do not spam duplicate warnings
+        for _ in 0..<10 {
+            mic.ingestPCMChunkForZeroSilenceTesting(zeroChunk)
+        }
+        XCTAssertEqual(zeroBox.lock.withLock { zeroBox.transitions }, [true])
+
+        // First non-zero audio buffer clears `isDeliveringZeroSilence` immediately
+        mic.ingestPCMChunkForZeroSilenceTesting(nonZeroChunk)
+        XCTAssertFalse(mic.isDeliveringZeroSilence)
+        XCTAssertEqual(mic.consecutiveZeroBuffersForTesting, 0)
+        XCTAssertEqual(zeroBox.lock.withLock { zeroBox.transitions }, [true, false])
+
+        // Hot-swap route deduplicator: 0.75s self-trigger guard + 0.30s coalescing + 2.0s storm backoff (>=4 in 8.0s)
+        var dedup = MicHotSwapDeduplicator()
+        dedup.noteEngineStarted(at: 100.0, deviceID: 11)
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 100.20, currentDeviceID: 11, engineIsRunning: true),
+            .ignoreSelfTrigger
+        )
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 100.74, currentDeviceID: 11, engineIsRunning: true),
+            .ignoreSelfTrigger
+        )
+        // Genuine device ID change within 0.75s is NOT ignored, and concurrent notifications coalesce!
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 100.40, currentDeviceID: 22, engineIsRunning: true),
+            .scheduleAfter(delaySeconds: 0.30)
+        )
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 100.43, currentDeviceID: 22, engineIsRunning: false),
+            .coalescedIntoPending
+        )
+        dedup.markPendingFired()
+
+        // Route changes 2 and 3 within 8.0s keep normal 0.30s debounce; 4th within 8.0s escalates to 2.0s storm backoff!
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 102.0, currentDeviceID: 33, engineIsRunning: false),
+            .scheduleAfter(delaySeconds: 0.30)
+        )
+        dedup.markPendingFired()
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 103.5, currentDeviceID: 44, engineIsRunning: false),
+            .scheduleAfter(delaySeconds: 0.30)
+        )
+        dedup.markPendingFired()
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 105.0, currentDeviceID: 55, engineIsRunning: false),
+            .scheduleAfter(delaySeconds: 2.0)
+        )
+        dedup.markPendingFired()
+
+        // Once the 8.0s storm window expires (`114.0 - 105.0 = 9.0 > 8.0s`), returns to normal 0.30s debounce.
+        XCTAssertEqual(
+            dedup.evaluateNotification(at: 114.0, currentDeviceID: 66, engineIsRunning: false),
+            .scheduleAfter(delaySeconds: 0.30)
+        )
+    }
+
+    @MainActor
+    func testPeekCoalescingDuringStreamSwitchHiddenCapsuleAutoRevealAndInkClosePanelSuppression() async throws {
+        // 1. `ScreenCaptureManager.peek(displayID:)` coalesces onto an in-flight stream switch instead of dropping!
+        let fence = DisplayFrameFence()
+        let capture = ScreenCaptureManager(privacyPolicy: PrivacyPolicy(), frameFence: fence)
+        capture.configureForPeekCoalescingTesting(
+            isRunning: true,
+            mode: .drive,
+            activeDisplayID: 1,
+            knownDisplayIDs: [1, 2],
+            isSwitching: true,
+            pendingSwitch: false,
+            frameGen: 5
+        )
+        XCTAssertTrue(
+            capture.peek(displayID: 2, generation: 5, requestID: "req-switch-display-2", allowSingleDisplay: true),
+            "peek during isSwitchingStream must latch pendingPeek instead of returning false"
+        )
+        let peekState = capture.currentPeekStateForTesting()
+        XCTAssertEqual(peekState.pendingPeek?.id, 2)
+        XCTAssertEqual(peekState.pendingPeek?.request, "req-switch-display-2")
+        XCTAssertTrue(peekState.pendingStreamSwitch)
+        XCTAssertEqual(peekState.frameGen, 6)
+
+        // 2. Hidden-capsule `showConfirmRequest` and `showReview` auto-reveal instead of silently auto-denying!
+        _ = NSApplication.shared
+        let overlay = OverlayWindowController(allowDemoCapture: true)
+        overlay.updateMode(.drive)
+        overlay.setVisibility(visible: false)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(overlay.isHudVisible)
+
+        var autoRevealCount = 0
+        overlay.onAutoRevealedForConfirmation = { autoRevealCount += 1 }
+        let shownWhenHidden: Bool = await withCheckedContinuation { continuation in
+            overlay.showConfirmRequest(
+                ConfirmRequestPayload(
+                    checkId: "chk-hidden-1",
+                    frameGen: 1,
+                    command: ComputerCommand(line: "click 100 100", verb: "click", args: [.int(100), .int(100)]),
+                    mode: .drive,
+                    inputCapturePID: getpid(),
+                    targetBundleId: "com.apple.TextEdit",
+                    confirmId: "cfm-hidden-1",
+                    cmdId: "cmd-hidden-1",
+                    summary: "Allow Click?",
+                    countdownS: 8,
+                    turnId: "t-1",
+                    actionId: "a-1"
+                ),
+                onShown: { continuation.resume(returning: $0) }
+            )
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(shownWhenHidden, "Confirm request arriving while HUD is hidden must auto-reveal")
+        XCTAssertTrue(overlay.isHudVisible)
+        XCTAssertTrue(overlay.isConfirmCardVisible)
+        XCTAssertEqual(autoRevealCount, 1)
+        overlay.cancelPendingConfirm(id: "cfm-hidden-1")
+
+        // Hide again and verify `showReview` ALSO auto-reveals and routes onto target display canvas
+        overlay.setVisibility(visible: false)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(overlay.isHudVisible)
+        let screenAnchor = CGPoint(x: 160, y: 160)
+        let review = try XCTUnwrap(ClickReview(point: screenAnchor, milliseconds: 400, action: "click", showsTab: true))
+        overlay.showReview(review)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(overlay.isHudVisible)
+        XCTAssertTrue(overlay.isClickReviewPillVisible)
+        XCTAssertEqual(review.state(), .reviewing)
+        _ = review.finish(tab: false)
+        let dismissedExp = expectation(description: "review hidden")
+        overlay.hideReview(review) { dismissedExp.fulfill() }
+        await fulfillment(of: [dismissedExp], timeout: 1.0)
+
+        // 3. `InkClosePanel` stays suppressed during driving actuation / `prepareForPointerInput`
+        overlay.drawInk(payload: InkDrawPayload(
+            shape: "ink",
+            rect: [200, 200, 80, 40],
+            end: nil,
+            color: "#FF3366",
+            text: nil,
+            ttlMs: 30_000,
+            clip: [0, 0, 600, 500],
+            tool: "bg",
+            gesture: "on"
+        ))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        overlay.setDrivingActuationActive(false)
+        overlay.refreshInkCloseButtonsForTesting(cursorOverride: CGPoint(x: 220, y: 220))
+        XCTAssertTrue(overlay.isInkCloseButtonVisibleForTesting, "Idle non-driving ink background shows close button")
+
+        overlay.setDrivingActuationActive(true)
+        XCTAssertFalse(overlay.isInkCloseButtonVisibleForTesting, "Driving actuation must immediately hide InkClosePanel")
+        overlay.refreshInkCloseButtonsForTesting(cursorOverride: CGPoint(x: 220, y: 220))
+        XCTAssertFalse(overlay.isInkCloseButtonVisibleForTesting, "refreshCloseButton must remain suppressed while actuating")
+        _ = overlay.prepareForPointerInput(at: CGPoint(x: 220, y: 220))
+        XCTAssertFalse(overlay.isInkCloseButtonVisibleForTesting)
+
+        overlay.setDrivingActuationActive(false)
+        overlay.clearInk()
+        overlay.setVisibility(visible: false)
+    }
+}

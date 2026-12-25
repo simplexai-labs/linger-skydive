@@ -14,6 +14,8 @@
  *   every model-emitted action line (never bypassing SafetyGate).
  */
 
+import { parseLiveCommand } from "../live/grammar.js";
+import type { LiveCommand } from "../live/types.js";
 import {
   LineParser,
   type LineParseOutcome,
@@ -59,8 +61,392 @@ export const GEMINI_LIVE_VIDEO_MIN_INTERVAL_MS = 750 as const;
 export const GEMINI_LIVE_VIDEO_HEARTBEAT_MS = 3_000 as const;
 
 const GEMINI_16K_FRAME_BYTES = (GEMINI_LIVE_INPUT_SAMPLE_RATE / 25) * 2; // 40 ms = 1280 bytes
-const DEFAULT_GEMINI_LIVE_INSTRUCTIONS =
-  "You are Linger Skydive's real-time voice and screen assistant. Keep spoken replies concise and direct. Emit valid Skydive action lines only when the user requests on-screen action.";
+export const DEFAULT_GEMINI_LIVE_INSTRUCTIONS = [
+  "You are Linger Skydive's real-time voice and screen assistant. Keep spoken replies concise and direct.",
+  "Emit valid Skydive DSL action lines (one command per line, 0..1000 normalized coordinates where 0 0 is top-left and 1000 1000 is bottom-right) only when the user requests on-screen action:",
+  'click X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type "text" | press key | hotkey mod+key | wait ms | open_app "name" | open_url "url" | say "text" | done "summary"',
+].join("\n");
+
+function splitKeyCombo(raw: string): readonly string[] {
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/\s*\+\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function assertNorm1000(val: number, label: string): number {
+  if (!Number.isFinite(val) || val < 0 || val > 1000) {
+    throw new Error(`${label} coordinate out of range [0, 1000]: ${String(val)}`);
+  }
+  return val;
+}
+
+function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
+  try {
+    const line = liveCmd.raw;
+    let command: ParsedCommand;
+    switch (liveCmd.verb) {
+      case "open_app": {
+        const app = String(liveCmd.args.app ?? "").trim();
+        if (!app) throw new Error("open_app name must not be empty");
+        command = {
+          line,
+          verb: "open",
+          category: "acting",
+          args: [app],
+          text: app,
+        };
+        break;
+      }
+      case "open_url": {
+        const url = String(liveCmd.args.url ?? "").trim();
+        if (!url) throw new Error("open_url target must not be empty");
+        command = {
+          line,
+          verb: "open",
+          category: "acting",
+          args: [url],
+          text: url,
+        };
+        break;
+      }
+      case "move": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
+        command = {
+          line,
+          verb: "move",
+          category: "acting",
+          args: [x, y],
+          targetPoint: [x, y],
+        };
+        break;
+      }
+      case "click":
+      case "right_click":
+      case "double_click": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
+        const isDouble = liveCmd.verb === "double_click";
+        const button =
+          liveCmd.verb === "right_click"
+            ? "right"
+            : String(liveCmd.args.button ?? "left").toLowerCase();
+        command = {
+          line,
+          verb: isDouble ? "double" : "click",
+          category: "acting",
+          args: isDouble ? [x, y] : [x, y, button],
+          targetPoint: [x, y],
+          clickCount: isDouble ? 2 : 1,
+        };
+        break;
+      }
+      case "drag": {
+        const x1 = assertNorm1000(Number(liveCmd.args.x1 ?? 0), "X1");
+        const y1 = assertNorm1000(Number(liveCmd.args.y1 ?? 0), "Y1");
+        const x2 = assertNorm1000(Number(liveCmd.args.x2 ?? 0), "X2");
+        const y2 = assertNorm1000(Number(liveCmd.args.y2 ?? 0), "Y2");
+        command = {
+          line,
+          verb: "drag",
+          category: "acting",
+          args: [x1, y1, x2, y2],
+          targetPoint: [x1, y1],
+          endPoint: [x2, y2],
+        };
+        break;
+      }
+      case "mouse_down":
+      case "mouse_up": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
+        command = {
+          line,
+          verb: liveCmd.verb === "mouse_down" ? "hold" : "release",
+          category: "acting",
+          args: ["mouse", "left"],
+          keys: ["mouse:left"],
+          targetPoint: [x, y],
+        };
+        break;
+      }
+      case "scroll": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
+        const dx = Number(liveCmd.args.dx ?? 0);
+        const dy = Number(liveCmd.args.dy ?? 0);
+        command = {
+          line,
+          verb: "scroll",
+          category: "acting",
+          args: [x, y, dx, dy],
+          targetPoint: [x, y],
+        };
+        break;
+      }
+      case "type": {
+        const text = String(liveCmd.args.text ?? "");
+        if (!text) throw new Error("type text must not be empty");
+        command = {
+          line,
+          verb: "type",
+          category: "acting",
+          args: [text],
+          text,
+        };
+        break;
+      }
+      case "press":
+      case "hotkey": {
+        const combo = String(
+          liveCmd.verb === "hotkey"
+            ? (liveCmd.args.keys ?? "")
+            : (liveCmd.args.key ?? ""),
+        )
+          .trim()
+          .toLowerCase();
+        command = {
+          line,
+          verb: "press",
+          category: "acting",
+          args: [combo],
+          keys: splitKeyCombo(combo),
+        };
+        break;
+      }
+      case "hold_key":
+      case "key_down":
+      case "key_up": {
+        const combo = String(liveCmd.args.key ?? "")
+          .trim()
+          .toLowerCase();
+        command = {
+          line,
+          verb: liveCmd.verb === "key_up" ? "release" : "hold",
+          category: "acting",
+          args: [combo],
+          keys: splitKeyCombo(combo),
+        };
+        break;
+      }
+      case "wait": {
+        const ms = Number(liveCmd.args.ms ?? 300);
+        command = {
+          line,
+          verb: "wait",
+          category: "acting",
+          args: [ms],
+          waitMs: ms,
+        };
+        break;
+      }
+      case "noop": {
+        command = {
+          line,
+          verb: "wait",
+          category: "meta",
+          args: [0],
+          waitMs: 0,
+        };
+        break;
+      }
+      case "say": {
+        const text = String(liveCmd.args.text ?? "");
+        command = {
+          line,
+          verb: "say",
+          category: "meta",
+          args: [text],
+          text,
+        };
+        break;
+      }
+      case "done": {
+        const summary = String(liveCmd.args.summary ?? "Done");
+        command = {
+          line,
+          verb: "done",
+          category: "meta",
+          args: [summary],
+          text: summary,
+        };
+        break;
+      }
+      case "pen":
+      case "marker":
+      case "stroke": {
+        const rawPts = Array.isArray(liveCmd.args.points)
+          ? (liveCmd.args.points as readonly number[])
+          : [];
+        const points: Array<readonly [number, number]> = [];
+        for (let i = 0; i + 1 < rawPts.length; i += 2) {
+          const px = assertNorm1000(Number(rawPts[i] ?? 0), "X");
+          const py = assertNorm1000(Number(rawPts[i + 1] ?? 0), "Y");
+          points.push([px, py]);
+        }
+        if (liveCmd.kind === "gui") {
+          const first = points[0] ?? [0, 0];
+          const last = points[points.length - 1] ?? first;
+          command = {
+            line,
+            verb: "drag",
+            category: "acting",
+            args: [first[0], first[1], last[0], last[1]],
+            targetPoint: first,
+            endPoint: last,
+            points,
+          };
+        } else {
+          command = {
+            line,
+            verb: "ink",
+            category: "guide",
+            tool: liveCmd.verb === "marker" ? "marker" : "pen",
+            points,
+            args: [
+              liveCmd.verb === "marker" ? "marker" : "pen",
+              ...points.flat(),
+            ],
+            ...(typeof liveCmd.args.color === "string"
+              ? { inkColor: liveCmd.args.color }
+              : {}),
+          };
+        }
+        break;
+      }
+      case "circle":
+      case "ellipse": {
+        const cx = assertNorm1000(Number(liveCmd.args.cx ?? 0), "CX");
+        const cy = assertNorm1000(Number(liveCmd.args.cy ?? 0), "CY");
+        const r = Math.max(
+          1,
+          Number(liveCmd.args.r ?? liveCmd.args.rx ?? 16),
+        );
+        if (liveCmd.kind === "gui") {
+          command = {
+            line,
+            verb: "drag",
+            category: "acting",
+            args: [cx, cy, cx, cy],
+            targetPoint: [cx, cy],
+            endPoint: [cx, cy],
+          };
+        } else {
+          command = {
+            line,
+            verb: "circle",
+            category: "guide",
+            args: [cx, cy, r],
+            targetPoint: [cx, cy],
+            rect: [cx - r, cy - r, r * 2, r * 2],
+            ...(typeof liveCmd.args.color === "string"
+              ? { inkColor: liveCmd.args.color }
+              : {}),
+          };
+        }
+        break;
+      }
+      case "box": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
+        const w = Math.max(1, Number(liveCmd.args.w ?? 10));
+        const h = Math.max(1, Number(liveCmd.args.h ?? 10));
+        command = {
+          line,
+          verb: "highlight",
+          category: "guide",
+          args: [x, y, w, h],
+          rect: [x, y, w, h],
+          ...(typeof liveCmd.args.color === "string"
+            ? { inkColor: liveCmd.args.color }
+            : {}),
+        };
+        break;
+      }
+      case "arrow": {
+        const x1 = assertNorm1000(Number(liveCmd.args.x1 ?? 0), "X1");
+        const y1 = assertNorm1000(Number(liveCmd.args.y1 ?? 0), "Y1");
+        const x2 = assertNorm1000(Number(liveCmd.args.x2 ?? 0), "X2");
+        const y2 = assertNorm1000(Number(liveCmd.args.y2 ?? 0), "Y2");
+        command = {
+          line,
+          verb: "arrow",
+          category: "guide",
+          args: [x1, y1, x2, y2],
+          targetPoint: [x1, y1],
+          endPoint: [x2, y2],
+          ...(typeof liveCmd.args.color === "string"
+            ? { inkColor: liveCmd.args.color }
+            : {}),
+        };
+        break;
+      }
+      case "label":
+      case "caption": {
+        const x = assertNorm1000(Number(liveCmd.args.x ?? 500), "X");
+        const y = assertNorm1000(Number(liveCmd.args.y ?? 500), "Y");
+        const text = String(liveCmd.args.text ?? "");
+        command = {
+          line,
+          verb: "label",
+          category: "guide",
+          args: [x, y, text],
+          targetPoint: [x, y],
+          text,
+        };
+        break;
+      }
+      case "clear": {
+        command = {
+          line,
+          verb: "clear",
+          category: "guide",
+          args: [],
+        };
+        break;
+      }
+      case "switch_display": {
+        const disp = String(liveCmd.args.display ?? "next");
+        command = {
+          line,
+          verb: "inspect",
+          category: "acting",
+          args: [0, 0, 1000, 1000],
+          rect: [0, 0, 1000, 1000],
+          text: disp,
+        };
+        break;
+      }
+      case "escalate": {
+        const reason = String(liveCmd.args.reason ?? "");
+        command = {
+          line,
+          verb: "note",
+          category: "meta",
+          args: [reason],
+          text: reason,
+        };
+        break;
+      }
+      default:
+        throw new Error(`Unknown verb: ${liveCmd.verb}`);
+    }
+    return { ok: true, command };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      line: liveCmd.raw,
+      code: msg.includes("out of range")
+        ? "COORDINATE_OUT_OF_RANGE"
+        : "INVALID_ARGUMENTS",
+      error: msg,
+    };
+  }
+}
 
 export interface GeminiLiveSocket {
   readonly isOpen: boolean;
@@ -929,7 +1315,13 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
     }
   }
 
-  #enqueueGatedOutcome(outcome: LineParseOutcome, epoch: number): void {
+  #enqueueGatedOutcome(rawOutcome: LineParseOutcome, epoch: number): void {
+    const outcome = rawOutcome.ok
+      ? rawOutcome
+      : (() => {
+          const liveCmd = parseLiveCommand(rawOutcome.line);
+          return liveCmd ? liveCommandToParsedOutcome(liveCmd) : rawOutcome;
+        })();
     this.#actionQueue = this.#actionQueue
       .then(async () => {
         if (this.#closed || epoch !== this.#actionEpoch) {

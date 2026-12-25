@@ -1,7 +1,17 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import * as jpegJs from "jpeg-js";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_FULL_DUPLEX_TUNING } from "../engine/full-duplex-tuning.js";
+import {
+  DEFAULT_RECALL_SCAN_LIMIT,
+  EpisodicTimelineVault,
+} from "../storage/episodic-timeline.js";
+import { LiveHistory, parseRecallDirective } from "./history.js";
+import { LIVE_PARAMS } from "./params.js";
 import {
   FakeModelAdapter,
   type ModelAdapterConfig,
@@ -1301,7 +1311,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(slow.reasoning).toContain("Thinking...");
     expect(bodies[0]).toMatchObject({
       max_tokens: 6144,
-      temperature: 0.2,
+      temperature: 0.4,
       chat_template_kwargs: { enable_thinking: true },
       reasoning_effort: "low",
     });
@@ -1367,7 +1377,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     // Attempt 1 sent response_format=json_object, chat_template_kwargs.{enable_thinking,reasoning_effort}, and top-level reasoning_effort="low".
     expect(slowBodies).toHaveLength(2);
     expect(slowBodies[0]).toMatchObject({
-      temperature: 0.2,
+      temperature: 0.4,
       response_format: { type: "json_object" },
       chat_template_kwargs: {
         enable_thinking: true,
@@ -1377,7 +1387,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
     // Automatic HTTP 400 retry stripped reasoning_effort (both top-level and inside chat_template_kwargs) while preserving response_format and enable_thinking=true.
     expect(slowBodies[1]).toMatchObject({
-      temperature: 0.2,
+      temperature: 0.4,
       response_format: { type: "json_object" },
       chat_template_kwargs: { enable_thinking: true },
     });
@@ -1655,5 +1665,316 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     );
     expect(JSON.parse(gateway502Rescued.content).task_completed).toBe(true);
     expect(requests).toHaveLength(4);
+  });
+
+  it("enforces Fast reasoning_effort='none' with 400 retry, visible-content TTFT + streaming <think> stripping, requestTimeoutMs failover, loopback dedup auto-probe, ModelAdapter slow vision, nativeSelfExcluded diff, and extended history/vault parity", async () => {
+    // 1.LIVE_PARAMS & DEFAULT_FULL_DUPLEX_TUNING alignment
+    expect(LIVE_PARAMS.receiptTimeoutMs).toBe(5000);
+    expect(LIVE_PARAMS.receiptTimeoutMs).toBeGreaterThan(LIVE_PARAMS.waitMaxMs);
+    expect(LIVE_PARAMS.postActionSettleMs).toBe(180);
+    expect(LIVE_PARAMS.postActionSettleMs).toBe(
+      DEFAULT_FULL_DUPLEX_TUNING.postActionSettleMs,
+    );
+    expect(DEFAULT_RECALL_SCAN_LIMIT).toBe(5000);
+
+    // 2. Fast gear CoT leak fix (reasoning_effort="none" + 400 fallback) & streaming <think> stripping + accurate TTFT
+    const cloudBodies: Array<Record<string, unknown>> = [];
+    let clockNow = 1_000;
+    const { baseUrl: cloudSimUrl } = await startLocalServer((req, res) => {
+      void (async () => {
+        if (req.method !== "POST") {
+          res.writeHead(404).end();
+          return;
+        }
+        const body = await readJsonBody(req);
+        cloudBodies.push(body);
+        if (cloudBodies.length === 1 && body.reasoning_effort === "none") {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: "unsupported_value: reasoning_effort none" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        clockNow = 1_050;
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { reasoning_content: "hidden reasoning..." } }],
+          })}\n\n`,
+        );
+        clockNow = 1_120;
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: "<thi" } }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              { delta: { content: "nk>do not leak click 999 999</th" } },
+            ],
+          })}\n\n`,
+        );
+        clockNow = 1_260;
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: "ink>click 300 400\n" } }],
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      })();
+    });
+
+    const cloudClient = new LiveModelClient({
+      provider: "gemini",
+      baseUrl: cloudSimUrl,
+      model: "gemini-2.5-flash",
+      clock: () => clockNow,
+    });
+    const fastOut: string[] = [];
+    for await (const delta of cloudClient.streamFast(
+      [{ role: "user", content: "[GEAR: REFLEX]" }],
+      new AbortController().signal,
+    )) {
+      fastOut.push(delta);
+    }
+    expect(cloudBodies).toHaveLength(2);
+    expect(cloudBodies[0]?.reasoning_effort).toBe("none");
+    expect(cloudBodies[1]).not.toHaveProperty("reasoning_effort");
+    expect(fastOut.join("")).toBe("click 300 400\n");
+    // TTFT recorded strictly at clockNow=1260 (260ms after 1000), NOT at 1050 (reasoning_content) or 1120 (<think>)!
+    expect(cloudClient.lastTtftMs).toBe(260);
+
+    // 3. Bounded requestTimeoutMs fails over cleanly from stalled primary
+    const { baseUrl: stalledUrl } = await startLocalServer((_req, _res) => {
+      // Intentionally hang without writing headers
+    });
+    const fallbackFake = new FakeModelAdapter({
+      model: "fake-after-timeout",
+      scriptedLines: () => ['done "recovered"'],
+    });
+    const timedClient = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: stalledUrl,
+      model: "stalled-vllm",
+      requestTimeoutMs: 60,
+      fallbackAdapters: [fallbackFake],
+    });
+    const timeoutChunks: string[] = [];
+    for await (const delta of timedClient.streamFast(
+      [{ role: "user", content: "ping" }],
+      new AbortController().signal,
+    )) {
+      timeoutChunks.push(delta);
+    }
+    expect(timedClient.isUsingFallback).toBe(true);
+    expect(timeoutChunks.join("")).toContain('done "recovered"');
+
+    // 4. Non-HTTP ModelAdapter completeSlow with attached frameJpeg does NOT throw "An answer-only turn cannot contain desktop data"
+    const slowVisionAdapter = new FakeModelAdapter({
+      model: "fake-slow-vision",
+      scriptedLines: (input) => {
+        expect(input.frameJpeg).toBeDefined();
+        expect(input.purpose).toBe("read_screen");
+        return ['done "verified"'];
+      },
+    });
+    const adapterClient = new LiveModelClient({ adapter: slowVisionAdapter });
+    const sampleImg = makeSolidJpeg(64, 36, [20, 40, 60]);
+    const sampleDataUrl = `data:image/jpeg;base64,${Buffer.from(sampleImg).toString("base64")}`;
+    const slowAdapterRes = await adapterClient.completeSlow(
+      [
+        { role: "system", content: "sys" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "[GEAR: ARBITER]" },
+            { type: "image_url", image_url: { url: sampleDataUrl } },
+          ],
+        },
+      ],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(slowAdapterRes.content).goal_met).toBe(true);
+
+    // 5. Loopback FrameDedup auto-probe via GET /health + dual-template prefill on local-vllm
+    const dedupBodies: Array<Record<string, unknown>> = [];
+    const { baseUrl: gatewayUrl } = await startLocalServer((req, res) => {
+      void (async () => {
+        if (req.method === "GET" && req.url === "/health") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, linger_frame_dedup: true }));
+          return;
+        }
+        if (req.method === "GET" && req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "qwen4-35b", max_model_len: 131072 }] }));
+          return;
+        }
+        if (req.method === "POST" && req.url === "/v1/chat/completions") {
+          dedupBodies.push(await readJsonBody(req));
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"choices":[{"delta":{"content":"noop\\n"}}]}\n\n');
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        res.writeHead(404).end();
+      })();
+    });
+    const autoDedupClient = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: gatewayUrl,
+      model: "qwen4-35b",
+    });
+    await autoDedupClient.detectMaxModelLen();
+    await sleep(30); // allow background /health probe to resolve
+    // Dual-template prefill on local-vllm Qwen warms both enable_thinking:false and enable_thinking:true
+    await autoDedupClient.prefill(
+      [{ role: "system", content: "sys" }],
+      new AbortController().signal,
+    );
+    expect(dedupBodies).toHaveLength(2);
+    expect(
+      dedupBodies
+        .map(
+          (b) =>
+            (b.chat_template_kwargs as { enable_thinking?: boolean })
+              ?.enable_thinking,
+        )
+        .sort(),
+    ).toEqual([false, true]);
+
+    dedupBodies.length = 0;
+    const imgTurn: ChatMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: "step" },
+        { type: "image_url", image_url: { url: sampleDataUrl } },
+      ],
+    };
+    for await (const _ of autoDedupClient.streamFast(
+      [imgTurn],
+      new AbortController().signal,
+    )) {
+      // turn 1 uploads blob_key
+    }
+    for await (const _ of autoDedupClient.streamFast(
+      [imgTurn],
+      new AbortController().signal,
+    )) {
+      // turn 2 reuses linger-blob://
+    }
+    const secondImgUrl = (
+      dedupBodies[1]?.messages as Array<{
+        content: Array<{ image_url?: { url: string } }>;
+      }>
+    )[0]?.content[1]?.image_url?.url;
+    expect(secondImgUrl?.startsWith("linger-blob://")).toBe(true);
+
+    // 6. nativeSelfExcluded detects bottom-center Dock / terminal bar changes
+    const base640 = makeSolidJpeg(640, 360, [40, 40, 40], [], 95);
+    const bottomDockChanged = makeSolidJpeg(
+      640,
+      360,
+      [40, 40, 40],
+      [{ x: 180, y: 292, w: 260, h: 56, r: 240, g: 240, b: 240 }],
+      95,
+    );
+    expect(computeVisualDiffRatio(base640, bottomDockChanged)).toBe(0);
+    expect(
+      computeVisualDiffRatio(base640, bottomDockChanged, {
+        nativeSelfExcluded: true,
+      }),
+    ).toBeGreaterThan(0.03);
+
+    // 7. Extended parseRecallDirective + storagePath filename unification + 200-insert auto-prune
+    expect(parseRecallDirective("recall_history\n(extra note)")).toEqual({
+      mode: "last_duration",
+      raw: "recall_history",
+      lastSeconds: 300,
+    });
+    expect(parseRecallDirective("recall_history 5m")).toEqual({
+      mode: "last_duration",
+      raw: "recall_history 5m",
+      lastSeconds: 300,
+    });
+    expect(parseRecallDirective("recall_history 2d deploy")).toEqual({
+      mode: "last_duration",
+      raw: "recall_history 2d deploy",
+      lastSeconds: 172_800,
+      keyword: "deploy",
+    });
+    expect(
+      parseRecallDirective("recall_history 2026-04-19 09:00 17:30 build"),
+    ).toEqual({
+      mode: "time_range",
+      raw: "recall_history 2026-04-19 09:00 17:30 build",
+      startClock: "2026-04-19 09:00",
+      endClock: "2026-04-19 17:30",
+      keyword: "build",
+    });
+    expect(parseRecallDirective("recall_history 09:30:00")).toEqual({
+      mode: "time_range",
+      raw: "recall_history 09:30:00",
+      startClock: "09:30:00",
+    });
+    expect(parseRecallDirective("recall_history entries 5-15")).toEqual({
+      mode: "entries",
+      raw: "recall_history entries 5-15",
+      entries: [5, 15],
+    });
+    expect(parseRecallDirective("recall_history steps 2..4")).toEqual({
+      mode: "turns",
+      raw: "recall_history steps 2..4",
+      turns: [2, 4],
+    });
+    expect(parseRecallDirective("recall_history frames 10-12")).toEqual({
+      mode: "seq",
+      raw: "recall_history frames 10-12",
+      seq: [10, 12],
+    });
+
+    const tmpDirA = mkdtempSync(path.join(os.tmpdir(), "skydive-vault-unify-a-"));
+    const tmpDirB = mkdtempSync(path.join(os.tmpdir(), "skydive-vault-unify-b-"));
+    try {
+      const vaultNew = new EpisodicTimelineVault({
+        storagePath: tmpDirA,
+        retentionMs: 1_000,
+      });
+      expect(path.basename(vaultNew.path)).toBe("episodic-timeline.sqlite3");
+      // Insert 10 expired entries at ts=1000, then 190 entries at ts=5000 -> 200th insert auto-prunes the 10 expired entries!
+      for (let i = 0; i < 10; i += 1) {
+        vaultNew.recordUserInput(`old-${String(i)}`, "text", 1_000);
+      }
+      for (let i = 0; i < 190; i += 1) {
+        vaultNew.recordUserInput(`fresh-${String(i)}`, "text", 5_000);
+      }
+      expect(vaultNew.getStats().entryCount).toBe(190);
+      expect(
+        vaultNew.recallWindow({ sinceMs: 4_500, untilMs: 5_500 })
+          .totalMatchedEntries,
+      ).toBe(190);
+      vaultNew.close();
+
+      // Legacy fallback: if an existing episodic-timeline.sqlite exists, open it seamlessly.
+      const legacyFile = path.join(tmpDirB, "episodic-timeline.sqlite");
+      const seedLegacy = new EpisodicTimelineVault({ dbPath: legacyFile });
+      seedLegacy.recordUserInput("legacy-record", "text", 10_000);
+      seedLegacy.close();
+
+      const reopenedLegacy = new LiveHistory({ storagePath: tmpDirB });
+      expect(path.basename(reopenedLegacy.vault.path)).toBe(
+        "episodic-timeline.sqlite",
+      );
+      expect(reopenedLegacy.stats().entryCount).toBe(1);
+      reopenedLegacy.close();
+    } finally {
+      rmSync(tmpDirA, { recursive: true, force: true });
+      rmSync(tmpDirB, { recursive: true, force: true });
+    }
   });
 });

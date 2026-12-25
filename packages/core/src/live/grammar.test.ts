@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isExplicitRepeatRequest } from "./cycle.js";
 import {
   isLiveSpeculativeSafe,
   matchInstantLiveClear,
@@ -10,6 +11,10 @@ import {
   resolveLiveColorName,
   type LiveColorName,
 } from "./grammar.js";
+import {
+  SLOW_TOOLS_DESCRIPTION,
+  fastContinuationTurn,
+} from "./prompts.js";
 
 describe("live grammar CSS color aliases and bare trailing colors", () => {
   const aliasExpectations: ReadonlyArray<readonly [string, LiveColorName]> = [
@@ -430,5 +435,102 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(
       matchStandaloneInstantCommand("打开系统设置", "macos"),
     ).toBeUndefined();
+  });
+
+  it("parses ttl>=100 as milliseconds, preserves # in unquoted string verbs and 2-apostrophe contractions, and supports box/arrow overlays, stepLine burst, roi_zoom, and repeat tightening", () => {
+    // 1. parseTtlMs: bare <100 -> seconds, >=100 -> ms
+    expect(parseLiveCommand("pen 10 20 30 40 ttl=3")?.args.ttlMs).toBe(3000);
+    expect(parseLiveCommand("pen 10 20 30 40 ttl=3000")?.args.ttlMs).toBe(3000);
+    expect(parseLiveCommand("pen 10 20 30 40 ttl=4500")?.args.ttlMs).toBe(4500);
+    expect(parseLiveCommand("pen 10 20 30 40 ttl=120s")?.args.ttlMs).toBe(
+      120_000,
+    );
+
+    // 2. stripInlineComment & 2-apostrophe contractions
+    expect(parseLiveCommand("type C# item #2")).toMatchObject({
+      verb: "type",
+      args: { text: "C# item #2" },
+    });
+    expect(parseLiveCommand("say Step #1 done")).toMatchObject({
+      verb: "say",
+      args: { text: "Step #1 done" },
+    });
+    expect(parseLiveCommand("type 'hello # world' # comment")).toMatchObject({
+      verb: "type",
+      args: { text: "hello # world" },
+    });
+    expect(parseLiveCommand("say Don't say can't")).toMatchObject({
+      verb: "say",
+      args: { text: "Don't say can't" },
+    });
+    expect(parseLiveCommand("say 'Don't worry'")).toMatchObject({
+      verb: "say",
+      args: { text: "Don't worry" },
+    });
+
+    // 3. box (X Y W H) and arrow (X1 Y1 X2 Y2) overlay commands
+    const boxCmd = parseLiveCommand(
+      "box 120 200 300 140 color=sky width=4 ttl=3000",
+    );
+    expect(boxCmd).toMatchObject({
+      verb: "box",
+      kind: "overlay",
+      args: { x: 120, y: 200, w: 300, h: 140, color: "sky", width: 4, ttlMs: 3000 },
+    });
+    expect(isLiveSpeculativeSafe(boxCmd!)).toBe(true);
+    expect(parseLiveCommand("rect 0.1 0.2 0.3 0.4 red")).toMatchObject({
+      verb: "box",
+      kind: "overlay",
+      args: { x: 100, y: 200, w: 300, h: 400, color: "coral" },
+    });
+
+    const arrowCmd = parseLiveCommand(
+      "arrow 100 150 420 380 color=amber width=3 ttl=4",
+    );
+    expect(arrowCmd).toMatchObject({
+      verb: "arrow",
+      kind: "overlay",
+      args: {
+        x1: 100,
+        y1: 150,
+        x2: 420,
+        y2: 380,
+        color: "amber",
+        width: 3,
+        ttlMs: 4000,
+      },
+    });
+    expect(isLiveSpeculativeSafe(arrowCmd!)).toBe(true);
+
+    // 4. stepLine burst rendering & SLOW_TOOLS_DESCRIPTION roi_zoom
+    const contText = fastContinuationTurn({
+      ts: 1_700_000_000_000,
+      goal: "Click Save",
+      frame: { seq: 5, width: 1280, height: 720 },
+      step: 3,
+      maxSteps: 36,
+      burst: 2,
+      maxBurst: 12,
+      previous: [],
+    });
+    expect(contText).toContain("Step: 3/36 (fast 2/12)");
+    expect(SLOW_TOOLS_DESCRIPTION).toContain("roi_zoom X Y W H");
+
+    // 5. Tightened isExplicitRepeatRequest
+    expect(isExplicitRepeatRequest("点一下")).toBe(false);
+    expect(isExplicitRepeatRequest("看一下")).toBe(false);
+    expect(isExplicitRepeatRequest("往下一格")).toBe(false);
+    expect(isExplicitRepeatRequest("最近3次构建")).toBe(false);
+    expect(isExplicitRepeatRequest("前两次提交")).toBe(false);
+    expect(isExplicitRepeatRequest("第3次构建")).toBe(false);
+
+    expect(isExplicitRepeatRequest("再点一次")).toBe(true);
+    expect(isExplicitRepeatRequest("重复")).toBe(true);
+    expect(isExplicitRepeatRequest("连续点击")).toBe(true);
+    expect(isExplicitRepeatRequest("一直点")).toBe(true);
+    expect(isExplicitRepeatRequest("点两下")).toBe(true);
+    expect(isExplicitRepeatRequest("点3次")).toBe(true);
+    expect(isExplicitRepeatRequest("click twice")).toBe(true);
+    expect(isExplicitRepeatRequest("tap 4 times")).toBe(true);
   });
 });

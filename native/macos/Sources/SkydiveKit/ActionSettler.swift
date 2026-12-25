@@ -376,6 +376,10 @@ public struct ActionSettlerStateMachine: Sendable {
     public let requiredStableFrames: Int
     public let changeThresholdMeanDelta: Double
     public let stableThresholdMeanDelta: Double
+    public let localizedCellDeltaThreshold: Int
+    public let localizedChangedFractionThreshold: Double
+    public let strongLocalizedCellDeltaThreshold: Int
+    public let minStrongLocalizedCells: Int
     /// Exp 03 rollback flag (defaults to `false` -> baseline `120 ms` / 2-stable-frame behavior;
     /// `true` enables the Skyfall-inspired `80 ms` post-AX-notification quiet window while keeping
     /// web-load hold, continuous-animation cap, and `quiet != success` invariants intact).
@@ -434,6 +438,10 @@ public struct ActionSettlerStateMachine: Sendable {
         requiredStableFrames: Int = 2,
         changeThresholdMeanDelta: Double = 2.0,
         stableThresholdMeanDelta: Double = 1.2,
+        localizedCellDeltaThreshold: Int = 14,
+        localizedChangedFractionThreshold: Double = 0.002,
+        strongLocalizedCellDeltaThreshold: Int = 28,
+        minStrongLocalizedCells: Int = 6,
         enable80msSettlerQuietWindow: Bool = false,
         noisyAnimationCapMs: Double = 600.0
     ) {
@@ -444,6 +452,10 @@ public struct ActionSettlerStateMachine: Sendable {
         self.requiredStableFrames = max(1, requiredStableFrames)
         self.changeThresholdMeanDelta = changeThresholdMeanDelta
         self.stableThresholdMeanDelta = stableThresholdMeanDelta
+        self.localizedCellDeltaThreshold = max(1, localizedCellDeltaThreshold)
+        self.localizedChangedFractionThreshold = max(0.0, localizedChangedFractionThreshold)
+        self.strongLocalizedCellDeltaThreshold = max(self.localizedCellDeltaThreshold, strongLocalizedCellDeltaThreshold)
+        self.minStrongLocalizedCells = max(1, minStrongLocalizedCells)
         self.enable80msSettlerQuietWindow = enable80msSettlerQuietWindow
         self.quietWindowMs = enable80msSettlerQuietWindow ? 80.0 : 120.0
         self.noisyAnimationCapMs = max(120.0, noisyAnimationCapMs)
@@ -515,8 +527,8 @@ public struct ActionSettlerStateMachine: Sendable {
             return .pending
         }
 
-        let stepDeltaFromPrev = previousFrameGrid.map { Self.meanAbsoluteDelta($0, grid) } ?? 0.0
-        if previousFrameGrid != nil && stepDeltaFromPrev > stableThresholdMeanDelta {
+        let stepChanged = previousFrameGrid.map { !isStepStable(from: $0, to: grid) } ?? false
+        if previousFrameGrid != nil && stepChanged {
             sawContinuousAnimation = true
         }
 
@@ -526,9 +538,8 @@ public struct ActionSettlerStateMachine: Sendable {
            let lastAck = lastAXEventAtMs {
             let quietElapsed = nowMs - lastAck
             let sinceFirstAck = nowMs - firstAck
-            if previousFrameGrid != nil && quietElapsed >= quietWindowMs && stepDeltaFromPrev <= stableThresholdMeanDelta {
-                let deltaFromBase = Self.meanAbsoluteDelta(baselineGrid, grid)
-                if deltaFromBase >= changeThresholdMeanDelta {
+            if previousFrameGrid != nil && quietElapsed >= quietWindowMs && !stepChanged {
+                if hasBaselineChange(to: grid) {
                     sawBaselineChange = true
                 }
                 return .settled(
@@ -548,8 +559,7 @@ public struct ActionSettlerStateMachine: Sendable {
         }
 
         if !sawBaselineChange {
-            let deltaFromBaseline = Self.meanAbsoluteDelta(baselineGrid, grid)
-            if deltaFromBaseline >= changeThresholdMeanDelta {
+            if hasBaselineChange(to: grid) {
                 sawBaselineChange = true
                 previousFrameGrid = grid
                 stableCount = 1
@@ -562,7 +572,7 @@ public struct ActionSettlerStateMachine: Sendable {
                 }
             } else if sawRelevantAXEvent {
                 // Relevant AX event arrived; still require stability across frames.
-                if let prev = previousFrameGrid, Self.meanAbsoluteDelta(prev, grid) <= stableThresholdMeanDelta {
+                if let prev = previousFrameGrid, isStepStable(from: prev, to: grid) {
                     stableCount += 1
                     if stableCount >= requiredStableFrames {
                         return .settled(reason: .axAndFrames, settledFrameSeq: frameSeq, settleMs: elapsed)
@@ -576,8 +586,7 @@ public struct ActionSettlerStateMachine: Sendable {
         }
 
         if let prev = previousFrameGrid {
-            let stepDelta = Self.meanAbsoluteDelta(prev, grid)
-            if stepDelta <= stableThresholdMeanDelta {
+            if isStepStable(from: prev, to: grid) {
                 stableCount += 1
                 if stableCount >= requiredStableFrames {
                     return .settled(
@@ -614,6 +623,72 @@ public struct ActionSettlerStateMachine: Sendable {
             sum += abs(Int(a[i]) - Int(b[i]))
         }
         return Double(sum) / Double(a.count)
+    }
+
+    private func hasBaselineChange(to grid: [UInt8]) -> Bool {
+        Self.hasSignificantGridChange(
+            from: baselineGrid,
+            to: grid,
+            meanThreshold: changeThresholdMeanDelta,
+            localizedCellDeltaThreshold: localizedCellDeltaThreshold,
+            localizedChangedFractionThreshold: localizedChangedFractionThreshold,
+            strongLocalizedCellDeltaThreshold: strongLocalizedCellDeltaThreshold,
+            minStrongLocalizedCells: minStrongLocalizedCells
+        )
+    }
+
+    private func isStepStable(from prev: [UInt8], to current: [UInt8]) -> Bool {
+        !Self.hasSignificantGridChange(
+            from: prev,
+            to: current,
+            meanThreshold: stableThresholdMeanDelta + 1e-9,
+            localizedCellDeltaThreshold: localizedCellDeltaThreshold,
+            localizedChangedFractionThreshold: localizedChangedFractionThreshold,
+            strongLocalizedCellDeltaThreshold: strongLocalizedCellDeltaThreshold,
+            minStrongLocalizedCells: minStrongLocalizedCells
+        )
+    }
+
+    /// Detects either a global luma shift (`meanDelta >= meanThreshold`) or a localized UI toggle
+    /// (such as a checkbox, toggle switch, caret, or small button where `>= 0.2%` of cells shift
+    /// by `>= 14` luma or a compact cluster of `>= 6` cells on a multi-cell grid shifts by `>= 28` luma).
+    public static func hasSignificantGridChange(
+        from a: [UInt8],
+        to b: [UInt8],
+        meanThreshold: Double = 2.0,
+        localizedCellDeltaThreshold: Int = 14,
+        localizedChangedFractionThreshold: Double = 0.002,
+        strongLocalizedCellDeltaThreshold: Int = 28,
+        minStrongLocalizedCells: Int = 6
+    ) -> Bool {
+        guard !a.isEmpty, a.count == b.count else { return false }
+        var sum = 0
+        var localizedCount = 0
+        var strongCount = 0
+        for i in 0..<a.count {
+            let diff = abs(Int(a[i]) - Int(b[i]))
+            sum += diff
+            if diff >= localizedCellDeltaThreshold {
+                localizedCount += 1
+                if diff >= strongLocalizedCellDeltaThreshold {
+                    strongCount += 1
+                }
+            }
+        }
+        let count = a.count
+        let meanDelta = Double(sum) / Double(count)
+        if meanDelta >= meanThreshold {
+            return true
+        }
+        if localizedChangedFractionThreshold > 0,
+           localizedCount > 0,
+           Double(localizedCount) / Double(count) >= localizedChangedFractionThreshold {
+            return true
+        }
+        if count >= 256 && strongCount >= minStrongLocalizedCells {
+            return true
+        }
+        return false
     }
 }
 

@@ -267,6 +267,7 @@ export interface CompanionExecutorTransport {
 
 export interface CompanionExecutorOptions {
   readonly transport: SkydiveCompanionTransport | CompanionExecutorTransport;
+  readonly targetOs?: "macos" | "windows";
   readonly getMode?: () => SkydiveMode;
   readonly getSessionId?: () => string;
   readonly getActiveTurnId?: () => string;
@@ -688,6 +689,7 @@ function sampleEllipseFramePoints(
 
 export class CompanionExecutor implements LiveExecutor {
   readonly #transport: CompanionExecutorTransport;
+  readonly #targetOs: "macos" | "windows";
   readonly #getMode: () => SkydiveMode;
   readonly #getSessionId: () => string;
   readonly #getActiveTurnId: () => string;
@@ -766,6 +768,9 @@ export class CompanionExecutor implements LiveExecutor {
 
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
+    this.#targetOs =
+      options.targetOs ??
+      (process.platform === "win32" ? "windows" : "macos");
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
     this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
@@ -839,6 +844,13 @@ export class CompanionExecutor implements LiveExecutor {
 
   get inFlightReceiptCount(): number {
     return this.#pendingReceipts.size;
+  }
+
+  hasPendingReceipt(cmdId?: string): boolean {
+    if (cmdId === undefined) {
+      return this.#pendingReceipts.size > 0;
+    }
+    return this.#pendingReceipts.has(cmdId);
   }
 
   get hasPendingConfirmation(): boolean {
@@ -1423,6 +1435,65 @@ export class CompanionExecutor implements LiveExecutor {
         return this.#finishResult(cmd, startedAt, true);
       }
 
+      case "box": {
+        const x = Number(cmd.args.x ?? 0);
+        const y = Number(cmd.args.y ?? 0);
+        const w = Math.max(1, Number(cmd.args.w ?? 20));
+        const h = Math.max(1, Number(cmd.args.h ?? 20));
+        const p1 = this.#projectPoint(x, y, frame);
+        const p2 = this.#projectPoint(x + w, y + h, frame);
+        const rx = round2(Math.min(p1.gx, p2.gx));
+        const ry = round2(Math.min(p1.gy, p2.gy));
+        const rw = Math.max(2, round2(Math.abs(p2.gx - p1.gx)));
+        const rh = Math.max(2, round2(Math.abs(p2.gy - p1.gy)));
+        const text =
+          typeof cmd.args.text === "string" && cmd.args.text.trim().length > 0
+            ? cmd.args.text.trim()
+            : undefined;
+        const draw: InkDrawData = {
+          shape: "rect",
+          rect: [rx, ry, rw, rh],
+          ...(text !== undefined ? { text } : {}),
+          color,
+          ttl_ms: ttlMs,
+        };
+        if (this.#transport.isClientConnected) {
+          this.#transport.sendJson("ink.draw", draw);
+        }
+        return this.#finishResult(cmd, startedAt, true);
+      }
+
+      case "arrow": {
+        const x1 = Number(cmd.args.x1 ?? 0);
+        const y1 = Number(cmd.args.y1 ?? 0);
+        const x2 = Number(cmd.args.x2 ?? 0);
+        const y2 = Number(cmd.args.y2 ?? 0);
+        const p1 = this.#projectPoint(x1, y1, frame);
+        const p2 = this.#projectPoint(x2, y2, frame);
+        const points: Array<readonly [number, number]> = [
+          [p1.gx, p1.gy],
+          [p2.gx, p2.gy],
+        ];
+        const text =
+          typeof cmd.args.text === "string" && cmd.args.text.trim().length > 0
+            ? cmd.args.text.trim()
+            : undefined;
+        const draw: InkDrawData = {
+          shape: "arrow",
+          points,
+          end: [p2.gx, p2.gy],
+          // Native macOS OverlayUI and Windows overlay.rs anchor arrow start at (rect[0], rect[1]).
+          rect: [p1.gx, p1.gy, 0, 0],
+          ...(text !== undefined ? { text } : {}),
+          color,
+          ttl_ms: ttlMs,
+        };
+        if (this.#transport.isClientConnected) {
+          this.#transport.sendJson("ink.draw", draw);
+        }
+        return this.#finishResult(cmd, startedAt, true);
+      }
+
       case "label": {
         const x = Number(cmd.args.x ?? 0);
         const y = Number(cmd.args.y ?? 0);
@@ -1432,6 +1503,7 @@ export class CompanionExecutor implements LiveExecutor {
           shape: "label",
           rect: [pt.gx, pt.gy, 1, 1],
           text,
+          ...(cmd.args.bg === false ? { tool: "no_bg" } : {}),
           color,
           ttl_ms: ttlMs,
         };
@@ -1770,7 +1842,15 @@ export class CompanionExecutor implements LiveExecutor {
       this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
-      const receiptPromise = this.#waitForReceipt(cmdId, signal);
+      const receiptTimeoutOverride =
+        cmd.verb === "open_app" || cmd.verb === "open_url"
+          ? Math.max(this.#receiptTimeoutMs, 7_500)
+          : undefined;
+      const receiptPromise = this.#waitForReceipt(
+        cmdId,
+        signal,
+        receiptTimeoutOverride,
+      );
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -2731,12 +2811,13 @@ export class CompanionExecutor implements LiveExecutor {
           Number(cmd.args.y ?? 0),
           frame,
         );
+        const notchUnit = this.#targetOs === "windows" ? 120 : 60;
         const normalizeScrollDelta = (raw: unknown): number => {
           const v = Math.round(Number(raw ?? 0));
           if (v === 0) return 0;
-          // Small values (1..20) represent wheel notches from the VLM; macOS
-          // Quartz scroll uses pixel units, so scale notches to ~60 px each.
-          return Math.abs(v) <= 20 ? v * 60 : v;
+          // Small values (1..20) represent wheel notches from the VLM; scale to
+          // Win32 WHEEL_DELTA (120) on Windows and ~60 px per notch on macOS.
+          return Math.abs(v) <= 20 ? v * notchUnit : v;
         };
         const dx = normalizeScrollDelta(cmd.args.dx);
         const dy = normalizeScrollDelta(cmd.args.dy);
