@@ -9,8 +9,15 @@ import type {
   HostToCompanionMessage,
 } from "../protocol/types.js";
 import { DEFAULT_SKYDIVE_SETTINGS } from "../settings/schema.js";
+import { SafetyGate } from "../safety/safety-gate.js";
+import { EpisodicTimelineVault } from "../storage/episodic-timeline.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { SILERO_VAD_DEFAULT_SPEECH_DBFS } from "../voice/silero-vad.js";
+import {
+  filterSpeculativeActions,
+  isProtectedInstantAppTarget,
+  matchSpeculativeTier0,
+} from "../voice/speculative-preact.js";
 import {
   DEFAULT_STT_REQUEST_TIMEOUT_MS,
   stripSenseVoiceTags,
@@ -19,7 +26,10 @@ import {
   MIN_VOICED_UTTERANCE_MS,
   VoiceSessionController,
 } from "../voice/voice-session.js";
-import { CompanionExecutor } from "./companion-executor.js";
+import {
+  CompanionExecutor,
+  resolveWindowsAppName,
+} from "./companion-executor.js";
 import { isExplicitRepeatRequest } from "./cycle.js";
 import { computeGridDiffRatio } from "./frames.js";
 import { parseLiveCommand } from "./grammar.js";
@@ -646,5 +656,276 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
     expect(
       computeGridDiffRatio(g1, g2, { nativeSelfExcluded: true }),
     ).toBeGreaterThan(0);
+  });
+
+  it("unifies protected-app blocking, normalizes Windows display names without .exe, handles 1-digit-hour & cross-midnight recall, and isolates model-client 400 retry / SSE cancel / visible Fast TTFT", async () => {
+    // 1. Unified protected-app blocklist + SafetyGate PROTECTED_APP_NAMES:
+    const safetyGate = new SafetyGate();
+    for (const protectedTarget of [
+      "settings",
+      "Windows Settings",
+      "系统设置",
+      "设置",
+      "Control Panel",
+      "控制面板",
+    ]) {
+      expect(isProtectedInstantAppTarget(protectedTarget)).toBe(true);
+      expect(
+        matchInstantLiveCommand(`open ${protectedTarget}`, "windows"),
+      ).toBeUndefined();
+      expect(
+        matchSpeculativeTier0(`open ${protectedTarget}`, "windows"),
+      ).toBeUndefined();
+      const filtered = filterSpeculativeActions([
+        { verb: "open_app", target: protectedTarget },
+      ]);
+      expect(filtered.allowed).toHaveLength(0);
+      expect(filtered.deferred).toHaveLength(1);
+
+      const verdict = safetyGate.assessSync(
+        {
+          line: `open ${JSON.stringify(protectedTarget)}`,
+          verb: "open",
+          category: "acting",
+          args: [protectedTarget],
+          text: protectedTarget,
+        },
+        { mode: "drive" },
+      );
+      expect(verdict?.outcome).toBe("block");
+      expect(verdict?.rule).toBe("rule2_protected_app");
+    }
+
+    // 2. Windows Tier-0 display names (no .exe) + CompanionExecutor #targetOs alias normalization:
+    expect(matchSpeculativeTier0("open chrome", "windows")?.action.target).toBe(
+      "Google Chrome",
+    );
+    expect(matchSpeculativeTier0("open edge", "windows")?.action.target).toBe(
+      "Microsoft Edge",
+    );
+    expect(matchSpeculativeTier0("open vscode", "windows")?.action.target).toBe(
+      "Visual Studio Code",
+    );
+    expect(
+      matchSpeculativeTier0("open explorer", "windows")?.action.target,
+    ).toBe("Explorer");
+    expect(
+      matchSpeculativeTier0("open calculator", "windows")?.action.target,
+    ).toBe("Calculator");
+    expect(
+      matchSpeculativeTier0("open notepad", "windows")?.action.target,
+    ).toBe("Notepad");
+    expect(matchSpeculativeTier0("open paint", "windows")?.action.target).toBe(
+      "Paint",
+    );
+    expect(
+      matchSpeculativeTier0("open terminal", "windows")?.action.target,
+    ).toBe("Windows Terminal");
+
+    expect(resolveWindowsAppName("calc.exe")).toBe("Calculator");
+    expect(resolveWindowsAppName("计算器")).toBe("Calculator");
+    expect(resolveWindowsAppName("notepad.exe")).toBe("Notepad");
+    expect(resolveWindowsAppName("备忘录")).toBe("Notepad");
+    expect(resolveWindowsAppName("mspaint.exe")).toBe("Paint");
+    expect(resolveWindowsAppName("画板")).toBe("Paint");
+    expect(resolveWindowsAppName("explorer.exe")).toBe("Explorer");
+    expect(resolveWindowsAppName("访达")).toBe("Explorer");
+    expect(resolveWindowsAppName("chrome.exe")).toBe("Google Chrome");
+    expect(resolveWindowsAppName("浏览器")).toBe("Google Chrome");
+    expect(resolveWindowsAppName("msedge.exe")).toBe("Microsoft Edge");
+    expect(resolveWindowsAppName("code.exe")).toBe("Visual Studio Code");
+    expect(resolveWindowsAppName("wt.exe")).toBe("Windows Terminal");
+    expect(resolveWindowsAppName("终端")).toBe("Windows Terminal");
+
+    const winSent: Array<{ type: string; data: unknown }> = [];
+    const winExec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          winSent.push({ type, data });
+          if (type === "computer.commands") {
+            const payload = data as { cmd_id: string };
+            queueMicrotask(() => {
+              winExec.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+              });
+            });
+          }
+          return true;
+        },
+      },
+      targetOs: "windows",
+      enableHostDirectOpen: false,
+      postOpenFreshMetaTimeoutMs: 1,
+    });
+    expect("hasPendingReceipt" in winExec).toBe(false);
+    const winOpenRes = await winExec.execute(
+      parseLiveCommand('open_app "calc.exe"')!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(winOpenRes.ok).toBe(true);
+    const sentCmdMsg = winSent.find((m) => m.type === "computer.commands") as
+      | { data: { cmds: Array<{ verb: string; args: unknown[] }> } }
+      | undefined;
+    expect(sentCmdMsg?.data.cmds[0]).toMatchObject({
+      verb: "open",
+      args: ["Calculator"],
+    });
+    winExec.dispose();
+
+    // 3. EpisodicTimelineVault 1-digit hour + cross-midnight recall + history.ts invalid range rejection:
+    const vault = new EpisodicTimelineVault({ dbPath: ":memory:" });
+    const t915 = new Date(2026, 3, 19, 9, 15, 0, 0).getTime();
+    vault.recordUserInput("morning standup note", "text", t915);
+    const morningRecall = vault.recallWindow({
+      start: "2026-04-19T9:00",
+      end: "2026-04-19 9:30",
+    });
+    expect(morningRecall.entries).toHaveLength(1);
+
+    const latePrevDay = new Date(2026, 3, 19, 23, 58, 0, 0).getTime();
+    const earlyCurrDay = new Date(2026, 3, 20, 0, 3, 0, 0).getTime();
+    const refAfterMidnight = new Date(2026, 3, 20, 0, 10, 0, 0).getTime();
+    vault.recordUserInput("before midnight", "text", latePrevDay);
+    vault.recordUserInput("after midnight", "text", earlyCurrDay);
+    const crossMidnight = vault.recallWindow({
+      start: "23:55",
+      end: "00:05",
+      nowMs: refAfterMidnight,
+    });
+    expect(crossMidnight.entries.map((e) => e.summary)).toEqual([
+      "[text] before midnight",
+      "[text] after midnight",
+    ]);
+    vault.close();
+
+    expect(parseRecallDirective("recall_history 10:00 25:99")).toBeUndefined();
+    expect(
+      parseRecallDirective("recall_history 2026-02-30 2026-03-01"),
+    ).toBeUndefined();
+    expect(
+      parseRecallDirective("recall_history 10:00 99:99:99:99"),
+    ).toBeUndefined();
+
+    // 4. LiveModelClient: reasoning model effort guard, split Fast/Slow effort cache,
+    // non-poisoning 400s, all-gear unit temperature fallback, SSE cancel on early break, and visible-only Fast TTFT:
+    const o3Bodies: Array<Record<string, unknown>> = [];
+    const o3Client = new LiveModelClient({
+      provider: "openai",
+      model: "o3-mini",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      frameDedup: false,
+      fetchFn: async (_url, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        o3Bodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "<think>only hidden</think>" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    let hiddenOnlyOut = "";
+    for await (const d of o3Client.streamFast(
+      [{ role: "user", content: "hi" }],
+      new AbortController().signal,
+    )) {
+      hiddenOnlyOut += d;
+    }
+    expect(o3Bodies[0]?.reasoning_effort).toBeUndefined();
+    expect(hiddenOnlyOut).toBe("");
+    // Zero visible tokens -> lastTtftMs MUST remain undefined!
+    expect(o3Client.lastTtftMs).toBeUndefined();
+
+    // Split Fast/Slow reasoning_effort cache + non-poisoning permanent 400 + Fast unit-temp fallback + early break cancel:
+    const reqLog: Array<Record<string, unknown>> = [];
+    let failAll400 = true;
+    let streamCancelled = false;
+    const statefulClient = new LiveModelClient({
+      provider: "openai",
+      model: "gpt-5.4",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      frameDedup: false,
+      fetchFn: async (_url, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as Record<string, unknown>;
+        reqLog.push(body);
+        if (failAll400) {
+          return new Response("Bad Request: malformed image payload", {
+            status: 400,
+          });
+        }
+        if (body.reasoning_effort === "none") {
+          return new Response(
+            '{"error":{"message":"Unsupported value: reasoning_effort none"}}',
+            { status: 400 },
+          );
+        }
+        if (typeof body.temperature === "number" && body.temperature < 1) {
+          return new Response(
+            '{"error":{"message":"temperature: Only the default (1) value is supported"}}',
+            { status: 400 },
+          );
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(
+              enc.encode(
+                `data: ${JSON.stringify({ choices: [{ delta: { content: 'done "ok"\n' } }] })}\n\n`,
+              ),
+            );
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    // Unrelated persistent HTTP 400 must NOT poison session capability Sets:
+    await expect(async () => {
+      for await (const _d of statefulClient.streamFast(
+        [{ role: "user", content: "bad" }],
+        new AbortController().signal,
+      )) {
+        // drain
+      }
+    }).rejects.toThrow(/HTTP 400/);
+
+    failAll400 = false;
+    reqLog.length = 0;
+
+    // Next Fast request STILL starts with reasoning_effort: "none" and temperature < 1 (not poisoned!),
+    // retries out of both 400s, succeeds, and early `break` cancels the SSE ReadableStream immediately:
+    for await (const chunk of statefulClient.streamFast(
+      [{ role: "user", content: "go" }],
+      new AbortController().signal,
+    )) {
+      if (chunk.includes("done")) break;
+    }
+    expect(reqLog[0]?.reasoning_effort).toBe("none");
+    expect(reqLog[reqLog.length - 1]?.reasoning_effort).toBeUndefined();
+    expect(reqLog[reqLog.length - 1]?.temperature).toBe(1);
+    expect(streamCancelled).toBe(true);
+
+    // Slow gear must STILL send reasoning_effort (Fast "none" rejection did NOT poison Slow!):
+    reqLog.length = 0;
+    failAll400 = true;
+    await expect(
+      statefulClient.completeSlow(
+        [{ role: "user", content: "check" }],
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/HTTP 400/);
+    expect(reqLog[0]?.reasoning_effort).toBeDefined();
+    expect(reqLog[0]?.temperature).toBe(1);
   });
 });

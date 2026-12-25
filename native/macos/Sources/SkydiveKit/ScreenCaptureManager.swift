@@ -2948,7 +2948,6 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
                 return latchedPeek?.id ?? preferredDisplayID
             }()
-            let usePreference = preferredTargetID != nil
             let desiredID = preferredTargetID
                 ?? frontmostWindowDisplayID()
                 ?? CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
@@ -3095,12 +3094,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let stillRunning = stateLock.withLock { () -> Bool in
                 guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
-                if let currentPending = pendingPeek, currentPending.id != targetDisplay.displayID {
-                    pendingStreamSwitch = true
-                    return false
-                }
-                if let peekRequest, usePreference, pendingPeek != nil,
-                   pendingPeek?.request != peekRequest, pendingPeek?.id != targetDisplay.displayID {
+                if let currentPending = pendingPeek,
+                   currentPending.id != targetDisplay.displayID,
+                   displays.contains(where: { $0.displayID == currentPending.id }) {
                     pendingStreamSwitch = true
                     return false
                 }

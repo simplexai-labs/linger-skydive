@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { Readable } from "node:stream";
 import {
   SessionBlobCache,
@@ -72,11 +73,15 @@ function readRequestBody(
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const lower = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1";
+  const raw = hostname.trim().toLowerCase();
+  if (!raw) return false;
+  const lower =
+    raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (lower.includes("[") || lower.includes("]")) return false;
+  if (lower === "localhost" || lower === "::1") return true;
+  if (lower.endsWith(".localhost") && !lower.startsWith(".")) return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(lower) && net.isIPv4(lower)) return true;
+  return false;
 }
 
 function parseStrictHostAuthority(
@@ -89,6 +94,10 @@ function parseStrictHostAuthority(
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
     if (closeIdx <= 1) {
+      return { hostOnly: "", valid: false };
+    }
+    const innerIp = trimmed.slice(1, closeIdx);
+    if (!net.isIPv6(innerIp)) {
       return { hostOnly: "", valid: false };
     }
     const hostOnly = trimmed.slice(0, closeIdx + 1);
@@ -171,18 +180,40 @@ export function validateGatewayRequestSecurity(
     }
   }
 
-  if (isLoopbackHostname(boundHost)) {
-    const hostHeader = req.headers.host;
-    if (Array.isArray(hostHeader) && hostHeader.length > 1) {
+  const hostHeader = req.headers.host;
+  if (Array.isArray(hostHeader) && hostHeader.length > 1) {
+    return { ok: false, status: 403, error: "forbidden_host" };
+  }
+  const rawHost = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader)?.trim();
+  if (!rawHost) {
+    return { ok: false, status: 403, error: "forbidden_host" };
+  }
+  const parsedHost = parseStrictHostAuthority(rawHost);
+  if (!parsedHost.valid) {
+    return { ok: false, status: 403, error: "forbidden_host" };
+  }
+
+  const normalizedBound = boundHost.trim().toLowerCase();
+  const bareBound = normalizedBound.replace(/^\[|\]$/g, "");
+  const bareHost = parsedHost.hostOnly.replace(/^\[|\]$/g, "").toLowerCase();
+
+  if (isLoopbackHostname(normalizedBound)) {
+    if (!isLoopbackHostname(parsedHost.hostOnly)) {
       return { ok: false, status: 403, error: "forbidden_host" };
     }
-    const rawHost = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
-    if (rawHost !== undefined) {
-      const parsedHost = parseStrictHostAuthority(rawHost);
-      if (!parsedHost.valid || !isLoopbackHostname(parsedHost.hostOnly)) {
-        return { ok: false, status: 403, error: "forbidden_host" };
-      }
+  } else if (
+    normalizedBound === "0.0.0.0" ||
+    normalizedBound === "::" ||
+    normalizedBound === "[::]"
+  ) {
+    if (!isLoopbackHostname(parsedHost.hostOnly) && net.isIP(bareHost) === 0) {
+      return { ok: false, status: 403, error: "forbidden_host" };
     }
+  } else if (
+    bareHost !== bareBound &&
+    !isLoopbackHostname(parsedHost.hostOnly)
+  ) {
+    return { ok: false, status: 403, error: "forbidden_host" };
   }
 
   return { ok: true };

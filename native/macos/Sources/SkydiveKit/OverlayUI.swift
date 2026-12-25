@@ -630,6 +630,9 @@ public final class InkLayerView: NSView {
     var onReplyFramesChanged: (() -> Void)? {
         didSet { annotations.onReplyFramesChanged = onReplyFramesChanged }
     }
+    var onActiveAnnotationsChanged: (() -> Void)? {
+        didSet { annotations.onActiveAnnotationsChanged = onActiveAnnotationsChanged }
+    }
     var replyFrames: [CGRect] { annotations.replyFrames }
     public var activeAnnotationCount: Int { annotations.activeAnnotationCount + streaming.count }
     var suppressesCloseButton: Bool {
@@ -637,7 +640,6 @@ public final class InkLayerView: NSView {
         set { annotations.suppressesCloseButton = newValue }
     }
     var isCloseButtonVisibleForTesting: Bool { annotations.isCloseButtonVisibleForTesting }
-    var closeButtonIgnoresMouseEventsForTesting: Bool { annotations.closeButtonIgnoresMouseEventsForTesting }
 
     func hideCloseButtonForActuation() {
         annotations.hideCloseButtonForActuation()
@@ -813,6 +815,10 @@ public final class InkLayerView: NSView {
             let badgeRect = CGRect(x: viewRect.midX - 14, y: viewRect.midY - 14, width: 28, height: 28)
             shapeLayer.fillColor = strokeColor.withAlphaComponent(0.92).cgColor
             shapeLayer.path = CGPath(ellipseIn: badgeRect, transform: nil)
+        case "label" where payload.tool == "no_bg":
+            shapeLayer.strokeColor = nil
+            shapeLayer.fillColor = nil
+            shapeLayer.path = CGPath(ellipseIn: viewRect, transform: nil)
         default: // label / point
             shapeLayer.fillColor = strokeColor.withAlphaComponent(0.10).cgColor
             shapeLayer.path = CGPath(ellipseIn: viewRect, transform: nil)
@@ -839,12 +845,13 @@ public final class InkLayerView: NSView {
                 captionTarget = viewRect
             }
             let frame = InkCaption.frame(text: caption, target: captionTarget, display: clipRect ?? bounds)
+            let noBgLabel = (shape == "label" && payload.tool == "no_bg")
             pill.frame = frame
-            pill.backgroundColor = strokeColor.withAlphaComponent(0.94).cgColor
+            pill.backgroundColor = noBgLabel ? NSColor.clear.cgColor : strokeColor.withAlphaComponent(0.94).cgColor
             pill.cornerRadius = min(12, frame.height / 2)
             pill.cornerCurve = .continuous
             pill.addSublayer(InkCaption.text(caption, in: pill.bounds.insetBy(dx: 8, dy: 4),
-                                             color: .white, scale: backing))
+                                             color: noBgLabel ? strokeColor : .white, scale: backing))
             container.addSublayer(pill)
         }
         annotations.present(container, in: self, anchor: anchor, ttl: ttl, display: clipRect)
@@ -856,10 +863,14 @@ public final class InkLayerView: NSView {
     }
 
     fileprivate func clearPreviews() {
+        let hadStreaming = !streaming.isEmpty
         for item in streaming.values {
             item.container.removeFromSuperlayer()
         }
         streaming.removeAll()
+        if hadStreaming {
+            onActiveAnnotationsChanged?()
+        }
     }
 
     public func upsertStreamingAnnotation(
@@ -930,11 +941,13 @@ public final class InkLayerView: NSView {
         }
 
         streaming[commandId] = current
+        onActiveAnnotationsChanged?()
     }
 
     public func cancelStreamingAnnotation(commandId: String) {
         if let entry = streaming.removeValue(forKey: commandId) {
             entry.container.removeFromSuperlayer()
+            onActiveAnnotationsChanged?()
         }
     }
 
@@ -946,6 +959,7 @@ public final class InkLayerView: NSView {
             anchor = CGPoint(x: screen.x, y: h - screen.y)
         }
         annotations.present(entry.container, in: self, anchor: anchor, ttl: ttlSeconds)
+        onActiveAnnotationsChanged?()
     }
 
     private func makeArrowPath(from start: CGPoint, to end: CGPoint) -> CGPath {
@@ -1209,6 +1223,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private let overlayRectsLock = NSLock()
     private var cachedVisibleOverlayRects: [CGRect] = []
     private var cachedCapsuleCGRect: CGRect?
+    private var cachedHasActiveInk: Bool = false
     private var workspaceActivateObserver: NSObjectProtocol?
     private var panelResignKeyObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
@@ -1803,6 +1818,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             canvas.cursorView.hideCursor()
             canvas.panel.orderOut(nil)
         }
+        refreshCachedActiveInkOnMain()
     }
 
     private func canvasTarget(forAppKitPoint appPt: CGPoint) -> (panel: NSPanel, ink: InkLayerView, cursor: AgentCursorView)? {
@@ -1846,18 +1862,23 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                     existing.rootView.frame = NSRect(origin: .zero, size: screen.frame.size)
                 }
             } else {
-                secondaryCanvases[id] = SecondaryScreenCanvas(
+                let created = SecondaryScreenCanvas(
                     displayID: id,
                     frame: screen.frame,
                     sharingType: sharing
                 )
-                secondaryCanvases[id]?.inkView.suppressesCloseButton = shouldSuppressInkClosePanel
+                created.inkView.suppressesCloseButton = shouldSuppressInkClosePanel
+                created.inkView.onActiveAnnotationsChanged = { [weak self] in
+                    self?.refreshCachedActiveInkOnMain()
+                }
+                secondaryCanvases[id] = created
             }
         }
         for staleID in secondaryCanvases.keys where !activeSecondaryIDs.contains(staleID) {
             secondaryCanvases[staleID]?.panel.orderOut(nil)
             secondaryCanvases.removeValue(forKey: staleID)
         }
+        refreshCachedActiveInkOnMain()
     }
 
     public func toggleComposer() {
@@ -2102,6 +2123,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         capsuleAvoidanceY = nil
         panel?.alphaValue = 1.0
         NSApp?.unhideWithoutActivation()
+        capsuleShadowView?.layer?.removeAllAnimations()
         capsuleShadowView?.isHidden = false
         capsuleShadowView?.alphaValue = 1.0
         layoutCapsuleContents(animated: false)
@@ -2407,6 +2429,17 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         return cachedVisibleOverlayRects
     }
 
+    public var hasActiveAnnotationsThreadSafe: Bool {
+        overlayRectsLock.withLock { cachedHasActiveInk }
+    }
+
+    private func refreshCachedActiveInkOnMain() {
+        let hasInk = totalActiveAnnotationCount > 0
+        overlayRectsLock.withLock {
+            cachedHasActiveInk = hasInk
+        }
+    }
+
     /// Thread-safe hit-test (Quartz top-down coordinates) used by `CGEventTap` to
     /// immediately release virtual keyboard capture on clicks outside the capsule.
     public func containsCapsulePoint(cgPoint: CGPoint) -> Bool {
@@ -2704,6 +2737,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
         let ink = InkLayerView(frame: root.bounds)
         ink.onReplyFramesChanged = { [weak self] in self?.refreshCachedOverlayRectsOnMain() }
+        ink.onActiveAnnotationsChanged = { [weak self] in self?.refreshCachedActiveInkOnMain() }
         ink.autoresizingMask = [.width, .height]
 
         let cursor = AgentCursorView(frame: root.bounds)
@@ -4302,7 +4336,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         clickReviewPill != nil && clickReviewPill?.window?.isVisible == true
     }
 
-    public var isInkCloseButtonVisibleForTesting: Bool {
+    var isInkCloseButtonVisibleForTesting: Bool {
         if inkView?.isCloseButtonVisibleForTesting == true { return true }
         return secondaryCanvases.values.contains { $0.inkView.isCloseButtonVisibleForTesting }
     }

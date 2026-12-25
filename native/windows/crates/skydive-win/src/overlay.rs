@@ -38,6 +38,7 @@ struct InkItem {
     end: Option<[f64; 2]>,
     color: [u8; 4], // RGBA (non-premultiplied)
     text: Option<String>,
+    tool: Option<String>,
     expires_at: Instant,
 }
 
@@ -426,6 +427,88 @@ impl Drop for TextStamp {
     }
 }
 
+fn render_ink_shape(item: &InkItem, buf: &mut [u8], width: usize, height: usize) {
+    match item.shape.as_str() {
+        "circle" | "arc" => {
+            let cx = item.rect[0] + item.rect[2] * 0.5;
+            let cy = item.rect[1] + item.rect[3] * 0.5;
+            let rx = (item.rect[2] * 0.5).max(8.0);
+            let ry = (item.rect[3] * 0.5).max(8.0);
+            stroke_ellipse(buf, width, height, cx, cy, rx, ry, 3, item.color);
+        }
+        "highlight" | "fill" | "platter" => {
+            let mut fill_col = item.color;
+            fill_col[3] = 72;
+            fill_rounded_rect(
+                buf,
+                width,
+                height,
+                item.rect[0].round() as i32,
+                item.rect[1].round() as i32,
+                item.rect[2].round() as i32,
+                item.rect[3].round() as i32,
+                8,
+                fill_col,
+            );
+        }
+        "polyline" | "ink" if item.points.len() >= 2 => {
+            for pair in item.points.windows(2) {
+                stroke_segment(
+                    buf,
+                    width,
+                    height,
+                    pair[0][0],
+                    pair[0][1],
+                    pair[1][0],
+                    pair[1][1],
+                    3,
+                    item.color,
+                );
+            }
+        }
+        "line" | "arrow" => {
+            let end = item
+                .end
+                .unwrap_or([item.rect[0] + item.rect[2], item.rect[1] + item.rect[3]]);
+            stroke_segment(
+                buf,
+                width,
+                height,
+                item.rect[0],
+                item.rect[1],
+                end[0],
+                end[1],
+                3,
+                item.color,
+            );
+        }
+        "label" => {}
+        _ => {
+            stroke_rect(
+                buf,
+                width,
+                height,
+                item.rect[0].round() as i32,
+                item.rect[1].round() as i32,
+                item.rect[2].round().max(12.0) as i32,
+                item.rect[3].round().max(12.0) as i32,
+                3,
+                item.color,
+            );
+        }
+    }
+}
+
+fn resolve_text_pill_style(item: &InkItem) -> (bool, [u8; 4]) {
+    let no_bg = item.tool.as_deref() == Some("no_bg");
+    let fg = if no_bg {
+        item.color
+    } else {
+        [248, 250, 252, 255]
+    };
+    (!no_bg, fg)
+}
+
 unsafe fn primary_monitor_rect() -> [i32; 4] {
     let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
     let mut info = MONITORINFO {
@@ -603,6 +686,7 @@ unsafe fn run_hud_loop(
                                     end: end.map(|[ex, ey]| [ex - mx as f64, ey - my as f64]),
                                     color: parse_css_color(d["color"].as_str()),
                                     text: d["text"].as_str().map(str::to_owned),
+                                    tool: d["tool"].as_str().map(str::to_owned),
                                     expires_at: Instant::now() + Duration::from_millis(ttl),
                                 });
                                 if inks.len() > 64 {
@@ -678,80 +762,26 @@ unsafe fn run_hud_loop(
         if visible {
             // 1. Vector ink annotations
             for item in &inks {
-                match item.shape.as_str() {
-                    "circle" | "arc" => {
-                        let cx = item.rect[0] + item.rect[2] * 0.5;
-                        let cy = item.rect[1] + item.rect[3] * 0.5;
-                        let rx = (item.rect[2] * 0.5).max(8.0);
-                        let ry = (item.rect[3] * 0.5).max(8.0);
-                        stroke_ellipse(buf, width, height, cx, cy, rx, ry, 3, item.color);
-                    }
-                    "highlight" | "fill" | "platter" => {
-                        let mut fill_col = item.color;
-                        fill_col[3] = 72;
-                        fill_rounded_rect(
-                            buf,
-                            width,
-                            height,
-                            item.rect[0].round() as i32,
-                            item.rect[1].round() as i32,
-                            item.rect[2].round() as i32,
-                            item.rect[3].round() as i32,
-                            8,
-                            fill_col,
-                        );
-                    }
-                    "polyline" | "ink" if item.points.len() >= 2 => {
-                        for pair in item.points.windows(2) {
-                            stroke_segment(
-                                buf,
-                                width,
-                                height,
-                                pair[0][0],
-                                pair[0][1],
-                                pair[1][0],
-                                pair[1][1],
-                                3,
-                                item.color,
-                            );
-                        }
-                    }
-                    "line" | "arrow" => {
-                        let end = item
-                            .end
-                            .unwrap_or([item.rect[0] + item.rect[2], item.rect[1] + item.rect[3]]);
-                        stroke_segment(
-                            buf,
-                            width,
-                            height,
-                            item.rect[0],
-                            item.rect[1],
-                            end[0],
-                            end[1],
-                            3,
-                            item.color,
-                        );
-                    }
-                    _ => {
-                        stroke_rect(
-                            buf,
-                            width,
-                            height,
-                            item.rect[0].round() as i32,
-                            item.rect[1].round() as i32,
-                            item.rect[2].round().max(12.0) as i32,
-                            item.rect[3].round().max(12.0) as i32,
-                            3,
-                            item.color,
-                        );
-                    }
-                }
+                render_ink_shape(item, buf, width, height);
                 if let (Some(ref txt), Some(ref mut stamp)) = (&item.text, text_stamp.as_mut()) {
                     let pill_w = ((txt.chars().count() as i32) * 11 + 28).clamp(80, 420);
                     let px = (item.rect[0].round() as i32).clamp(8, mw - pill_w - 8);
                     let py = (item.rect[1].round() as i32 - 34).clamp(8, mh - 40);
-                    fill_rounded_rect(buf, width, height, px, py, pill_w, 28, 10, [15, 23, 42, 224]);
-                    stamp.draw_onto(buf, width, height, px + 8, py, pill_w - 16, 28, txt, [248, 250, 252, 255]);
+                    let (draw_bg, fg) = resolve_text_pill_style(item);
+                    if draw_bg {
+                        fill_rounded_rect(
+                            buf,
+                            width,
+                            height,
+                            px,
+                            py,
+                            pill_w,
+                            28,
+                            10,
+                            [15, 23, 42, 224],
+                        );
+                    }
+                    stamp.draw_onto(buf, width, height, px + 8, py, pill_w - 16, 28, txt, fg);
                 }
             }
 
@@ -867,5 +897,38 @@ mod tests {
         assert!(buf[center] <= buf[center + 3]);
         assert!(buf[center + 1] <= buf[center + 3]);
         assert!(buf[center + 2] <= buf[center + 3]);
+    }
+
+    #[test]
+    fn label_shape_skips_fallback_stroke_rect_and_no_bg_skips_pill_fill() {
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        let no_bg_label = InkItem {
+            shape: "label".to_owned(),
+            rect: [20.0, 20.0, 0.0, 0.0],
+            points: Vec::new(),
+            end: None,
+            color: [255, 51, 102, 235],
+            text: Some("Caption".to_owned()),
+            tool: Some("no_bg".to_owned()),
+            expires_at: Instant::now() + Duration::from_secs(5),
+        };
+        render_ink_shape(&no_bg_label, &mut buf, 64, 64);
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "label shape must not draw a 12x12 fallback stroke_rect"
+        );
+        assert_eq!(
+            resolve_text_pill_style(&no_bg_label),
+            (false, [255, 51, 102, 235])
+        );
+
+        let default_label = InkItem {
+            tool: None,
+            ..no_bg_label
+        };
+        assert_eq!(
+            resolve_text_pill_style(&default_label),
+            (true, [248, 250, 252, 255])
+        );
     }
 }

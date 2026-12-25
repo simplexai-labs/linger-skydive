@@ -27,7 +27,7 @@ import type {
 export interface LiveHistoryOptions {
   /** Full SQLite file path, or `:memory:` (default when `storagePath` is omitted). */
   readonly dbPath?: string;
-  /** Directory containing `episodic-timeline.sqlite` (or legacy `.sqlite3`) and its key file. */
+  /** Directory containing `episodic-timeline.sqlite3` (or legacy `.sqlite`) and its key file. */
   readonly storagePath?: string;
   /** Optional explicit 32-byte AES-256-GCM key. */
   readonly key?: Uint8Array;
@@ -331,28 +331,44 @@ export function parseRecallDirective(
     const startToken = rangeMatch[1] ?? "";
     let endToken = rangeMatch[2] ?? "";
     if (
-      isValidDateTimeOrClockToken(startToken) &&
-      isValidDateTimeOrClockToken(endToken)
+      !isValidDateTimeOrClockToken(startToken) ||
+      !isValidDateTimeOrClockToken(endToken)
     ) {
-      const startDatePrefix = /^(\d{4}-\d{2}-\d{2})[ T]/.exec(startToken)?.[1];
-      if (startDatePrefix && isValidClockToken(endToken)) {
-        endToken = `${startDatePrefix} ${endToken}`;
-      }
-      const keyword = cleanKeyword(rangeMatch[3]);
-      return {
-        mode: "time_range",
-        raw: normalized,
-        startClock: startToken,
-        endClock: endToken,
-        ...(keyword !== undefined ? { keyword } : {}),
-      };
+      return undefined;
     }
+    const startDatePrefix = /^(\d{4}-\d{2}-\d{2})[ T]/.exec(startToken)?.[1];
+    if (startDatePrefix && isValidClockToken(endToken)) {
+      endToken = `${startDatePrefix} ${endToken}`;
+    }
+    const keyword = cleanKeyword(rangeMatch[3]);
+    return {
+      mode: "time_range",
+      raw: normalized,
+      startClock: startToken,
+      endClock: endToken,
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
   }
 
   const singleDtMatch = SINGLE_DATETIME_RE.exec(normalized);
   if (singleDtMatch?.[1]) {
     const singleToken = singleDtMatch[1];
     if (!isValidDateTimeOrClockToken(singleToken)) {
+      return undefined;
+    }
+    const rawKeyword = singleDtMatch[2]?.trim() ?? "";
+    const isQuotedKeyword =
+      rawKeyword.length >= 2 &&
+      ((rawKeyword.startsWith('"') && rawKeyword.endsWith('"')) ||
+        (rawKeyword.startsWith("'") && rawKeyword.endsWith("'")) ||
+        (rawKeyword.startsWith("`") && rawKeyword.endsWith("`")));
+    if (
+      rawKeyword.length > 0 &&
+      !isQuotedKeyword &&
+      /^(?:(?:-|\.\.|to\s+)\s*)?(?:\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2})/i.test(
+        rawKeyword,
+      )
+    ) {
       return undefined;
     }
     const keyword = cleanKeyword(singleDtMatch[2]);

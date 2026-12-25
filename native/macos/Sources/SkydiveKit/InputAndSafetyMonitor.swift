@@ -986,6 +986,10 @@ public final class UserInputTap: @unchecked Sendable {
         lock.unlock()
     }
 
+    var ttsSpeaking: Bool {
+        lock.withLock { isTTSSpeaking }
+    }
+
     public func noteSyntheticCursor(_ point: CGPoint) {
         lock.lock()
         // Synthetic events already carry our marker. Advancing the drag must
@@ -1882,6 +1886,15 @@ public final class CommandExecutor: @unchecked Sendable {
     func resetHostSpeechHold() {
         stateLock.withLock {
             hostHoldEpoch = nil
+            pendingSpeechSequence = nil
+            isHeldBySpeech = false
+        }
+    }
+
+    /// Clears any unacknowledged client-RMS speech hold when switching at runtime
+    /// from `.native` to `.server` STT mode where Host SileroVAD owns `computer.hold`.
+    public func clearPendingClientSpeechHold() {
+        stateLock.withLock {
             pendingSpeechSequence = nil
             isHeldBySpeech = false
         }

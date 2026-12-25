@@ -230,8 +230,8 @@ describe("SpeculativePartialController", () => {
 
     expect(matchSpeculativeTier0("open Notepad", "windows")?.action).toEqual({
       verb: "open_app",
-      target: "notepad.exe",
-      args: ["notepad.exe"],
+      target: "Notepad",
+      args: ["Notepad"],
     });
     expect(matchSpeculativeTier0("open Notepad", "macos")).toBeUndefined();
 
@@ -239,7 +239,7 @@ describe("SpeculativePartialController", () => {
       "Google Chrome",
     );
     expect(matchSpeculativeTier0("open Chrome", "windows")?.action.target).toBe(
-      "chrome.exe",
+      "Google Chrome",
     );
 
     expect(matchSpeculativeTier0("打开 GitHub", "windows")?.action).toEqual({
@@ -833,7 +833,7 @@ describe("Streaming Partial ASR Lead-In, Music Hallucination & Mid-Sentence Prep
     );
     expect(
       matchInstantLiveCommand("打开画板", "windows")?.command.args.app,
-    ).toBe("mspaint.exe");
+    ).toBe("Paint");
     expect(matchSpeculativeTier0("打开飞书", "macos")?.action.target).toBe(
       "Lark",
     );

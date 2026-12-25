@@ -242,7 +242,7 @@ export interface RecallWindowResult {
 export interface EpisodicTimelineVaultOptions {
   /** Full path to the SQLite database file, or `:memory:`. Takes precedence over `storagePath`. */
   readonly dbPath?: string;
-  /** Persistent private directory where `episodic-timeline.sqlite` (or legacy `.sqlite3`) and its `.key` file are stored. */
+  /** Persistent private directory where `episodic-timeline.sqlite3` (or legacy `.sqlite`) and its `.key` file are stored. */
   readonly storagePath?: string;
   /** Optional explicit 32-byte AES-256-GCM encryption key (avoids creating a sibling `.key` file). */
   readonly key?: Uint8Array;
@@ -471,7 +471,7 @@ function parseTimeBound(
   }
 
   const localDateTime =
-    /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(
       trimmed,
     );
   if (localDateTime) {
@@ -492,13 +492,9 @@ function parseTimeBound(
     const hasSeconds = localDateTime[6] !== undefined;
     const seconds = hasSeconds
       ? Number(localDateTime[6])
-      : hasTime
-        ? bound === "start"
-          ? 0
-          : 59
-        : bound === "start"
-          ? 0
-          : 59;
+      : bound === "start"
+        ? 0
+        : 59;
     const rawMs = localDateTime[7];
     const ms =
       rawMs !== undefined
@@ -506,8 +502,24 @@ function parseTimeBound(
         : bound === "start"
           ? 0
           : 999;
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      hours > 23 ||
+      minutes > 59 ||
+      seconds > 59
+    ) {
+      throw new Error(`Invalid local date/time recall timestamp: ${trimmed}`);
+    }
     const date = new Date(year, month - 1, day, hours, minutes, seconds, ms);
-    if (!Number.isFinite(date.getTime())) {
+    if (
+      !Number.isFinite(date.getTime()) ||
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day
+    ) {
       throw new Error(`Invalid local date/time recall timestamp: ${trimmed}`);
     }
     return date.getTime();
@@ -1013,11 +1025,35 @@ export class EpisodicTimelineVault {
           "start",
           referenceNowMs,
         );
-        whereClauses.push("timestamp_ms >= ?");
-        bindings.push(explicitStartTs);
       }
       if (endInput !== undefined) {
         explicitEndTs = parseTimeBound(endInput, "end", referenceNowMs);
+      }
+      if (
+        explicitStartTs !== undefined &&
+        explicitEndTs !== undefined &&
+        typeof startInput === "string" &&
+        typeof endInput === "string" &&
+        /^\d{1,2}:\d{2}/.test(startInput.trim()) &&
+        /^\d{1,2}:\d{2}/.test(endInput.trim()) &&
+        explicitStartTs > explicitEndTs
+      ) {
+        const startDate = new Date(explicitStartTs);
+        explicitStartTs = new Date(
+          startDate.getFullYear(),
+          startDate.getMonth(),
+          startDate.getDate() - 1,
+          startDate.getHours(),
+          startDate.getMinutes(),
+          startDate.getSeconds(),
+          startDate.getMilliseconds(),
+        ).getTime();
+      }
+      if (explicitStartTs !== undefined) {
+        whereClauses.push("timestamp_ms >= ?");
+        bindings.push(explicitStartTs);
+      }
+      if (explicitEndTs !== undefined) {
         whereClauses.push("timestamp_ms <= ?");
         bindings.push(explicitEndTs);
       }

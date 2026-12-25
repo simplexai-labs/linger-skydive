@@ -227,9 +227,12 @@ function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean 
 function supportsFastReasoningEffortNone(
   cfg: ResolvedLiveModelConfig,
 ): boolean {
-  const model = cfg.model.trim();
+  const model = cfg.model.trim().replace(/^models\//i, "");
   if (!model) return false;
   if (/^(?:gpt-3\.5|gpt-4(?:\.1|o|-turbo|-vision)?)(?:$|-)/i.test(model)) {
+    return false;
+  }
+  if (/^(?:o1|o3|o4|grok-3-mini|gemini-2\.5-pro)(?:$|-)/i.test(model)) {
     return false;
   }
   return true;
@@ -876,6 +879,18 @@ async function* iterateSseEvents(
   }
 
   const reader = body.getReader();
+  let readerCancelled = false;
+  const onAbort = (): void => {
+    if (!readerCancelled) {
+      readerCancelled = true;
+      void reader.cancel().catch(() => {});
+    }
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let currentEvent: string | undefined;
@@ -942,6 +957,11 @@ async function* iterateSseEvents(
     const tail = flushEvent();
     if (tail) yield tail;
   } finally {
+    signal.removeEventListener("abort", onAbort);
+    if (!readerCancelled) {
+      readerCancelled = true;
+      await reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -971,7 +991,8 @@ export class LiveModelClient implements LiveModel {
   #detectedMaxModelLen: number | undefined;
   readonly #probedDedupOrigins = new Set<string>();
   readonly #autoDetectedDedupOrigins = new Set<string>();
-  readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
+  readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
+  readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
   readonly #unitTemperatureThinkingEndpoints = new Set<string>();
@@ -1051,7 +1072,8 @@ export class LiveModelClient implements LiveModel {
     ) {
       this.#maxModelLenDetected = false;
       this.#detectedMaxModelLen = undefined;
-      this.#unsupportedReasoningEffortEndpoints.clear();
+      this.#unsupportedFastReasoningNoneEndpoints.clear();
+      this.#unsupportedSlowReasoningEffortEndpoints.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
       this.#unitTemperatureThinkingEndpoints.clear();
@@ -1621,7 +1643,9 @@ export class LiveModelClient implements LiveModel {
     const skipReasoningEffort =
       gear === "slow_rescue" ||
       omitReasoningEffort ||
-      this.#unsupportedReasoningEffortEndpoints.has(endpointKey);
+      (isSlowTemplate
+        ? this.#unsupportedSlowReasoningEffortEndpoints.has(endpointKey)
+        : this.#unsupportedFastReasoningNoneEndpoints.has(endpointKey));
     const skipResponseFormat =
       omitResponseFormat ||
       this.#unsupportedResponseFormatEndpoints.has(endpointKey);
@@ -1631,18 +1655,20 @@ export class LiveModelClient implements LiveModel {
     const useChatTemplate =
       !skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg);
 
-    const requiresUnitTemp =
+    const anthropicSlowUnitTemp =
       isSlowTemplate &&
       !useChatTemplate &&
-      (forceUnitTemperature ||
-        this.#unitTemperatureThinkingEndpoints.has(endpointKey) ||
-        cfg.provider === "anthropic" ||
+      (cfg.provider === "anthropic" ||
         (cfg.baseUrl.length > 0 && isDefaultAnthropicUrl(cfg.baseUrl)));
-    const temperature = isSlowTemplate
-      ? requiresUnitTemp
-        ? 1.0
-        : this.#params.slowTemperature
-      : this.#params.fastTemperature;
+    const requiresUnitTemp =
+      forceUnitTemperature ||
+      this.#unitTemperatureThinkingEndpoints.has(endpointKey) ||
+      anthropicSlowUnitTemp;
+    const temperature = requiresUnitTemp
+      ? 1.0
+      : isSlowTemplate
+        ? this.#params.slowTemperature
+        : this.#params.fastTemperature;
 
     const body: Record<string, unknown> = {
       model: cfg.model,
@@ -2234,7 +2260,9 @@ export class LiveModelClient implements LiveModel {
     const endpointKey = this.#endpointKey(cfg);
     const skipReasoning =
       omitReasoning ||
-      this.#unsupportedReasoningEffortEndpoints.has(endpointKey);
+      (isSlowTemplate
+        ? this.#unsupportedSlowReasoningEffortEndpoints.has(endpointKey)
+        : this.#unsupportedFastReasoningNoneEndpoints.has(endpointKey));
     const skipTextFormat =
       omitTextFormat ||
       this.#unsupportedResponseFormatEndpoints.has(endpointKey);
@@ -2433,7 +2461,10 @@ export class LiveModelClient implements LiveModel {
       let omitTextFormat = false;
       let omitTemperature = false;
       let omitStore = false;
+      let rejectedReasoning = false;
+      let rejectedTextFormat = false;
       const endpointKey = this.#endpointKey(cfg);
+      const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
 
       let currentBody = this.#buildOpenAiResponsesBody(
         cfg,
@@ -2495,10 +2526,10 @@ export class LiveModelClient implements LiveModel {
         }
 
         if (rejectReasoning) {
-          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+          rejectedReasoning = true;
         }
         if (rejectTextFormat) {
-          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+          rejectedTextFormat = true;
         }
 
         omitReasoning = nextOmitReasoning;
@@ -2533,6 +2564,17 @@ export class LiveModelClient implements LiveModel {
           `OpenAI Responses failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
           errText,
         );
+      }
+
+      if (rejectedReasoning) {
+        if (isSlowTemplate) {
+          this.#unsupportedSlowReasoningEffortEndpoints.add(endpointKey);
+        } else {
+          this.#unsupportedFastReasoningNoneEndpoints.add(endpointKey);
+        }
+      }
+      if (rejectedTextFormat) {
+        this.#unsupportedResponseFormatEndpoints.add(endpointKey);
       }
 
       let emittedText = false;
@@ -2588,7 +2630,7 @@ export class LiveModelClient implements LiveModel {
           typeof parsed.delta === "string"
         ) {
           const contentDelta = parsed.delta;
-          if (!recordedTtft && contentDelta.length > 0) {
+          if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
             this.#lastTtftMs = Math.max(
               0,
               Math.round(this.#clock() - startedAt),
@@ -2724,10 +2766,7 @@ export class LiveModelClient implements LiveModel {
       }, this.#requestTimeoutMs);
       idleTimer.unref?.();
     };
-    const requestSignal =
-      this.#requestTimeoutMs > 0
-        ? AbortSignal.any([signal, timeoutController.signal])
-        : signal;
+    const requestSignal = AbortSignal.any([signal, timeoutController.signal]);
 
     try {
       let omitReasoningEffort = false;
@@ -2735,6 +2774,10 @@ export class LiveModelClient implements LiveModel {
       let omitResponseFormat = false;
       let omitChatTemplateKwargs = false;
       let forceUnitTemperature = false;
+      let rejectedChatTemplateKwargs = false;
+      let rejectedEffort = false;
+      let rejectedResponseFormat = false;
+      let rejectedUnitTemp = false;
       const endpointKey = this.#endpointKey(cfg);
 
       const initialDedup = this.#compressImagesForDedup(cfg, messages);
@@ -2837,15 +2880,12 @@ export class LiveModelClient implements LiveModel {
           sentResponseFormat &&
           /response_format|json_object/i.test(errText);
         const rejectUnitTemp =
-          (gear === "slow" || gear === "prefill_slow") &&
           sentSubUnitTemp &&
           /temperature/i.test(errText) &&
           /(?:must|only|1(?:\.0)?|thinking)/i.test(errText);
         const rejectEffort =
           sentReasoningEffort &&
-          (/reasoning_effort|unsupported_value|unsupported_parameter/i.test(
-            errText,
-          ) ||
+          (/reasoning_effort/i.test(errText) ||
             (!rejectChatTemplateKwargs &&
               !rejectStreamOpts &&
               !rejectResponseFormat &&
@@ -2885,18 +2925,14 @@ export class LiveModelClient implements LiveModel {
           );
         }
 
-        if (rejectChatTemplateKwargs) {
-          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
-        }
-        if (rejectEffort) {
-          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
-        }
-        if (rejectResponseFormat) {
-          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
-        }
-        if (rejectUnitTemp) {
-          this.#unitTemperatureThinkingEndpoints.add(endpointKey);
-        }
+        rejectedChatTemplateKwargs =
+          rejectedChatTemplateKwargs || rejectChatTemplateKwargs;
+        rejectedEffort = rejectedEffort || rejectEffort;
+        rejectedResponseFormat =
+          rejectedResponseFormat ||
+          rejectResponseFormat ||
+          rejectGenericResponseFormat;
+        rejectedUnitTemp = rejectedUnitTemp || rejectUnitTemp;
 
         omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
         omitStreamOptions = nextOmitStreamOpts;
@@ -2923,16 +2959,20 @@ export class LiveModelClient implements LiveModel {
         });
         resetIdleTimer();
         if (response.ok) {
-          if (omitChatTemplateKwargs) {
+          if (rejectedChatTemplateKwargs) {
             this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
           }
-          if (omitReasoningEffort) {
-            this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+          if (rejectedEffort) {
+            if (gear === "slow" || gear === "prefill_slow") {
+              this.#unsupportedSlowReasoningEffortEndpoints.add(endpointKey);
+            } else {
+              this.#unsupportedFastReasoningNoneEndpoints.add(endpointKey);
+            }
           }
-          if (omitResponseFormat) {
+          if (rejectedResponseFormat) {
             this.#unsupportedResponseFormatEndpoints.add(endpointKey);
           }
-          if (forceUnitTemperature) {
+          if (rejectedUnitTemp) {
             this.#unitTemperatureThinkingEndpoints.add(endpointKey);
           }
         }
@@ -3003,7 +3043,7 @@ export class LiveModelClient implements LiveModel {
               ? deltaObj.reasoning
               : "";
 
-        if (!recordedTtft && contentDelta.length > 0) {
+        if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
           this.#lastTtftMs = Math.max(
             0,
             Math.round(this.#clock() - startedAt),
@@ -3017,6 +3057,7 @@ export class LiveModelClient implements LiveModel {
       }
     } finally {
       clearIdleTimer();
+      timeoutController.abort();
     }
   }
 }

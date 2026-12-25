@@ -67,13 +67,103 @@ export const DEFAULT_GEMINI_LIVE_INSTRUCTIONS = [
   'click X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type "text" | press key | hotkey mod+key | wait ms | open_app "name" | open_url "url" | say "text" | done "summary"',
 ].join("\n");
 
-function splitKeyCombo(raw: string): readonly string[] {
-  return raw
+export function splitKeyCombo(raw: string): readonly string[] {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    throw new Error("key combo must not be empty");
+  }
+  const keys: string[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i]!)) {
+      i += 1;
+    }
+    if (i >= trimmed.length) {
+      throw new Error(`Malformed key combo: ${raw}`);
+    }
+    if (trimmed[i] === "+") {
+      keys.push("+");
+      i += 1;
+      while (i < trimmed.length && /\s/.test(trimmed[i]!)) {
+        i += 1;
+      }
+      if (i < trimmed.length) {
+        if (trimmed[i] !== "+") {
+          throw new Error(`Malformed key combo: ${raw}`);
+        }
+        i += 1;
+        if (i >= trimmed.length) {
+          throw new Error(`Malformed key combo: ${raw}`);
+        }
+      }
+      continue;
+    }
+    const start = i;
+    while (i < trimmed.length && trimmed[i] !== "+") {
+      i += 1;
+    }
+    const part = trimmed.slice(start, i).trim();
+    if (!part) {
+      throw new Error(`Malformed key combo: ${raw}`);
+    }
+    keys.push(part);
+    if (i < trimmed.length && trimmed[i] === "+") {
+      i += 1;
+      if (i >= trimmed.length) {
+        throw new Error(`Malformed key combo: ${raw}`);
+      }
+    }
+  }
+  if (keys.length === 0) {
+    throw new Error("key combo must not be empty");
+  }
+  return keys;
+}
+
+function extractLiteralPlusComboFromRaw(
+  rawLine: string,
+  parsedCombo: string,
+): string {
+  if (parsedCombo.endsWith("+")) {
+    return parsedCombo;
+  }
+  const match =
+    /^\s*[A-Za-z_][A-Za-z0-9_-]*\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))\s*$/i.exec(
+      rawLine,
+    );
+  const rawToken = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "")
     .trim()
-    .toLowerCase()
-    .split(/\s*\+\s*/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    .toLowerCase();
+  if (rawToken === "+" || /\+\s*\+$/.test(rawToken)) {
+    return rawToken;
+  }
+  return parsedCombo;
+}
+
+function rescueLiteralPlusKeyCommand(rawLine: string): LiveCommand | undefined {
+  const trimmed = rawLine.trim();
+  const match =
+    /^(press|key|keypress|presskey|hotkey|shortcut|combo|key_down|keydown|hold|key_up|keyup|release)\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))$/i.exec(
+      trimmed,
+    );
+  if (!match) return undefined;
+  const rawVerb = match[1]!.toLowerCase();
+  const rawCombo = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+  if (!rawCombo.includes("+")) return undefined;
+  const verb: LiveCommand["verb"] =
+    rawVerb === "hotkey" || rawVerb === "shortcut" || rawVerb === "combo"
+      ? "hotkey"
+      : rawVerb === "key_down" || rawVerb === "keydown" || rawVerb === "hold"
+        ? "key_down"
+        : rawVerb === "key_up" || rawVerb === "keyup" || rawVerb === "release"
+          ? "key_up"
+          : "press";
+  return {
+    verb,
+    kind: "gui",
+    args: verb === "hotkey" ? { keys: rawCombo } : { key: rawCombo },
+    raw: trimmed,
+  };
 }
 
 function assertNorm1000(val: number, label: string): number {
@@ -83,7 +173,16 @@ function assertNorm1000(val: number, label: string): number {
   return val;
 }
 
-function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
+function assertDimNorm1000(val: number, label: string): number {
+  if (!Number.isFinite(val) || val <= 0 || val > 1000) {
+    throw new Error(`${label} dimension out of range (0, 1000]: ${String(val)}`);
+  }
+  return val;
+}
+
+export function liveCommandToParsedOutcome(
+  liveCmd: LiveCommand,
+): LineParseOutcome {
   try {
     const line = liveCmd.raw;
     let command: ParsedCommand;
@@ -201,34 +300,41 @@ function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
       }
       case "press":
       case "hotkey": {
-        const combo = String(
+        const parsedCombo = String(
           liveCmd.verb === "hotkey"
             ? (liveCmd.args.keys ?? "")
             : (liveCmd.args.key ?? ""),
         )
           .trim()
           .toLowerCase();
+        const combo = extractLiteralPlusComboFromRaw(liveCmd.raw, parsedCombo);
+        const keys = splitKeyCombo(combo);
         command = {
           line,
           verb: "press",
           category: "acting",
-          args: [combo],
-          keys: splitKeyCombo(combo),
+          args: [keys.join("+")],
+          keys,
         };
         break;
       }
       case "hold_key":
       case "key_down":
       case "key_up": {
-        const combo = String(liveCmd.args.key ?? "")
+        const parsedCombo = String(liveCmd.args.key ?? "")
           .trim()
           .toLowerCase();
+        const combo =
+          liveCmd.verb === "hold_key"
+            ? parsedCombo
+            : extractLiteralPlusComboFromRaw(liveCmd.raw, parsedCombo);
+        const keys = splitKeyCombo(combo);
         command = {
           line,
           verb: liveCmd.verb === "key_up" ? "release" : "hold",
           category: "acting",
-          args: [combo],
-          keys: splitKeyCombo(combo),
+          args: [keys.join("+")],
+          keys,
         };
         break;
       }
@@ -321,11 +427,26 @@ function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
       case "ellipse": {
         const cx = assertNorm1000(Number(liveCmd.args.cx ?? 0), "CX");
         const cy = assertNorm1000(Number(liveCmd.args.cy ?? 0), "CY");
-        const r = Math.max(
-          1,
-          Number(liveCmd.args.r ?? liveCmd.args.rx ?? 16),
-        );
+        const rx =
+          liveCmd.verb === "ellipse"
+            ? assertDimNorm1000(
+                Number(liveCmd.args.rx ?? liveCmd.args.r ?? Number.NaN),
+                "RX",
+              )
+            : assertDimNorm1000(
+                Number(liveCmd.args.r ?? liveCmd.args.rx ?? Number.NaN),
+                "R",
+              );
+        const ry =
+          liveCmd.verb === "ellipse"
+            ? assertDimNorm1000(Number(liveCmd.args.ry ?? rx), "RY")
+            : rx;
         if (liveCmd.kind === "gui") {
+          if (cx - rx < 0 || cx + rx > 1000 || cy - ry < 0 || cy + ry > 1000) {
+            throw new Error(
+              `${liveCmd.verb} perimeter out of range [0, 1000]: cx=${String(cx)}, cy=${String(cy)}, rx=${String(rx)}, ry=${String(ry)}`,
+            );
+          }
           command = {
             line,
             verb: "drag",
@@ -339,9 +460,9 @@ function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
             line,
             verb: "circle",
             category: "guide",
-            args: [cx, cy, r],
+            args: liveCmd.verb === "ellipse" ? [cx, cy, rx, ry] : [cx, cy, rx],
             targetPoint: [cx, cy],
-            rect: [cx - r, cy - r, r * 2, r * 2],
+            rect: [cx - rx, cy - ry, rx * 2, ry * 2],
             ...(typeof liveCmd.args.color === "string"
               ? { inkColor: liveCmd.args.color }
               : {}),
@@ -352,8 +473,8 @@ function liveCommandToParsedOutcome(liveCmd: LiveCommand): LineParseOutcome {
       case "box": {
         const x = assertNorm1000(Number(liveCmd.args.x ?? 0), "X");
         const y = assertNorm1000(Number(liveCmd.args.y ?? 0), "Y");
-        const w = Math.max(1, Number(liveCmd.args.w ?? 10));
-        const h = Math.max(1, Number(liveCmd.args.h ?? 10));
+        const w = assertDimNorm1000(Number(liveCmd.args.w ?? Number.NaN), "W");
+        const h = assertDimNorm1000(Number(liveCmd.args.h ?? Number.NaN), "H");
         command = {
           line,
           verb: "highlight",
@@ -1316,12 +1437,18 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
   }
 
   #enqueueGatedOutcome(rawOutcome: LineParseOutcome, epoch: number): void {
-    const outcome = rawOutcome.ok
-      ? rawOutcome
-      : (() => {
-          const liveCmd = parseLiveCommand(rawOutcome.line);
-          return liveCmd ? liveCommandToParsedOutcome(liveCmd) : rawOutcome;
-        })();
+    const rawLine = rawOutcome.ok ? rawOutcome.command.line : rawOutcome.line;
+    const outcome = (() => {
+      if (!rawOutcome.ok || rawOutcome.command.category !== "acting") {
+        const liveCmd =
+          parseLiveCommand(rawLine) ??
+          (!rawOutcome.ok ? rescueLiteralPlusKeyCommand(rawLine) : undefined);
+        if (liveCmd && (!rawOutcome.ok || liveCmd.kind === "gui")) {
+          return liveCommandToParsedOutcome(liveCmd);
+        }
+      }
+      return rawOutcome;
+    })();
     this.#actionQueue = this.#actionQueue
       .then(async () => {
         if (this.#closed || epoch !== this.#actionEpoch) {

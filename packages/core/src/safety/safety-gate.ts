@@ -25,6 +25,12 @@ const PROTECTED_APP_NAMES = new Set([
   "keychain access",
   "system preferences",
   "system settings",
+  "settings",
+  "windows settings",
+  "系统设置",
+  "设置",
+  "control panel",
+  "控制面板",
   "securityagent",
   "usernotificationcenter",
   "passwords",
@@ -56,17 +62,18 @@ function isProtectedOpenTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim();
   if (trimmed.length === 0) return false;
   if (isProtectedBundleId(trimmed)) return true;
-  const lower = trimmed.toLowerCase();
+  const lower = trimmed.toLowerCase().replace(/\s+/gu, " ");
   if (PROTECTED_APP_NAMES.has(lower)) return true;
   const base = path.posix
     .basename(trimmed.replace(/\\/g, "/").replace(/\/+$/, ""))
-    .toLowerCase();
-  const withoutApp = base.endsWith(".app") ? base.slice(0, -4) : base;
+    .toLowerCase()
+    .replace(/\s+/gu, " ");
+  const withoutSuffix = base.replace(/\.(?:app|exe)$/i, "");
   return (
     PROTECTED_APP_NAMES.has(base) ||
-    PROTECTED_APP_NAMES.has(withoutApp) ||
+    PROTECTED_APP_NAMES.has(withoutSuffix) ||
     isProtectedBundleId(base) ||
-    isProtectedBundleId(withoutApp)
+    isProtectedBundleId(withoutSuffix)
   );
 }
 
