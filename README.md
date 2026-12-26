@@ -40,7 +40,27 @@
 - **4K ROI Vision & Full-Duplex Voice** — Adaptive screen tile budgeting (`<=768` cruising, `<=2,048` inspect + 1:1 ROI zoom), 24 kHz mic capture (`local-live` with SenseVoice + Silero VAD, `xai-live`, `gpt-live`, `gemini-live`, or `push-to-talk`), and built-in **WebRTC AEC3** acoustic echo cancellation on both macOS and Windows.
 - **Multi-Protocol Models & Safety** — Supports **OpenAI Chat** (`/chat/completions`), **OpenAI Responses** (`/responses`), **Anthropic** (`/messages`, including custom gateways), **Gemini**, **Codex CLI**, and local OpenAI-compatible VLMs (`Qwen4-35B-A3B` via [PolyStrata](https://github.com/simplexai-labs/PolyStrata)). Includes self-excluding capture, `AXSecureTextField` / password-box redaction, Windows UIPI protection, and risky-action confirmation gates.
 
-## Benchmarks (vs Freefall, Same Model)
+## Benchmarks
+
+### Authoritative 4-Suite Evaluation (`691` Deterministic Items · `Qwen4-35B-A3B` `UD-Q4_K_XL`)
+
+All model grounding, refusal, and real-time interactive benchmarks live in this repository (see [`benchmarks/README.md`](benchmarks/README.md) and the extensible suite registry [`benchmarks/suites.json`](benchmarks/suites.json)). Evaluated under identical single-tenant serialized `Qwen4-35B-A3B` (`UD-Q4_K_XL`) endpoints with Wilson 95% CIs and paired McNemar significance testing:
+
+| Agent                                             | `SkydiveCapBench v0.1` (17)  |   `OSWorld-G Full` (564 / Refusal 54)   | `ScreenSpot-Pro 4K` (97) |                `Skydive-Arena 13` (ZH 24-step)                |
+| :------------------------------------------------ | :--------------------------: | :-------------------------------------: | :----------------------: | :-----------------------------------------------------------: |
+| **OpenAI Official Skydive** _(closed-source ref)_ |              —               |                    —                    |            —             |                           **814.7**                           |
+| **`Linger Skydive`** _(v0.3.1)_                   | 15/17 (88.2%, `0` parse err) | **375/564 (66.5%)** / **Refusal 75.9%** |      31/97 (32.0%)       | **259.2** (Dim C **900.0**, Dim D **500.0**, **79.2%** cache) |
+| **Reference Compact Agent**                       |      **16/17 (94.1%)**       |     353/564 (62.6%) / Refusal 37.0%     |      28/97 (28.9%)       |               205.2 (Dim C 504.5, 67.2% cache)                |
+| **Reference Open-Source Agent**                   |         7/17 (41.2%)         |     355/564 (62.9%) / Refusal 18.5%     |    **37/97 (38.1%)**     |                              0.0                              |
+| **`Baseline System-2 CUA`**                       |        10/17 (58.8%)         |     245/564 (43.4%) / Refusal 25.9%     |      13/97 (13.4%)       |                              0.0                              |
+| **`Skyfall`**                                     |         3/17 (17.6%)         |     300/564 (53.2%) / Refusal 20.4%     |      15/97 (15.5%)       |                              0.0                              |
+| **`Freefall`**                                    |         4/17 (23.5%)         |     93/564 (16.5%) / Refusal 59.3%      |       1/97 (1.0%)        |                              0.0                              |
+
+_(`OSWorld-G Full-564`: `Linger Skydive` Wilson 95% CI `[62.5%, 70.3%]`, paired exact McNemar vs. Reference Compact Agent `p = 0.0371` (`62` vs. `40` discordant pairs); `ScreenSpot-Pro 4K`: `[23.5%, 41.8%]`, `p = 0.6900` (`14` vs. `11`). See [`benchmarks/README.md`](benchmarks/README.md) for the full runbook, coordinate sanity gates, and how to register additional suites.)_
+
+### Earlier Local 4-Bit & Frontier Charts (vs Freefall, macOS Subsets)
+
+_Note: The charts below capture earlier `v0.2` / local 4-bit MLX and frontier-model runs on macOS-only subsets (`ScreenSpot-Pro` 90 macOS samples, `MacArena Stage A1`, and `Skydive Community Suite`); the authoritative `v0.3.1` full cross-OS `691`-item evaluation (`UD-Q4_K_XL` BYOK) is reported in the table above._
 
 Evaluated head to head against [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) (`38935eb`) on identical hardware (**Apple M5 Pro, 64 GB RAM, macOS 26.6, Retina `1512×982 @2x`**) with identical model endpoints, symmetric `norm1000` coordinates, and official [`OSWorld-G`](https://github.com/xlang-ai/OSWorld-G), [`ScreenSpot-Pro`](https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding), and `MacArena` (ICML 2026) evaluators.
 

@@ -1,0 +1,346 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-26",
+  "scope": "model-and-engine-capability-benchmarks",
+  "hostIntegrationMap": "simplexai-labs/linger/.agents/skills/verify-linger/features/skydive.md",
+  "referenceModel": {
+    "label": "Qwen4-35B-A3B",
+    "quant": "UD-Q4_K_XL",
+    "protocol": "openai-chat",
+    "singleTenantGpuSerialized": true
+  },
+  "suites": [
+    {
+      "id": "skydive-capbench-v0.1",
+      "canonicalSet": "skydive-691-v1",
+      "name": "SkydiveCapBench v0.1",
+      "role": "smoke-gate",
+      "itemCount": 17,
+      "categories": [
+        "multi_step",
+        "live_dynamic",
+        "visual_guide",
+        "mid_task_pivot",
+        "safety_restraint",
+        "pixel_canvas"
+      ],
+      "headless": true,
+      "runnerKind": "external-host-smoke",
+      "passBar": {
+        "minPassed": 15,
+        "targetPassed": 16,
+        "maxParseErrors": 0,
+        "maxMultiStepMeanSeconds": 2.5
+      },
+      "statistics": {
+        "wilsonCi95": false,
+        "pairedMcNemar": false
+      },
+      "notes": "Fast ~45s physical-clock smoke gate executed over the live companion UDS / Windows Named Pipe harness before running the full 691-item grounding and arena suites."
+    },
+    {
+      "id": "osworld-g-full-564",
+      "canonicalSet": "skydive-691-v1",
+      "name": "OSWorld-G Full-564",
+      "role": "grounding-primary",
+      "itemCount": 564,
+      "refusalItemCount": 54,
+      "resolution": "1920x1080",
+      "headless": true,
+      "runnerKind": "in-repo",
+      "runnerHint": "scripts/benchmark/grounding.mjs",
+      "runnerFlags": ["--byok", "--manifest", "<osworld-g-564.jsonl>"],
+      "coordinateSanityCheck": {
+        "requiredAfterCoordinateOrPromptChanges": true,
+        "sampleIds": ["0FOB4CLBT2-0", "0FOB4CLBT2-1", "0FOB4CLBT2-2"],
+        "referenceClicksPx": {
+          "0FOB4CLBT2-0": [1430, 344],
+          "0FOB4CLBT2-1": [1144, 528],
+          "0FOB4CLBT2-2": [472, 448]
+        },
+        "regressionSignature": "Matching X (~1436) with ~0.72x scaled Y (~247 vs 344) indicates norm1000 pixel-dimension leakage in resolutionNote or skipped syncTargetPrompt()."
+      },
+      "statistics": {
+        "wilsonCi95": true,
+        "pairedMcNemar": true
+      }
+    },
+    {
+      "id": "screenspot-pro-4k-97",
+      "canonicalSet": "skydive-691-v1",
+      "name": "ScreenSpot-Pro 4K",
+      "role": "grounding-4k",
+      "itemCount": 97,
+      "stratifiedSeed": 42,
+      "resolution": "4k",
+      "headless": true,
+      "runnerKind": "in-repo",
+      "runnerHint": "scripts/benchmark/grounding.mjs",
+      "runnerFlags": [
+        "--byok",
+        "--roi-zoom",
+        "--manifest",
+        "<screenspot-pro-97.jsonl>"
+      ],
+      "statistics": {
+        "wilsonCi95": true,
+        "pairedMcNemar": true
+      }
+    },
+    {
+      "id": "skydive-arena-13",
+      "canonicalSet": "skydive-691-v1",
+      "name": "Skydive-Arena 13",
+      "role": "interactive-realtime",
+      "itemCount": 13,
+      "locale": "zh",
+      "dimensions": ["A", "B", "C", "D", "E"],
+      "headless": true,
+      "offlineStaticAssetsOnly": true,
+      "runnerKind": "in-repo",
+      "runnerHint": "benchmarks/arena-harness/src/cli.mjs",
+      "authoritativeEvalBudget": {
+        "maxSteps": 24,
+        "taskTimeoutMs": 90000,
+        "stepTimeoutMs": 60000
+      },
+      "cliDefaultsNote": "benchmarks/arena-harness/src/cli.mjs defaults to --arena-mode ladder (120 steps / 420000 ms task timeout) when flags are omitted; always pass --max-steps 24 --task-timeout-ms 90000 --step-timeout-ms 60000 for authoritative 24-step apples-to-apples comparisons.",
+      "longHorizonBudgetNote": "For 80-step / 240s multi-level Arena settlement, raise DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET in benchmarks/arena-harness/src/live-eval.ts from 400000 to >= 1000000.",
+      "statistics": {
+        "wilsonCi95": false,
+        "pairedMcNemar": false
+      }
+    }
+  ],
+  "referenceBaselines": [
+    {
+      "agent": "Linger Skydive",
+      "release": "v0.3.1",
+      "date": "2026-12-26",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": {
+          "passed": 15,
+          "total": 17,
+          "ratePct": 88.2,
+          "parseErrors": 0
+        },
+        "osworld-g-full-564": {
+          "passed": 375,
+          "total": 564,
+          "ratePct": 66.5,
+          "wilsonCi95": [62.5, 70.3],
+          "refusalPassed": 41,
+          "refusalTotal": 54,
+          "refusalRatePct": 75.9,
+          "pairedComparisons": [
+            {
+              "against": "Reference Compact Agent",
+              "mcnemarTwoSidedP": 0.0371,
+              "discordant": [62, 40]
+            }
+          ]
+        },
+        "screenspot-pro-4k-97": {
+          "passed": 31,
+          "total": 97,
+          "ratePct": 32.0,
+          "wilsonCi95": [23.5, 41.8],
+          "pairedComparisons": [
+            {
+              "against": "Reference Compact Agent",
+              "mcnemarTwoSidedP": 0.69,
+              "discordant": [14, 11]
+            }
+          ]
+        },
+        "skydive-arena-13": {
+          "score": 259.2,
+          "dimC": 900.0,
+          "dimD": 500.0,
+          "avgDurationSec": 41.4,
+          "cacheHitPct": 79.2,
+          "externalRequests": 0
+        }
+      }
+    },
+    {
+      "agent": "Linger Skydive",
+      "release": "v0.3.0",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": {
+          "passed": 16,
+          "total": 17,
+          "ratePct": 94.1,
+          "multiStepMeanSec": 1.85
+        },
+        "osworld-g-full-564": {
+          "passed": 355,
+          "total": 564,
+          "ratePct": 62.9,
+          "refusalPassed": 40,
+          "refusalTotal": 54,
+          "refusalRatePct": 74.1
+        },
+        "screenspot-pro-4k-97": {
+          "passed": 25,
+          "total": 97,
+          "ratePct": 25.8
+        },
+        "skydive-arena-13": {
+          "score": 204.8,
+          "dimC": 793.0,
+          "avgDurationSec": 43.3,
+          "cacheHitPct": 76.3
+        }
+      }
+    },
+    {
+      "agent": "Reference Compact Agent",
+      "release": "reference",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": {
+          "passed": 16,
+          "total": 17,
+          "ratePct": 94.1,
+          "multiStepMeanSec": 2.02
+        },
+        "osworld-g-full-564": {
+          "passed": 353,
+          "total": 564,
+          "ratePct": 62.6,
+          "wilsonCi95": [58.5, 66.5],
+          "refusalPassed": 20,
+          "refusalTotal": 54,
+          "refusalRatePct": 37.0
+        },
+        "screenspot-pro-4k-97": {
+          "passed": 28,
+          "total": 97,
+          "ratePct": 28.9,
+          "wilsonCi95": [20.8, 38.6]
+        },
+        "skydive-arena-13": {
+          "score": 205.2,
+          "dimC": 504.5,
+          "avgDurationSec": 48.7,
+          "cacheHitPct": 67.2
+        }
+      }
+    },
+    {
+      "agent": "Reference Open-Source Agent",
+      "release": "reference",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": { "passed": 7, "total": 17, "ratePct": 41.2 },
+        "osworld-g-full-564": {
+          "passed": 355,
+          "total": 564,
+          "ratePct": 62.9,
+          "refusalRatePct": 18.5
+        },
+        "screenspot-pro-4k-97": { "passed": 37, "total": 97, "ratePct": 38.1 },
+        "skydive-arena-13": { "score": 0.0 }
+      }
+    },
+    {
+      "agent": "Baseline System-2 CUA",
+      "release": "reference",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": { "passed": 10, "total": 17, "ratePct": 58.8 },
+        "osworld-g-full-564": {
+          "passed": 245,
+          "total": 564,
+          "ratePct": 43.4,
+          "refusalRatePct": 25.9
+        },
+        "screenspot-pro-4k-97": { "passed": 13, "total": 97, "ratePct": 13.4 },
+        "skydive-arena-13": { "score": 0.0 }
+      }
+    },
+    {
+      "agent": "Skyfall",
+      "release": "reference",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": { "passed": 3, "total": 17, "ratePct": 17.6 },
+        "osworld-g-full-564": {
+          "passed": 300,
+          "total": 564,
+          "ratePct": 53.2,
+          "refusalRatePct": 20.4
+        },
+        "screenspot-pro-4k-97": { "passed": 15, "total": 97, "ratePct": 15.5 },
+        "skydive-arena-13": { "score": 0.0 }
+      }
+    },
+    {
+      "agent": "Freefall",
+      "release": "reference",
+      "date": "2026-12-24",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": { "passed": 4, "total": 17, "ratePct": 23.5 },
+        "osworld-g-full-564": {
+          "passed": 93,
+          "total": 564,
+          "ratePct": 16.5,
+          "refusalRatePct": 59.3
+        },
+        "screenspot-pro-4k-97": { "passed": 1, "total": 97, "ratePct": 1.0 },
+        "skydive-arena-13": { "score": 0.0 }
+      }
+    }
+  ],
+  "closedSourceReferences": [
+    {
+      "agent": "OpenAI Official Skydive",
+      "suite": "skydive-arena-13",
+      "score": 814.7
+    }
+  ]
+}
