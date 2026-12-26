@@ -17,6 +17,135 @@ fn tiles(w: u32, h: u32) -> u32 {
     w.div_ceil(32) * h.div_ceil(32)
 }
 
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    first: usize,
+    last: usize,
+    w_first: u32,
+    w_last: u32,
+    total_w: u64,
+}
+
+#[inline]
+fn build_box_spans(src_len: usize, dst_len: usize) -> Vec<BoxSpan> {
+    const FP: u64 = 256;
+    let mut spans = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let p0 = (d as u64 * src_len as u64 * FP) / dst_len as u64;
+        let p1 = ((d as u64 + 1) * src_len as u64 * FP) / dst_len as u64;
+        let first = (p0 / FP) as usize;
+        let last = ((p1 - 1) / FP) as usize;
+        let (w_first, w_last) = if first == last {
+            ((p1 - p0) as u32, 0)
+        } else {
+            (
+                (FP - (p0 % FP)) as u32,
+                (p1 - (last as u64) * FP) as u32,
+            )
+        };
+        spans.push(BoxSpan {
+            first,
+            last,
+            w_first,
+            w_last,
+            total_w: p1 - p0,
+        });
+    }
+    spans
+}
+
+/// Fixed-point integer area/box resampler preserving 1-2px UI strokes and small icons
+/// when downscaling high-DPI desktops (e.g. 4K -> 768 tiles) without floating-point work.
+pub fn downsample_rgb_box_fixed(
+    src: &[u8],
+    src_stride_px: usize,
+    left: usize,
+    top: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dst_w * dst_h * 3);
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return out;
+    }
+    if dst_w == src_w && dst_h == src_h {
+        let row_bytes = dst_w * 3;
+        for row in 0..dst_h {
+            let start = ((top + row) * src_stride_px + left) * 3;
+            out.extend_from_slice(&src[start..start + row_bytes]);
+        }
+        return out;
+    }
+
+    let x_spans = build_box_spans(src_w, dst_w);
+    let y_spans = build_box_spans(src_h, dst_h);
+
+    let mut h_line = vec![0u32; dst_w * 3];
+    let mut cached_sy: Option<usize> = None;
+    let mut row_acc = vec![0u64; dst_w * 3];
+
+    for y_span in y_spans {
+        row_acc.fill(0);
+        for sy in y_span.first..=y_span.last {
+            let wy = if y_span.first == y_span.last {
+                y_span.w_first as u64
+            } else if sy == y_span.first {
+                y_span.w_first as u64
+            } else if sy == y_span.last {
+                y_span.w_last as u64
+            } else {
+                256
+            };
+
+            if cached_sy != Some(sy) {
+                let row_px = (top + sy) * src_stride_px + left;
+                for (dx, x_span) in x_spans.iter().enumerate() {
+                    let base = (row_px + x_span.first) * 3;
+                    let wf = x_span.w_first;
+                    let mut r = src[base] as u32 * wf;
+                    let mut g = src[base + 1] as u32 * wf;
+                    let mut b = src[base + 2] as u32 * wf;
+                    if x_span.last > x_span.first {
+                        for sx in (x_span.first + 1)..x_span.last {
+                            let idx = (row_px + sx) * 3;
+                            r += (src[idx] as u32) << 8;
+                            g += (src[idx + 1] as u32) << 8;
+                            b += (src[idx + 2] as u32) << 8;
+                        }
+                        let wl = x_span.w_last;
+                        let idx_last = (row_px + x_span.last) * 3;
+                        r += src[idx_last] as u32 * wl;
+                        g += src[idx_last + 1] as u32 * wl;
+                        b += src[idx_last + 2] as u32 * wl;
+                    }
+                    let h_idx = dx * 3;
+                    h_line[h_idx] = r;
+                    h_line[h_idx + 1] = g;
+                    h_line[h_idx + 2] = b;
+                }
+                cached_sy = Some(sy);
+            }
+
+            for i in 0..(dst_w * 3) {
+                row_acc[i] += h_line[i] as u64 * wy;
+            }
+        }
+
+        for (dx, x_span) in x_spans.iter().enumerate() {
+            let total_w = x_span.total_w * y_span.total_w;
+            let half = total_w / 2;
+            let acc_idx = dx * 3;
+            out.push(((row_acc[acc_idx] + half) / total_w).min(255) as u8);
+            out.push(((row_acc[acc_idx + 1] + half) / total_w).min(255) as u8);
+            out.push(((row_acc[acc_idx + 2] + half) / total_w).min(255) as u8);
+        }
+    }
+
+    out
+}
+
 const B64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -218,14 +347,16 @@ impl Frame {
             width = (width * 97 / 100).max(1);
             height = (height * 97 / 100).max(1);
         }
-        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-        for row in 0..height {
-            let base = (top + (row * h / height) as usize) * self.width as usize + left;
-            for col in 0..width {
-                let idx = (base + (col * w / width) as usize) * 3;
-                rgb.extend_from_slice(&self.rgb[idx..idx + 3]);
-            }
-        }
+        let rgb = downsample_rgb_box_fixed(
+            &self.rgb,
+            self.width as usize,
+            left,
+            top,
+            w as usize,
+            h as usize,
+            width as usize,
+            height as usize,
+        );
         let luma_grid_64x36_b64 = if roi.is_none() {
             compute_luma_grid_64x36_b64(&rgb, width, height)
         } else {
@@ -300,5 +431,57 @@ mod tests {
         assert!(f.verify_point(&g, 0., 0.).is_err());
         g.rgb.fill(12);
         assert!(f.verify_point(&g, -1., 0.).is_err());
+    }
+
+    #[test]
+    fn box_downsampling_preserves_one_px_strokes_exact_solids_and_dimensions() {
+        // 1) Solid colors remain exact across arbitrary non-integer ratios (4K -> 768 tiles)
+        let solid_rgb = vec![123u8, 45, 210].repeat(3840 * 2160);
+        let solid_down = downsample_rgb_box_fixed(&solid_rgb, 3840, 0, 0, 3840, 2160, 1152, 648);
+        assert_eq!(solid_down.len(), 1152 * 648 * 3);
+        assert!(solid_down.chunks_exact(3).all(|px| px == [123, 45, 210]));
+
+        // 2) 1px vertical & horizontal black strokes on white background NEVER vanish at 4K -> 1152x648
+        let mut f = frame();
+        f.rgb.fill(255);
+        // Place a 1px vertical line at x=9 (which nearest-neighbor col*3840/1152 completely skips!)
+        for y in 0..2160 {
+            let idx = (y * 3840 + 9) * 3;
+            f.rgb[idx..idx + 3].fill(0);
+        }
+        // Place a 1px horizontal line at y=9 (likewise skipped by nearest-neighbor row*2160/648)
+        for x in 0..3840 {
+            let idx = (9 * 3840 + x) * 3;
+            f.rgb[idx..idx + 3].fill(0);
+        }
+        let enc = f.encode(None, false).unwrap();
+        assert_eq!(enc.width, 1125);
+        assert_eq!(enc.height, 627);
+        assert!(enc.tiles <= 768);
+
+        let down = downsample_rgb_box_fixed(&f.rgb, 3840, 0, 0, 3840, 2160, 1125, 627);
+        // Column 2 covers [6.82, 10.24) and must darken significantly from 255
+        let col2_px = down[(100 * 1125 + 2) * 3];
+        assert!(col2_px < 200, "1px vertical stroke at x=9 vanished: luma={col2_px}");
+        // Row 2 covers [6.88, 10.33) and must darken significantly from 255
+        let row2_px = down[(2 * 1125 + 100) * 3];
+        assert!(row2_px < 200, "1px horizontal stroke at y=9 vanished: luma={row2_px}");
+
+        // 3) 2px small icon stroke inside an ROI subset stays isolated to the ROI
+        let mut roi_src = vec![240u8; 400 * 400 * 3];
+        for y in 120..122 {
+            for x in 140..160 {
+                let idx = (y * 400 + x) * 3;
+                roi_src[idx..idx + 3].copy_from_slice(&[20, 40, 220]);
+            }
+        }
+        let roi_down = downsample_rgb_box_fixed(&roi_src, 400, 100, 100, 200, 200, 60, 60);
+        assert_eq!(roi_down.len(), 60 * 60 * 3);
+        let min_r = roi_down
+            .chunks_exact(3)
+            .map(|px| px[0])
+            .min()
+            .unwrap();
+        assert!(min_r < 220, "2px stroke in ROI lost during downscale: min_r={min_r}");
     }
 }

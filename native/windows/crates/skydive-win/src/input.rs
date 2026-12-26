@@ -22,6 +22,8 @@ use windows::Win32::{
 pub fn key(name: &str) -> Result<VIRTUAL_KEY> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "cmd" | "command" | "super" | "meta" | "control" | "ctrl" => VK_CONTROL,
+        "win" | "lwin" => VK_LWIN,
+        "rwin" => VK_RWIN,
         "shift" => VK_SHIFT,
         "option" | "alt" => VK_MENU,
         "esc" | "escape" => VK_ESCAPE,
@@ -77,7 +79,10 @@ pub fn allowed_in_window(item: &Value) -> bool {
                 return false;
             };
             match keys.as_slice() {
-                [k] => !matches!(*k, VK_MENU | VK_CONTROL | VK_SHIFT | VK_INSERT),
+                [k] => !matches!(
+                    *k,
+                    VK_MENU | VK_CONTROL | VK_SHIFT | VK_INSERT | VK_LWIN | VK_RWIN
+                ),
                 [VK_SHIFT, VK_TAB] | [VK_CONTROL, VK_A] => true,
                 _ => false,
             }
@@ -94,6 +99,13 @@ fn restricted_session_rejects_external_actions() {
         "cmd+c",
         "ctrl+shift+esc",
         "shift+insert",
+        "win",
+        "lwin",
+        "rwin",
+        "win+d",
+        "win+tab",
+        "ctrl+win+right",
+        "rwin+e",
     ] {
         assert!(!allowed_in_window(
             &serde_json::json!({"verb":"press","args":[chord]})
@@ -106,7 +118,10 @@ fn restricted_session_rejects_external_actions() {
 }
 
 fn modifier(key: VIRTUAL_KEY) -> bool {
-    matches!(key, VK_SHIFT | VK_MENU | VK_CONTROL)
+    matches!(
+        key,
+        VK_SHIFT | VK_MENU | VK_CONTROL | VK_LWIN | VK_RWIN
+    )
 }
 fn physical(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
@@ -221,6 +236,8 @@ impl Button {
                         | VK_END
                         | VK_PRIOR
                         | VK_NEXT
+                        | VK_LWIN
+                        | VK_RWIN
                 ) {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
@@ -1296,11 +1313,26 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_use_pc_modifiers_without_windows_key() {
+    fn shortcuts_use_pc_modifiers_and_support_windows_keys() {
         for name in ["command", "cmd", "super", "meta", "Ctrl"] {
             assert_eq!(key(name), Ok(VK_CONTROL));
         }
-        for name in ["Win", "lwin", "rwin", "0x5b", "F25", "win+l"] {
+        assert_eq!(key("Win"), Ok(VK_LWIN));
+        assert_eq!(key("lwin"), Ok(VK_LWIN));
+        assert_eq!(key("rwin"), Ok(VK_RWIN));
+        assert!(modifier(VK_LWIN));
+        assert!(modifier(VK_RWIN));
+        assert_eq!(Button::Key(VK_LWIN).rank(), 2);
+        assert_eq!(Button::Key(VK_RWIN).rank(), 2);
+        let lwin_down = unsafe { Button::Key(VK_LWIN).event(true).Anonymous.ki };
+        let rwin_up = unsafe { Button::Key(VK_RWIN).event(false).Anonymous.ki };
+        assert_eq!(lwin_down.wVk, VK_LWIN);
+        assert!(lwin_down.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(!lwin_down.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(rwin_up.wVk, VK_RWIN);
+        assert!(rwin_up.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(rwin_up.dwFlags.contains(KEYEVENTF_KEYUP));
+        for name in ["0x5b", "F25", "win+l"] {
             assert!(key(name).is_err());
         }
         assert_eq!(key("f24"), Ok(VK_F24));

@@ -268,12 +268,16 @@ export class MultiDisplayComposition {
     const [w, h] = activeImageExtent(this.#image, effective);
     const gx = rx + (x / w) * rw;
     const gy = ry + (y / h) * rh;
-    // The model's grid includes the edge. The desktop uses half-open rectangles.
-    // Do not round the last point onto a neighboring display.
-    const multiple = this.#displays.length > 1;
+    // The model's grid includes the edge. Desktop coordinates are half-open
+    // `[rx, rx + rw) x [ry, ry + rh)`, so clamp unconditionally into
+    // `[rx, rx + rw - 1] x [ry, ry + rh - 1]` on both single and multi-display.
+    const maxX = rw >= 1 ? rx + rw - 1 : rx;
+    const maxY = rh >= 1 ? ry + rh - 1 : ry;
+    const clampedX = Math.min(Math.max(gx, rx), maxX);
+    const clampedY = Math.min(Math.max(gy, ry), maxY);
     return {
-      x: Math.round((multiple ? Math.min(gx, rx + rw - 1) : gx) * 100) / 100,
-      y: Math.round((multiple ? Math.min(gy, ry + rh - 1) : gy) * 100) / 100,
+      x: Math.min(Math.max(Math.round(clampedX * 100) / 100, rx), maxX),
+      y: Math.min(Math.max(Math.round(clampedY * 100) / 100, ry), maxY),
       displayId: this.#activeDisplayId,
     };
   }

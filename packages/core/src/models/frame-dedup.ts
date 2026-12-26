@@ -7,6 +7,9 @@ import type {
 } from "../context/prefix-ledger.js";
 
 export const LINGER_BLOB_PREFIX = "linger-blob://";
+export const DEFAULT_FRAME_DEDUP_MAX_BYTES = 24 * 1024 * 1024;
+export const DEFAULT_FRAME_DEDUP_MAX_ENTRIES = 128;
+export const DEFAULT_FRAME_DEDUP_TTL_MS = 105_000;
 const BLOB_KEY_HEX_LEN = 24;
 const BLOB_KEY_RE = /^[0-9a-f]{24}$/;
 const DATA_IMAGE_PREFIX = "data:image/";
@@ -83,19 +86,73 @@ function toKeySet(
   return forceKeys instanceof Set ? forceKeys : new Set<string>(forceKeys);
 }
 
+export interface FrameDedupClientOptions {
+  readonly maxBytes?: number;
+  readonly maxEntries?: number;
+  readonly ttlMs?: number;
+  readonly nowMs?: () => number;
+}
+
+interface ConfirmedBlobEntry {
+  lastAccessMs: number;
+  bytes: number;
+}
+
 /**
  * Per-session SHA-256 content-addressed image deduplication client for
- * self-hosted or tunnel inference gateways.
+ * self-hosted or tunnel inference gateways, bounded by client-side byte,
+ * entry-count, and sliding-TTL watermarks so evicted/expired keys are
+ * proactively re-inlined before hitting server limits.
  */
 export class FrameDedupClient {
-  private readonly confirmedKeys = new Set<string>();
+  private readonly maxBytes: number;
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly nowMs: () => number;
+  private readonly confirmedEntries = new Map<string, ConfirmedBlobEntry>();
+  private readonly pendingKeyBytes = new Map<string, number>();
+  private totalBytesValue = 0;
+
+  constructor(options: FrameDedupClientOptions = {}) {
+    this.maxBytes = Math.max(
+      1,
+      Math.floor(options.maxBytes ?? DEFAULT_FRAME_DEDUP_MAX_BYTES),
+    );
+    this.maxEntries = Math.max(
+      1,
+      Math.floor(options.maxEntries ?? DEFAULT_FRAME_DEDUP_MAX_ENTRIES),
+    );
+    this.ttlMs = Math.max(
+      1,
+      Math.floor(options.ttlMs ?? DEFAULT_FRAME_DEDUP_TTL_MS),
+    );
+    this.nowMs = options.nowMs ?? (() => Date.now());
+  }
 
   get confirmedCount(): number {
-    return this.confirmedKeys.size;
+    this.pruneExpired();
+    return this.confirmedEntries.size;
+  }
+
+  get confirmedBytes(): number {
+    this.pruneExpired();
+    return this.totalBytesValue;
   }
 
   hasKey(key: string): boolean {
-    return this.confirmedKeys.has(key);
+    this.pruneExpired();
+    return this.confirmedEntries.has(key);
+  }
+
+  pruneExpired(now = this.nowMs()): number {
+    let removed = 0;
+    for (const [key, entry] of this.confirmedEntries) {
+      if (now - entry.lastAccessMs >= this.ttlMs) {
+        this.deleteConfirmedEntry(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   /**
@@ -107,6 +164,9 @@ export class FrameDedupClient {
     messages: readonly ChatWireMessage[],
     forceKeys?: ReadonlySet<string> | readonly string[],
   ): DedupCompressResult {
+    const now = this.nowMs();
+    this.pruneExpired(now);
+
     const forceSet = toKeySet(forceKeys);
     const uploadedKeys: string[] = [];
     const uploadedSet = new Set<string>();
@@ -134,9 +194,12 @@ export class FrameDedupClient {
 
         const key = computeFrameBlobKey(url);
         const alreadyConfirmed =
-          this.confirmedKeys.has(key) && !forceSet.has(key);
+          this.confirmedEntries.has(key) && !forceSet.has(key);
 
         if (alreadyConfirmed || seenInBatch.has(key)) {
+          if (alreadyConfirmed) {
+            this.touchConfirmedEntry(key, now);
+          }
           if (!reusedSet.has(key)) {
             reusedSet.add(key);
             reusedKeys.push(key);
@@ -154,6 +217,7 @@ export class FrameDedupClient {
         }
 
         seenInBatch.add(key);
+        this.recordPendingBytes(key, url.length);
         if (!uploadedSet.has(key)) {
           uploadedSet.add(key);
           uploadedKeys.push(key);
@@ -185,22 +249,75 @@ export class FrameDedupClient {
     };
   }
 
-  confirmUploaded(keys: Iterable<string>): void {
+  recordConfirmed(key: string, bytes?: number): boolean {
+    if (key.length === 0) return false;
+    const now = this.nowMs();
+    this.pruneExpired(now);
+
+    const existing = this.confirmedEntries.get(key);
+    const pending = this.pendingKeyBytes.get(key);
+    this.pendingKeyBytes.delete(key);
+
+    const resolvedBytes =
+      typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 0
+        ? Math.floor(bytes)
+        : (existing?.bytes ?? pending ?? 0);
+
+    if (existing) {
+      this.deleteConfirmedEntry(key);
+    }
+
+    if (resolvedBytes > this.maxBytes) {
+      return false;
+    }
+
+    while (
+      this.confirmedEntries.size >= this.maxEntries ||
+      this.totalBytesValue + resolvedBytes > this.maxBytes
+    ) {
+      const oldestKey = this.confirmedEntries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.deleteConfirmedEntry(oldestKey);
+    }
+
+    this.confirmedEntries.set(key, {
+      lastAccessMs: now,
+      bytes: resolvedBytes,
+    });
+    this.totalBytesValue += resolvedBytes;
+    return true;
+  }
+
+  confirmUploaded(
+    keys: Iterable<string>,
+    keyBytes?: ReadonlyMap<string, number>,
+  ): void {
     for (const key of keys) {
       if (key.length > 0) {
-        this.confirmedKeys.add(key);
+        this.recordConfirmed(key, keyBytes?.get(key));
       }
+    }
+  }
+
+  refreshKeys(keys: Iterable<string>): void {
+    const now = this.nowMs();
+    this.pruneExpired(now);
+    for (const key of keys) {
+      this.touchConfirmedEntry(key, now);
     }
   }
 
   invalidateKeys(missingKeys: Iterable<string>): void {
     for (const key of missingKeys) {
-      this.confirmedKeys.delete(key);
+      this.deleteConfirmedEntry(key);
+      this.pendingKeyBytes.delete(key);
     }
   }
 
   reset(): void {
-    this.confirmedKeys.clear();
+    this.confirmedEntries.clear();
+    this.pendingKeyBytes.clear();
+    this.totalBytesValue = 0;
   }
 
   /**
@@ -223,6 +340,7 @@ export class FrameDedupClient {
       missingKeys = extractMissingKeysFrom409(response);
       if (!missingKeys) {
         this.confirmUploaded(first.uploadedKeys);
+        this.refreshKeys(first.reusedKeys);
         return response;
       }
     } catch (err: unknown) {
@@ -239,8 +357,37 @@ export class FrameDedupClient {
     const retryMissing = extractMissingKeysFrom409(retryResponse);
     if (!retryMissing) {
       this.confirmUploaded(retry.uploadedKeys);
+      this.refreshKeys(retry.reusedKeys);
     }
     return retryResponse;
+  }
+
+  private deleteConfirmedEntry(key: string): void {
+    const existing = this.confirmedEntries.get(key);
+    if (!existing) return;
+    this.confirmedEntries.delete(key);
+    this.totalBytesValue = Math.max(0, this.totalBytesValue - existing.bytes);
+  }
+
+  private touchConfirmedEntry(key: string, now: number): void {
+    const existing = this.confirmedEntries.get(key);
+    if (!existing) return;
+    this.confirmedEntries.delete(key);
+    existing.lastAccessMs = now;
+    this.confirmedEntries.set(key, existing);
+  }
+
+  private recordPendingBytes(key: string, bytes: number): void {
+    if (this.pendingKeyBytes.has(key)) {
+      this.pendingKeyBytes.delete(key);
+    }
+    this.pendingKeyBytes.set(key, bytes);
+    const cap = Math.max(256, this.maxEntries * 4);
+    while (this.pendingKeyBytes.size > cap) {
+      const oldest = this.pendingKeyBytes.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingKeyBytes.delete(oldest);
+    }
   }
 }
 

@@ -20,7 +20,11 @@ import {
   type TurnHistoryEntry,
 } from "../models/adapters.js";
 import { isDefaultFailoverError } from "../models/failover-adapter.js";
-import { FrameDedupClient } from "../models/frame-dedup.js";
+import {
+  computeFrameBlobKey,
+  FrameDedupClient,
+  isValidFrameBlobKey,
+} from "../models/frame-dedup.js";
 import {
   resolveProviderProfile,
   type ProviderCapabilityProfile,
@@ -89,6 +93,105 @@ export interface LiveModelFailoverInfo {
 
 export const DEFAULT_LIVE_MODEL_REQUEST_TIMEOUT_MS = 60_000;
 const FRAME_DEDUP_AUTO_PROBE_TIMEOUT_MS = 800;
+const MAX_PREENCODE_DATA_URL_BYTES = 4 * 1024 * 1024;
+const PREENCODE_SPEECH_MS_THRESHOLD = 450;
+const PREENCODE_STATIC_DIFF_THRESHOLD = 0.005;
+
+export type LiveGearKind =
+  | "fast"
+  | "slow"
+  | "slow_rescue"
+  | "prefill"
+  | "prefill_slow";
+
+export interface ContextOverflowRecoveryInfo {
+  readonly status: number;
+  readonly responseBody: string;
+  readonly messages: readonly ChatMessage[];
+  readonly gear: LiveGearKind;
+  readonly attempt: number;
+}
+
+export type ContextOverflowRecoveryHandler = (
+  info: ContextOverflowRecoveryInfo,
+) =>
+  | readonly ChatMessage[]
+  | undefined
+  | void
+  | Promise<readonly ChatMessage[] | undefined | void>;
+
+export interface PreencodeFrameOptions {
+  readonly signal?: AbortSignal;
+  readonly mimeType?: string;
+  /** True when post-action settle has completed and the loop is idle waiting on a turn. */
+  readonly idlePostSettle?: boolean;
+  /** Continuous speech duration in milliseconds (must be >= 450 ms alongside static diffRatio < 0.005). */
+  readonly continuousSpeechMs?: number;
+  /** Visual diff ratio between consecutive frames (must be < 0.005 during speech). */
+  readonly diffRatio?: number;
+  /** Optional `/v1/loads` idle probe verdict; `false` suppresses pre-encode. */
+  readonly serverIdle?: boolean;
+  /** Optional pre-formatted `data:image/...;base64,...` string. */
+  readonly dataUrl?: string;
+}
+
+export interface PreencodeFrameResult {
+  readonly ok: boolean;
+  readonly status:
+    | "ready"
+    | "skipped_hol_guard"
+    | "skipped_disabled"
+    | "skipped_busy"
+    | "skipped_too_large"
+    | "circuit_broken"
+    | "error";
+  readonly httpStatus?: number;
+  readonly imageId?: string;
+  readonly tokens?: number;
+  readonly cached?: boolean;
+}
+
+/**
+ * HOL-blocking guard predicate for `POST /v1/vision/preencode`:
+ * triggers ONLY when `(a)` idle post-settle OR `(b)` continuous speech >= 450 ms
+ * with static screen (`diffRatio < 0.005`), AND server load is not busy (`serverIdle !== false`).
+ */
+export function shouldTriggerPreencode(
+  opts: PreencodeFrameOptions = {},
+): boolean {
+  if (opts.serverIdle === false) return false;
+  if (opts.idlePostSettle === true) return true;
+  const speechMs = opts.continuousSpeechMs;
+  const diffRatio = opts.diffRatio;
+  return (
+    typeof speechMs === "number" &&
+    Number.isFinite(speechMs) &&
+    speechMs >= PREENCODE_SPEECH_MS_THRESHOLD &&
+    typeof diffRatio === "number" &&
+    Number.isFinite(diffRatio) &&
+    diffRatio >= 0 &&
+    diffRatio < PREENCODE_STATIC_DIFF_THRESHOLD
+  );
+}
+
+const CONTEXT_OVERFLOW_RE =
+  /context[_\s-]*(?:length|window|size)[_\s-]*(?:exceeded|overflow)|maximum context length|exceeds (?:the )?(?:available )?context|prompt is too long|too many tokens|exceeds (?:the )?max(?:imum)? (?:number of )?tokens|longer than the model'?s context|max_model_len|context_length_exceeded/i;
+
+export function isContextOverflowErrorMessage(errText: string): boolean {
+  return CONTEXT_OVERFLOW_RE.test(errText);
+}
+
+export class ContextOverflowError extends SkydiveModelError {
+  readonly status: number;
+  readonly responseBody: string;
+
+  constructor(status: number, message: string, responseBody = "") {
+    super("MODEL_REQUEST_FAILED", message);
+    this.name = "ContextOverflowError";
+    this.status = status;
+    this.responseBody = responseBody;
+  }
+}
 
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly params?: Partial<LiveParams>;
@@ -97,6 +200,7 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly fallbackAdapters?: readonly ModelAdapter[];
   readonly shouldFailover?: (err: unknown) => boolean;
   readonly onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   readonly detectTimeoutMs?: number;
@@ -108,10 +212,21 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly requestTimeoutMs?: number;
   /**
    * When `true`, compresses already-confirmed session frames into `linger-blob://<sha24>`
-   * with HTTP 409 incremental resend. When `undefined` (default), auto-probes loopback
-   * gateway `GET /health` non-blockingly (`linger_frame_dedup === true` or `dedup-gateway`).
+   * with HTTP 409 incremental resend. When `undefined` (default), auto-probes non-cloud
+   * endpoint `GET /health` non-blockingly (`x-linger-frame-dedup: 1` or `linger_frame_dedup === true`).
    */
   readonly frameDedup?: boolean;
+  /**
+   * Explicit `chat_template_kwargs.preserve_thinking` override.
+   * Defaults to `false` on `openai-chat` Qwen4 endpoints so Reflex/Arbiter
+   * prefix history remains deterministic when Slow reasoning isn't persisted.
+   */
+  readonly preserveThinking?: boolean;
+  /**
+   * Optional OpenAI `image_url.detail` (`"auto" | "low" | "high"`) injected when
+   * the message part does not specify its own `detail`.
+   */
+  readonly imageDetail?: "auto" | "low" | "high";
 }
 
 interface SseChatDelta {
@@ -191,22 +306,6 @@ export function sanitizeLiveAsciiHeaderField(raw: string | undefined): string {
 function normalizeBaseUrl(raw: string | undefined): string {
   if (!raw) return "";
   return raw.trim().replace(/\/+$/, "");
-}
-
-function isLoopbackBaseUrl(url: string): boolean {
-  if (!url) return false;
-  try {
-    const host = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return (
-      host === "127.0.0.1" ||
-      host === "localhost" ||
-      host === "::1" ||
-      host.endsWith(".localhost") ||
-      /^127(?:\.\d{1,3}){3}$/.test(host)
-    );
-  } catch {
-    return false;
-  }
 }
 
 function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean {
@@ -567,6 +666,9 @@ export function resolveLiveModelConfig(
  * limits eligible for primary -> fallback failover before tokens are yielded.
  */
 export function isLiveFailoverError(err: unknown): boolean {
+  if (err instanceof ContextOverflowError) {
+    return false;
+  }
   if (err instanceof LiveHttpStatusError) {
     return (
       err.status === 408 ||
@@ -975,11 +1077,14 @@ export class LiveModelClient implements LiveModel {
   readonly #sessionId: string;
   readonly #shouldFailover: (err: unknown) => boolean;
   readonly #onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
+  readonly #onContextOverflow?: ContextOverflowRecoveryHandler;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
   readonly #detectTimeoutMs: number;
   readonly #requestTimeoutMs: number;
   readonly #frameDedupOption: boolean | undefined;
+  readonly #preserveThinkingOption: boolean | undefined;
+  readonly #imageDetail: "auto" | "low" | "high" | undefined;
   readonly #frameDedupClient = new FrameDedupClient();
 
   #endpoints: ResolvedLiveModelConfig[];
@@ -991,10 +1096,14 @@ export class LiveModelClient implements LiveModel {
   #detectedMaxModelLen: number | undefined;
   readonly #probedDedupOrigins = new Set<string>();
   readonly #autoDetectedDedupOrigins = new Set<string>();
+  readonly #probedWithoutDedupOrigins = new Set<string>();
+  readonly #disabledDedupOrigins = new Set<string>();
+  readonly #disabledPreencodeOrigins = new Set<string>();
   readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
+  readonly #unsupportedPreserveThinkingEndpoints = new Set<string>();
   readonly #unitTemperatureThinkingEndpoints = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
@@ -1004,6 +1113,7 @@ export class LiveModelClient implements LiveModel {
       `s_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.#shouldFailover = options.shouldFailover ?? isLiveFailoverError;
     this.#onFailover = options.onFailover;
+    this.#onContextOverflow = options.onContextOverflow;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
@@ -1014,6 +1124,8 @@ export class LiveModelClient implements LiveModel {
         ? Math.round(rawReqTimeout)
         : 0;
     this.#frameDedupOption = options.frameDedup;
+    this.#preserveThinkingOption = options.preserveThinking;
+    this.#imageDetail = options.imageDetail;
     this.#endpoints = this.#buildEndpoints(options);
   }
 
@@ -1076,9 +1188,13 @@ export class LiveModelClient implements LiveModel {
       this.#unsupportedSlowReasoningEffortEndpoints.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
+      this.#unsupportedPreserveThinkingEndpoints.clear();
       this.#unitTemperatureThinkingEndpoints.clear();
       this.#probedDedupOrigins.clear();
       this.#autoDetectedDedupOrigins.clear();
+      this.#probedWithoutDedupOrigins.clear();
+      this.#disabledDedupOrigins.clear();
+      this.#disabledPreencodeOrigins.clear();
       this.#frameDedupClient.reset();
     }
     return nextPrimary;
@@ -1378,6 +1494,147 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  /**
+   * Sends a single screenshot frame to `POST {baseUrl}/v1/vision/preencode`
+   * during idle post-settle or static-speech windows (HOL-blocking guard) so
+   * the vision encoder populates its session store ahead of the next turn.
+   */
+  async preencodeFrame(
+    jpegBytes: Uint8Array,
+    optsOrSignal?: PreencodeFrameOptions | AbortSignal,
+  ): Promise<PreencodeFrameResult> {
+    const isAbortSignal = (
+      val: PreencodeFrameOptions | AbortSignal,
+    ): val is AbortSignal =>
+      val instanceof AbortSignal ||
+      ("aborted" in val && typeof val.aborted === "boolean");
+    const opts: PreencodeFrameOptions =
+      optsOrSignal === undefined
+        ? {}
+        : isAbortSignal(optsOrSignal)
+          ? { signal: optsOrSignal }
+          : optsOrSignal;
+
+    const hasHolFields =
+      opts.idlePostSettle !== undefined ||
+      opts.continuousSpeechMs !== undefined ||
+      opts.diffRatio !== undefined ||
+      opts.serverIdle !== undefined;
+    if (hasHolFields && !shouldTriggerPreencode(opts)) {
+      return { ok: false, status: "skipped_hol_guard" };
+    }
+
+    const cfg = this.resolvedConfig;
+    if (
+      this.#frameDedupOption === false ||
+      cfg.transport !== "http" ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      this.#isPublicCloudHost(cfg.baseUrl)
+    ) {
+      return { ok: false, status: "skipped_disabled" };
+    }
+
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin) {
+      return { ok: false, status: "skipped_disabled" };
+    }
+    if (
+      this.#disabledPreencodeOrigins.has(origin) ||
+      this.#disabledDedupOrigins.has(origin)
+    ) {
+      return { ok: false, status: "circuit_broken" };
+    }
+    if (
+      this.#frameDedupOption === undefined &&
+      this.#probedWithoutDedupOrigins.has(origin)
+    ) {
+      return { ok: false, status: "skipped_disabled" };
+    }
+
+    const mimeType = opts.mimeType || "image/jpeg";
+    const dataUrl =
+      opts.dataUrl ??
+      `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`;
+    if (dataUrl.length > MAX_PREENCODE_DATA_URL_BYTES) {
+      return { ok: false, status: "skipped_too_large" };
+    }
+
+    const preencodeUrl = this.#buildPreencodeUrl(cfg.baseUrl);
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const timeoutController = new AbortController();
+    const timer = setTimeout(
+      () => timeoutController.abort(),
+      Math.max(500, this.#detectTimeoutMs),
+    );
+    timer.unref?.();
+    const combinedSignal = opts.signal
+      ? AbortSignal.any([opts.signal, timeoutController.signal])
+      : timeoutController.signal;
+
+    try {
+      const res = await fetchFn(preencodeUrl, {
+        method: "POST",
+        headers: this.#buildHeaders(cfg),
+        body: JSON.stringify({
+          model: cfg.model,
+          image_url: dataUrl,
+        }),
+        signal: combinedSignal,
+      });
+
+      if (res.status === 404 || res.status === 403) {
+        this.#disabledPreencodeOrigins.add(origin);
+        this.#disabledDedupOrigins.add(origin);
+        this.#autoDetectedDedupOrigins.delete(origin);
+        return { ok: false, status: "circuit_broken", httpStatus: res.status };
+      }
+      if (res.status === 503) {
+        this.#disabledPreencodeOrigins.add(origin);
+        return { ok: false, status: "circuit_broken", httpStatus: res.status };
+      }
+      if (res.status === 429) {
+        return { ok: false, status: "skipped_busy", httpStatus: 429 };
+      }
+      if (!res.ok) {
+        return { ok: false, status: "error", httpStatus: res.status };
+      }
+
+      const json = (await res.json().catch(() => null)) as {
+        readonly status?: unknown;
+        readonly image_id?: unknown;
+        readonly tokens?: unknown;
+        readonly cached?: unknown;
+      } | null;
+
+      const localKey = computeFrameBlobKey(dataUrl);
+      const serverImageId =
+        typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
+          ? json.image_id
+          : undefined;
+      this.#frameDedupClient.recordConfirmed(localKey, dataUrl.length);
+      if (serverImageId && serverImageId !== localKey) {
+        this.#frameDedupClient.recordConfirmed(serverImageId, dataUrl.length);
+      }
+      if (this.#frameDedupOption === undefined) {
+        this.#autoDetectedDedupOrigins.add(origin);
+      }
+
+      return {
+        ok: true,
+        status: "ready",
+        httpStatus: res.status,
+        imageId: serverImageId ?? localKey,
+        ...(typeof json?.tokens === "number" ? { tokens: json.tokens } : {}),
+        ...(typeof json?.cached === "boolean" ? { cached: json.cached } : {}),
+      };
+    } catch {
+      return { ok: false, status: "error" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // -------------------------------------------------------------------------
 
   #buildEndpoints(options: LiveModelClientOptions): ResolvedLiveModelConfig[] {
@@ -1430,17 +1687,43 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  #isPublicCloudHost(baseUrl: string): boolean {
+    if (!baseUrl) return true;
+    const lower = baseUrl.toLowerCase();
+    return (
+      lower.includes("api.openai.com") ||
+      lower.includes("generativelanguage.googleapis.com") ||
+      lower.includes("api.x.ai") ||
+      lower.includes("api.anthropic.com") ||
+      lower.includes("opencode.ai")
+    );
+  }
+
+  #buildPreencodeUrl(baseUrl: string): string {
+    const clean = normalizeBaseUrl(baseUrl);
+    if (clean.endsWith("/v1")) {
+      return `${clean}/vision/preencode`;
+    }
+    return `${clean}/v1/vision/preencode`;
+  }
+
   #maybeProbeLoopbackFrameDedup(cfg: ResolvedLiveModelConfig): void {
     if (
       this.#frameDedupOption !== undefined ||
       cfg.transport !== "http" ||
       cfg.fetchFn !== undefined ||
-      !isLoopbackBaseUrl(cfg.baseUrl)
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      this.#isPublicCloudHost(cfg.baseUrl)
     ) {
       return;
     }
     const origin = this.#resolveOriginKey(cfg.baseUrl);
-    if (!origin || this.#probedDedupOrigins.has(origin)) {
+    if (
+      !origin ||
+      this.#probedDedupOrigins.has(origin) ||
+      this.#disabledDedupOrigins.has(origin)
+    ) {
       return;
     }
     this.#probedDedupOrigins.add(origin);
@@ -1474,7 +1757,9 @@ export class LiveModelClient implements LiveModel {
           json?.service === "linger-skydive-dedup-gateway"
         ) {
           this.#autoDetectedDedupOrigins.add(origin);
+          return;
         }
+        this.#probedWithoutDedupOrigins.add(origin);
       } catch {
         // Non-blocking best-effort probe: silently ignore non-gateway servers.
       } finally {
@@ -1487,26 +1772,76 @@ export class LiveModelClient implements LiveModel {
     if (
       this.#frameDedupOption === false ||
       !cfg.baseUrl ||
-      cfg.wireProtocol !== "openai-chat"
+      cfg.wireProtocol !== "openai-chat" ||
+      this.#isPublicCloudHost(cfg.baseUrl)
     ) {
+      return false;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#disabledDedupOrigins.has(origin)) {
       return false;
     }
     if (this.#frameDedupOption !== true) {
-      const origin = this.#resolveOriginKey(cfg.baseUrl);
-      if (!origin || !this.#autoDetectedDedupOrigins.has(origin)) {
+      if (!this.#autoDetectedDedupOrigins.has(origin)) {
         return false;
       }
     }
-    const lower = cfg.baseUrl.toLowerCase();
-    if (
-      lower.includes("api.openai.com") ||
-      lower.includes("generativelanguage.googleapis.com") ||
-      lower.includes("api.x.ai") ||
-      lower.includes("api.anthropic.com")
-    ) {
-      return false;
-    }
     return true;
+  }
+
+  #applyImageDetail(messages: readonly ChatMessage[]): readonly ChatMessage[] {
+    if (this.#imageDetail === undefined) {
+      return messages;
+    }
+    return messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      let changed = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const existingDetail = (
+          part.image_url as { readonly detail?: "auto" | "low" | "high" }
+        ).detail;
+        if (existingDetail !== undefined) return part;
+        changed = true;
+        return {
+          type: "image_url",
+          image_url: {
+            ...part.image_url,
+            detail: this.#imageDetail,
+          } as ChatContentPart extends { type: "image_url"; image_url: infer U }
+            ? U
+            : never,
+        };
+      });
+      return changed ? { ...msg, content: nextParts } : msg;
+    });
+  }
+
+  #stripBlobKeysForRawFallback(
+    messages: readonly ChatMessage[],
+  ): readonly ChatMessage[] {
+    return messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+        };
+        if (imgUrl.blob_key === undefined) {
+          return part;
+        }
+        return {
+          type: "image_url",
+          image_url: {
+            url: imgUrl.url,
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+          },
+        };
+      });
+      return { ...msg, content: nextParts };
+    });
   }
 
   #compressImagesForDedup(
@@ -1627,6 +1962,7 @@ export class LiveModelClient implements LiveModel {
     omitChatTemplateKwargs = false,
     forceUnitTemperature = false,
     maxTokensOverride?: number,
+    omitPreserveThinking = false,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -1652,6 +1988,9 @@ export class LiveModelClient implements LiveModel {
     const skipChatTemplateKwargs =
       omitChatTemplateKwargs ||
       this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
+    const skipPreserveThinking =
+      omitPreserveThinking ||
+      this.#unsupportedPreserveThinkingEndpoints.has(endpointKey);
     const useChatTemplate =
       !skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg);
 
@@ -1688,12 +2027,20 @@ export class LiveModelClient implements LiveModel {
 
     if (useChatTemplate) {
       const isDeepSeek = /deepseek/i.test(cfg.model);
+      const isQwen4 = /\bqwen[-_]?4\b|qwen4/i.test(cfg.model);
       const templateKwargs: Record<string, unknown> = {
         enable_thinking: isSlowTemplate,
         ...(isDeepSeek
           ? { thinking_mode: isSlowTemplate ? "thinking" : "chat" }
           : {}),
       };
+      if (
+        !skipPreserveThinking &&
+        (this.#preserveThinkingOption !== undefined || isQwen4)
+      ) {
+        templateKwargs.preserve_thinking =
+          this.#preserveThinkingOption ?? false;
+      }
       if (isSlowTemplate && !skipReasoningEffort) {
         templateKwargs.reasoning_effort = this.#params.slowReasoningEffort;
         if (!isDeepSeek) {
@@ -1848,6 +2195,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     omitTemperature: boolean,
     maxTokensOverride?: number,
+    omitCacheControl = false,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -1930,13 +2278,39 @@ export class LiveModelClient implements LiveModel {
       });
     }
 
+    if (!omitCacheControl && converted.length >= 2) {
+      const stableTurn = converted[converted.length - 2];
+      if (stableTurn && stableTurn.content.length > 0) {
+        const lastIdx = stableTurn.content.length - 1;
+        const lastBlock = stableTurn.content[lastIdx];
+        if (lastBlock) {
+          stableTurn.content[lastIdx] = {
+            ...lastBlock,
+            cache_control: { type: "ephemeral" },
+          };
+        }
+      }
+    }
+
     const system = systemBlocks.join("\n\n");
     return {
       model: cfg.model,
       max_tokens: maxTokens,
       stream: true,
       ...(!omitTemperature ? { temperature } : {}),
-      ...(system ? { system } : {}),
+      ...(system
+        ? {
+            system: omitCacheControl
+              ? system
+              : [
+                  {
+                    type: "text",
+                    text: system,
+                    cache_control: { type: "ephemeral" },
+                  },
+                ],
+          }
+        : {}),
       messages: converted,
     };
   }
@@ -1993,12 +2367,17 @@ export class LiveModelClient implements LiveModel {
         : signal;
 
     try {
+      let activeMessages: readonly ChatMessage[] = messages;
+      let omitTemperature = false;
+      let omitCacheControl = false;
+      let didContextOverflowRetry = false;
       let body = this.#buildAnthropicMessagesBody(
         cfg,
-        messages,
+        activeMessages,
         gear,
-        false,
+        omitTemperature,
         maxTokensOverride,
+        omitCacheControl,
       );
       resetIdleTimer();
       let response = await fetchFn(url, {
@@ -2009,31 +2388,78 @@ export class LiveModelClient implements LiveModel {
       });
       resetIdleTimer();
 
-      if (!response.ok && response.status === 400 && "temperature" in body) {
+      for (
+        let attempt = 0;
+        attempt < 3 && !response.ok && response.status === 400;
+        attempt += 1
+      ) {
         const errText = await response.text().catch(() => "");
-        if (/temperature/i.test(errText)) {
-          body = this.#buildAnthropicMessagesBody(
-            cfg,
-            messages,
-            gear,
-            true,
-            maxTokensOverride,
+        if (isContextOverflowErrorMessage(errText)) {
+          if (!didContextOverflowRetry && this.#onContextOverflow) {
+            const compacted = await this.#onContextOverflow({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              body = this.#buildAnthropicMessagesBody(
+                cfg,
+                activeMessages,
+                gear,
+                omitTemperature,
+                maxTokensOverride,
+                omitCacheControl,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(body),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `Anthropic messages failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
           );
-          resetIdleTimer();
-          response = await fetchFn(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-            signal: requestSignal,
-          });
-          resetIdleTimer();
-        } else {
+        }
+
+        const rejectTemp = "temperature" in body && /temperature/i.test(errText);
+        const rejectCacheControl: boolean =
+          !omitCacheControl && /cache_control/i.test(errText);
+        if (!rejectTemp && !rejectCacheControl) {
           throw new LiveHttpStatusError(
             response.status,
             `Anthropic messages failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
             errText,
           );
         }
+        omitTemperature = omitTemperature || rejectTemp;
+        omitCacheControl = omitCacheControl || rejectCacheControl;
+        body = this.#buildAnthropicMessagesBody(
+          cfg,
+          activeMessages,
+          gear,
+          omitTemperature,
+          maxTokensOverride,
+          omitCacheControl,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
       }
 
       if (!response.ok) {
@@ -2297,9 +2723,16 @@ export class LiveModelClient implements LiveModel {
           if (part.type === "text") {
             parts.push({ type: "input_text", text: part.text });
           } else if (part.type === "image_url") {
+            const existingDetail = (
+              part.image_url as { readonly detail?: "auto" | "low" | "high" }
+            ).detail;
+            const effectiveDetail = existingDetail ?? this.#imageDetail;
             parts.push({
               type: "input_image",
               image_url: part.image_url.url,
+              ...(effectiveDetail !== undefined
+                ? { detail: effectiveDetail }
+                : {}),
             });
           }
         }
@@ -2457,18 +2890,20 @@ export class LiveModelClient implements LiveModel {
     };
 
     try {
+      let activeMessages: readonly ChatMessage[] = messages;
       let omitReasoning = false;
       let omitTextFormat = false;
       let omitTemperature = false;
       let omitStore = false;
       let rejectedReasoning = false;
       let rejectedTextFormat = false;
+      let didContextOverflowRetry = false;
       const endpointKey = this.#endpointKey(cfg);
       const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
 
       let currentBody = this.#buildOpenAiResponsesBody(
         cfg,
-        messages,
+        activeMessages,
         gear,
         omitReasoning,
         omitTextFormat,
@@ -2492,6 +2927,45 @@ export class LiveModelClient implements LiveModel {
         attempt += 1
       ) {
         const errText = await response.text().catch(() => "");
+        if (isContextOverflowErrorMessage(errText)) {
+          if (!didContextOverflowRetry && this.#onContextOverflow) {
+            const compacted = await this.#onContextOverflow({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              currentBody = this.#buildOpenAiResponsesBody(
+                cfg,
+                activeMessages,
+                gear,
+                omitReasoning,
+                omitTextFormat,
+                omitTemperature,
+                omitStore,
+                maxTokensOverride,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(currentBody),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `OpenAI Responses failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
         const rejectTemperature =
           "temperature" in currentBody && /temperature/i.test(errText);
         const rejectStore = "store" in currentBody && /\bstore\b/i.test(errText);
@@ -2773,17 +3247,34 @@ export class LiveModelClient implements LiveModel {
       let omitStreamOptions = false;
       let omitResponseFormat = false;
       let omitChatTemplateKwargs = false;
+      let omitPreserveThinking = false;
       let forceUnitTemperature = false;
       let rejectedChatTemplateKwargs = false;
+      let rejectedPreserveThinking = false;
       let rejectedEffort = false;
       let rejectedResponseFormat = false;
       let rejectedUnitTemp = false;
+      let didContextOverflowRetry = false;
       const endpointKey = this.#endpointKey(cfg);
+      const origin = this.#resolveOriginKey(cfg.baseUrl);
 
-      const initialDedup = this.#compressImagesForDedup(cfg, messages);
+      let activeMessages: readonly ChatMessage[] = messages;
+      let preparedMessages = this.#applyImageDetail(activeMessages);
+      const initialDedup = this.#compressImagesForDedup(cfg, preparedMessages);
       let wireMessages = initialDedup.messages;
       let uploadedKeys = initialDedup.uploadedKeys;
-      const dedupActive = initialDedup.enabled;
+      let dedupActive = initialDedup.enabled;
+
+      const buildAttemptHeaders = (): Record<string, string> => {
+        const nextHeaders: Record<string, string> = { ...headers };
+        if (dedupActive) {
+          nextHeaders["x-skydive-frames"] = "1";
+        } else {
+          delete nextHeaders["x-skydive-frames"];
+          delete nextHeaders["X-Skydive-Frames"];
+        }
+        return nextHeaders;
+      };
 
       let currentBody = this.#buildRequestBody(
         cfg,
@@ -2795,19 +3286,22 @@ export class LiveModelClient implements LiveModel {
         omitChatTemplateKwargs,
         forceUnitTemperature,
         maxTokensOverride,
+        omitPreserveThinking,
       );
 
       resetIdleTimer();
       let response = await fetchFn(url, {
         method: "POST",
-        headers,
+        headers: buildAttemptHeaders(),
         body: JSON.stringify(currentBody),
         signal: requestSignal,
       });
       resetIdleTimer();
 
       // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):
-      // invalidate ONLY the missing keys and re-hydrate those specific frames once.
+      // - non-empty missingKeys: invalidate ONLY those keys and re-hydrate once with X-Skydive-Frames: 1.
+      // - empty missingKeys: reset dedup client, strip X-Skydive-Frames + blob_key, send raw inline messages,
+      //   and trip origin dedup circuit-breaker so subsequent turns never loop on 409.
       if (!response.ok && response.status === 409 && dedupActive) {
         const bodyJson = (await response.json().catch(() => null)) as {
           readonly missingKeys?: readonly unknown[];
@@ -2821,14 +3315,23 @@ export class LiveModelClient implements LiveModel {
           : [];
         if (parsedMissing.length > 0) {
           this.#frameDedupClient.invalidateKeys(parsedMissing);
+          const retried = this.#compressImagesForDedup(
+            cfg,
+            preparedMessages,
+            new Set(parsedMissing),
+          );
+          wireMessages = retried.messages;
+          uploadedKeys = retried.uploadedKeys;
         } else {
           this.#frameDedupClient.reset();
+          if (origin) {
+            this.#disabledDedupOrigins.add(origin);
+            this.#autoDetectedDedupOrigins.delete(origin);
+          }
+          dedupActive = false;
+          uploadedKeys = [];
+          wireMessages = this.#stripBlobKeysForRawFallback(preparedMessages);
         }
-        const forceSet =
-          parsedMissing.length > 0 ? new Set(parsedMissing) : undefined;
-        const retried = this.#compressImagesForDedup(cfg, messages, forceSet);
-        wireMessages = retried.messages;
-        uploadedKeys = retried.uploadedKeys;
         currentBody = this.#buildRequestBody(
           cfg,
           wireMessages,
@@ -2839,11 +3342,12 @@ export class LiveModelClient implements LiveModel {
           omitChatTemplateKwargs,
           forceUnitTemperature,
           maxTokensOverride,
+          omitPreserveThinking,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",
-          headers,
+          headers: buildAttemptHeaders(),
           body: JSON.stringify(currentBody),
           signal: requestSignal,
         });
@@ -2851,23 +3355,88 @@ export class LiveModelClient implements LiveModel {
       }
 
       // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
-      // `chat_template_kwargs`, `response_format`, `reasoning_effort`, `temperature`, or `stream_options` with HTTP 400.
+      // `chat_template_kwargs`, `preserve_thinking`, `response_format`, `reasoning_effort`,
+      // `temperature`, or `stream_options` with HTTP 400 — or invoke `onContextOverflow` on
+      // context-overflow 400 before throwing `ContextOverflowError`.
       for (
         let attempt = 0;
         attempt < 3 && !response.ok && response.status === 400;
         attempt += 1
       ) {
         const errText = await response.text().catch(() => "");
+        if (isContextOverflowErrorMessage(errText)) {
+          if (!didContextOverflowRetry && this.#onContextOverflow) {
+            const compacted = await this.#onContextOverflow({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              preparedMessages = this.#applyImageDetail(activeMessages);
+              const nextDedup = this.#compressImagesForDedup(
+                cfg,
+                preparedMessages,
+              );
+              wireMessages = nextDedup.enabled
+                ? nextDedup.messages
+                : this.#stripBlobKeysForRawFallback(preparedMessages);
+              uploadedKeys = nextDedup.uploadedKeys;
+              dedupActive = nextDedup.enabled;
+              currentBody = this.#buildRequestBody(
+                cfg,
+                wireMessages,
+                gear,
+                omitReasoningEffort,
+                omitStreamOptions,
+                omitResponseFormat,
+                omitChatTemplateKwargs,
+                forceUnitTemperature,
+                maxTokensOverride,
+                omitPreserveThinking,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers: buildAttemptHeaders(),
+                body: JSON.stringify(currentBody),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `Chat completion failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
+
         const sentStreamOpts = "stream_options" in currentBody;
         const sentResponseFormat = "response_format" in currentBody;
         const sentReasoningEffort = "reasoning_effort" in currentBody;
         const sentChatTemplateKwargs = "chat_template_kwargs" in currentBody;
+        const sentPreserveThinking =
+          sentChatTemplateKwargs &&
+          typeof currentBody.chat_template_kwargs === "object" &&
+          currentBody.chat_template_kwargs !== null &&
+          "preserve_thinking" in
+            (currentBody.chat_template_kwargs as Record<string, unknown>);
         const sentSubUnitTemp =
           typeof currentBody.temperature === "number" &&
           currentBody.temperature < 1;
 
+        const rejectPreserveThinking: boolean =
+          sentPreserveThinking &&
+          !omitPreserveThinking &&
+          /preserve_thinking/i.test(errText);
         const rejectChatTemplateKwargs =
           sentChatTemplateKwargs &&
+          !rejectPreserveThinking &&
           (/chat_template_kwargs|enable_thinking/i.test(errText) ||
             (!/reasoning_effort|response_format|stream_options|temperature/i.test(
               errText,
@@ -2886,19 +3455,23 @@ export class LiveModelClient implements LiveModel {
         const rejectEffort =
           sentReasoningEffort &&
           (/reasoning_effort/i.test(errText) ||
-            (!rejectChatTemplateKwargs &&
+            (!rejectPreserveThinking &&
+              !rejectChatTemplateKwargs &&
               !rejectStreamOpts &&
               !rejectResponseFormat &&
               !rejectUnitTemp));
         const rejectGenericResponseFormat =
           gear === "slow" &&
           sentResponseFormat &&
+          !rejectPreserveThinking &&
           !rejectChatTemplateKwargs &&
           !rejectStreamOpts &&
           !rejectResponseFormat &&
           !rejectUnitTemp &&
           !rejectEffort;
 
+        const nextOmitPreserveThinking: boolean =
+          omitPreserveThinking || rejectPreserveThinking;
         const nextOmitChatTemplateKwargs: boolean =
           omitChatTemplateKwargs || rejectChatTemplateKwargs;
         const nextOmitStreamOpts: boolean =
@@ -2912,6 +3485,7 @@ export class LiveModelClient implements LiveModel {
           forceUnitTemperature || rejectUnitTemp;
 
         if (
+          nextOmitPreserveThinking === omitPreserveThinking &&
           nextOmitChatTemplateKwargs === omitChatTemplateKwargs &&
           nextOmitStreamOpts === omitStreamOptions &&
           nextOmitResponseFormat === omitResponseFormat &&
@@ -2925,6 +3499,8 @@ export class LiveModelClient implements LiveModel {
           );
         }
 
+        rejectedPreserveThinking =
+          rejectedPreserveThinking || rejectPreserveThinking;
         rejectedChatTemplateKwargs =
           rejectedChatTemplateKwargs || rejectChatTemplateKwargs;
         rejectedEffort = rejectedEffort || rejectEffort;
@@ -2934,6 +3510,7 @@ export class LiveModelClient implements LiveModel {
           rejectGenericResponseFormat;
         rejectedUnitTemp = rejectedUnitTemp || rejectUnitTemp;
 
+        omitPreserveThinking = nextOmitPreserveThinking;
         omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
         omitStreamOptions = nextOmitStreamOpts;
         omitResponseFormat = nextOmitResponseFormat;
@@ -2949,16 +3526,21 @@ export class LiveModelClient implements LiveModel {
           omitResponseFormat,
           omitChatTemplateKwargs,
           forceUnitTemperature,
+          maxTokensOverride,
+          omitPreserveThinking,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",
-          headers,
+          headers: buildAttemptHeaders(),
           body: JSON.stringify(currentBody),
           signal: requestSignal,
         });
         resetIdleTimer();
         if (response.ok) {
+          if (rejectedPreserveThinking) {
+            this.#unsupportedPreserveThinkingEndpoints.add(endpointKey);
+          }
           if (rejectedChatTemplateKwargs) {
             this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
           }

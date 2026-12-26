@@ -386,6 +386,7 @@ public struct ActionSettlerStateMachine: Sendable {
     public let enable80msSettlerQuietWindow: Bool
     public let quietWindowMs: Double
     public let noisyAnimationCapMs: Double
+    public let fastSettleQuietMs: Double?
 
     public private(set) var sawBaselineChange: Bool = false
     public private(set) var sawRelevantAXEvent: Bool = false
@@ -405,6 +406,18 @@ public struct ActionSettlerStateMachine: Sendable {
     /// Quiet silence alone NEVER proves an action succeeded (`quiet != success`).
     public var verifiedActionEffect: Bool {
         sawBaselineChange || sawRelevantAXEvent
+    }
+
+    /// True when at least one valid post-action frame has shown a verified action
+    /// effect (`sawBaselineChange || sawRelevantAXEvent`) and web loading is idle,
+    /// allowing a 1-frame fast settle if `SCStream` emits no subsequent frame.
+    public var canFastSettleOnSingleFrame: Bool {
+        !isWebLoading && verifiedActionEffect && lastFrameSeq > 0 && stableCount >= 1 && lastCaptureMs.isFinite
+    }
+
+    public var fastSettleDeadlineMs: Double? {
+        guard canFastSettleOnSingleFrame, let quietMs = fastSettleQuietMs else { return nil }
+        return lastCaptureMs + quietMs
     }
 
     public var caseCategory: SettlerCaseCategory {
@@ -443,7 +456,8 @@ public struct ActionSettlerStateMachine: Sendable {
         strongLocalizedCellDeltaThreshold: Int = 28,
         minStrongLocalizedCells: Int = 6,
         enable80msSettlerQuietWindow: Bool = false,
-        noisyAnimationCapMs: Double = 600.0
+        noisyAnimationCapMs: Double = 600.0,
+        fastSettleQuietMs: Double? = 45.0
     ) {
         self.baselineGrid = baselineGrid
         self.targetPID = targetPID
@@ -459,6 +473,7 @@ public struct ActionSettlerStateMachine: Sendable {
         self.enable80msSettlerQuietWindow = enable80msSettlerQuietWindow
         self.quietWindowMs = enable80msSettlerQuietWindow ? 80.0 : 120.0
         self.noisyAnimationCapMs = max(120.0, noisyAnimationCapMs)
+        self.fastSettleQuietMs = fastSettleQuietMs.map { max(0.0, $0) }
     }
 
     public mutating func setWebLoading(_ loading: Bool) {
@@ -571,7 +586,7 @@ public struct ActionSettlerStateMachine: Sendable {
                     )
                 }
             } else if sawRelevantAXEvent {
-                // Relevant AX event arrived; still require stability across frames.
+                // Relevant AX event arrived; still require stability across frames unless 1-frame settle requested.
                 if let prev = previousFrameGrid, isStepStable(from: prev, to: grid) {
                     stableCount += 1
                     if stableCount >= requiredStableFrames {
@@ -580,6 +595,9 @@ public struct ActionSettlerStateMachine: Sendable {
                 } else {
                     previousFrameGrid = grid
                     stableCount = 1
+                    if requiredStableFrames <= 1 {
+                        return .settled(reason: .axAndFrames, settledFrameSeq: frameSeq, settleMs: elapsed)
+                    }
                 }
             }
             return .pending
@@ -610,6 +628,22 @@ public struct ActionSettlerStateMachine: Sendable {
 
     public func checkTimeout(nowMs: Double) -> ActionSettleDecision {
         let elapsed = max(0.0, nowMs - startedAtMs)
+        if canFastSettleOnSingleFrame {
+            if let fastDeadline = fastSettleDeadlineMs, nowMs >= fastDeadline {
+                return .settled(
+                    reason: sawRelevantAXEvent ? .axAndFrames : .framesStable,
+                    settledFrameSeq: lastFrameSeq,
+                    settleMs: elapsed
+                )
+            }
+            if elapsed >= timeoutMs {
+                return .settled(
+                    reason: sawRelevantAXEvent ? .axAndFrames : .framesStable,
+                    settledFrameSeq: lastFrameSeq,
+                    settleMs: elapsed
+                )
+            }
+        }
         if elapsed >= timeoutMs {
             return .timedOut(elapsed: elapsed)
         }
@@ -716,7 +750,8 @@ public struct PreArmedActionSettler: Sendable {
         armedAtMs: Double,
         timeoutMs: Double,
         requiredStableFrames: Int = 2,
-        enable80msSettlerQuietWindow: Bool = false
+        enable80msSettlerQuietWindow: Bool = false,
+        fastSettleQuietMs: Double? = 45.0
     ) {
         self.cmdId = cmdId
         self.cancelGeneration = cancelGeneration
@@ -728,8 +763,13 @@ public struct PreArmedActionSettler: Sendable {
             startedAtMs: armedAtMs,
             timeoutMs: timeoutMs,
             requiredStableFrames: requiredStableFrames,
-            enable80msSettlerQuietWindow: enable80msSettlerQuietWindow
+            enable80msSettlerQuietWindow: enable80msSettlerQuietWindow,
+            fastSettleQuietMs: fastSettleQuietMs
         )
+    }
+
+    public mutating func setWebLoading(_ loading: Bool) {
+        stateMachine.setWebLoading(loading)
     }
 
     public mutating func recordAXEvent(_ event: ObservedAXEvent) {
@@ -792,8 +832,7 @@ public struct PreArmedActionSettler: Sendable {
 final class ActionReceiptWaiter: @unchecked Sendable {
     let commandID: String
     let frameGen: UInt64
-    private let lock = NSLock()
-    private let ready = DispatchSemaphore(value: 0)
+    private let condition = NSCondition()
     private var settler: PreArmedActionSettler
     private var decision = ActionSettleDecision.pending
     private var cancelled = false
@@ -802,7 +841,7 @@ final class ActionReceiptWaiter: @unchecked Sendable {
     private var lastWebState: WebActionState?
     private var lastWebSeq: UInt64 = 0
     private var lastWebTime: Double = -.infinity
-    var webPID: pid_t? { web == nil ? nil : lock.withLock { settler.stateMachine.targetPID } }
+    var webPID: pid_t? { web == nil ? nil : condition.withLock { settler.stateMachine.targetPID } }
 
     init(frameGen: UInt64, settler: PreArmedActionSettler, web: WebActionProbe? = nil) {
         self.commandID = settler.cmdId
@@ -814,29 +853,44 @@ final class ActionReceiptWaiter: @unchecked Sendable {
     convenience init(commandID: String, frameGen: UInt64, machine: ActionSettlerStateMachine) {
         var arm = PreArmedActionSettler(cmdId: commandID, cancelGeneration: 0, preActionFrameSeq: 0,
             baselineGrid: machine.baselineGrid, targetPID: machine.targetPID, armedAtMs: machine.startedAtMs,
-            timeoutMs: machine.timeoutMs, requiredStableFrames: machine.requiredStableFrames)
+            timeoutMs: machine.timeoutMs, requiredStableFrames: machine.requiredStableFrames,
+            enable80msSettlerQuietWindow: machine.enable80msSettlerQuietWindow,
+            fastSettleQuietMs: machine.fastSettleQuietMs)
         arm.markExecutionCompleted(at: machine.startedAtMs)
         self.init(frameGen: frameGen, settler: arm)
     }
 
     func completed(at time: Double) {
-        lock.withLock { settler.markExecutionCompleted(at: time) }
+        condition.withLock {
+            settler.markExecutionCompleted(at: time)
+            condition.broadcast()
+        }
+    }
+
+    func setWebLoading(_ loading: Bool) {
+        condition.withLock {
+            settler.setWebLoading(loading)
+            condition.broadcast()
+        }
     }
 
     func enrich(_ post: CommandPostState?, decision: ActionSettleDecision) -> CommandPostState {
-        lock.withLock { settler.enrichPostState(post, decision: decision) }
+        condition.withLock { settler.enrichPostState(post, decision: decision) }
     }
 
     func observe(_ event: ObservedAXEvent) {
-        lock.withLock {
+        condition.withLock {
             guard !cancelled, decision == .pending else { return }
             settler.recordAXEvent(event)
+            condition.broadcast()
         }
     }
 
     func cancel() {
-        lock.withLock { cancelled = true }
-        ready.signal()
+        condition.withLock {
+            cancelled = true
+            condition.broadcast()
+        }
     }
 
     func publish(grid: [UInt8], seq: UInt64, generation: UInt64, capturedAt: Double) -> Bool {
@@ -844,7 +898,7 @@ final class ActionReceiptWaiter: @unchecked Sendable {
         // The web read runs on the existing AX queue. Do not hold the waiter
         // lock across IPC: Escape and session teardown must remain immediate.
         if let web {
-            guard lock.withLock({
+            guard condition.withLock({
                 guard !cancelled, decision == .pending, settler.isExecutionCompleted,
                       seq > max(lastWebSeq, settler.preActionFrameSeq), capturedAt > lastWebTime,
                       capturedAt >= settler.executionCompletedAtMs,
@@ -855,7 +909,7 @@ final class ActionReceiptWaiter: @unchecked Sendable {
                 return true
             }) else { return false }
             let current = web.read()
-            guard lock.withLock({
+            guard condition.withLock({
                 guard !cancelled, decision == .pending, lastWebSeq == seq else { return false }
                 guard let current, current.changed(from: web.initial) || settler.stateMachine.observedValueChanged else {
                     lastWebState = nil
@@ -866,36 +920,48 @@ final class ActionReceiptWaiter: @unchecked Sendable {
                 return true
             }) else { return false }
         }
-        return lock.withLock {
+        return condition.withLock {
             guard !cancelled, decision == .pending else { return false }
             guard web == nil || lastWebSeq == seq else { return false }
             let previous = settler.latestPostActionFrameSeq
             decision = settler.ingestFrame(grid: grid, frameSeq: seq, nowMs: capturedAt)
+            let frameAccepted = settler.latestPostActionFrameSeq != previous
+            if decision != .pending || frameAccepted {
+                condition.broadcast()
+            }
             guard decision == .pending else {
-                ready.signal()
                 return false
             }
             // An idle screen produces no second stream callback. Sample once more
             // when a baseline change or a target event actually needs confirmation.
-            return settler.latestPostActionFrameSeq != previous && settler.stateMachine.stableCount == 1
+            return frameAccepted && settler.stateMachine.stableCount == 1
         }
     }
 
     func wait() -> ActionSettleDecision {
-        let deadline = lock.withLock { settler.executionCompletedAtMs + settler.timeoutMs }
-        let delay = max(0, deadline - SkydiveProtocolConstants.monotonicNowMs())
-        _ = ready.wait(timeout: .now() + delay / 1000)
-        return lock.withLock {
-            guard !cancelled else { return .pending }
-            if decision == .pending {
-                decision = settler.stateMachine.checkTimeout(nowMs: max(deadline, SkydiveProtocolConstants.monotonicNowMs()))
+        condition.withLock {
+            while !cancelled, decision == .pending {
+                let fullDeadline = settler.executionCompletedAtMs + settler.timeoutMs
+                let allowFastSettle = web == nil || lastWebState != nil
+                let fastDeadline = allowFastSettle ? settler.stateMachine.fastSettleDeadlineMs : nil
+                let targetDeadline = fastDeadline.map { min(fullDeadline, $0) } ?? fullDeadline
+                let now = SkydiveProtocolConstants.monotonicNowMs()
+                if now >= targetDeadline {
+                    if now >= fullDeadline || allowFastSettle {
+                        decision = settler.stateMachine.checkTimeout(nowMs: now)
+                    }
+                    break
+                }
+                let waitSeconds = (targetDeadline - now) / 1000.0
+                _ = condition.wait(until: Date(timeIntervalSinceNow: waitSeconds))
             }
+            guard !cancelled else { return .pending }
             return decision
         }
     }
 }
 
-private extension NSLock {
+private extension NSLocking {
     func withLock<T>(_ body: () -> T) -> T {
         lock()
         defer { unlock() }

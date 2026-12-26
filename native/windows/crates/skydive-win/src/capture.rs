@@ -28,9 +28,65 @@ use windows::{
     },
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedFrame<T = Instant> {
+    pub rgb: Vec<u8>,
+    pub is_fresh: bool,
+    pub captured_at: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorFrameCache<T = Instant> {
+    last_rgb: Option<Vec<u8>>,
+    last_captured_at: Option<T>,
+}
+
+impl<T: Copy> MonitorFrameCache<T> {
+    fn new() -> Self {
+        Self {
+            last_rgb: None,
+            last_captured_at: None,
+        }
+    }
+
+    fn has_cached(&self) -> bool {
+        self.last_rgb.is_some()
+    }
+
+    fn wait_budget(&self) -> Duration {
+        if self.has_cached() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(120)
+        }
+    }
+
+    fn record_fresh(&mut self, rgb: Vec<u8>, captured_at: T) -> CapturedFrame<T> {
+        self.last_rgb = Some(rgb.clone());
+        self.last_captured_at = Some(captured_at);
+        CapturedFrame {
+            rgb,
+            is_fresh: true,
+            captured_at,
+        }
+    }
+
+    fn cached_fallback(&self) -> Option<CapturedFrame<T>> {
+        let rgb = self.last_rgb.as_ref()?.clone();
+        let captured_at = self.last_captured_at?;
+        Some(CapturedFrame {
+            rgb,
+            is_fresh: false,
+            captured_at,
+        })
+    }
+}
+
 pub struct Capture {
     gpu: Option<Gpu>,
     runtime: bool,
+    last_frame_fresh: bool,
+    last_captured_at: Option<Instant>,
 }
 
 impl Capture {
@@ -41,30 +97,66 @@ impl Capture {
         } else {
             None
         };
-        Self { gpu, runtime }
+        Self {
+            gpu,
+            runtime,
+            last_frame_fresh: false,
+            last_captured_at: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn last_capture_is_fresh(&self) -> bool {
+        self.last_frame_fresh
+    }
+
+    #[allow(dead_code)]
+    pub fn last_captured_at(&self) -> Option<Instant> {
+        self.last_captured_at
     }
 
     pub fn image(&mut self, target: &Target) -> Result<Vec<u8>> {
+        Ok(self.image_stamped(target)?.rgb)
+    }
+
+    pub fn image_stamped(&mut self, target: &Target) -> Result<CapturedFrame> {
         if target.unrestricted {
             return self.image_monitor(target);
         }
-        self.image_single_window(target)
+        let rgb = self.image_single_window(target)?;
+        let captured_at = Instant::now();
+        self.last_frame_fresh = true;
+        self.last_captured_at = Some(captured_at);
+        Ok(CapturedFrame {
+            rgb,
+            is_fresh: true,
+            captured_at,
+        })
     }
 
-    fn image_monitor(&mut self, target: &Target) -> Result<Vec<u8>> {
+    fn image_monitor(&mut self, target: &Target) -> Result<CapturedFrame> {
         let (width, height) = dimensions(target.screen)?;
         let gpu_frame = self
             .gpu
             .as_mut()
             .and_then(|gpu| unsafe { gpu.monitor(target.monitor, width, height).ok() });
-        let rgb = match gpu_frame {
-            Some(pixels) => pixels,
-            None => unsafe { gdi_monitor(target.screen, width, height)? },
+        let frame = match gpu_frame {
+            Some(captured) => captured,
+            None => {
+                let rgb = unsafe { gdi_monitor(target.screen, width, height)? };
+                CapturedFrame {
+                    rgb,
+                    is_fresh: true,
+                    captured_at: Instant::now(),
+                }
+            }
         };
-        if rgb.iter().all(|&v| v == 0) {
+        if frame.rgb.iter().all(|&v| v == 0) {
             return Err("capture_unavailable");
         }
-        Ok(rgb)
+        self.last_frame_fresh = frame.is_fresh;
+        self.last_captured_at = Some(frame.captured_at);
+        Ok(frame)
     }
 
     fn image_single_window(&mut self, target: &Target) -> Result<Vec<u8>> {
@@ -169,7 +261,7 @@ struct MonitorStream {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    last_rgb: Option<Vec<u8>>,
+    cache: MonitorFrameCache,
 }
 
 impl Drop for MonitorStream {
@@ -218,7 +310,7 @@ impl Gpu {
         monitor: HMONITOR,
         w: usize,
         h: usize,
-    ) -> windows::core::Result<Vec<u8>> {
+    ) -> windows::core::Result<CapturedFrame> {
         let monitor_key = monitor.0 as isize;
         let needs_recreate = self
             .monitor_stream
@@ -248,21 +340,15 @@ impl Gpu {
                 _item: item,
                 pool,
                 session,
-                last_rgb: None,
+                cache: MonitorFrameCache::new(),
             });
         }
 
         let start = Instant::now();
-        let wait_budget = if self
+        let wait_budget = self
             .monitor_stream
             .as_ref()
-            .and_then(|s| s.last_rgb.as_ref())
-            .is_some()
-        {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(120)
-        };
+            .map_or(Duration::from_millis(120), |s| s.cache.wait_budget());
 
         loop {
             let mut latest_frame = None;
@@ -288,16 +374,21 @@ impl Gpu {
                 let texture: ID3D11Texture2D = surface.GetInterface()?;
                 let rgb = self.read(&texture, w, h)?;
                 let _ = frame.Close();
+                let captured_at = Instant::now();
                 if let Some(stream) = self.monitor_stream.as_mut() {
-                    stream.last_rgb = Some(rgb.clone());
+                    return Ok(stream.cache.record_fresh(rgb, captured_at));
                 }
-                return Ok(rgb);
+                return Ok(CapturedFrame {
+                    rgb,
+                    is_fresh: true,
+                    captured_at,
+                });
             }
             if start.elapsed() >= wait_budget {
                 if let Some(cached) = self
                     .monitor_stream
                     .as_ref()
-                    .and_then(|s| s.last_rgb.clone())
+                    .and_then(|s| s.cache.cached_fallback())
                 {
                     return Ok(cached);
                 }
@@ -550,5 +641,36 @@ mod tests {
             bottom: 16384
         })
         .is_err());
+    }
+
+    #[test]
+    fn monitor_frame_cache_distinguishes_cached_fallback_and_preserves_original_timestamp() {
+        let mut cache = MonitorFrameCache::<u64>::new();
+        assert!(!cache.has_cached());
+        assert_eq!(cache.wait_budget(), Duration::from_millis(120));
+        assert_eq!(cache.cached_fallback(), None);
+
+        // Fresh DXGI frame arrives at t=1_000 ms
+        let fresh = cache.record_fresh(vec![10, 20, 30], 1_000);
+        assert!(fresh.is_fresh);
+        assert_eq!(fresh.captured_at, 1_000);
+        assert_eq!(fresh.rgb, vec![10, 20, 30]);
+        assert!(cache.has_cached());
+        assert_eq!(cache.wait_budget(), Duration::from_millis(16));
+
+        // 16ms timeout fallback later must mark is_fresh=false and preserve t=1_000 (not stamp fresh timestamp!)
+        let stale = cache.cached_fallback().unwrap();
+        assert!(!stale.is_fresh);
+        assert_eq!(stale.captured_at, 1_000);
+        assert_eq!(stale.rgb, vec![10, 20, 30]);
+
+        // Subsequent fresh DXGI frame updates timestamp and freshness
+        let fresh2 = cache.record_fresh(vec![40, 50, 60], 1_250);
+        assert!(fresh2.is_fresh);
+        assert_eq!(fresh2.captured_at, 1_250);
+        let stale2 = cache.cached_fallback().unwrap();
+        assert!(!stale2.is_fresh);
+        assert_eq!(stale2.captured_at, 1_250);
+        assert_eq!(stale2.rgb, vec![40, 50, 60]);
     }
 }
