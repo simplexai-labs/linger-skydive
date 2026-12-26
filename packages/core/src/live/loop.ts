@@ -2402,6 +2402,8 @@ export class LiveLoop {
         executionFrame,
         ephemeral: false,
         speculative: false,
+        targetGoal: effectiveGoal,
+        skipAuto4KRoiZoom: appendOptions.tag === "after_slow",
         onFirstAction,
       });
 
@@ -3168,6 +3170,8 @@ export class LiveLoop {
     readonly executionFrame: LiveFrame | undefined;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
+    readonly targetGoal?: string;
+    readonly skipAuto4KRoiZoom?: boolean;
     readonly onFirstAction: (atMs: number) => void;
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
@@ -3217,6 +3221,7 @@ export class LiveLoop {
     let wakeWorker: (() => void) | undefined;
     const streamFinishedWaiters: Array<() => void> = [];
     let abortStreamForTerminalCommand: (() => void) | undefined;
+    let scheduleTerminalStreamAbort: (() => void) | undefined;
 
     const rawChunks: string[] = [];
     const results: LiveActionResult[] = [];
@@ -3287,7 +3292,7 @@ export class LiveLoop {
             (c.verb === "done" || c.verb === "escalate"),
         )
       ) {
-        abortStreamForTerminalCommand?.();
+        scheduleTerminalStreamAbort?.();
       }
     };
 
@@ -3377,7 +3382,7 @@ export class LiveLoop {
             case "done":
               sawDone = true;
               stopStepCommands = true;
-              abortStreamForTerminalCommand?.();
+              scheduleTerminalStreamAbort?.();
               this.#emit({
                 type: "command.dispatched",
                 taskId: handle.taskId,
@@ -3391,7 +3396,7 @@ export class LiveLoop {
                 escalateReason = cmd.args.reason;
               }
               stopStepCommands = true;
-              abortStreamForTerminalCommand?.();
+              scheduleTerminalStreamAbort?.();
               break;
             case "wait": {
               const reqMs =
@@ -3465,6 +3470,7 @@ export class LiveLoop {
           );
         const axHit = this.#hasHighConfidenceAxHit(cmd, input.executionFrame);
         if (
+          !input.skipAuto4KRoiZoom &&
           !roiZoomUsedInStep &&
           shouldTriggerConditional4KRoiZoom({
             command: cmd,
@@ -3492,6 +3498,7 @@ export class LiveLoop {
             const roiRefinement = await this.#maybeRefine4KRoiCommand(
               cmd,
               input.executionFrame!,
+              input.targetGoal,
               signal,
             );
             effectiveCmd = roiRefinement.command;
@@ -3595,6 +3602,8 @@ export class LiveLoop {
         signal.addEventListener("abort", onParentSignalAbort, { once: true });
       }
       let earlyStopStream = false;
+      let sawTerminalInStream = false;
+      let terminalAbortTimer: ReturnType<typeof setTimeout> | undefined;
       let didInlineOverflowCompact = false;
       let activeIterator: AsyncIterator<string> | undefined;
       streamError = undefined;
@@ -3602,13 +3611,31 @@ export class LiveLoop {
       stepCallMetrics = undefined;
       stepStreamHandle = undefined;
       firstVisibleDeltaTtftMs = undefined;
+      const clearTerminalAbortTimer = (): void => {
+        if (terminalAbortTimer !== undefined) {
+          clearTimeout(terminalAbortTimer);
+          terminalAbortTimer = undefined;
+        }
+      };
       abortStreamForTerminalCommand = (): void => {
+        clearTerminalAbortTimer();
         if (earlyStopStream) return;
         earlyStopStream = true;
         if (!stepStreamAc.signal.aborted) {
           stepStreamAc.abort(new Error("step_terminal_command"));
         }
         void activeIterator?.return?.().catch(() => {});
+      };
+      scheduleTerminalStreamAbort = (): void => {
+        if (earlyStopStream || sawTerminalInStream) return;
+        sawTerminalInStream = true;
+        // Brief 35ms grace window so healthy `[DONE]` + final `usage` + server KV commit
+        // complete cleanly, while runaway trailing tokens or stalled streams abort immediately.
+        terminalAbortTimer = setTimeout(() => {
+          terminalAbortTimer = undefined;
+          abortStreamForTerminalCommand?.();
+        }, 35);
+        terminalAbortTimer.unref?.();
       };
 
       try {
@@ -3661,6 +3688,10 @@ export class LiveLoop {
             if (next.done) break;
             const delta = next.value;
             if (delta) {
+              if (sawTerminalInStream && delta.trim().length > 0) {
+                abortStreamForTerminalCommand?.();
+                break;
+              }
               if (
                 firstVisibleDeltaTtftMs === undefined &&
                 delta.trim().length > 0
@@ -3722,8 +3753,10 @@ export class LiveLoop {
           streamError = err;
         }
       } finally {
+        clearTerminalAbortTimer();
         signal.removeEventListener("abort", onParentSignalAbort);
         abortStreamForTerminalCommand = undefined;
+        scheduleTerminalStreamAbort = undefined;
         activeIterator = undefined;
       }
       break;
@@ -3926,8 +3959,13 @@ export class LiveLoop {
   async #maybeRefine4KRoiCommand(
     cmd: LiveCommand,
     frame: LiveFrame,
+    targetGoal: string | undefined,
     signal: AbortSignal,
   ): Promise<{ readonly command: LiveCommand; readonly budgetExceeded: boolean }> {
+    const objective = (targetGoal ?? "").trim();
+    if (!objective) {
+      return { command: cmd, budgetExceeded: false };
+    }
     const coarseX = Number(cmd.args.x);
     const coarseY = Number(cmd.args.y);
     if (!Number.isFinite(coarseX) || !Number.isFinite(coarseY)) {
@@ -3988,6 +4026,24 @@ export class LiveLoop {
       return { command: cmd, budgetExceeded: false };
     }
 
+    const [rx, ry, rw, rh] = plan.coordRect;
+    const uCoarse = Math.max(
+      0,
+      Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)),
+    );
+    const vCoarse = Math.max(
+      0,
+      Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)),
+    );
+    const coarseCropX =
+      coordSpace === "norm1000"
+        ? Math.round(uCoarse * 1000)
+        : Math.round(uCoarse * roiW);
+    const coarseCropY =
+      coordSpace === "norm1000"
+        ? Math.round(vCoarse * 1000)
+        : Math.round(vCoarse * roiH);
+
     const b64 = Buffer.from(
       roiJpeg.buffer,
       roiJpeg.byteOffset,
@@ -4000,14 +4056,14 @@ export class LiveLoop {
     const roiMessages: ChatMessage[] = [
       {
         role: "system",
-        content: `You are refining a desktop click target inside a 1:1 native 512x512 zoomed crop. Output strictly ONE DSL line: \`${cmd.verb} X Y\` using ${coordSpec}, or \`noop\` if the target is not visible.`,
+        content: `You are refining a desktop click target inside a 1:1 native ${String(roiW)}x${String(roiH)} zoomed crop of a 4K screen. Given the user's target objective and the initial coarse estimate inside this crop, output strictly ONE DSL line: \`${cmd.verb} X Y\` using ${coordSpec} pointing at the exact center of the requested target control, or \`noop\` if the requested target is not visible in this crop.`,
       },
       {
         role: "user",
         content: [
           {
             type: "text",
-            text: `Refine the target center inside this ${String(roiW)}x${String(roiH)} zoomed crop (${coordSpec}).`,
+            text: `Target objective: ${objective}\nInitial coarse estimate inside this ${String(roiW)}x${String(roiH)} zoomed crop: (${String(coarseCropX)}, ${String(coarseCropY)}) in ${coordSpec}.\nOutput \`${cmd.verb} X Y\` at the exact center of the requested target, or \`noop\` if not visible.`,
           },
           {
             type: "image_url",

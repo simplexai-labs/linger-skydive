@@ -424,13 +424,23 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         },
       });
       await loop.submitTask("Click tiny 4K canvas icon");
-      return { fastCalls: fastPrompts.length, inspectCalls, dispatched };
+      return {
+        fastCalls: fastPrompts.length,
+        fastPrompts,
+        inspectCalls,
+        dispatched,
+      };
     };
 
     // 1) Accepted refinement: 2 fastCalls (coarse + single 512x512 ROI pass) -> refined coordinate executed.
+    //    Stage-2 prompt MUST include the user's target objective and coarse estimate inside the crop.
     const refinedRun = await runWithStage2Line("click 625 500\n");
     expect(refinedRun.fastCalls).toBe(2);
     expect(refinedRun.inspectCalls).toBe(1);
+    expect(JSON.stringify(refinedRun.fastPrompts[1])).toContain(
+      "Click tiny 4K canvas icon",
+    );
+    expect(JSON.stringify(refinedRun.fastPrompts[1])).toContain("(500, 500)");
     expect(refinedRun.dispatched[0]?.args.x).toBe(accepted.x);
     expect(refinedRun.dispatched[0]?.args.y).toBe(500);
 
@@ -445,6 +455,80 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(refusedRun.fastCalls).toBe(2);
     expect(refusedRun.dispatched[0]?.args.x).toBe(500);
     expect(refusedRun.dispatched[0]?.args.y).toBe(500);
+
+    // 4) Step immediately after SlowGear reflection (`after_slow`) skips redundant automatic Stage-2 zoom.
+    let afterSlowInspectCalls = 0;
+    let afterSlowFastCalls = 0;
+    const afterSlowDispatched: LiveCommand[] = [];
+    const afterSlowLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          afterSlowFastCalls += 1;
+          if (afterSlowFastCalls === 1) {
+            yield 'escalate "need closer inspection"\n';
+          } else {
+            yield 'click 420 310\ndone "clicked"\n';
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          if (afterSlowFastCalls === 1) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: true,
+                next_plan: "click 420 310",
+                user_reply: "",
+              }),
+              elapsedMs: 1,
+            };
+          }
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          afterSlowDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async () => {
+        afterSlowInspectCalls += 1;
+        return {
+          jpeg: createTestJpeg(512, 512, 44),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+        };
+      },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await afterSlowLoop.submitTask("Click tiny 4K canvas icon");
+    expect(afterSlowFastCalls).toBe(2);
+    expect(afterSlowInspectCalls).toBe(0);
+    expect(afterSlowDispatched[0]?.args.x).toBe(420);
+    expect(afterSlowDispatched[0]?.args.y).toBe(310);
   });
 
   it("locks active display on task start, suppresses stray cursor-switch meta, supports non-destructive secondary static peek, and unlocks cleanly on endTask", async () => {
