@@ -2329,18 +2329,26 @@ export class LiveModelClient implements LiveModel {
     readonly wireMessages: readonly ChatMessage[];
     readonly fallbackMessages: readonly ChatMessage[];
     readonly active: boolean;
+    readonly replacedBlobKeys: ReadonlySet<string>;
   } {
     const fallbackMessages = this.#stripVisionShmForWire(messages);
+    const replacedBlobKeys = new Set<string>();
     if (!this.#canUseVisionShm(cfg)) {
       return {
         wireMessages: fallbackMessages,
         fallbackMessages,
         active: false,
+        replacedBlobKeys,
       };
     }
     let active = false;
-    const wireMessages = messages.map((msg) => {
+    const lastMessageIdx = messages.length - 1;
+    const wireMessages = messages.map((msg, msgIdx) => {
       if (typeof msg.content === "string") return msg;
+      // Only rewrite the latest message's frames to `vision_shm://`: native staging rings
+      // hold 4 rotating slots, so older ledger turns may already be `shm_unlink()`ed and
+      // must keep their inline/dedup wire representation instead of triggering 404/400.
+      const allowShmOnThisMessage = msgIdx === lastMessageIdx;
       let msgChanged = false;
       const nextParts: ChatContentPart[] = msg.content.map((part) => {
         if (part.type !== "image_url") return part;
@@ -2378,7 +2386,10 @@ export class LiveModelClient implements LiveModel {
             },
           };
         }
-        if (!isValidVisionShmDescriptor(imgUrl.vision_shm)) {
+        if (
+          !allowShmOnThisMessage ||
+          !isValidVisionShmDescriptor(imgUrl.vision_shm)
+        ) {
           if (imgUrl.vision_shm === undefined) return part;
           msgChanged = true;
           return {
@@ -2394,6 +2405,9 @@ export class LiveModelClient implements LiveModel {
         }
         active = true;
         msgChanged = true;
+        if (typeof imgUrl.blob_key === "string" && imgUrl.blob_key.length > 0) {
+          replacedBlobKeys.add(imgUrl.blob_key);
+        }
         return {
           type: "image_url",
           image_url: {
@@ -2408,6 +2422,7 @@ export class LiveModelClient implements LiveModel {
       wireMessages: active ? wireMessages : fallbackMessages,
       fallbackMessages,
       active,
+      replacedBlobKeys,
     };
   }
 
@@ -3960,7 +3975,12 @@ export class LiveModelClient implements LiveModel {
       );
       let wireMessages = initialShm.wireMessages;
       let fallbackShmWireMessages = initialShm.fallbackMessages;
-      let uploadedKeys = initialDedup.uploadedKeys;
+      let uploadedKeys = initialShm.active
+        ? initialDedup.uploadedKeys.filter(
+            (k) => !initialShm.replacedBlobKeys.has(k),
+          )
+        : initialDedup.uploadedKeys;
+      const fallbackUploadedKeys = initialDedup.uploadedKeys;
       let dedupActive = initialDedup.enabled;
       let shmActive = initialShm.active;
 
@@ -4028,6 +4048,7 @@ export class LiveModelClient implements LiveModel {
           await response.body?.cancel?.().catch(() => undefined);
           shmActive = false;
           wireMessages = fallbackShmWireMessages;
+          uploadedKeys = fallbackUploadedKeys;
           currentBody = this.#buildRequestBody(
             cfg,
             wireMessages,
@@ -4074,14 +4095,12 @@ export class LiveModelClient implements LiveModel {
             new Set(parsedMissing),
             callState.sessionId,
           );
-          const retriedShm = this.#applyVisionShmToMessages(
-            cfg,
-            retried.messages,
-          );
-          wireMessages = retriedShm.wireMessages;
-          fallbackShmWireMessages = retriedShm.fallbackMessages;
+          // 409 re-hydration always uses inline Base64 (never stale vision_shm:// descriptors).
+          const retriedWire = this.#stripVisionShmForWire(retried.messages);
+          wireMessages = retriedWire;
+          fallbackShmWireMessages = retriedWire;
           uploadedKeys = retried.uploadedKeys;
-          shmActive = retriedShm.active;
+          shmActive = false;
         } else {
           dedupClient.reset();
           if (origin) {
@@ -4090,11 +4109,12 @@ export class LiveModelClient implements LiveModel {
           }
           dedupActive = false;
           uploadedKeys = [];
-          const rawFallback = this.#stripBlobKeysForRawFallback(preparedMessages);
-          const rawShm = this.#applyVisionShmToMessages(cfg, rawFallback);
-          wireMessages = rawShm.wireMessages;
-          fallbackShmWireMessages = rawShm.fallbackMessages;
-          shmActive = rawShm.active;
+          const rawFallback = this.#stripVisionShmForWire(
+            this.#stripBlobKeysForRawFallback(preparedMessages),
+          );
+          wireMessages = rawFallback;
+          fallbackShmWireMessages = rawFallback;
+          shmActive = false;
         }
         currentBody = this.#buildRequestBody(
           cfg,
@@ -4150,15 +4170,16 @@ export class LiveModelClient implements LiveModel {
                 undefined,
                 callState.sessionId,
               );
-              const baseNextWire = nextDedup.enabled
-                ? nextDedup.messages
-                : this.#stripBlobKeysForRawFallback(preparedMessages);
-              const nextShm = this.#applyVisionShmToMessages(cfg, baseNextWire);
-              wireMessages = nextShm.wireMessages;
-              fallbackShmWireMessages = nextShm.fallbackMessages;
+              const baseNextWire = this.#stripVisionShmForWire(
+                nextDedup.enabled
+                  ? nextDedup.messages
+                  : this.#stripBlobKeysForRawFallback(preparedMessages),
+              );
+              wireMessages = baseNextWire;
+              fallbackShmWireMessages = baseNextWire;
               uploadedKeys = nextDedup.uploadedKeys;
               dedupActive = nextDedup.enabled;
-              shmActive = nextShm.active;
+              shmActive = false;
               currentBody = this.#buildRequestBody(
                 cfg,
                 wireMessages,

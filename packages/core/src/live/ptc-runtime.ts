@@ -856,6 +856,8 @@ async function runInProcessVm(params: {
     ) => () => string[];
 
     const hasFsBridge = params.allowedReadRoot !== undefined;
+    let inProcessActiveFsReads = 0;
+    let inProcessTotalFsReads = 0;
     const bridge = hasFsBridge
       ? Object.freeze(
           Object.setPrototypeOf(
@@ -865,33 +867,53 @@ async function runInProcessVm(params: {
               onErr: (error: string) => void,
             ): void => {
               if (disposed) return;
+              if (
+                inProcessActiveFsReads >= MAX_PTC_CONCURRENT_FS_READS ||
+                inProcessTotalFsReads >= MAX_PTC_TOTAL_FS_READS
+              ) {
+                try {
+                  onErr("safety_blocked:fs_rate_limited");
+                } catch {
+                  // Ignore sandbox callback errors.
+                }
+                return;
+              }
+              inProcessActiveFsReads += 1;
+              inProcessTotalFsReads += 1;
               void readGatedFileForPtc({
                 relPath,
                 allowedReadRoot: params.allowedReadRoot!,
                 safetyGate: params.safetyGate,
                 mode: params.mode,
-              }).then(
-                (res) => {
-                  if (disposed) return;
-                  try {
-                    if (res.ok) {
-                      onOk(String(res.text));
-                    } else {
-                      onErr(String(res.error));
+              })
+                .then(
+                  (res) => {
+                    if (disposed) return;
+                    try {
+                      if (res.ok) {
+                        onOk(String(res.text));
+                      } else {
+                        onErr(String(res.error));
+                      }
+                    } catch {
+                      // Ignore sandbox callback disposal/errors.
                     }
-                  } catch {
-                    // Ignore sandbox callback disposal/errors.
-                  }
-                },
-                (err: unknown) => {
-                  if (disposed) return;
-                  try {
-                    onErr(err instanceof Error ? err.message : String(err));
-                  } catch {
-                    // Ignore sandbox callback disposal/errors.
-                  }
-                },
-              );
+                  },
+                  (err: unknown) => {
+                    if (disposed) return;
+                    try {
+                      onErr(err instanceof Error ? err.message : String(err));
+                    } catch {
+                      // Ignore sandbox callback disposal/errors.
+                    }
+                  },
+                )
+                .finally(() => {
+                  inProcessActiveFsReads = Math.max(
+                    0,
+                    inProcessActiveFsReads - 1,
+                  );
+                });
             },
             null,
           ),

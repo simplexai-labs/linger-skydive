@@ -147,6 +147,11 @@ interface SessionTrackRecord {
     lease: DesktopActuatorLease;
     executor: LiveExecutor;
   };
+  /** Mutable background executor binding updated when reusing a sessionId. */
+  backgroundBinding?: {
+    executor: LiveExecutor;
+    allowVirtualGui: boolean;
+  };
   active: boolean;
   managedForegroundRun?: boolean;
   tasksCompleted: number;
@@ -569,13 +574,13 @@ export class DualTrackScheduler {
       );
     }
     if (
-      sessionId === this.#foregroundSessionId &&
-      this.foregroundActive
+      sessionId === this.#foregroundSessionId ||
+      this.#sessions.get(sessionId)?.track === "foreground"
     ) {
       return Promise.reject(
         new BackgroundPhysicalLockError(
           sessionId,
-          "Background worker cannot reuse active foreground sessionId",
+          "Background worker cannot reuse foreground sessionId",
         ),
       );
     }
@@ -651,27 +656,33 @@ export class DualTrackScheduler {
     const sessionId =
       input.sessionId?.trim() || `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
     if (
-      sessionId === this.#foregroundSessionId &&
-      this.foregroundActive
+      sessionId === this.#foregroundSessionId ||
+      this.#sessions.get(sessionId)?.track === "foreground"
     ) {
       throw new BackgroundPhysicalLockError(
         sessionId,
-        "Background worker cannot reuse active foreground sessionId",
+        "Background worker cannot reuse foreground sessionId",
       );
     }
     this.#knownBackgroundIds.add(sessionId);
 
     const allowVirtualGui =
       input.allowVirtualGui ?? input.workerKind === "playwright";
-    const guardedExecutor = this.#wrapBackgroundExecutor(
-      sessionId,
-      input.workerKind,
-      input.executor,
-      allowVirtualGui,
-    );
     const frames = input.frames ?? createNoopHeadlessFrameSource(this.#clock);
 
     const existingRec = this.#sessions.get(sessionId);
+    const backgroundBinding = existingRec?.backgroundBinding ?? {
+      executor: input.executor,
+      allowVirtualGui,
+    };
+    backgroundBinding.executor = input.executor;
+    backgroundBinding.allowVirtualGui = allowVirtualGui;
+    const guardedExecutor = this.#wrapBackgroundExecutor(
+      sessionId,
+      input.workerKind,
+      backgroundBinding,
+    );
+
     let loop: LiveLoop;
     let rec: SessionTrackRecord;
     const createBgLoop = (): LiveLoop =>
@@ -697,6 +708,7 @@ export class DualTrackScheduler {
       });
 
     if (existingRec && existingRec.track === "background") {
+      existingRec.backgroundBinding = backgroundBinding;
       if (existingRec.loopClosed) {
         existingRec.offEvents?.();
         loop = createBgLoop();
@@ -716,6 +728,7 @@ export class DualTrackScheduler {
         priority: "background",
         loop,
       });
+      rec.backgroundBinding = backgroundBinding;
       this.#sessions.set(sessionId, rec);
     }
 
@@ -759,9 +772,9 @@ export class DualTrackScheduler {
       const hasQueuedForSession = this.#backgroundQueue.some(
         (job) => job.sessionId === sessionId,
       );
-      if (existingRec === undefined && !hasQueuedForSession) {
-        // Close ephemeral background loop only when no queued task awaits the same session;
-        // keep session record in `#sessions` for metric inspection while freeing history.
+      if (!hasQueuedForSession) {
+        // Close background loop consistently once no queued task awaits the same session;
+        // keep session record in `#sessions` for metric inspection and recreate cleanly on reuse.
         rec.loopClosed = true;
         await loop.close().catch(() => undefined);
       }
@@ -860,12 +873,29 @@ export class DualTrackScheduler {
   ): LiveExecutor {
     const leaseManager = this.#leaseManager;
     const clock = this.#clock;
+    const syncPhysicalExecutorLease = (): void => {
+      const candidate = binding.executor as unknown as {
+        readonly activeLease?: DesktopActuatorLease;
+      };
+      const execLease = candidate.activeLease;
+      if (
+        execLease &&
+        execLease.owner === binding.lease.owner &&
+        execLease.epoch > binding.lease.epoch
+      ) {
+        binding.lease = execLease;
+        if (this.#foregroundSessionId === sessionId) {
+          this.#foregroundLease = execLease;
+        }
+      }
+    };
     return {
       beginTask: () => binding.executor.beginTask(),
       endTask: () => binding.executor.endTask(),
       releaseAll: () => binding.executor.releaseAll(),
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui") {
+          syncPhysicalExecutorLease();
           const { lease } = binding;
           const check = leaseManager.validateEpoch(lease.owner, lease.epoch);
           if (!check.ok || check.lease.leaseId !== lease.leaseId) {
@@ -880,7 +910,11 @@ export class DualTrackScheduler {
           }
           leaseManager.heartbeat(lease.leaseId, lease.epoch);
         }
-        return binding.executor.execute(cmd, frame, signal);
+        const res = await binding.executor.execute(cmd, frame, signal);
+        if (cmd.kind === "gui") {
+          syncPhysicalExecutorLease();
+        }
+        return res;
       },
     };
   }
@@ -888,20 +922,19 @@ export class DualTrackScheduler {
   #wrapBackgroundExecutor(
     sessionId: string,
     workerKind: BackgroundWorkerKind,
-    base: LiveExecutor,
-    allowVirtualGui: boolean,
+    binding: { executor: LiveExecutor; allowVirtualGui: boolean },
   ): LiveExecutor {
     const clock = this.#clock;
     return {
-      beginTask: () => base.beginTask(),
-      endTask: () => base.endTask(),
-      releaseAll: () => base.releaseAll(),
+      beginTask: () => binding.executor.beginTask(),
+      endTask: () => binding.executor.endTask(),
+      releaseAll: () => binding.executor.releaseAll(),
       execute: async (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
         signal: AbortSignal,
       ): Promise<LiveActionResult> => {
-        if (cmd.kind === "gui" && !allowVirtualGui) {
+        if (cmd.kind === "gui" && !binding.allowVirtualGui) {
           const now = clock();
           return {
             command: cmd,
@@ -911,7 +944,7 @@ export class DualTrackScheduler {
             finishedAt: now,
           };
         }
-        return base.execute(cmd, frame, signal);
+        return binding.executor.execute(cmd, frame, signal);
       },
     };
   }

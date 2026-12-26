@@ -22,9 +22,11 @@ import {
   LiveModelClient,
 } from "../packages/core/src/live/model-client.js";
 import { LiveFrameStore } from "../packages/core/src/live/frames.js";
+import { LiveLedger } from "../packages/core/src/live/ledger.js";
 import { LiveLoop } from "../packages/core/src/live/loop.js";
 import { DualTrackScheduler } from "../packages/core/src/live/dual-track-scheduler.js";
 import { CompanionExecutor } from "../packages/core/src/live/companion-executor.js";
+import { DesktopActuatorLeaseManager } from "../packages/core/src/protocol/contracts.js";
 import { AccountDatabase } from "../packages/core/src/storage/account-database.js";
 import {
   type ComputerCommandsData,
@@ -596,6 +598,197 @@ describe("Adversarial /mr-ready audit regression guards", () => {
       ).rejects.toThrow(/context/i);
       // Should fail directly into ContextOverflowError on attempt 1 (no wasted Base64 retry).
       expect(postCount).toBe(1);
+    });
+
+    it("strips stale visionShm on AOT compaction, historical turns, and 409/overflow retries (F2)", async () => {
+      const largeJpeg = makeJpeg(1280, 720, 33);
+      const smallJpeg = makeJpeg(640, 352, 33);
+      const shmOld = {
+        name: "/sv_in_1a2b_1_old",
+        width: 1280,
+        height: 720,
+        fmt: "jpeg" as const,
+        len: largeJpeg.byteLength,
+      };
+      const shmNew = {
+        name: "/sv_in_1a2b_2_new",
+        width: 640,
+        height: 352,
+        fmt: "jpeg" as const,
+        len: smallJpeg.byteLength,
+      };
+      const oldDataUrl = `data:image/jpeg;base64,${Buffer.from(largeJpeg).toString("base64")}`;
+      const newDataUrl = `data:image/jpeg;base64,${Buffer.from(smallJpeg).toString("base64")}`;
+
+      // 1) AOT compaction strips stale visionShm from compacted 640x352 turns
+      const ledger = new LiveLedger({ systemPrompt: "sys" });
+      ledger.appendUser("turn1", [
+        { seq: 1, ts: 1000, width: 1280, height: 720, dataUrl: oldDataUrl, visionShm: shmOld },
+      ]);
+      ledger.appendAssistant("ok1");
+      ledger.appendUser("turn2", [
+        { seq: 2, ts: 2000, width: 640, height: 352, dataUrl: newDataUrl, visionShm: shmNew },
+      ]);
+      ledger.appendAssistant("ok2");
+      const aotRes = await ledger.compactOlderFramesAot({
+        force: true,
+        keepRecentTurns: 1,
+        downscale: async () => ({ jpeg: smallJpeg, width: 640, height: 352 }),
+      });
+      expect(aotRes.compactedImages).toBe(1);
+      expect(ledger.turns[0]?.images[0]?.visionShm).toBeUndefined();
+
+      // 2) Multi-turn LiveModelClient only sends vision_shm:// for the LAST message, never historical turns
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const client = new LiveModelClient({
+        baseUrl: "http://127.0.0.1:18426/v1",
+        apiKey: "sk-local",
+        model: "qwen4-35b",
+        visionShm: true,
+        frameDedup: false,
+        fetchFn: async (_input, init) => {
+          const bodyStr = typeof init?.body === "string" ? init.body : "{}";
+          sentBodies.push(JSON.parse(bodyStr) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '{"goal_met":true,"keep_running":false,"next_plan":""}' } }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      await client.completeSlow(
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "hist" },
+              { type: "image_url", image_url: { url: oldDataUrl, vision_shm: shmOld } },
+            ],
+          },
+          { role: "assistant", content: "ack" },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "curr" },
+              { type: "image_url", image_url: { url: newDataUrl, vision_shm: shmNew } },
+            ],
+          },
+        ],
+        new AbortController().signal,
+      );
+      const msgsSent = (sentBodies[0]?.messages ?? []) as Array<{ content: unknown }>;
+      const histImg = (msgsSent[0]?.content as Array<{ type: string; image_url?: { url: string; vision_shm?: unknown } }>)[1];
+      const currImg = (msgsSent[2]?.content as Array<{ type: string; image_url?: { url: string; vision_shm?: unknown } }>)[1];
+      expect(histImg?.image_url?.url.startsWith("data:image/jpeg;base64,")).toBe(true);
+      expect(histImg?.image_url?.vision_shm).toBeUndefined();
+      expect(currImg?.image_url?.url.startsWith("vision_shm:///sv_in_1a2b_2_new")).toBe(true);
+    });
+
+    it("syncs physical CompanionExecutor lease epoch on shared DesktopActuatorLeaseManager and blocks idle fg sessionId hijack (F3/F4)", async () => {
+      const leaseManager = new DesktopActuatorLeaseManager({
+        defaultTtlMs: 30_000,
+        enableExpiryTimer: false,
+      });
+      const execRef: { current?: CompanionExecutor } = {};
+      const transport = {
+        isClientConnected: true,
+        sendJson<TData extends object>(type: string, data: TData): boolean {
+          if (type === "computer.commands") {
+            const payload = data as unknown as ComputerCommandsData;
+            queueMicrotask(() => {
+              execRef.current?.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
+          return true;
+        },
+      };
+      const companionExec = new CompanionExecutor({
+        transport,
+        getSessionId: () => "host-sess-f3",
+        getMode: () => "drive",
+        leaseManager,
+        shouldSendSessionLease: () => true,
+      });
+      execRef.current = companionExec;
+      companionExec.onFrameMeta({
+        seq: 1,
+        frame_gen: 1,
+        width: 1280,
+        height: 720,
+        scale: 1,
+        display_id: 1,
+        active_display_rect: [0, 0, 1280, 720],
+        displays: [{ display_id: 1, rect: [0, 0, 1280, 720], scale: 1, is_active: true }],
+      });
+
+      const jpeg = makeJpeg(1280, 720, 41);
+      const frame: LiveFrame = {
+        seq: 1,
+        ts: 1000,
+        jpeg,
+        width: 1280,
+        height: 720,
+        companionSeq: 1,
+        frameGen: 1,
+      };
+      const frames: LiveFrameSource = {
+        latest: () => frame,
+        waitFresh: async () => ({ frame, fresh: true }),
+        capture: async () => frame,
+      };
+      const model: LiveModel = {
+        async *streamFast() {
+          // Two consecutive GUI actions on the SAME turn: CompanionExecutor bumps epoch on action #1!
+          yield 'click 100 100\nclick 200 200\ndone "both ok"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return { content: '{"goal_met":true,"keep_running":false,"next_plan":""}' };
+        },
+        async prefill() {},
+      };
+
+      const scheduler = new DualTrackScheduler({
+        model,
+        leaseManager,
+        foregroundExecutor: companionExec,
+        foregroundFrames: frames,
+      });
+
+      const res = await scheduler.runForegroundTask({
+        sessionId: "fg-host-shared",
+        prompt: "click twice",
+      });
+      expect(res.event.status).toBe("completed");
+      expect(JSON.stringify(res.ledgerMessages)).not.toContain("stale_lease_epoch");
+      expect(JSON.stringify(res.ledgerMessages)).not.toContain("foreground_lease_lost");
+
+      // F4: Even after foreground task finishes (idle), background worker MUST NOT hijack foreground sessionId
+      const headlessExec: LiveExecutor = {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      };
+      await expect(
+        scheduler.submitBackgroundTask({
+          sessionId: "fg-host-shared",
+          workerKind: "ptc",
+          prompt: "hijack",
+          executor: headlessExec,
+        }),
+      ).rejects.toThrow(/BACKGROUND_PHYSICAL_LOCK_FORBIDDEN/);
+
+      await scheduler.close();
+      companionExec.dispose();
+      leaseManager.dispose();
     });
   });
 

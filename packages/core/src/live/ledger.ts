@@ -821,8 +821,10 @@ export class LiveLedger {
             resized.jpeg.byteOffset,
             resized.jpeg.byteLength,
           ).toString("base64")}`;
+          const { visionShm: _dropStaleShm, ...imgWithoutShm } = img;
+          void _dropStaleShm;
           turn.images[imgIdx] = {
-            ...img,
+            ...imgWithoutShm,
             width: resizedDims.width,
             height: resizedDims.height,
             dataUrl: nextDataUrl,

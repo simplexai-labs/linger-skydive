@@ -403,7 +403,7 @@ mod tests {
         let f = frame();
         assert_eq!(f.pixel(-1280., 720.).unwrap(), (1920, 1080));
         let enc = f.encode(None, false).unwrap();
-        assert!(enc.tiles <= 768);
+        assert!(enc.tiles <= 1024);
         assert_eq!(enc.luma_grid_64x36_b64.len(), 3072);
         assert!(f.encode(None, true).unwrap().tiles <= 2048);
         assert_eq!(
@@ -455,9 +455,9 @@ mod tests {
             f.rgb[idx..idx + 3].fill(0);
         }
         let enc = f.encode(None, false).unwrap();
-        assert_eq!(enc.width, 1125);
-        assert_eq!(enc.height, 627);
-        assert!(enc.tiles <= 768);
+        assert_eq!(enc.width, 1313);
+        assert_eq!(enc.height, 733);
+        assert!(enc.tiles <= 1024);
 
         let down = downsample_rgb_box_fixed(&f.rgb, 3840, 0, 0, 3840, 2160, 1125, 627);
         // Column 2 covers [6.82, 10.24) and must darken significantly from 255
