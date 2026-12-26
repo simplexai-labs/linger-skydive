@@ -133,6 +133,10 @@ export interface PreencodeFrameOptions {
   readonly serverIdle?: boolean;
   /** Optional pre-formatted `data:image/...;base64,...` string. */
   readonly dataUrl?: string;
+  /** Optional session scope override when sharing `LiveModelClient`. */
+  readonly sessionId?: string;
+  /** Optional priority override (`"background"` default for preencode). */
+  readonly priority?: SkydivePriority;
 }
 
 export interface PreencodeFrameResult {
@@ -193,9 +197,50 @@ export class ContextOverflowError extends SkydiveModelError {
   }
 }
 
+export type SkydivePriority = "foreground" | "background";
+
+export interface LiveModelCallMetrics {
+  readonly ttftMs?: number;
+  readonly usage?: Usage;
+  readonly finishReason?: string;
+  readonly elapsedMs: number;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelCallOptions {
+  readonly priority?: SkydivePriority;
+  readonly sessionId?: string;
+  readonly onMetrics?: (metrics: LiveModelCallMetrics) => void;
+}
+
+export interface LiveModelCallResult {
+  readonly content: string;
+  readonly ttftMs?: number;
+  readonly usage?: Usage;
+  readonly finishReason?: string;
+  readonly elapsedMs: number;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelSlowCallResult extends LiveSlowCompletion {
+  readonly ttftMs?: number;
+  readonly finishReason?: string;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelStreamHandle extends AsyncIterable<string> {
+  readonly metrics: LiveModelCallMetrics;
+  readonly done: Promise<LiveModelCallMetrics>;
+}
+
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly params?: Partial<LiveParams>;
   readonly sessionId?: string;
+  /** Default `X-Skydive-Priority` header sent on interactive model calls (`"foreground"` | `"background"`). */
+  readonly priority?: SkydivePriority;
   readonly fallbacks?: readonly LiveModelEndpointInput[];
   readonly fallbackAdapters?: readonly ModelAdapter[];
   readonly shouldFailover?: (err: unknown) => boolean;
@@ -265,6 +310,15 @@ interface SseChatChunk {
 interface ModelsListResponse {
   readonly data?: readonly Record<string, unknown>[];
   readonly models?: readonly Record<string, unknown>[];
+}
+
+interface CallMetricsState {
+  ttftMs?: number;
+  usage?: Usage;
+  finishReason?: string;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+  startedAt: number;
 }
 
 class LiveHttpStatusError extends SkydiveModelError {
@@ -1085,10 +1139,12 @@ export class LiveModelClient implements LiveModel {
   readonly #frameDedupOption: boolean | undefined;
   readonly #preserveThinkingOption: boolean | undefined;
   readonly #imageDetail: "auto" | "low" | "high" | undefined;
-  readonly #frameDedupClient = new FrameDedupClient();
+  readonly #defaultPriority: SkydivePriority;
+  readonly #frameDedupClients = new Map<string, FrameDedupClient>();
 
   #endpoints: ResolvedLiveModelConfig[];
   #activeIndex = 0;
+  #activeCalls = 0;
   #lastTtftMs: number | undefined;
   #lastUsage: Usage | undefined;
   #lastFinishReason: string | undefined;
@@ -1099,6 +1155,7 @@ export class LiveModelClient implements LiveModel {
   readonly #probedWithoutDedupOrigins = new Set<string>();
   readonly #disabledDedupOrigins = new Set<string>();
   readonly #disabledPreencodeOrigins = new Set<string>();
+  readonly #unsupportedLoadsOrigins = new Set<string>();
   readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
@@ -1111,6 +1168,7 @@ export class LiveModelClient implements LiveModel {
     this.#sessionId =
       sanitizeLiveAsciiHeaderField(options.sessionId) ||
       `s_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    this.#defaultPriority = options.priority ?? "foreground";
     this.#shouldFailover = options.shouldFailover ?? isLiveFailoverError;
     this.#onFailover = options.onFailover;
     this.#onContextOverflow = options.onContextOverflow;
@@ -1131,6 +1189,10 @@ export class LiveModelClient implements LiveModel {
 
   get sessionId(): string {
     return this.#sessionId;
+  }
+
+  get defaultPriority(): SkydivePriority {
+    return this.#defaultPriority;
   }
 
   get resolvedConfig(): ResolvedLiveModelConfig {
@@ -1195,182 +1257,306 @@ export class LiveModelClient implements LiveModel {
       this.#probedWithoutDedupOrigins.clear();
       this.#disabledDedupOrigins.clear();
       this.#disabledPreencodeOrigins.clear();
-      this.#frameDedupClient.reset();
+      this.#unsupportedLoadsOrigins.clear();
+      this.#resetAllFrameDedupClients();
     }
     return nextPrimary;
   }
 
-  async *streamFast(
+  streamPlan(
     messages: ChatMessage[],
     signal: AbortSignal,
-  ): AsyncIterable<string> {
-    let index = this.#activeIndex;
-    while (index < this.#endpoints.length) {
-      const cfg = this.#endpoints[index]!;
-      const startedAt = this.#clock();
-      let recordedVisibleTtft = false;
-      this.#lastTtftMs = undefined;
-      const thinkStripper = new StreamingThinkStripper();
-      let yieldedAny = false;
+    options?: LiveModelCallOptions,
+  ): LiveModelStreamHandle {
+    return this.streamFast(messages, signal, options);
+  }
+
+  async collectFast(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<LiveModelCallResult> {
+    const handle = this.streamFast(messages, signal, options);
+    let content = "";
+    for await (const chunk of handle) {
+      content += chunk;
+    }
+    const metrics = await handle.done;
+    return {
+      content,
+      ...(metrics.ttftMs !== undefined ? { ttftMs: metrics.ttftMs } : {}),
+      ...(metrics.usage ? { usage: metrics.usage } : {}),
+      ...(metrics.finishReason !== undefined
+        ? { finishReason: metrics.finishReason }
+        : {}),
+      elapsedMs: metrics.elapsedMs,
+      priority: metrics.priority,
+      sessionId: metrics.sessionId,
+    };
+  }
+
+  streamFast(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): LiveModelStreamHandle {
+    const callState = this.#createCallMetricsState(
+      options,
+      this.#defaultPriority,
+    );
+    let resolveDone!: (metrics: LiveModelCallMetrics) => void;
+    const donePromise = new Promise<LiveModelCallMetrics>((resolve) => {
+      resolveDone = resolve;
+    });
+    let doneSettled = false;
+    const snapshotMetrics = (): LiveModelCallMetrics =>
+      this.#snapshotCallMetrics(callState);
+    const settleMetrics = (): LiveModelCallMetrics => {
+      const snap = snapshotMetrics();
+      if (!doneSettled) {
+        doneSettled = true;
+        options?.onMetrics?.(snap);
+        resolveDone(snap);
+      }
+      return snap;
+    };
+
+    const iterate = async function* (
+      client: LiveModelClient,
+    ): AsyncIterable<string> {
+      client.#activeCalls += 1;
+      if (client.#activeCalls === 1) {
+        client.#lastTtftMs = undefined;
+        client.#lastUsage = undefined;
+        client.#lastFinishReason = undefined;
+      }
+      let index = client.#activeIndex;
       try {
-        for await (const chunk of this.#streamEndpoint(
-          cfg,
-          messages,
-          "fast",
-          signal,
-        )) {
-          if (chunk.contentDelta.length > 0) {
-            const visible = thinkStripper.push(chunk.contentDelta);
-            if (visible.length > 0) {
-              if (!recordedVisibleTtft && visible.trim().length > 0) {
-                this.#lastTtftMs = Math.max(
-                  0,
-                  Math.round(this.#clock() - startedAt),
+        while (index < client.#endpoints.length) {
+          const cfg = client.#endpoints[index]!;
+          callState.startedAt = client.#clock();
+          let recordedVisibleTtft = false;
+          callState.ttftMs = undefined;
+          callState.usage = undefined;
+          callState.finishReason = undefined;
+          const thinkStripper = new StreamingThinkStripper();
+          let yieldedAny = false;
+          try {
+            for await (const chunk of client.#streamEndpoint(
+              cfg,
+              messages,
+              "fast",
+              signal,
+              undefined,
+              callState,
+            )) {
+              if (chunk.contentDelta.length > 0) {
+                const visible = thinkStripper.push(chunk.contentDelta);
+                if (visible.length > 0) {
+                  if (!recordedVisibleTtft && visible.trim().length > 0) {
+                    client.#recordCallTtft(
+                      callState,
+                      Math.max(0, Math.round(client.#clock() - callState.startedAt)),
+                    );
+                    recordedVisibleTtft = true;
+                  }
+                  yieldedAny = true;
+                  yield visible;
+                }
+              }
+            }
+            const tail = thinkStripper.flush();
+            if (tail.length > 0) {
+              if (!recordedVisibleTtft && tail.trim().length > 0) {
+                client.#recordCallTtft(
+                  callState,
+                  Math.max(0, Math.round(client.#clock() - callState.startedAt)),
                 );
                 recordedVisibleTtft = true;
               }
               yieldedAny = true;
-              yield visible;
+              yield tail;
             }
+            return;
+          } catch (err: unknown) {
+            if (
+              yieldedAny ||
+              signal.aborted ||
+              index + 1 >= client.#endpoints.length ||
+              !client.#shouldFailover(err)
+            ) {
+              throw err;
+            }
+            client.#activateFallback(index, index + 1, err);
+            index += 1;
           }
         }
-        const tail = thinkStripper.flush();
-        if (tail.length > 0) {
-          if (!recordedVisibleTtft && tail.trim().length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
-            );
-            recordedVisibleTtft = true;
-          }
-          yieldedAny = true;
-          yield tail;
-        }
-        return;
-      } catch (err: unknown) {
-        if (
-          yieldedAny ||
-          signal.aborted ||
-          index + 1 >= this.#endpoints.length ||
-          !this.#shouldFailover(err)
-        ) {
-          throw err;
-        }
-        this.#activateFallback(index, index + 1, err);
-        index += 1;
+      } finally {
+        client.#activeCalls = Math.max(0, client.#activeCalls - 1);
+        settleMetrics();
       }
-    }
+    };
+
+    return {
+      get metrics(): LiveModelCallMetrics {
+        return snapshotMetrics();
+      },
+      done: donePromise,
+      [Symbol.asyncIterator]: () => iterate(this)[Symbol.asyncIterator](),
+    };
   }
 
   async completeSlow(
     messages: ChatMessage[],
     signal: AbortSignal,
-  ): Promise<LiveSlowCompletion> {
-    const startedAt = this.#clock();
+    options?: LiveModelCallOptions,
+  ): Promise<LiveModelSlowCallResult> {
+    const callState = this.#createCallMetricsState(
+      options,
+      this.#defaultPriority,
+    );
+    this.#activeCalls += 1;
+    if (this.#activeCalls === 1) {
+      this.#lastTtftMs = undefined;
+      this.#lastUsage = undefined;
+      this.#lastFinishReason = undefined;
+    }
     let index = this.#activeIndex;
-    while (true) {
-      const cfg = this.#endpoints[index]!;
-      try {
-        let rawContent = "";
-        let rawReasoning = "";
-        for await (const chunk of this.#streamEndpoint(
-          cfg,
-          messages,
-          "slow",
-          signal,
-        )) {
-          rawContent += chunk.contentDelta;
-          rawReasoning += chunk.reasoningDelta;
-        }
-
-        const { visibleContent, extractedReasoning } =
-          extractThinkTags(rawContent);
-        const combinedReasoning = [rawReasoning.trim(), extractedReasoning]
-          .filter((s) => s.length > 0)
-          .join("\n");
-
-        let finalContent = visibleContent;
-        if (!hasJsonObject(finalContent) && combinedReasoning.length > 0) {
-          const rescuedFromReasoning =
-            extractDecisionJsonFromReasoning(combinedReasoning);
-          if (rescuedFromReasoning) {
-            finalContent = rescuedFromReasoning;
-          }
-        }
-
-        // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
-        // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
-        if (
-          finalContent.length === 0 &&
-          combinedReasoning.length > 0 &&
-          cfg.transport === "http" &&
-          !signal.aborted
-        ) {
-          const rescued = await this.#rescueSlowJsonWithoutThinking(
+    try {
+      while (true) {
+        const cfg = this.#endpoints[index]!;
+        callState.startedAt = this.#clock();
+        callState.ttftMs = undefined;
+        callState.usage = undefined;
+        callState.finishReason = undefined;
+        try {
+          let rawContent = "";
+          let rawReasoning = "";
+          for await (const chunk of this.#streamEndpoint(
             cfg,
             messages,
-            combinedReasoning,
+            "slow",
             signal,
-          );
-          if (rescued.length > 0) {
-            finalContent = rescued;
+            undefined,
+            callState,
+          )) {
+            rawContent += chunk.contentDelta;
+            rawReasoning += chunk.reasoningDelta;
           }
-        }
 
-        const elapsedMs = Math.max(0, Math.round(this.#clock() - startedAt));
-        return {
-          content: finalContent,
-          ...(combinedReasoning.length > 0
-            ? { reasoning: combinedReasoning }
-            : {}),
-          ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
-          elapsedMs,
-        };
-      } catch (err: unknown) {
-        if (
-          !signal.aborted &&
-          index + 1 >= this.#endpoints.length &&
-          cfg.transport === "http" &&
-          err instanceof LiveHttpStatusError &&
-          err.status === 502
-        ) {
-          const rescued502 = await this.#rescueSlowJsonWithoutThinking(
-            cfg,
-            messages,
-            "",
-            signal,
-          );
-          if (rescued502.length > 0) {
-            const elapsedMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+          const { visibleContent, extractedReasoning } =
+            extractThinkTags(rawContent);
+          const combinedReasoning = [rawReasoning.trim(), extractedReasoning]
+            .filter((s) => s.length > 0)
+            .join("\n");
+
+          let finalContent = visibleContent;
+          if (!hasJsonObject(finalContent) && combinedReasoning.length > 0) {
+            const rescuedFromReasoning =
+              extractDecisionJsonFromReasoning(combinedReasoning);
+            if (rescuedFromReasoning) {
+              finalContent = rescuedFromReasoning;
+            }
+          }
+
+          // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
+          // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
+          if (
+            finalContent.length === 0 &&
+            combinedReasoning.length > 0 &&
+            cfg.transport === "http" &&
+            !signal.aborted
+          ) {
+            const rescued = await this.#rescueSlowJsonWithoutThinking(
+              cfg,
+              messages,
+              combinedReasoning,
+              signal,
+              callState,
             );
-            return {
-              content: rescued502,
-              ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
-              elapsedMs,
-            };
+            if (rescued.length > 0) {
+              finalContent = rescued;
+            }
           }
+
+          const snap = this.#snapshotCallMetrics(callState);
+          options?.onMetrics?.(snap);
+          return {
+            content: finalContent,
+            ...(combinedReasoning.length > 0
+              ? { reasoning: combinedReasoning }
+              : {}),
+            ...(callState.usage ? { usage: callState.usage } : {}),
+            ...(callState.ttftMs !== undefined
+              ? { ttftMs: callState.ttftMs }
+              : {}),
+            ...(callState.finishReason !== undefined
+              ? { finishReason: callState.finishReason }
+              : {}),
+            elapsedMs: snap.elapsedMs,
+            priority: callState.priority,
+            sessionId: callState.sessionId,
+          };
+        } catch (err: unknown) {
+          if (
+            !signal.aborted &&
+            index + 1 >= this.#endpoints.length &&
+            cfg.transport === "http" &&
+            err instanceof LiveHttpStatusError &&
+            err.status === 502
+          ) {
+            const rescued502 = await this.#rescueSlowJsonWithoutThinking(
+              cfg,
+              messages,
+              "",
+              signal,
+              callState,
+            );
+            if (rescued502.length > 0) {
+              const snap = this.#snapshotCallMetrics(callState);
+              options?.onMetrics?.(snap);
+              return {
+                content: rescued502,
+                ...(callState.usage ? { usage: callState.usage } : {}),
+                ...(callState.ttftMs !== undefined
+                  ? { ttftMs: callState.ttftMs }
+                  : {}),
+                ...(callState.finishReason !== undefined
+                  ? { finishReason: callState.finishReason }
+                  : {}),
+                elapsedMs: snap.elapsedMs,
+                priority: callState.priority,
+                sessionId: callState.sessionId,
+              };
+            }
+          }
+          if (
+            signal.aborted ||
+            index + 1 >= this.#endpoints.length ||
+            !this.#shouldFailover(err)
+          ) {
+            throw err;
+          }
+          this.#activateFallback(index, index + 1, err);
+          index += 1;
         }
-        if (
-          signal.aborted ||
-          index + 1 >= this.#endpoints.length ||
-          !this.#shouldFailover(err)
-        ) {
-          throw err;
-        }
-        this.#activateFallback(index, index + 1, err);
-        index += 1;
       }
+    } finally {
+      this.#activeCalls = Math.max(0, this.#activeCalls - 1);
     }
   }
 
-  async prefill(messages: ChatMessage[], signal: AbortSignal): Promise<void> {
+  async prefill(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<void> {
     const normalized: ChatMessage[] =
       messages.length === 0 || messages[messages.length - 1]?.role !== "user"
         ? [...messages, { role: "user", content: "[PREFILL]" }]
         : messages;
 
+    const callState = this.#createCallMetricsState(options, "background");
     let index = this.#activeIndex;
     while (true) {
       const cfg = this.#endpoints[index]!;
@@ -1381,6 +1567,8 @@ export class LiveModelClient implements LiveModel {
             normalized,
             "prefill",
             signal,
+            undefined,
+            callState,
           )) {
             // Consume 1-token fast prefill response and discard output.
           }
@@ -1400,6 +1588,8 @@ export class LiveModelClient implements LiveModel {
               normalized,
               "prefill_slow",
               signal,
+              undefined,
+              callState,
             )) {
               // Consume 1-token thinking-template prefill response and discard output.
             }
@@ -1408,6 +1598,7 @@ export class LiveModelClient implements LiveModel {
         } else {
           await drainFast();
         }
+        options?.onMetrics?.(this.#snapshotCallMetrics(callState));
         return;
       } catch (err: unknown) {
         if (
@@ -1420,6 +1611,69 @@ export class LiveModelClient implements LiveModel {
         this.#activateFallback(index, index + 1, err);
         index += 1;
       }
+    }
+  }
+
+  /**
+   * Probes `GET {origin}/v1/loads` to check whether the local PolyStrata / vLLM
+   * gateway is idle (`idle === true && in_flight === 0 && queued === 0`).
+   * Returns `undefined` if unsupported (`404`/`405`/`501`) or unreachable.
+   */
+  async probeLoadsIdle(signal?: AbortSignal): Promise<boolean | undefined> {
+    const cfg = this.resolvedConfig;
+    if (
+      cfg.transport !== "http" ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      this.#isPublicCloudHost(cfg.baseUrl)
+    ) {
+      return undefined;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#unsupportedLoadsOrigins.has(origin)) {
+      return undefined;
+    }
+
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 200);
+    timer.unref?.();
+    const combined = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.apiKey.length > 0) {
+        headers.authorization = `Bearer ${cfg.apiKey}`;
+      }
+      const res = await fetchFn(`${origin}/v1/loads`, {
+        method: "GET",
+        headers,
+        signal: combined,
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        this.#unsupportedLoadsOrigins.add(origin);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      const json = (await res.json().catch(() => null)) as {
+        readonly idle?: unknown;
+        readonly busy?: unknown;
+        readonly in_flight?: unknown;
+        readonly queued?: unknown;
+      } | null;
+      if (!json || typeof json !== "object") return undefined;
+      if (json.idle === false || json.busy === true) return false;
+      if (
+        (typeof json.in_flight === "number" && json.in_flight > 0) ||
+        (typeof json.queued === "number" && json.queued > 0)
+      ) {
+        return false;
+      }
+      if (json.idle === true) return true;
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1546,8 +1800,8 @@ export class LiveModelClient implements LiveModel {
       return { ok: false, status: "circuit_broken" };
     }
     if (
-      this.#frameDedupOption === undefined &&
-      this.#probedWithoutDedupOrigins.has(origin)
+      this.#frameDedupOption !== true &&
+      !this.#autoDetectedDedupOrigins.has(origin)
     ) {
       return { ok: false, status: "skipped_disabled" };
     }
@@ -1572,10 +1826,17 @@ export class LiveModelClient implements LiveModel {
       ? AbortSignal.any([opts.signal, timeoutController.signal])
       : timeoutController.signal;
 
+    const effectiveSessionId =
+      sanitizeLiveAsciiHeaderField(opts.sessionId) || this.#sessionId;
+    const dedupClient = this.#getFrameDedupClient(effectiveSessionId);
+
     try {
       const res = await fetchFn(preencodeUrl, {
         method: "POST",
-        headers: this.#buildHeaders(cfg),
+        headers: this.#buildHeaders(cfg, {
+          sessionId: effectiveSessionId,
+          priority: opts.priority ?? "background",
+        }),
         body: JSON.stringify({
           model: cfg.model,
           image_url: dataUrl,
@@ -1612,9 +1873,9 @@ export class LiveModelClient implements LiveModel {
         typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
           ? json.image_id
           : undefined;
-      this.#frameDedupClient.recordConfirmed(localKey, dataUrl.length);
+      dedupClient.recordConfirmed(localKey, dataUrl.length);
       if (serverImageId && serverImageId !== localKey) {
-        this.#frameDedupClient.recordConfirmed(serverImageId, dataUrl.length);
+        dedupClient.recordConfirmed(serverImageId, dataUrl.length);
       }
       if (this.#frameDedupOption === undefined) {
         this.#autoDetectedDedupOrigins.add(origin);
@@ -1664,9 +1925,65 @@ export class LiveModelClient implements LiveModel {
     return out;
   }
 
+  #getFrameDedupClient(sessionId: string): FrameDedupClient {
+    let client = this.#frameDedupClients.get(sessionId);
+    if (!client) {
+      client = new FrameDedupClient();
+      this.#frameDedupClients.set(sessionId, client);
+    }
+    return client;
+  }
+
+  #resetAllFrameDedupClients(): void {
+    for (const client of this.#frameDedupClients.values()) {
+      client.reset();
+    }
+    this.#frameDedupClients.clear();
+  }
+
+  #createCallMetricsState(
+    options?: LiveModelCallOptions,
+    fallbackPriority: SkydivePriority = this.#defaultPriority,
+  ): CallMetricsState {
+    return {
+      priority: options?.priority ?? fallbackPriority,
+      sessionId:
+        sanitizeLiveAsciiHeaderField(options?.sessionId) || this.#sessionId,
+      startedAt: this.#clock(),
+    };
+  }
+
+  #snapshotCallMetrics(state: CallMetricsState): LiveModelCallMetrics {
+    return {
+      ...(state.ttftMs !== undefined ? { ttftMs: state.ttftMs } : {}),
+      ...(state.usage ? { usage: state.usage } : {}),
+      ...(state.finishReason !== undefined
+        ? { finishReason: state.finishReason }
+        : {}),
+      elapsedMs: Math.max(0, Math.round(this.#clock() - state.startedAt)),
+      priority: state.priority,
+      sessionId: state.sessionId,
+    };
+  }
+
+  #recordCallTtft(state: CallMetricsState, ttftMs: number): void {
+    state.ttftMs = ttftMs;
+    this.#lastTtftMs = ttftMs;
+  }
+
+  #recordCallUsage(state: CallMetricsState, usage: Usage): void {
+    state.usage = usage;
+    this.#lastUsage = usage;
+  }
+
+  #recordCallFinishReason(state: CallMetricsState, reason: string): void {
+    state.finishReason = reason;
+    this.#lastFinishReason = reason;
+  }
+
   #activateFallback(fromIndex: number, toIndex: number, err: unknown): void {
     this.#activeIndex = toIndex;
-    this.#frameDedupClient.reset();
+    this.#resetAllFrameDedupClients();
     const reason =
       err instanceof Error && err.message.length > 0
         ? err.message
@@ -1742,7 +2059,10 @@ export class LiveModelClient implements LiveModel {
           headers: this.#buildHeaders(cfg),
           signal: ac.signal,
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          this.#probedWithoutDedupOrigins.add(origin);
+          return;
+        }
         const headerFlag = res.headers.get("x-linger-frame-dedup");
         if (headerFlag === "1" || headerFlag?.toLowerCase() === "true") {
           this.#autoDetectedDedupOrigins.add(origin);
@@ -1848,6 +2168,7 @@ export class LiveModelClient implements LiveModel {
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
     forceUploadKeys?: ReadonlySet<string>,
+    sessionId = this.#sessionId,
   ): {
     readonly messages: readonly ChatMessage[];
     readonly uploadedKeys: readonly string[];
@@ -1856,7 +2177,7 @@ export class LiveModelClient implements LiveModel {
     if (!this.#canUseFrameDedup(cfg)) {
       return { messages, uploadedKeys: [], enabled: false };
     }
-    const compressed = this.#frameDedupClient.compressMessages(
+    const compressed = this.#getFrameDedupClient(sessionId).compressMessages(
       messages,
       forceUploadKeys,
     );
@@ -1877,10 +2198,20 @@ export class LiveModelClient implements LiveModel {
     return `${cfg.baseUrl}${normalizedSuffix}`;
   }
 
-  #buildHeaders(cfg: ResolvedLiveModelConfig): Record<string, string> {
+  #buildHeaders(
+    cfg: ResolvedLiveModelConfig,
+    opts?: {
+      readonly sessionId?: string;
+      readonly priority?: SkydivePriority;
+    },
+  ): Record<string, string> {
+    const effectiveSessionId =
+      sanitizeLiveAsciiHeaderField(opts?.sessionId) || this.#sessionId;
+    const effectivePriority = opts?.priority ?? this.#defaultPriority;
     const headers: Record<string, string> = {
       "content-type": "application/json",
-      "x-linger-skydive-session-id": this.#sessionId,
+      "x-linger-skydive-session-id": effectiveSessionId,
+      "x-skydive-priority": effectivePriority,
       ...cfg.headers,
     };
     if (cfg.wireProtocol === "anthropic") {
@@ -1910,9 +2241,9 @@ export class LiveModelClient implements LiveModel {
         cfg.apiKey.startsWith("oc_sk_")) &&
       headers["x-opencode-session"] === undefined
     ) {
-      headers["x-opencode-session"] = this.#sessionId.startsWith("ses_")
-        ? this.#sessionId
-        : `ses_${this.#sessionId}`;
+      headers["x-opencode-session"] = effectiveSessionId.startsWith("ses_")
+        ? effectiveSessionId
+        : `ses_${effectiveSessionId}`;
     }
     return headers;
   }
@@ -1922,6 +2253,7 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     reasoning: string,
     signal: AbortSignal,
+    callState: CallMetricsState,
   ): Promise<string> {
     const excerpt = reasoning.trim().slice(-2000);
     const rescuePrompt = excerpt
@@ -1939,6 +2271,7 @@ export class LiveModelClient implements LiveModel {
         "slow_rescue",
         signal,
         512,
+        callState,
       )) {
         content += chunk.contentDelta;
       }
@@ -2067,6 +2400,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
     maxTokensOverride?: number,
+    callState: CallMetricsState = this.#createCallMetricsState(),
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2081,6 +2415,7 @@ export class LiveModelClient implements LiveModel {
             ? "fast"
             : gear,
         signal,
+        callState,
       );
       return;
     }
@@ -2091,6 +2426,7 @@ export class LiveModelClient implements LiveModel {
         gear,
         signal,
         maxTokensOverride,
+        callState,
       );
       return;
     }
@@ -2101,10 +2437,18 @@ export class LiveModelClient implements LiveModel {
         gear,
         signal,
         maxTokensOverride,
+        callState,
       );
       return;
     }
-    yield* this.#streamViaHttp(cfg, messages, gear, signal, maxTokensOverride);
+    yield* this.#streamViaHttp(
+      cfg,
+      messages,
+      gear,
+      signal,
+      maxTokensOverride,
+      callState,
+    );
   }
 
   async *#streamViaAdapter(
@@ -2112,14 +2456,13 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "prefill",
     signal: AbortSignal,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
   }> {
-    const startedAt = this.#clock();
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
 
     const turnInput = messagesToPlannerTurnInput(
       messages,
@@ -2127,20 +2470,23 @@ export class LiveModelClient implements LiveModel {
       this.#params,
       (usage: ModelTurnUsage) => {
         if (usage.ttftMs !== undefined && !recordedTtft) {
-          this.#lastTtftMs = Math.max(0, Math.round(usage.ttftMs));
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(usage.ttftMs)),
+          );
           recordedTtft = true;
         }
         if (
           usage.inputTokens !== undefined ||
           usage.outputTokens !== undefined
         ) {
-          this.#lastUsage = {
+          this.#recordCallUsage(callState, {
             promptTokens: usage.inputTokens ?? 0,
             completionTokens: usage.outputTokens ?? 0,
             ...(usage.cachedInputTokens !== undefined
               ? { cachedTokens: usage.cachedInputTokens }
               : {}),
-          };
+          });
         }
       },
       signal,
@@ -2151,7 +2497,10 @@ export class LiveModelClient implements LiveModel {
       for await (const delta of adapter.planStream(turnInput, signal)) {
         signal.throwIfAborted();
         if (delta.length > 0 && !recordedTtft) {
-          this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
+          );
           recordedTtft = true;
         }
         collected += delta;
@@ -2180,7 +2529,10 @@ export class LiveModelClient implements LiveModel {
     for await (const delta of adapter.planStream(turnInput, signal)) {
       signal.throwIfAborted();
       if (delta.length > 0 && !recordedTtft) {
-        this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
+        this.#recordCallTtft(
+          callState,
+          Math.max(0, Math.round(this.#clock() - startedAt)),
+        );
         recordedTtft = true;
       }
       if (delta.length > 0) {
@@ -2320,7 +2672,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2333,11 +2686,12 @@ export class LiveModelClient implements LiveModel {
     }
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
     signal.throwIfAborted();
 
     const timeoutController = new AbortController();
@@ -2525,11 +2879,11 @@ export class LiveModelClient implements LiveModel {
             const read = finiteTokenInt(usage.cache_read_input_tokens);
             promptTokens = fresh + created + (read ?? 0);
             if (read !== undefined) cachedTokens = read;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens,
               completionTokens,
               ...(cachedTokens !== undefined ? { cachedTokens } : {}),
-            };
+            });
           }
           continue;
         }
@@ -2543,7 +2897,7 @@ export class LiveModelClient implements LiveModel {
             typeof deltaObj?.stop_reason === "string" &&
             deltaObj.stop_reason.length > 0
           ) {
-            this.#lastFinishReason = deltaObj.stop_reason;
+            this.#recordCallFinishReason(callState, deltaObj.stop_reason);
           }
           const usage =
             typeof parsed.usage === "object" && parsed.usage !== null
@@ -2552,11 +2906,11 @@ export class LiveModelClient implements LiveModel {
           const out = finiteTokenInt(usage?.output_tokens);
           if (out !== undefined) {
             completionTokens = out;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens,
               completionTokens,
               ...(cachedTokens !== undefined ? { cachedTokens } : {}),
-            };
+            });
           }
           continue;
         }
@@ -2577,11 +2931,11 @@ export class LiveModelClient implements LiveModel {
               finiteTokenInt(usage.cache_creation_input_tokens) ?? 0;
             const read = finiteTokenInt(usage.cache_read_input_tokens);
             const out = finiteTokenInt(usage.output_tokens) ?? 0;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens: fresh + created + (read ?? 0),
               completionTokens: out,
               ...(read !== undefined ? { cachedTokens: read } : {}),
-            };
+            });
           }
           let fullText = "";
           let fullThinking = "";
@@ -2598,9 +2952,9 @@ export class LiveModelClient implements LiveModel {
             }
           }
           if (!recordedTtft && fullText.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -2645,9 +2999,9 @@ export class LiveModelClient implements LiveModel {
         }
 
         if (!recordedTtft && contentDelta.length > 0) {
-          this.#lastTtftMs = Math.max(
-            0,
-            Math.round(this.#clock() - startedAt),
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
           );
           recordedTtft = true;
         }
@@ -2778,7 +3132,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2791,11 +3146,12 @@ export class LiveModelClient implements LiveModel {
     }
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
     signal.throwIfAborted();
 
     const timeoutController = new AbortController();
@@ -2881,11 +3237,11 @@ export class LiveModelClient implements LiveModel {
         finiteTokenInt(details?.cached_tokens) ??
         finiteTokenInt(u.cached_tokens);
       if (prompt !== undefined || completion !== undefined) {
-        this.#lastUsage = {
+        this.#recordCallUsage(callState, {
           promptTokens: prompt ?? 0,
           completionTokens: completion ?? 0,
           ...(cached !== undefined ? { cachedTokens: cached } : {}),
-        };
+        });
       }
     };
 
@@ -3105,9 +3461,9 @@ export class LiveModelClient implements LiveModel {
         ) {
           const contentDelta = parsed.delta;
           if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -3138,7 +3494,7 @@ export class LiveModelClient implements LiveModel {
           if (respObj) {
             recordResponsesUsage(respObj.usage);
             if (typeof respObj.status === "string") {
-              this.#lastFinishReason = respObj.status;
+              this.#recordCallFinishReason(callState, respObj.status);
             }
             if (!emittedText || !emittedReasoning) {
               const extracted = extractOutputFromResponseObj(respObj);
@@ -3147,9 +3503,9 @@ export class LiveModelClient implements LiveModel {
                 ? extracted.reasoning
                 : "";
               if (!recordedTtft && contentDelta.length > 0) {
-                this.#lastTtftMs = Math.max(
-                  0,
-                  Math.round(this.#clock() - startedAt),
+                this.#recordCallTtft(
+                  callState,
+                  Math.max(0, Math.round(this.#clock() - startedAt)),
                 );
                 recordedTtft = true;
               }
@@ -3165,13 +3521,13 @@ export class LiveModelClient implements LiveModel {
         if (Array.isArray(parsed.output) || typeof parsed.output_text === "string") {
           recordResponsesUsage(parsed.usage);
           if (typeof parsed.status === "string") {
-            this.#lastFinishReason = parsed.status;
+            this.#recordCallFinishReason(callState, parsed.status);
           }
           const extracted = extractOutputFromResponseObj(parsed);
           if (!recordedTtft && extracted.text.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -3193,7 +3549,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -3207,11 +3564,13 @@ export class LiveModelClient implements LiveModel {
 
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
+    const dedupClient = this.#getFrameDedupClient(callState.sessionId);
 
     signal.throwIfAborted();
 
@@ -3260,7 +3619,12 @@ export class LiveModelClient implements LiveModel {
 
       let activeMessages: readonly ChatMessage[] = messages;
       let preparedMessages = this.#applyImageDetail(activeMessages);
-      const initialDedup = this.#compressImagesForDedup(cfg, preparedMessages);
+      const initialDedup = this.#compressImagesForDedup(
+        cfg,
+        preparedMessages,
+        undefined,
+        callState.sessionId,
+      );
       let wireMessages = initialDedup.messages;
       let uploadedKeys = initialDedup.uploadedKeys;
       let dedupActive = initialDedup.enabled;
@@ -3314,16 +3678,17 @@ export class LiveModelClient implements LiveModel {
             )
           : [];
         if (parsedMissing.length > 0) {
-          this.#frameDedupClient.invalidateKeys(parsedMissing);
+          dedupClient.invalidateKeys(parsedMissing);
           const retried = this.#compressImagesForDedup(
             cfg,
             preparedMessages,
             new Set(parsedMissing),
+            callState.sessionId,
           );
           wireMessages = retried.messages;
           uploadedKeys = retried.uploadedKeys;
         } else {
-          this.#frameDedupClient.reset();
+          dedupClient.reset();
           if (origin) {
             this.#disabledDedupOrigins.add(origin);
             this.#autoDetectedDedupOrigins.delete(origin);
@@ -3380,6 +3745,8 @@ export class LiveModelClient implements LiveModel {
               const nextDedup = this.#compressImagesForDedup(
                 cfg,
                 preparedMessages,
+                undefined,
+                callState.sessionId,
               );
               wireMessages = nextDedup.enabled
                 ? nextDedup.messages
@@ -3570,7 +3937,7 @@ export class LiveModelClient implements LiveModel {
       }
 
       if (dedupActive && uploadedKeys.length > 0) {
-        this.#frameDedupClient.confirmUploaded(uploadedKeys);
+        dedupClient.confirmUploaded(uploadedKeys);
       }
 
       for await (const evt of iterateSseEvents(response, requestSignal)) {
@@ -3605,7 +3972,7 @@ export class LiveModelClient implements LiveModel {
 
         const usage = parseUsagePayload(parsed.usage);
         if (usage) {
-          this.#lastUsage = usage;
+          this.#recordCallUsage(callState, usage);
         }
 
         const choice = parsed.choices?.[0];
@@ -3613,7 +3980,7 @@ export class LiveModelClient implements LiveModel {
           typeof choice?.finish_reason === "string" &&
           choice.finish_reason.length > 0
         ) {
-          this.#lastFinishReason = choice.finish_reason;
+          this.#recordCallFinishReason(callState, choice.finish_reason);
         }
         const deltaObj = choice?.delta ?? choice?.message;
         const contentDelta =
@@ -3626,9 +3993,9 @@ export class LiveModelClient implements LiveModel {
               : "";
 
         if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
-          this.#lastTtftMs = Math.max(
-            0,
-            Math.round(this.#clock() - startedAt),
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
           );
           recordedTtft = true;
         }

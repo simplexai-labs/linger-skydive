@@ -6,6 +6,10 @@
  * prefix sent to the server stays byte-identical between evictions, which is
  * what lets the server reuse its prefix/KV cache.
  */
+import {
+  downscaleJpegWithDimensionsAsync,
+  readJpegDimensions,
+} from "./frames.js";
 import { LIVE_PARAMS, type LiveParams } from "./params.js";
 import { formatLocalClock } from "./prompts.js";
 import type {
@@ -76,6 +80,43 @@ interface PendingEphemeral {
   readonly images: readonly LedgerImage[];
   readonly ts: number;
   readonly tag?: string;
+}
+
+export const AOT_COMPACT_MAX_WIDTH = 640;
+export const AOT_COMPACT_MAX_HEIGHT = 352;
+export const AOT_DEFAULT_WATERMARK_RATIO = 0.75;
+export const AOT_DEFAULT_SLICE_BUDGET_MS = 20;
+
+export interface AotFrameCompactionOptions {
+  readonly keepRecentTurns?: number;
+  readonly maxWidth?: number;
+  readonly maxHeight?: number;
+  readonly quality?: number;
+  readonly minWatermarkRatio?: number;
+  readonly force?: boolean;
+  readonly includePinned?: boolean;
+  readonly sliceBudgetMs?: number;
+  readonly maxFramesPerRun?: number;
+  readonly signal?: AbortSignal;
+  readonly downscale?: (
+    jpeg: Uint8Array,
+    maxEdge: number,
+    quality: number,
+    fallbackDims?: { readonly width: number; readonly height: number },
+  ) => Promise<{
+    readonly jpeg: Uint8Array;
+    readonly width: number;
+    readonly height: number;
+  }>;
+}
+
+export interface AotFrameCompactionResult {
+  readonly compactedImages: number;
+  readonly compactedTurns: number;
+  readonly tokensBefore: number;
+  readonly tokensAfter: number;
+  readonly aborted: boolean;
+  readonly needsPrefill: boolean;
 }
 
 export const LEDGER_SUMMARY_TAG = "ledger_summary";
@@ -584,6 +625,228 @@ export class LiveLedger {
       }
     }
     return stripped;
+  }
+
+  /**
+   * Returns `true` when at least one older unpinned (or eligible) image exceeds
+   * the `640×352` AOT compaction envelope.
+   */
+  hasCompactableFrames(options?: {
+    readonly keepRecentTurns?: number;
+    readonly maxWidth?: number;
+    readonly maxHeight?: number;
+    readonly includePinned?: boolean;
+  }): boolean {
+    const keepRecentTurns = Math.max(0, options?.keepRecentTurns ?? 1);
+    const maxWidth = Math.max(1, options?.maxWidth ?? AOT_COMPACT_MAX_WIDTH);
+    const maxHeight = Math.max(1, options?.maxHeight ?? AOT_COMPACT_MAX_HEIGHT);
+    const includePinned = options?.includePinned === true;
+
+    let skippedRecent = 0;
+    for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      if (!includePinned && turn.pinned) continue;
+      if (skippedRecent < keepRecentTurns) {
+        skippedRecent += 1;
+        continue;
+      }
+      for (const img of turn.images) {
+        if (
+          (img.width > maxWidth ||
+            img.height > maxHeight ||
+            img.width <= 0 ||
+            img.height <= 0) &&
+          /^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(img.dataUrl)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Phase 2 AOT Idle-Slice Frame Compaction:
+   * When context usage reaches `>= 75%` of `inputBudget` (or `force: true`),
+   * asynchronously downscales older attached screenshots down to `<= 640×352`
+   * via `frames-worker` (`downscaleJpegWithDimensionsAsync`) in ~20 ms idle
+   * slices without blocking active foreground turns, and marks `needsPrefill`
+   * so spare branch/prefix prefill can run seamlessly.
+   */
+  async compactOlderFramesAot(
+    options: AotFrameCompactionOptions = {},
+  ): Promise<AotFrameCompactionResult> {
+    const tokensBefore = this.estimateTokens();
+    const minWatermarkRatio =
+      options.minWatermarkRatio ?? AOT_DEFAULT_WATERMARK_RATIO;
+    if (
+      !options.force &&
+      tokensBefore < minWatermarkRatio * this.inputBudget
+    ) {
+      return {
+        compactedImages: 0,
+        compactedTurns: 0,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        aborted: options.signal?.aborted === true,
+        needsPrefill: this.#needsPrefill,
+      };
+    }
+
+    const keepRecentTurns = Math.max(0, options.keepRecentTurns ?? 1);
+    const maxWidth = Math.max(1, options.maxWidth ?? AOT_COMPACT_MAX_WIDTH);
+    const maxHeight = Math.max(1, options.maxHeight ?? AOT_COMPACT_MAX_HEIGHT);
+    const quality = Math.min(
+      100,
+      Math.max(1, Math.round(options.quality ?? this.#params.motionFrameJpegQuality)),
+    );
+    const includePinned = options.includePinned === true;
+    const sliceBudgetMs = options.sliceBudgetMs ?? AOT_DEFAULT_SLICE_BUDGET_MS;
+    const maxFramesPerRun =
+      options.maxFramesPerRun !== undefined && options.maxFramesPerRun > 0
+        ? Math.floor(options.maxFramesPerRun)
+        : Infinity;
+    const downscaleFn = options.downscale ?? downscaleJpegWithDimensionsAsync;
+
+    // Identify older eligible turns (oldest-first) while leaving recent turns
+    // and pinned Turn-0 intact.
+    const candidateTurns: Turn[] = [];
+    let skippedRecent = 0;
+    for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      if (!includePinned && turn.pinned) continue;
+      if (skippedRecent < keepRecentTurns) {
+        skippedRecent += 1;
+        continue;
+      }
+      candidateTurns.push(turn);
+    }
+    candidateTurns.reverse();
+
+    let compactedImages = 0;
+    const compactedTurnSet = new Set<Turn>();
+    let processedCount = 0;
+    let sliceStart = performance.now();
+    let aborted = options.signal?.aborted === true;
+
+    for (const turn of candidateTurns) {
+      if (aborted || processedCount >= maxFramesPerRun) break;
+      if (!this.#turns.includes(turn)) continue;
+
+      for (let imgIdx = 0; imgIdx < turn.images.length; imgIdx += 1) {
+        if (options.signal?.aborted) {
+          aborted = true;
+          break;
+        }
+        if (processedCount >= maxFramesPerRun) break;
+
+        const img = turn.images[imgIdx];
+        if (!img) continue;
+        if (
+          img.width > 0 &&
+          img.height > 0 &&
+          img.width <= maxWidth &&
+          img.height <= maxHeight
+        ) {
+          continue;
+        }
+
+        const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(
+          img.dataUrl,
+        );
+        if (!match?.[2]) continue;
+
+        const rawBytes = new Uint8Array(Buffer.from(match[2], "base64"));
+        const sofDims =
+          img.width > 0 && img.height > 0
+            ? { width: img.width, height: img.height }
+            : readJpegDimensions(rawBytes);
+        const srcW = sofDims?.width ?? img.width;
+        const srcH = sofDims?.height ?? img.height;
+
+        if (srcW > 0 && srcH > 0 && srcW <= maxWidth && srcH <= maxHeight) {
+          continue;
+        }
+
+        let targetMaxEdge = maxWidth;
+        if (srcW > 0 && srcH > 0) {
+          const scale = Math.min(maxWidth / srcW, maxHeight / srcH, 1);
+          targetMaxEdge = Math.max(
+            1,
+            Math.floor(Math.max(srcW, srcH) * scale),
+          );
+        }
+
+        const resized = await downscaleFn(rawBytes, targetMaxEdge, quality, {
+          width: srcW,
+          height: srcH,
+        });
+        processedCount += 1;
+
+        if (options.signal?.aborted) {
+          aborted = true;
+          break;
+        }
+        if (!this.#turns.includes(turn) || turn.images[imgIdx] !== img) {
+          continue;
+        }
+
+        const resizedDims =
+          resized.width > 0 && resized.height > 0
+            ? { width: resized.width, height: resized.height }
+            : { width: srcW, height: srcH };
+        const changed =
+          (resizedDims.width > 0 &&
+            resizedDims.height > 0 &&
+            (resizedDims.width !== img.width ||
+              resizedDims.height !== img.height)) ||
+          resized.jpeg.byteLength < rawBytes.byteLength;
+
+        if (changed) {
+          const nextDataUrl = `data:image/jpeg;base64,${Buffer.from(
+            resized.jpeg.buffer,
+            resized.jpeg.byteOffset,
+            resized.jpeg.byteLength,
+          ).toString("base64")}`;
+          turn.images[imgIdx] = {
+            ...img,
+            width: resizedDims.width,
+            height: resizedDims.height,
+            dataUrl: nextDataUrl,
+          };
+          turn.wire = undefined;
+          compactedImages += 1;
+          compactedTurnSet.add(turn);
+        }
+
+        if (sliceBudgetMs <= 0 || performance.now() - sliceStart >= sliceBudgetMs) {
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+          sliceStart = performance.now();
+          if (options.signal?.aborted) {
+            aborted = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (compactedImages > 0) {
+      this.#prefixEpoch += 1;
+      this.#needsPrefill = true;
+    }
+
+    return {
+      compactedImages,
+      compactedTurns: compactedTurnSet.size,
+      tokensBefore,
+      tokensAfter: this.estimateTokens(),
+      aborted,
+      needsPrefill: this.#needsPrefill,
+    };
   }
 
   markPrefilled(): void {

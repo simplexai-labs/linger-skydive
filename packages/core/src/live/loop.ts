@@ -8,13 +8,20 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
   TokenBudgetGuard,
   type TokenBudgetGuardOptions,
 } from "../models/provider-matrix.js";
 import type { SkydiveMode } from "../protocol/types.js";
-import { ContextOverflowError } from "./model-client.js";
+import {
+  ContextOverflowError,
+  type LiveModelCallMetrics,
+  type LiveModelCallOptions,
+  type LiveModelStreamHandle,
+  type SkydivePriority,
+} from "./model-client.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -36,8 +43,11 @@ import {
 } from "./frames.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
 import {
+  AOT_DEFAULT_SLICE_BUDGET_MS,
+  AOT_DEFAULT_WATERMARK_RATIO,
   LiveLedger,
   estimateLiveTextTokens,
+  type AotFrameCompactionResult,
   type LedgerAppendOptions,
   type LedgerImage,
 } from "./ledger.js";
@@ -80,6 +90,7 @@ import type {
   LiveLoopState,
   LiveMetricsSink,
   LiveModel,
+  LiveSlowCompletion,
   LiveTaskCompletedEvent,
   LiveTaskKind,
   LiveTaskSource,
@@ -164,6 +175,51 @@ export interface LiveLoopOptions {
   readonly isServerIdle?: (
     signal?: AbortSignal,
   ) => boolean | undefined | Promise<boolean | undefined>;
+  /** Session identifier propagated to `LiveModelClient` (`X-Linger-Skydive-Session-Id`). */
+  readonly sessionId?: string;
+  /** Execution priority propagated to `LiveModelClient` (`X-Skydive-Priority`). */
+  readonly priority?: SkydivePriority;
+  /** Track role for multi-session dual-track scheduling. */
+  readonly trackKind?: "foreground_desktop" | "background_headless";
+  /** Enable Phase 2 AOT idle-slice `640×352` frame compaction (default `true`). */
+  readonly aotIdleCompaction?: boolean;
+  /** Watermark ratio of `inputBudget` / `TokenBudgetGuard` triggering AOT compaction (default `0.75`). */
+  readonly aotWatermarkRatio?: number;
+  /** Idle slice budget in ms per AOT frame batch before yielding (default `20`). */
+  readonly aotSliceBudgetMs?: number;
+  /** Callback invoked when AOT idle-slice compaction compacts one or more frames. */
+  readonly onAotCompaction?: (result: AotFrameCompactionResult) => void;
+}
+
+interface ExtendedLiveModel extends LiveModel {
+  streamFast(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): AsyncIterable<string> | LiveModelStreamHandle;
+  completeSlow(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<LiveSlowCompletion>;
+  prefill(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<void>;
+  probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+  preencodeFrame?(
+    jpegBytes: Uint8Array,
+    opts?: {
+      readonly signal?: AbortSignal;
+      readonly idlePostSettle?: boolean;
+      readonly continuousSpeechMs?: number;
+      readonly diffRatio?: number;
+      readonly serverIdle?: boolean;
+      readonly sessionId?: string;
+      readonly priority?: SkydivePriority;
+    },
+  ): Promise<unknown>;
 }
 
 interface ActiveRunHandle {
@@ -453,6 +509,8 @@ export class LiveLoop {
   #lastCommittedFrame: LiveFrame | undefined;
   #prefillAbort: AbortController | undefined;
   #preencodeAbort: AbortController | undefined;
+  #aotCompactAbort: AbortController | undefined;
+  #aotCompacting = false;
   #lastPreencodedFrameSeq: number | undefined;
   #tokenBudgetGuard: TokenBudgetGuard;
   readonly #isServerIdle:
@@ -460,6 +518,16 @@ export class LiveLoop {
         signal?: AbortSignal,
       ) => boolean | undefined | Promise<boolean | undefined>)
     | undefined;
+  #sessionId: string;
+  readonly #priority: SkydivePriority;
+  readonly #trackKind: "foreground_desktop" | "background_headless";
+  readonly #aotIdleCompaction: boolean;
+  readonly #aotWatermarkRatio: number;
+  readonly #aotSliceBudgetMs: number;
+  readonly #onAotCompaction:
+    | ((result: AotFrameCompactionResult) => void)
+    | undefined;
+  #lastCallMetrics: LiveModelCallMetrics | undefined;
   #listeners = new Set<LiveLoopEventListener>();
   #closed = false;
 
@@ -487,6 +555,20 @@ export class LiveLoop {
     this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#isServerIdle = options.isServerIdle;
+    this.#sessionId =
+      options.sessionId?.trim() || `loop_${randomUUID().slice(0, 12)}`;
+    this.#priority = options.priority ?? "foreground";
+    this.#trackKind =
+      options.trackKind ??
+      (this.#priority === "background"
+        ? "background_headless"
+        : "foreground_desktop");
+    this.#aotIdleCompaction = options.aotIdleCompaction !== false;
+    this.#aotWatermarkRatio =
+      options.aotWatermarkRatio ?? AOT_DEFAULT_WATERMARK_RATIO;
+    this.#aotSliceBudgetMs =
+      options.aotSliceBudgetMs ?? AOT_DEFAULT_SLICE_BUDGET_MS;
+    this.#onAotCompaction = options.onAotCompaction;
     this.#tokenBudgetGuard =
       options.tokenBudgetGuard ??
       new TokenBudgetGuard({
@@ -535,7 +617,7 @@ export class LiveLoop {
     this.#slowGear =
       options.slowGear ??
       new SlowGear({
-        model: this.#model,
+        model: this.#createSessionBoundModel(this.#model),
         ledger: this.#ledger,
         history: this.#history,
         params: this.#params,
@@ -557,6 +639,74 @@ export class LiveLoop {
     if (options.slowGear) {
       this.#slowGear.setTokenBudgetGuard(this.#tokenBudgetGuard);
     }
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+
+  setSessionId(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (trimmed) {
+      this.#sessionId = trimmed;
+    }
+  }
+
+  get priority(): SkydivePriority {
+    return this.#priority;
+  }
+
+  get trackKind(): "foreground_desktop" | "background_headless" {
+    return this.#trackKind;
+  }
+
+  get lastCallMetrics(): LiveModelCallMetrics | undefined {
+    return this.#lastCallMetrics;
+  }
+
+  #createSessionBoundModel(baseModel: LiveModel): LiveModel {
+    const ext = baseModel as ExtendedLiveModel;
+    const readTtft = (): number | undefined =>
+      this.#lastCallMetrics?.ttftMs ?? baseModel.lastTtftMs;
+    const readUsage = () => this.#lastCallMetrics?.usage ?? baseModel.lastUsage;
+    const readFinishReason = (): string | undefined =>
+      this.#lastCallMetrics?.finishReason ?? baseModel.lastFinishReason;
+    return {
+      get lastTtftMs(): number | undefined {
+        return readTtft();
+      },
+      get lastUsage() {
+        return readUsage();
+      },
+      get lastFinishReason(): string | undefined {
+        return readFinishReason();
+      },
+      get lastStepPreempted(): boolean | undefined {
+        return baseModel.lastStepPreempted;
+      },
+      streamFast: (messages, signal) =>
+        ext.streamFast(messages, signal, {
+          priority: this.#priority,
+          sessionId: this.#sessionId,
+          onMetrics: (metrics) => {
+            this.#lastCallMetrics = metrics;
+          },
+        }),
+      completeSlow: (messages, signal) =>
+        ext.completeSlow(messages, signal, {
+          priority: this.#priority,
+          sessionId: this.#sessionId,
+          onMetrics: (metrics) => {
+            this.#lastCallMetrics = metrics;
+          },
+        }),
+      prefill: (messages, signal) =>
+        ext.prefill(messages, signal, {
+          priority: "background",
+          sessionId: this.#sessionId,
+        }),
+      detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+    };
   }
 
   get tokenBudgetGuard(): TokenBudgetGuard {
@@ -619,7 +769,7 @@ export class LiveLoop {
 
   setModel(model: LiveModel): void {
     this.#model = model;
-    this.#slowGear.setModel(model);
+    this.#slowGear.setModel(this.#createSessionBoundModel(model));
     this.#maxModelLenChecked = false;
   }
 
@@ -905,6 +1055,7 @@ export class LiveLoop {
     const trimmed = text.trim();
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
     this.#dropQueuedPartial("superseded", "superseded_by_task");
     this.softPause(false);
@@ -969,6 +1120,7 @@ export class LiveLoop {
     const trimmed = text.trim();
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
 
     if (trimmed.length < this.#params.speculativeMinChars) {
@@ -1052,6 +1204,7 @@ export class LiveLoop {
 
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     return this.#launchRun({
       kind: "watch",
       text: "",
@@ -1063,6 +1216,7 @@ export class LiveLoop {
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
 
@@ -1087,6 +1241,7 @@ export class LiveLoop {
   clearMemory(): void {
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#ledger.reset();
     this.#history.clear();
     this.#lastCommittedFrame = undefined;
@@ -1107,6 +1262,7 @@ export class LiveLoop {
     this.#closed = true;
     this.#cancelPrefill();
     this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
     if (this.#activeRun) {
@@ -1623,15 +1779,28 @@ export class LiveLoop {
       this.#queuedPartial !== undefined &&
       !this.#closed;
 
-    // Idle rollover + background prefill (§4 & §9.9) when returning to idle.
+    // Idle rollover + AOT idle-slice compaction + background prefill (§4 & §9.9) when returning to idle.
     let startedPrefill = false;
+    let shouldScheduleAot = false;
     if (!willDrainPartial && status !== "superseded" && !this.#closed) {
-      if (this.#ledger.rolloverIfIdle()) {
-        this.#metrics?.increment("evictions");
-      }
-      if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
-        this.#startBackgroundPrefill();
-        startedPrefill = true;
+      const aotEligible =
+        this.#aotIdleCompaction &&
+        this.#hasReachedAotWatermark() &&
+        this.#ledger.hasCompactableFrames();
+      if (
+        aotEligible &&
+        this.#ledger.estimateTokens() <
+          this.#params.rolloverIdleRatio * this.#ledger.inputBudget
+      ) {
+        shouldScheduleAot = true;
+      } else {
+        if (this.#ledger.rolloverIfIdle()) {
+          this.#metrics?.increment("evictions");
+        }
+        if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
+          this.#startBackgroundPrefill();
+          startedPrefill = true;
+        }
       }
     }
 
@@ -1642,6 +1811,10 @@ export class LiveLoop {
       this.#activeRun = undefined;
     }
     this.#setState("idle");
+
+    if (shouldScheduleAot) {
+      void this.maybeRunAotIdleCompaction();
+    }
 
     if (
       !willDrainPartial &&
@@ -3376,6 +3549,8 @@ export class LiveLoop {
 
     let streamError: unknown;
     let abortedMidStream = false;
+    let stepCallMetrics: LiveModelCallMetrics | undefined;
+    let stepStreamHandle: LiveModelStreamHandle | undefined;
 
     this.#metrics?.increment("dualGearTurns");
 
@@ -3393,6 +3568,8 @@ export class LiveLoop {
       let activeIterator: AsyncIterator<string> | undefined;
       streamError = undefined;
       abortedMidStream = false;
+      stepCallMetrics = undefined;
+      stepStreamHandle = undefined;
       abortStreamForTerminalCommand = (): void => {
         if (earlyStopStream) return;
         earlyStopStream = true;
@@ -3403,10 +3580,25 @@ export class LiveLoop {
       };
 
       try {
-        const iterable = this.#model.streamFast(
+        const iterable = (this.#model as ExtendedLiveModel).streamFast(
           requestMessages,
           stepStreamAc.signal,
+          {
+            priority: this.#priority,
+            sessionId: this.#sessionId,
+            onMetrics: (m) => {
+              stepCallMetrics = m;
+              this.#lastCallMetrics = m;
+            },
+          },
         );
+        if (
+          typeof iterable === "object" &&
+          "metrics" in iterable &&
+          "done" in iterable
+        ) {
+          stepStreamHandle = iterable;
+        }
         const iterator = iterable[Symbol.asyncIterator]();
         activeIterator = iterator;
         try {
@@ -3469,8 +3661,13 @@ export class LiveLoop {
       drainParserErrors();
     }
 
-    const ttftMs = this.#model.lastTtftMs;
-    const usage = this.#model.lastUsage;
+    const resolvedCallMetrics =
+      stepCallMetrics ?? stepStreamHandle?.metrics ?? undefined;
+    if (resolvedCallMetrics) {
+      this.#lastCallMetrics = resolvedCallMetrics;
+    }
+    const ttftMs = resolvedCallMetrics?.ttftMs ?? this.#model.lastTtftMs;
+    const usage = resolvedCallMetrics?.usage ?? this.#model.lastUsage;
     streamFinished = true;
     resolveStreamFinishedWaiters();
     finishWorkerWait();
@@ -3723,9 +3920,29 @@ export class LiveLoop {
 
     let stage2Cmd: LiveCommand | undefined;
     let stage2BudgetExceeded = false;
+    let stage2CallMetrics: LiveModelCallMetrics | undefined;
+    let stage2StreamHandle: LiveModelStreamHandle | undefined;
     try {
       const stage2Parser = this.#parserFactory();
-      const iterable = this.#model.streamFast(roiMessages, stage2Ac.signal);
+      const iterable = (this.#model as ExtendedLiveModel).streamFast(
+        roiMessages,
+        stage2Ac.signal,
+        {
+          priority: this.#priority,
+          sessionId: this.#sessionId,
+          onMetrics: (m) => {
+            stage2CallMetrics = m;
+            this.#lastCallMetrics = m;
+          },
+        },
+      );
+      if (
+        typeof iterable === "object" &&
+        "metrics" in iterable &&
+        "done" in iterable
+      ) {
+        stage2StreamHandle = iterable;
+      }
       const iterator = iterable[Symbol.asyncIterator]();
       try {
         while (!stage2Ac.signal.aborted) {
@@ -3760,7 +3977,10 @@ export class LiveLoop {
       signal.removeEventListener("abort", onAbort);
     }
 
-    const stage2Usage = this.#model.lastUsage;
+    const stage2Usage =
+      stage2CallMetrics?.usage ??
+      stage2StreamHandle?.metrics.usage ??
+      this.#model.lastUsage;
     if (stage2Usage) {
       this.#ledger.recordUsage(stage2Usage);
       this.#metrics?.recordUsage?.(stage2Usage);
@@ -3981,6 +4201,120 @@ export class LiveLoop {
     this.#preencodeAbort = undefined;
   }
 
+  #cancelAotCompaction(): void {
+    if (!this.#aotCompactAbort) return;
+    this.#aotCompactAbort.abort();
+    this.#aotCompactAbort = undefined;
+  }
+
+  #hasReachedAotWatermark(): boolean {
+    const ledgerRatio =
+      this.#ledger.estimateTokens() / Math.max(1, this.#ledger.inputBudget);
+    if (ledgerRatio >= this.#aotWatermarkRatio) {
+      return true;
+    }
+    const budget = this.#tokenBudgetGuard.checkBudget();
+    if (
+      budget.taskTokenBudget > 0 &&
+      budget.taskTokensUsed / budget.taskTokenBudget >= this.#aotWatermarkRatio
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Phase 2 AOT Idle-Slice Frame Compaction:
+   * Triggered when context reaches `>= 75%` of `inputBudget` / `TokenBudgetGuard`
+   * AND `GET /v1/loads` reports `idle === true` (or host idle hook does not
+   * report busy). Downscales older unpinned screenshots in `LiveLedger` to
+   * `640×352` in ~20 ms idle slices and schedules background prefill onto a
+   * spare branch/prefix without blocking foreground turns.
+   */
+  async maybeRunAotIdleCompaction(): Promise<boolean> {
+    if (
+      this.#closed ||
+      !this.#aotIdleCompaction ||
+      this.#state !== "idle" ||
+      this.#activeRun !== undefined ||
+      this.#aotCompacting
+    ) {
+      return false;
+    }
+    if (!this.#hasReachedAotWatermark() || !this.#ledger.hasCompactableFrames()) {
+      return false;
+    }
+
+    this.#cancelAotCompaction();
+    const ac = new AbortController();
+    this.#aotCompactAbort = ac;
+    this.#aotCompacting = true;
+
+    try {
+      const modelExt = this.#model as ExtendedLiveModel;
+      const probeCall = this.#isServerIdle
+        ? (s: AbortSignal) => this.#isServerIdle!(s)
+        : typeof modelExt.probeLoadsIdle === "function"
+          ? (s: AbortSignal) => modelExt.probeLoadsIdle!.call(this.#model, s)
+          : undefined;
+      if (probeCall) {
+        const serverIdle = await Promise.resolve(probeCall(ac.signal)).catch(
+          () => undefined,
+        );
+        if (
+          ac.signal.aborted ||
+          serverIdle === false ||
+          this.#closed ||
+          this.#state !== "idle" ||
+          this.#activeRun !== undefined
+        ) {
+          return false;
+        }
+      }
+
+      const ledgerWatermarkHit =
+        this.#ledger.estimateTokens() >=
+        this.#aotWatermarkRatio * this.#ledger.inputBudget;
+      const result = await this.#ledger.compactOlderFramesAot({
+        minWatermarkRatio: this.#aotWatermarkRatio,
+        force: !ledgerWatermarkHit,
+        sliceBudgetMs: this.#aotSliceBudgetMs,
+        signal: ac.signal,
+      });
+
+      if (result.compactedImages > 0) {
+        this.#logger?.info("skydive.live.aot_compaction", {
+          sessionId: this.#sessionId,
+          compactedImages: result.compactedImages,
+          compactedTurns: result.compactedTurns,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+          aborted: result.aborted,
+        });
+        this.#onAotCompaction?.(result);
+        if (
+          !result.aborted &&
+          !ac.signal.aborted &&
+          !this.#closed &&
+          this.#state === "idle" &&
+          this.#activeRun === undefined &&
+          this.#ledger.needsPrefill &&
+          this.#params.prefillOnRollover
+        ) {
+          this.#startBackgroundPrefill();
+        }
+      }
+      return result.compactedImages > 0;
+    } catch {
+      return false;
+    } finally {
+      this.#aotCompacting = false;
+      if (this.#aotCompactAbort === ac) {
+        this.#aotCompactAbort = undefined;
+      }
+    }
+  }
+
   /**
    * Triggers `M0A-1` `model.preencodeFrame` strictly under the HOL-blocking guard:
    * only when `(a)` `idlePostSettle` while loop is `"idle"`, OR `(b)` continuous
@@ -4037,18 +4371,19 @@ export class LiveLoop {
     this.#preencodeAbort = ac;
 
     try {
-      const probeFn =
-        this.#isServerIdle ??
-        (
-          this.#model as LiveModel & {
-            probeLoadsIdle?: (
-              signal?: AbortSignal,
-            ) => Promise<boolean | undefined>;
-          }
-        ).probeLoadsIdle;
+      const modelExt = this.#model as LiveModel & {
+        probeLoadsIdle?: (
+          signal?: AbortSignal,
+        ) => Promise<boolean | undefined>;
+      };
+      const probeCall = this.#isServerIdle
+        ? (s: AbortSignal) => this.#isServerIdle!(s)
+        : typeof modelExt.probeLoadsIdle === "function"
+          ? (s: AbortSignal) => modelExt.probeLoadsIdle!.call(this.#model, s)
+          : undefined;
       let serverIdle: boolean | undefined;
-      if (probeFn) {
-        serverIdle = await Promise.resolve(probeFn(ac.signal)).catch(
+      if (probeCall) {
+        serverIdle = await Promise.resolve(probeCall(ac.signal)).catch(
           () => undefined,
         );
         if (ac.signal.aborted || serverIdle === false) {
@@ -4059,6 +4394,8 @@ export class LiveLoop {
       if (this.#closed || ac.signal.aborted) return false;
       const res = await preencodeFn.call(this.#model, frame.jpeg, {
         signal: ac.signal,
+        sessionId: this.#sessionId,
+        priority: "background",
         ...(isIdlePostSettle ? { idlePostSettle: true } : {}),
         ...(opts.continuousSpeechMs !== undefined
           ? { continuousSpeechMs: opts.continuousSpeechMs }
@@ -4091,10 +4428,14 @@ export class LiveLoop {
     this.#prefillAbort = ac;
     const epoch = this.#ledger.prefixEpoch;
     const messages = this.#ledger.messages();
+    const sessionId = this.#sessionId;
 
     void (async (): Promise<void> => {
       try {
-        await this.#model.prefill(messages, ac.signal);
+        await (this.#model as ExtendedLiveModel).prefill(messages, ac.signal, {
+          priority: "background",
+          sessionId,
+        });
         if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
           this.#ledger.markPrefilled();
           this.#metrics?.increment("prefills");

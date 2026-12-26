@@ -148,6 +148,11 @@ import type {
   LiveTurnParseError,
   SkydivePermissionBlockInfo,
 } from "./host/types.js";
+import {
+  DualTrackScheduler,
+  type BackgroundWorkerTaskInput,
+  type DualTrackTaskResult,
+} from "./dual-track-scheduler.js";
 import { LiveLoop, formatUnverifiedLiveMicNote } from "./loop.js";
 import {
   LiveMetrics,
@@ -157,6 +162,9 @@ import {
 import {
   LiveModelClient,
   resolveLiveModelConfig,
+  type LiveModelCallMetrics,
+  type LiveModelCallOptions,
+  type LiveModelStreamHandle,
   type ResolvedLiveModelConfig,
 } from "./model-client.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
@@ -493,6 +501,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }) => LiveModel)
     | undefined;
   readonly #loop: LiveLoop;
+  readonly #scheduler: DualTrackScheduler;
   readonly #triggerRouter: LiveTriggerRouter;
   readonly #voice: VoiceSessionController;
   readonly #voiceRouterShim: {
@@ -942,15 +951,15 @@ export class LiveSkydiveHost extends EventEmitter {
       },
     });
 
-    const activeModel: LiveModel = this.#wrapModelForFastStepGuard(
+    const unwrappedModel: LiveModel =
       this.#injectedModel ??
-        (this.#liveModelFactory
-          ? this.#liveModelFactory({
-              config: this.#toAdapterConfig(initialResolved),
-              settings: this.#settings,
-            })
-          : this.#modelClient),
-    );
+      (this.#liveModelFactory
+        ? this.#liveModelFactory({
+            config: this.#toAdapterConfig(initialResolved),
+            settings: this.#settings,
+          })
+        : this.#modelClient);
+    const activeModel: LiveModel = this.#wrapModelForFastStepGuard(unwrappedModel);
 
     const liveHistory = new LiveHistory({
       ...(options.episodicVaultPath
@@ -1009,6 +1018,9 @@ export class LiveSkydiveHost extends EventEmitter {
       ),
       frames: this.#frameStore,
       os: toPromptTargetOs(this.#targetOs),
+      sessionId: this.#sessionId,
+      priority: "foreground",
+      trackKind: "foreground_desktop",
       ...(mergedCustomInstructions
         ? { customInstructions: mergedCustomInstructions }
         : {}),
@@ -1027,6 +1039,9 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#frameStore.sampleMotionAsync(frames, max),
       tokenBudgetGuard,
       isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
+      onAotCompaction: () => {
+        this.#metrics.increment("prefills");
+      },
       onSoftPauseAutoResume: () => {
         this.#releaseSpeechHold();
       },
@@ -1042,6 +1057,17 @@ export class LiveSkydiveHost extends EventEmitter {
         );
       },
     });
+
+    this.#scheduler = new DualTrackScheduler({
+      model: this.#injectedModel ?? this.#modelClient,
+      foregroundExecutor: this.#customExecutor ?? this.#executor,
+      foregroundFrames: this.#frameStore,
+      leaseManager: this.#actuatorLeaseManager,
+      os: toPromptTargetOs(this.#targetOs),
+      logger: liveLogger,
+      clock: this.#clock,
+    });
+    this.#scheduler.registerForegroundLoop(this.#sessionId, this.#loop);
 
     this.#metrics.bind({
       providerProfile: () =>
@@ -1379,6 +1405,23 @@ export class LiveSkydiveHost extends EventEmitter {
     return this.#loop;
   }
 
+  get dualTrackScheduler(): DualTrackScheduler {
+    return this.#scheduler;
+  }
+
+  async runBackgroundSessionTask(
+    input: BackgroundWorkerTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    return this.#scheduler.submitBackgroundTask(input);
+  }
+
+  async triggerAotIdleMaintenance(): Promise<boolean> {
+    if (this.#retiring || this.isRunning || this.#loop.state !== "idle") {
+      return false;
+    }
+    return this.#loop.maybeRunAotIdleCompaction();
+  }
+
   get triggerRouter(): LiveTriggerRouter {
     return this.#triggerRouter;
   }
@@ -1467,6 +1510,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }),
     ]);
     await this.#executor.endTask();
+    await this.#scheduler.close();
     await this.#loop.close();
 
     this.#offLeaseReleased?.();
@@ -3222,6 +3266,7 @@ export class LiveSkydiveHost extends EventEmitter {
     baseModel: LiveModel,
     messages: ChatMessage[],
     signal: AbortSignal,
+    options?: LiveModelCallOptions,
   ): AsyncIterable<string> {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
@@ -3450,11 +3495,29 @@ export class LiveSkydiveHost extends EventEmitter {
       return { emit: `${rawLine}\n` };
     };
 
+    let baseStreamHandle: LiveModelStreamHandle | undefined;
     try {
-      for await (const delta of baseModel.streamFast(
-        messages,
-        stepAbort.signal,
-      )) {
+      const baseIterable = (
+        baseModel as LiveModel & {
+          streamFast(
+            m: ChatMessage[],
+            s: AbortSignal,
+            opts?: LiveModelCallOptions,
+          ): AsyncIterable<string> | LiveModelStreamHandle;
+        }
+      ).streamFast(messages, stepAbort.signal, {
+        priority: options?.priority ?? "foreground",
+        sessionId: options?.sessionId ?? this.#sessionId,
+        ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
+      });
+      if (
+        typeof baseIterable === "object" &&
+        "metrics" in baseIterable &&
+        "done" in baseIterable
+      ) {
+        baseStreamHandle = baseIterable;
+      }
+      for await (const delta of baseIterable) {
         if (this.#fastStepPreempted) {
           stepAbort.abort();
           return;
@@ -3473,10 +3536,12 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       }
       if (buffer.trim().length > 0) {
-        if (baseModel.lastFinishReason === "length") {
+        const effectiveFinishReason =
+          baseStreamHandle?.metrics.finishReason ?? baseModel.lastFinishReason;
+        if (effectiveFinishReason === "length") {
           this.#fastStepStreamPreempted = true;
           this.#logger.warn("skydive.live.truncated_tail_dropped", {
-            finishReason: baseModel.lastFinishReason,
+            finishReason: effectiveFinishReason,
             dropped: buffer.trim(),
           });
         } else {
@@ -3508,6 +3573,28 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#fastStepPreempted ||
       this.#fastStepActionPreempted ||
       this.#fastStepStreamPreempted;
+    const ext = baseModel as LiveModel & {
+      streamFast(
+        m: ChatMessage[],
+        s: AbortSignal,
+        opts?: LiveModelCallOptions,
+      ): AsyncIterable<string> | LiveModelStreamHandle;
+      completeSlow(
+        m: ChatMessage[],
+        s: AbortSignal,
+        opts?: LiveModelCallOptions,
+      ): Promise<LiveSlowCompletion>;
+      prefill(
+        m: ChatMessage[],
+        s: AbortSignal,
+        opts?: LiveModelCallOptions,
+      ): Promise<void>;
+      probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+      preencodeFrame?(
+        jpegBytes: Uint8Array,
+        opts?: unknown,
+      ): Promise<unknown>;
+    };
     return {
       get lastTtftMs(): number | undefined {
         return baseModel.lastTtftMs;
@@ -3521,12 +3608,79 @@ export class LiveSkydiveHost extends EventEmitter {
       get lastStepPreempted(): boolean {
         return isStepPreempted();
       },
-      streamFast: (messages, signal) =>
-        this.#guardedStreamFast(baseModel, messages, signal),
-      completeSlow: (messages, signal) =>
-        baseModel.completeSlow(messages, signal),
-      prefill: (messages, signal) => baseModel.prefill(messages, signal),
+      streamFast: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ): LiveModelStreamHandle => {
+        let latestMetrics: LiveModelCallMetrics = {
+          elapsedMs: 0,
+          priority: options?.priority ?? "foreground",
+          sessionId: options?.sessionId ?? this.#sessionId,
+        };
+        let resolveDone!: (m: LiveModelCallMetrics) => void;
+        const done = new Promise<LiveModelCallMetrics>((resolve) => {
+          resolveDone = resolve;
+        });
+        const effOpts: LiveModelCallOptions = {
+          priority: options?.priority ?? "foreground",
+          sessionId: options?.sessionId ?? this.#sessionId,
+          onMetrics: (m) => {
+            latestMetrics = m;
+            options?.onMetrics?.(m);
+          },
+        };
+        const iter = this.#guardedStreamFast(baseModel, messages, signal, effOpts);
+        const wrapped = (async function* (): AsyncIterable<string> {
+          try {
+            yield* iter;
+          } finally {
+            resolveDone(latestMetrics);
+          }
+        })();
+        return {
+          get metrics(): LiveModelCallMetrics {
+            return latestMetrics;
+          },
+          done,
+          [Symbol.asyncIterator](): AsyncIterator<string> {
+            return wrapped[Symbol.asyncIterator]();
+          },
+        };
+      },
+      completeSlow: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
+        ext.completeSlow(messages, signal, {
+          priority: options?.priority ?? "foreground",
+          sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
+        }),
+      prefill: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
+        ext.prefill(messages, signal, {
+          priority: options?.priority ?? "background",
+          sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
+        }),
       detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+      ...(typeof ext.probeLoadsIdle === "function"
+        ? {
+            probeLoadsIdle: (signal?: AbortSignal) =>
+              ext.probeLoadsIdle!(signal),
+          }
+        : {}),
+      ...(typeof ext.preencodeFrame === "function"
+        ? {
+            preencodeFrame: (jpegBytes: Uint8Array, opts?: unknown) =>
+              ext.preencodeFrame!(jpegBytes, opts),
+          }
+        : {}),
     };
   }
 
@@ -4629,6 +4783,8 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#sessionId = randomUUID();
+      this.#loop.setSessionId(this.#sessionId);
+      this.#scheduler.registerForegroundLoop(this.#sessionId, this.#loop);
       if (
         this.#companionCapabilities.has("mic_control") ||
         this.#companionCapabilities.has("voice.host_mic_reservation")
@@ -6582,6 +6738,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #armIdleHibernateIfEligible(reason: string): void {
     this.#clearIdleHibernateTimer();
+    if (!this.isRunning && this.#loop.state === "idle") {
+      void this.#loop.maybeRunAotIdleCompaction();
+    }
     if (
       !this.#companionConnected ||
       !this.#server.isClientConnected ||

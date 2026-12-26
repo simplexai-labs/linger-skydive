@@ -1,0 +1,816 @@
+/**
+ * Phase 3 M3-2: Foreground / Background Dual-Track Scheduler.
+ *
+ * Enforces strict separation between:
+ *   - **1 Foreground Physical Desktop Track**: holds the single physical
+ *     mouse/keyboard/display actuator lease (`DesktopActuatorLeaseManager`) and
+ *     sends `X-Skydive-Priority: foreground`.
+ *   - **N Background Headless Worker Tracks**: isolated `LiveLoop` sessions
+ *     (headless Playwright browser pool, PTC `run_code`, or headless background
+ *     workers) that send `X-Skydive-Priority: background` and are strictly
+ *     forbidden from acquiring physical mouse/keyboard/display locks.
+ *
+ * All concurrent tracks safely share a single `LiveModelClient` (per-call
+ * `LiveModelCallMetrics` isolation) and `AccountDatabase` (SQLite WAL
+ * multi-session isolation) with zero cross-session metric contamination or
+ * causal prefix corruption.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  DesktopActuatorLeaseManager,
+  type DesktopActuatorLease,
+} from "../protocol/contracts.js";
+import type { AccountDatabase } from "../storage/account-database.js";
+import { LiveFrameStore } from "./frames.js";
+import { LiveLoop, type LiveLoopOptions } from "./loop.js";
+import type {
+  LiveModelCallMetrics,
+  SkydivePriority,
+} from "./model-client.js";
+import type { LiveTargetOs } from "./prompts.js";
+import type {
+  LiveActionResult,
+  LiveClock,
+  LiveCommand,
+  LiveExecutor,
+  LiveFrame,
+  LiveFrameSource,
+  LiveLogger,
+  LiveModel,
+  LiveTaskCompletedEvent,
+  LiveTaskSource,
+} from "./types.js";
+
+export type BackgroundWorkerKind = "playwright" | "ptc" | "headless_worker";
+
+export class BackgroundPhysicalLockError extends Error {
+  readonly code = "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN";
+  readonly sessionId: string;
+
+  constructor(sessionId: string, detail = "Background worker cannot acquire physical desktop lease") {
+    super(`BACKGROUND_PHYSICAL_LOCK_FORBIDDEN (${sessionId}): ${detail}`);
+    this.name = "BackgroundPhysicalLockError";
+    this.sessionId = sessionId;
+  }
+}
+
+export interface DualTrackSessionMetrics {
+  readonly sessionId: string;
+  readonly track: "foreground" | "background";
+  readonly workerKind?: BackgroundWorkerKind;
+  readonly priority: SkydivePriority;
+  readonly active: boolean;
+  readonly tasksCompleted: number;
+  readonly lastStatus?: LiveTaskCompletedEvent["status"];
+  readonly lastTtftMs?: number;
+  readonly promptTokensTotal: number;
+  readonly cachedTokensTotal: number;
+  readonly completionTokensTotal: number;
+  readonly cacheHitRatio: number;
+  readonly ledgerMessages: number;
+  readonly ledgerPrefixEpoch: number;
+  readonly lastCallMetrics?: LiveModelCallMetrics;
+}
+
+export interface DualTrackTaskResult {
+  readonly sessionId: string;
+  readonly track: "foreground" | "background";
+  readonly workerKind?: BackgroundWorkerKind;
+  readonly priority: SkydivePriority;
+  readonly event: LiveTaskCompletedEvent;
+  readonly ledgerMessages: readonly ReturnType<LiveLoop["ledger"]["messages"]>[number][];
+  readonly metrics: DualTrackSessionMetrics;
+}
+
+export interface ForegroundTaskInput {
+  readonly prompt: string;
+  readonly sessionId?: string;
+  readonly source?: LiveTaskSource;
+  readonly executor?: LiveExecutor;
+  readonly frames?: LiveFrameSource;
+  readonly os?: LiveTargetOs;
+  readonly systemPrompt?: string;
+  readonly customInstructions?: string;
+  readonly supersedeActive?: boolean;
+  readonly loopOptions?: Partial<LiveLoopOptions>;
+}
+
+export interface BackgroundWorkerTaskInput {
+  readonly prompt: string;
+  readonly workerKind: BackgroundWorkerKind;
+  readonly sessionId?: string;
+  readonly executor: LiveExecutor;
+  readonly frames?: LiveFrameSource;
+  readonly os?: LiveTargetOs;
+  readonly systemPrompt?: string;
+  readonly customInstructions?: string;
+  /**
+   * Headless executors (such as Playwright) operate on an isolated virtual
+   * browser surface rather than the physical desktop. Set `false` for pure
+   * compute/PTC workers that should reject any `kind === "gui"` command.
+   */
+  readonly allowVirtualGui?: boolean;
+  readonly loopOptions?: Partial<LiveLoopOptions>;
+}
+
+export interface DualTrackSchedulerOptions {
+  readonly model: LiveModel;
+  readonly foregroundExecutor?: LiveExecutor;
+  readonly foregroundFrames?: LiveFrameSource;
+  readonly leaseManager?: DesktopActuatorLeaseManager;
+  readonly accountDb?: AccountDatabase;
+  readonly maxBackgroundWorkers?: number;
+  readonly os?: LiveTargetOs;
+  readonly logger?: LiveLogger;
+  readonly clock?: LiveClock;
+}
+
+export interface DualTrackSchedulerSnapshot {
+  readonly foregroundActive: boolean;
+  readonly foregroundSessionId?: string;
+  readonly physicalLeaseHolder?: DesktopActuatorLease;
+  readonly activeBackgroundSessionIds: readonly string[];
+  readonly queuedBackgroundCount: number;
+  readonly maxBackgroundWorkers: number;
+  readonly totalSessionsTracked: number;
+}
+
+interface SessionTrackRecord {
+  readonly sessionId: string;
+  readonly track: "foreground" | "background";
+  readonly workerKind?: BackgroundWorkerKind;
+  readonly priority: SkydivePriority;
+  readonly loop: LiveLoop;
+  active: boolean;
+  tasksCompleted: number;
+  lastStatus?: LiveTaskCompletedEvent["status"];
+  lastTtftMs?: number;
+  promptTokensTotal: number;
+  cachedTokensTotal: number;
+  completionTokensTotal: number;
+  lastCallMetrics?: LiveModelCallMetrics;
+  offEvents?: () => void;
+}
+
+interface QueuedBackgroundJob {
+  readonly input: BackgroundWorkerTaskInput;
+  readonly resolve: (result: DualTrackTaskResult) => void;
+  readonly reject: (err: unknown) => void;
+}
+
+function createNoopHeadlessFrameSource(clock: LiveClock): LiveFrameSource {
+  const store = new LiveFrameStore({ clock });
+  return {
+    latest: () => store.latest(),
+    waitFresh: (afterTs, timeoutMs) => store.waitFresh(afterTs, timeoutMs),
+    capture: () => Promise.resolve(store.latest()),
+  };
+}
+
+function isPhysicalExecutorLike(executor: LiveExecutor): boolean {
+  const candidate = executor as unknown as {
+    readonly activeLease?: unknown;
+    readonly acquireLease?: unknown;
+    readonly isPhysicalDesktop?: boolean;
+  };
+  return (
+    candidate.isPhysicalDesktop === true ||
+    "activeLease" in candidate ||
+    typeof candidate.acquireLease === "function"
+  );
+}
+
+export class DualTrackScheduler {
+  readonly #model: LiveModel;
+  readonly #defaultForegroundExecutor: LiveExecutor | undefined;
+  readonly #defaultForegroundFrames: LiveFrameSource | undefined;
+  readonly #leaseManager: DesktopActuatorLeaseManager;
+  readonly #ownsLeaseManager: boolean;
+  readonly #accountDb: AccountDatabase | undefined;
+  readonly #maxBackgroundWorkers: number;
+  readonly #defaultOs: LiveTargetOs | undefined;
+  readonly #logger: LiveLogger | undefined;
+  readonly #clock: LiveClock;
+
+  readonly #sessions = new Map<string, SessionTrackRecord>();
+  readonly #activeBackgroundIds = new Set<string>();
+  readonly #backgroundQueue: QueuedBackgroundJob[] = [];
+
+  #foregroundLoop: LiveLoop | undefined;
+  #foregroundSessionId: string | undefined;
+  #foregroundLease: DesktopActuatorLease | undefined;
+  #foregroundChain: Promise<void> = Promise.resolve();
+  #foregroundActiveCount = 0;
+  #closed = false;
+
+  constructor(options: DualTrackSchedulerOptions) {
+    this.#model = options.model;
+    this.#defaultForegroundExecutor = options.foregroundExecutor;
+    this.#defaultForegroundFrames = options.foregroundFrames;
+    this.#ownsLeaseManager = options.leaseManager === undefined;
+    this.#leaseManager =
+      options.leaseManager ?? new DesktopActuatorLeaseManager();
+    this.#accountDb = options.accountDb;
+    this.#maxBackgroundWorkers = Math.max(
+      1,
+      Math.floor(options.maxBackgroundWorkers ?? 4),
+    );
+    this.#defaultOs = options.os;
+    this.#logger = options.logger;
+    this.#clock = options.clock ?? Date.now;
+  }
+
+  get leaseManager(): DesktopActuatorLeaseManager {
+    return this.#leaseManager;
+  }
+
+  get maxBackgroundWorkers(): number {
+    return this.#maxBackgroundWorkers;
+  }
+
+  get activeBackgroundCount(): number {
+    return this.#activeBackgroundIds.size;
+  }
+
+  get foregroundActive(): boolean {
+    return this.#foregroundActiveCount > 0;
+  }
+
+  getSnapshot(): DualTrackSchedulerSnapshot {
+    return {
+      foregroundActive: this.#foregroundActiveCount > 0,
+      ...(this.#foregroundSessionId !== undefined
+        ? { foregroundSessionId: this.#foregroundSessionId }
+        : {}),
+      ...(this.#leaseManager.currentSnapshot() !== undefined
+        ? { physicalLeaseHolder: this.#leaseManager.currentSnapshot() }
+        : {}),
+      activeBackgroundSessionIds: [...this.#activeBackgroundIds],
+      queuedBackgroundCount: this.#backgroundQueue.length,
+      maxBackgroundWorkers: this.#maxBackgroundWorkers,
+      totalSessionsTracked: this.#sessions.size,
+    };
+  }
+
+  getSessionMetrics(sessionId: string): DualTrackSessionMetrics | undefined {
+    const rec = this.#sessions.get(sessionId);
+    if (!rec) return undefined;
+    const stats = rec.loop.ledger.stats();
+    return {
+      sessionId: rec.sessionId,
+      track: rec.track,
+      ...(rec.workerKind !== undefined ? { workerKind: rec.workerKind } : {}),
+      priority: rec.priority,
+      active: rec.active,
+      tasksCompleted: rec.tasksCompleted,
+      ...(rec.lastStatus !== undefined ? { lastStatus: rec.lastStatus } : {}),
+      ...(rec.lastTtftMs !== undefined ? { lastTtftMs: rec.lastTtftMs } : {}),
+      promptTokensTotal: rec.promptTokensTotal,
+      cachedTokensTotal: rec.cachedTokensTotal,
+      completionTokensTotal: rec.completionTokensTotal,
+      cacheHitRatio: stats.cacheHitRatio,
+      ledgerMessages: stats.messages,
+      ledgerPrefixEpoch: stats.prefixEpoch,
+      ...(rec.loop.lastCallMetrics ?? rec.lastCallMetrics
+        ? { lastCallMetrics: rec.loop.lastCallMetrics ?? rec.lastCallMetrics }
+        : {}),
+    };
+  }
+
+  /**
+   * Registers an externally-owned foreground `LiveLoop` (e.g. `LiveSkydiveHost`'s
+   * primary loop) so its physical desktop lease and telemetry are coordinated
+   * alongside background workers.
+   */
+  registerForegroundLoop(sessionId: string, loop: LiveLoop): void {
+    const existing = this.#sessions.get(sessionId);
+    if (existing) {
+      existing.offEvents?.();
+    }
+    this.#foregroundLoop = loop;
+    this.#foregroundSessionId = sessionId;
+    const rec = this.#createSessionRecord({
+      sessionId,
+      track: "foreground",
+      priority: "foreground",
+      loop,
+    });
+    this.#sessions.set(sessionId, rec);
+  }
+
+  /**
+   * Enforces physical mouse/keyboard/display lease exclusivity:
+   * ONLY the single active foreground session may acquire the physical
+   * `DesktopActuatorLeaseManager` lock. Any background session attempt fails
+   * with `BACKGROUND_PHYSICAL_LOCK_FORBIDDEN`.
+   */
+  tryAcquirePhysicalLease(
+    sessionId: string,
+    ttlMs?: number,
+  ):
+    | { readonly ok: true; readonly lease: DesktopActuatorLease }
+    | {
+        readonly ok: false;
+        readonly code: "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN" | "FOREGROUND_LEASE_HELD" | "SCHEDULER_CLOSED";
+        readonly error: string;
+      } {
+    if (this.#closed) {
+      return {
+        ok: false,
+        code: "SCHEDULER_CLOSED",
+        error: "DualTrackScheduler is closed",
+      };
+    }
+    const existing = this.#sessions.get(sessionId);
+    if (
+      existing?.track === "background" ||
+      this.#activeBackgroundIds.has(sessionId) ||
+      sessionId.startsWith("bg_") ||
+      sessionId.startsWith("bg-")
+    ) {
+      return {
+        ok: false,
+        code: "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN",
+        error: `Background session "${sessionId}" is strictly forbidden from acquiring physical desktop locks`,
+      };
+    }
+
+    if (
+      this.#foregroundSessionId !== undefined &&
+      this.#foregroundSessionId !== sessionId &&
+      this.#foregroundActiveCount > 0
+    ) {
+      return {
+        ok: false,
+        code: "FOREGROUND_LEASE_HELD",
+        error: `Physical desktop lease is already held by foreground session "${this.#foregroundSessionId}"`,
+      };
+    }
+
+    const acquired = this.#leaseManager.acquire({
+      owner: "skydive",
+      leaseId: `fg-${sessionId}`,
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+    });
+    if (!acquired.ok) {
+      return {
+        ok: false,
+        code: "FOREGROUND_LEASE_HELD",
+        error: `Physical lease acquisition rejected (${acquired.code})`,
+      };
+    }
+    this.#foregroundLease = acquired.lease;
+    this.#foregroundSessionId = sessionId;
+    return { ok: true, lease: acquired.lease };
+  }
+
+  releasePhysicalLease(sessionId: string): boolean {
+    if (this.#foregroundLease && this.#foregroundLease.leaseId === `fg-${sessionId}`) {
+      const released = this.#leaseManager.release(
+        this.#foregroundLease.leaseId,
+        this.#foregroundLease.epoch,
+        "completed",
+      );
+      this.#foregroundLease = undefined;
+      return released;
+    }
+    return false;
+  }
+
+  /**
+   * Executes a foreground physical desktop task. Strictly serializes physical
+   * desktop access so at most 1 foreground controller runs at a time, holds the
+   * physical desktop lease for the task duration, and sends `X-Skydive-Priority: foreground`.
+   */
+  async runForegroundTask(
+    input: ForegroundTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    if (this.#closed) {
+      throw new Error("DualTrackScheduler is closed");
+    }
+
+    if (input.supersedeActive && this.#foregroundLoop) {
+      await this.#foregroundLoop.stop("superseded_by_foreground");
+    }
+
+    let releaseChain!: () => void;
+    const prevChain = this.#foregroundChain;
+    this.#foregroundChain = new Promise<void>((resolve) => {
+      releaseChain = resolve;
+    });
+
+    await prevChain.catch(() => undefined);
+    if (this.#closed) {
+      releaseChain();
+      throw new Error("DualTrackScheduler is closed");
+    }
+
+    const sessionId = input.sessionId?.trim() || `fg_${randomUUID().slice(0, 12)}`;
+    const executor = input.executor ?? this.#defaultForegroundExecutor;
+    const frames = input.frames ?? this.#defaultForegroundFrames;
+    if (!executor || !frames) {
+      releaseChain();
+      throw new Error("Foreground task requires executor and frame source");
+    }
+
+    const leaseResult = this.tryAcquirePhysicalLease(sessionId);
+    if (!leaseResult.ok) {
+      releaseChain();
+      throw new Error(leaseResult.error);
+    }
+
+    const guardedExecutor = this.#wrapForegroundExecutorWithLease(
+      sessionId,
+      leaseResult.lease,
+      executor,
+    );
+
+    const existingRec = this.#sessions.get(sessionId);
+    let loop: LiveLoop;
+    let rec: SessionTrackRecord;
+    if (existingRec && existingRec.track === "foreground") {
+      loop = existingRec.loop;
+      rec = existingRec;
+    } else {
+      loop = new LiveLoop({
+        ...(input.loopOptions ?? {}),
+        model: this.#model,
+        executor: guardedExecutor,
+        frames,
+        sessionId,
+        priority: "foreground",
+        trackKind: "foreground_desktop",
+        ...(input.os ?? this.#defaultOs ? { os: input.os ?? this.#defaultOs } : {}),
+        ...(input.systemPrompt !== undefined
+          ? { systemPrompt: input.systemPrompt }
+          : {}),
+        ...(input.customInstructions !== undefined
+          ? { customInstructions: input.customInstructions }
+          : {}),
+        historyOptions: { dbPath: ":memory:", clock: this.#clock },
+        logger: this.#logger,
+        clock: this.#clock,
+      });
+      rec = this.#createSessionRecord({
+        sessionId,
+        track: "foreground",
+        priority: "foreground",
+        loop,
+      });
+      this.#sessions.set(sessionId, rec);
+    }
+
+    this.#foregroundLoop = loop;
+    this.#foregroundSessionId = sessionId;
+    this.#foregroundActiveCount += 1;
+    rec.active = true;
+    this.#recordDbSessionState(sessionId, {
+      track: "foreground",
+      priority: "foreground",
+      status: "running",
+      prompt: input.prompt,
+      updatedAt: this.#clock(),
+    });
+
+    try {
+      const event = await loop.submitTask(input.prompt, input.source ?? "text");
+      rec.tasksCompleted += 1;
+      rec.lastStatus = event.status;
+      if (event.ttftMs !== undefined) rec.lastTtftMs = event.ttftMs;
+      if (loop.lastCallMetrics) rec.lastCallMetrics = loop.lastCallMetrics;
+      this.#recordDbSessionState(sessionId, {
+        track: "foreground",
+        priority: "foreground",
+        status: event.status,
+        ttftMs: rec.lastTtftMs,
+        updatedAt: this.#clock(),
+      });
+      return {
+        sessionId,
+        track: "foreground",
+        priority: "foreground",
+        event,
+        ledgerMessages: loop.ledger.messages(),
+        metrics: this.getSessionMetrics(sessionId)!,
+      };
+    } finally {
+      rec.active = false;
+      this.#foregroundActiveCount = Math.max(0, this.#foregroundActiveCount - 1);
+      this.releasePhysicalLease(sessionId);
+      releaseChain();
+    }
+  }
+
+  /**
+   * Submits a background headless worker task (`playwright`, `ptc`, or
+   * `headless_worker`). Runs concurrently with the foreground track and up to
+   * `maxBackgroundWorkers - 1` sibling background workers, strictly using
+   * `X-Skydive-Priority: background` and barred from physical desktop locks.
+   */
+  submitBackgroundTask(
+    input: BackgroundWorkerTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    if (this.#closed) {
+      return Promise.reject(new Error("DualTrackScheduler is closed"));
+    }
+    if (isPhysicalExecutorLike(input.executor)) {
+      const sid = input.sessionId?.trim() || "background";
+      return Promise.reject(
+        new BackgroundPhysicalLockError(
+          sid,
+          "Physical desktop executor cannot be attached to a background worker track",
+        ),
+      );
+    }
+
+    if (this.#activeBackgroundIds.size < this.#maxBackgroundWorkers) {
+      return this.#executeBackgroundTask(input);
+    }
+
+    return new Promise<DualTrackTaskResult>((resolve, reject) => {
+      this.#backgroundQueue.push({ input, resolve, reject });
+    });
+  }
+
+  async runBackgroundTasks(
+    inputs: readonly BackgroundWorkerTaskInput[],
+  ): Promise<DualTrackTaskResult[]> {
+    return Promise.all(inputs.map((item) => this.submitBackgroundTask(item)));
+  }
+
+  async stopAll(reason = "scheduler_stop"): Promise<void> {
+    while (this.#backgroundQueue.length > 0) {
+      const queued = this.#backgroundQueue.shift();
+      queued?.reject(new Error(`Background task cancelled: ${reason}`));
+    }
+    const stops: Promise<void>[] = [];
+    for (const rec of this.#sessions.values()) {
+      stops.push(rec.loop.stop(reason));
+    }
+    await Promise.allSettled(stops);
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.stopAll("scheduler_closed");
+    const closes: Promise<void>[] = [];
+    for (const rec of this.#sessions.values()) {
+      rec.offEvents?.();
+      if (rec.track === "background" || rec.loop !== this.#foregroundLoop) {
+        closes.push(rec.loop.close());
+      } else if (!this.#defaultForegroundExecutor) {
+        closes.push(rec.loop.close());
+      }
+    }
+    await Promise.allSettled(closes);
+    this.#sessions.clear();
+    this.#activeBackgroundIds.clear();
+    if (this.#ownsLeaseManager) {
+      this.#leaseManager.dispose();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+
+  async #executeBackgroundTask(
+    input: BackgroundWorkerTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    const sessionId =
+      input.sessionId?.trim() || `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
+    if (
+      sessionId === this.#foregroundSessionId &&
+      this.#foregroundActiveCount > 0
+    ) {
+      throw new BackgroundPhysicalLockError(
+        sessionId,
+        "Background worker cannot reuse active foreground sessionId",
+      );
+    }
+
+    const allowVirtualGui =
+      input.allowVirtualGui ?? input.workerKind === "playwright";
+    const guardedExecutor = this.#wrapBackgroundExecutor(
+      sessionId,
+      input.workerKind,
+      input.executor,
+      allowVirtualGui,
+    );
+    const frames = input.frames ?? createNoopHeadlessFrameSource(this.#clock);
+
+    const existingRec = this.#sessions.get(sessionId);
+    let loop: LiveLoop;
+    let rec: SessionTrackRecord;
+    if (existingRec && existingRec.track === "background") {
+      loop = existingRec.loop;
+      rec = existingRec;
+    } else {
+      loop = new LiveLoop({
+        ...(input.loopOptions ?? {}),
+        model: this.#model,
+        executor: guardedExecutor,
+        frames,
+        sessionId,
+        priority: "background",
+        trackKind: "background_headless",
+        aotIdleCompaction: false,
+        ...(input.os ?? this.#defaultOs ? { os: input.os ?? this.#defaultOs } : {}),
+        ...(input.systemPrompt !== undefined
+          ? { systemPrompt: input.systemPrompt }
+          : {}),
+        ...(input.customInstructions !== undefined
+          ? { customInstructions: input.customInstructions }
+          : {}),
+        historyOptions: { dbPath: ":memory:", clock: this.#clock },
+        logger: this.#logger,
+        clock: this.#clock,
+      });
+      rec = this.#createSessionRecord({
+        sessionId,
+        track: "background",
+        workerKind: input.workerKind,
+        priority: "background",
+        loop,
+      });
+      this.#sessions.set(sessionId, rec);
+    }
+
+    this.#activeBackgroundIds.add(sessionId);
+    rec.active = true;
+    this.#recordDbSessionState(sessionId, {
+      track: "background",
+      workerKind: input.workerKind,
+      priority: "background",
+      status: "running",
+      prompt: input.prompt,
+      updatedAt: this.#clock(),
+    });
+
+    try {
+      const event = await loop.submitTask(input.prompt, "text");
+      rec.tasksCompleted += 1;
+      rec.lastStatus = event.status;
+      if (event.ttftMs !== undefined) rec.lastTtftMs = event.ttftMs;
+      if (loop.lastCallMetrics) rec.lastCallMetrics = loop.lastCallMetrics;
+      this.#recordDbSessionState(sessionId, {
+        track: "background",
+        workerKind: input.workerKind,
+        priority: "background",
+        status: event.status,
+        ttftMs: rec.lastTtftMs,
+        updatedAt: this.#clock(),
+      });
+      return {
+        sessionId,
+        track: "background",
+        workerKind: input.workerKind,
+        priority: "background",
+        event,
+        ledgerMessages: loop.ledger.messages(),
+        metrics: this.getSessionMetrics(sessionId)!,
+      };
+    } finally {
+      rec.active = false;
+      this.#activeBackgroundIds.delete(sessionId);
+      if (existingRec === undefined) {
+        // Close ephemeral background loop only if it's not meant to persist;
+        // keep session record in `#sessions` for metric inspection while freeing history.
+        await loop.close().catch(() => undefined);
+      }
+      this.#drainBackgroundQueue();
+    }
+  }
+
+  #drainBackgroundQueue(): void {
+    while (
+      !this.#closed &&
+      this.#activeBackgroundIds.size < this.#maxBackgroundWorkers &&
+      this.#backgroundQueue.length > 0
+    ) {
+      const next = this.#backgroundQueue.shift();
+      if (!next) break;
+      void this.#executeBackgroundTask(next.input).then(
+        next.resolve,
+        next.reject,
+      );
+    }
+  }
+
+  #createSessionRecord(input: {
+    readonly sessionId: string;
+    readonly track: "foreground" | "background";
+    readonly workerKind?: BackgroundWorkerKind;
+    readonly priority: SkydivePriority;
+    readonly loop: LiveLoop;
+  }): SessionTrackRecord {
+    const rec: SessionTrackRecord = {
+      sessionId: input.sessionId,
+      track: input.track,
+      ...(input.workerKind !== undefined
+        ? { workerKind: input.workerKind }
+        : {}),
+      priority: input.priority,
+      loop: input.loop,
+      active: false,
+      tasksCompleted: 0,
+      promptTokensTotal: 0,
+      cachedTokensTotal: 0,
+      completionTokensTotal: 0,
+    };
+    rec.offEvents = input.loop.on((evt) => {
+      if (evt.type === "fast_step") {
+        if (rec.lastTtftMs === undefined && evt.ttftMs !== undefined) {
+          rec.lastTtftMs = evt.ttftMs;
+        }
+        if (evt.usage) {
+          rec.promptTokensTotal += evt.usage.promptTokens;
+          rec.cachedTokensTotal += evt.usage.cachedTokens ?? 0;
+          rec.completionTokensTotal += evt.usage.completionTokens;
+        }
+      } else if (evt.type === "task.completed") {
+        rec.lastStatus = evt.status;
+        if (evt.ttftMs !== undefined) {
+          rec.lastTtftMs = evt.ttftMs;
+        }
+      }
+    });
+    return rec;
+  }
+
+  #wrapForegroundExecutorWithLease(
+    sessionId: string,
+    lease: DesktopActuatorLease,
+    base: LiveExecutor,
+  ): LiveExecutor {
+    const leaseManager = this.#leaseManager;
+    const clock = this.#clock;
+    return {
+      beginTask: () => base.beginTask(),
+      endTask: () => base.endTask(),
+      releaseAll: () => base.releaseAll(),
+      execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
+        if (cmd.kind === "gui") {
+          const check = leaseManager.validateEpoch(lease.owner, lease.epoch);
+          if (!check.ok || check.lease.leaseId !== lease.leaseId) {
+            const now = clock();
+            return {
+              command: cmd,
+              ok: false,
+              error: `foreground_lease_lost:${sessionId}:${check.ok ? "mismatch" : check.code}`,
+              startedAt: now,
+              finishedAt: now,
+            };
+          }
+          leaseManager.heartbeat(lease.leaseId, lease.epoch);
+        }
+        return base.execute(cmd, frame, signal);
+      },
+    };
+  }
+
+  #wrapBackgroundExecutor(
+    sessionId: string,
+    workerKind: BackgroundWorkerKind,
+    base: LiveExecutor,
+    allowVirtualGui: boolean,
+  ): LiveExecutor {
+    const clock = this.#clock;
+    return {
+      beginTask: () => base.beginTask(),
+      endTask: () => base.endTask(),
+      releaseAll: () => base.releaseAll(),
+      execute: async (
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+        signal: AbortSignal,
+      ): Promise<LiveActionResult> => {
+        if (cmd.kind === "gui" && !allowVirtualGui) {
+          const now = clock();
+          return {
+            command: cmd,
+            ok: false,
+            error: `BACKGROUND_PHYSICAL_LOCK_FORBIDDEN: worker "${workerKind}" (${sessionId}) cannot execute physical GUI command "${cmd.verb}"`,
+            startedAt: now,
+            finishedAt: now,
+          };
+        }
+        return base.execute(cmd, frame, signal);
+      },
+    };
+  }
+
+  #recordDbSessionState(
+    sessionId: string,
+    state: Record<string, unknown>,
+  ): void {
+    if (!this.#accountDb) return;
+    try {
+      this.#accountDb.saveSessionSetting("dual_track_state", state, sessionId);
+    } catch (err) {
+      this.#logger?.warn?.("skydive.dual_track.db_write_failed", {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
