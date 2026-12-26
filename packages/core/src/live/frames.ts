@@ -21,7 +21,11 @@ import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,
 } from "../perception/temporal-frame-pipeline.js";
-import type { MediaFrameMetaData } from "../protocol/types.js";
+import {
+  isValidVisionShmDescriptor,
+  type MediaFrameMetaData,
+  type VisionShmDescriptor,
+} from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
@@ -1541,6 +1545,7 @@ export class LiveFrameStore implements LiveFrameSource {
   readonly #flipStartTs = new Float64Array(DIFF_GRID_CELLS);
   readonly #persistentMask = new Uint8Array(DIFF_GRID_CELLS);
   readonly #waiters = new Set<FreshFrameWaiter>();
+  readonly #frameVisionShm = new WeakMap<LiveFrame, VisionShmDescriptor>();
 
   constructor(options: LiveFrameStoreOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -1585,6 +1590,17 @@ export class LiveFrameStore implements LiveFrameSource {
   /** Returns the latest frame only when `secureInput` is not active (spec §8). */
   latestAttachable(): LiveFrame | undefined {
     return this.#latestFrame?.secureInput ? undefined : this.#latestFrame;
+  }
+
+  /** Returns the valid `vision_shm` descriptor associated with `frame` if un-downscaled and non-secure. */
+  getVisionShm(frame: LiveFrame | undefined): VisionShmDescriptor | undefined {
+    if (!frame || frame.secureInput === true) return undefined;
+    return this.#frameVisionShm.get(frame);
+  }
+
+  /** Returns the `vision_shm` descriptor for the latest attachable frame, if available. */
+  latestVisionShm(): VisionShmDescriptor | undefined {
+    return this.getVisionShm(this.latestAttachable());
   }
 
   /** Toggle idle mode so persistent-motion masking applies only while idle (§15). */
@@ -1755,6 +1771,18 @@ export class LiveFrameStore implements LiveFrameSource {
         pointerMarker,
         secureInput,
       );
+      if (
+        !secureInput &&
+        byteEquals(prevFrame.jpeg, jpeg) &&
+        isValidVisionShmDescriptor(meta.vision_shm)
+      ) {
+        this.#frameVisionShm.set(refreshed, meta.vision_shm);
+      } else if (!secureInput) {
+        const prevShm = this.#frameVisionShm.get(prevFrame);
+        if (prevShm && byteEquals(prevFrame.jpeg, jpeg)) {
+          this.#frameVisionShm.set(refreshed, prevShm);
+        }
+      }
       this.#latestFrame = refreshed;
       this.#notifyFreshWaiters(refreshed);
       return {
@@ -1829,6 +1857,13 @@ export class LiveFrameStore implements LiveFrameSource {
         pointerMarker,
         secureInput,
       );
+      if (
+        !secureInput &&
+        scaledJpeg === jpeg &&
+        isValidVisionShmDescriptor(meta.vision_shm)
+      ) {
+        this.#frameVisionShm.set(refreshed, meta.vision_shm);
+      }
       this.#latestFrame = refreshed;
       this.#notifyFreshWaiters(refreshed);
       return {
@@ -1924,6 +1959,14 @@ export class LiveFrameStore implements LiveFrameSource {
         ? { frontmostApp: meta.frontmost_app }
         : {}),
     };
+
+    if (
+      !secureInput &&
+      scaledJpeg === jpeg &&
+      isValidVisionShmDescriptor(meta.vision_shm)
+    ) {
+      this.#frameVisionShm.set(frame, meta.vision_shm);
+    }
 
     this.#latestFrame = frame;
     this.#metrics?.increment("framesIngested");

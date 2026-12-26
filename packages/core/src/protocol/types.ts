@@ -693,6 +693,49 @@ export interface MediaFrameMetaData {
   readonly capture_ntp_ms?: number;
   readonly tile_budget_tier?: SkydiveTileBudgetTier;
   readonly tile_count?: number;
+  readonly vision_shm?: VisionShmDescriptor;
+}
+
+export interface VisionShmDescriptor {
+  readonly name: string;
+  readonly len: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fmt: "jpeg";
+}
+
+const MAX_VISION_SHM_FRAME_BYTES = 4 * 1024 * 1024;
+const POSIX_SHM_NAME_RE = /^\/[a-zA-Z0-9_.-]{1,29}$/;
+const WIN_SHM_NAME_RE = /^Local\\[a-zA-Z0-9_.-]{1,58}$/;
+
+export function isValidVisionShmName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    (POSIX_SHM_NAME_RE.test(name) || WIN_SHM_NAME_RE.test(name))
+  );
+}
+
+export function isValidVisionShmDescriptor(
+  value: unknown,
+): value is VisionShmDescriptor {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    isValidVisionShmName(v.name) &&
+    typeof v.len === "number" &&
+    Number.isInteger(v.len) &&
+    v.len > 0 &&
+    v.len <= MAX_VISION_SHM_FRAME_BYTES &&
+    typeof v.width === "number" &&
+    Number.isInteger(v.width) &&
+    v.width > 0 &&
+    v.width <= 16384 &&
+    typeof v.height === "number" &&
+    Number.isInteger(v.height) &&
+    v.height > 0 &&
+    v.height <= 16384 &&
+    v.fmt === "jpeg"
+  );
 }
 
 export function isSecureTextRole(role: string | undefined): boolean {

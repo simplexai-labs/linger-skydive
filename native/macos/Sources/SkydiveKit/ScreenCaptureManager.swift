@@ -4,11 +4,172 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import ImageIO
 import os
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+
+public struct VisionShmDescriptor: Equatable, Sendable {
+    public let name: String
+    public let len: Int
+    public let width: Int
+    public let height: Int
+    public let fmt: String
+
+    public init(name: String, len: Int, width: Int, height: Int, fmt: String = "jpeg") {
+        self.name = name
+        self.len = len
+        self.width = width
+        self.height = height
+        self.fmt = fmt
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "name": .string(name),
+            "len": .int(Int64(len)),
+            "width": .int(Int64(width)),
+            "height": .int(Int64(height)),
+            "fmt": .string(fmt),
+        ])
+    }
+}
+
+/// Bounded rotating POSIX shared-memory staging ring (`<= 30`-char `/sv_in_...` names
+/// matching `strata::vision_shm::is_valid_shm_name`) for zero-copy local frame handoff.
+package final class VisionShmStagingRing: @unchecked Sendable {
+    public static let defaultMaxSlots = 4
+    public static let maxBytesPerFrame = 4 * 1024 * 1024
+    public static let maxPosixNameLength = 30
+
+    private typealias ShmOpenCreateFn = @convention(c) (UnsafePointer<CChar>, Int32, mode_t) -> Int32
+    private static let cShmOpen: ShmOpenCreateFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "__shm_open") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: ShmOpenCreateFn.self)
+    }()
+
+    private let lock = NSLock()
+    private let maxSlots: Int
+    private var seq: UInt64 = 0
+    private var activeNames: [String] = []
+
+    public init(maxSlots: Int = VisionShmStagingRing.defaultMaxSlots) {
+        self.maxSlots = max(1, maxSlots)
+    }
+
+    deinit {
+        unlinkAll()
+    }
+
+    public static func isValidPosixShmName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= maxPosixNameLength, name.hasPrefix("/"), name.count >= 2 else {
+            return false
+        }
+        for scalar in name.unicodeScalars.dropFirst() {
+            let v = scalar.value
+            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A) ||
+                (v >= 0x30 && v <= 0x39) || v == 0x5F || v == 0x2D || v == 0x2E
+            if !ok { return false }
+        }
+        return true
+    }
+
+    private func nextNameLocked() -> String {
+        seq &+= 1
+        let pidHex = String(UInt32(bitPattern: getpid()), radix: 16)
+        var seqHex = String(seq, radix: 16)
+        let randHex = String(UInt32.random(in: 0...UInt32.max), radix: 16).leftPadded(to: 8, with: "0")
+        var base = "/sv_in_\(pidHex)_\(seqHex)"
+        var avail = Self.maxPosixNameLength - base.count - 1
+        if avail < 4 {
+            seqHex = String(seq & 0xFFFF_FFFF, radix: 16)
+            base = "/sv_in_\(pidHex)_\(seqHex)"
+            avail = Self.maxPosixNameLength - base.count - 1
+        }
+        if avail > 0 {
+            return "\(base)_\(randHex.prefix(avail))"
+        }
+        return String(base.prefix(Self.maxPosixNameLength))
+    }
+
+    public func stage(jpegData: Data, width: Int, height: Int) -> VisionShmDescriptor? {
+        guard let shmOpen = Self.cShmOpen,
+              !jpegData.isEmpty,
+              jpegData.count <= Self.maxBytesPerFrame,
+              width > 0,
+              height > 0 else {
+            return nil
+        }
+
+        let name = lock.withLock { nextNameLocked() }
+        guard Self.isValidPosixShmName(name) else { return nil }
+
+        // Defensive unlink before O_CREAT|O_EXCL in case a previous dead PID reused the exact name.
+        _ = name.withCString { Darwin.shm_unlink($0) }
+        let fd = name.withCString { shmOpen($0, O_CREAT | O_EXCL | O_RDWR, mode_t(0o600)) }
+        guard fd >= 0 else { return nil }
+
+        let size = jpegData.count
+        if Darwin.ftruncate(fd, off_t(size)) != 0 {
+            Darwin.close(fd)
+            _ = name.withCString { Darwin.shm_unlink($0) }
+            return nil
+        }
+
+        let mapped = Darwin.mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        Darwin.close(fd)
+        guard let mapped, mapped != MAP_FAILED else {
+            _ = name.withCString { Darwin.shm_unlink($0) }
+            return nil
+        }
+
+        jpegData.withUnsafeBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                memcpy(mapped, base, size)
+            }
+        }
+        Darwin.munmap(mapped, size)
+
+        let evicted: [String] = lock.withLock {
+            activeNames.append(name)
+            var drop: [String] = []
+            while activeNames.count > maxSlots {
+                drop.append(activeNames.removeFirst())
+            }
+            return drop
+        }
+        for old in evicted {
+            _ = old.withCString { Darwin.shm_unlink($0) }
+        }
+        return VisionShmDescriptor(name: name, len: size, width: width, height: height, fmt: "jpeg")
+    }
+
+    public func activeSegmentNames() -> [String] {
+        lock.withLock { activeNames }
+    }
+
+    public func unlinkAll() {
+        let names = lock.withLock { () -> [String] in
+            let current = activeNames
+            activeNames.removeAll()
+            return current
+        }
+        for name in names {
+            _ = name.withCString { Darwin.shm_unlink($0) }
+        }
+    }
+}
+
+private extension String {
+    func leftPadded(to length: Int, with pad: Character) -> String {
+        guard count < length else { return self }
+        return String(repeating: pad, count: length - count) + self
+    }
+}
 
 public struct FrameDiffResult: Equatable, Sendable {
     public let changed: Bool
@@ -1141,6 +1302,34 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var lastCursorDisplayID: CGDirectDisplayID = 0
     private var displayLocked = false
     private var lockedDisplayID: CGDirectDisplayID?
+    private var visionShmStagingEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["SKYDIVE_VISION_SHM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+    }()
+    private let visionShmRing = VisionShmStagingRing()
+
+    /// Opt-in POSIX shared-memory frame staging (`SKYDIVE_VISION_SHM=1`).
+    public var enableVisionShmStaging: Bool {
+        get { stateLock.withLock { visionShmStagingEnabled } }
+        set {
+            stateLock.withLock { visionShmStagingEnabled = newValue }
+            if !newValue {
+                visionShmRing.unlinkAll()
+            }
+        }
+    }
+
+    package func stageVisionShmForTesting(jpegData: Data, width: Int, height: Int) -> VisionShmDescriptor? {
+        guard enableVisionShmStaging else { return nil }
+        return visionShmRing.stage(jpegData: jpegData, width: width, height: height)
+    }
+
+    package func activeVisionShmNamesForTesting() -> [String] {
+        visionShmRing.activeSegmentNames()
+    }
     private struct CachedFrontmostApp: Sendable {
         var bundleID: String?
         var appName: String?
@@ -2159,6 +2348,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     deinit {
+        visionShmRing.unlinkAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let workspaceActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivateObserver)
@@ -2336,6 +2526,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         captureDrainCallbacks.removeAll()
         stateLock.unlock()
         roiPublishGate.unlock()
+        visionShmRing.unlinkAll()
         for cb in drainCallbacks { cb() }
         diffDetector.reset()
 
@@ -2386,6 +2577,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         captureDrainCallbacks.removeAll()
         stateLock.unlock()
         roiPublishGate.unlock()
+        visionShmRing.unlinkAll()
 
         for cb in drainCallbacks { cb() }
         if existing != nil || stopHook != nil || stateLock.withLock({ !unstoppedStreams.isEmpty }) {
@@ -4155,6 +4347,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         if let lumaGrid64x36B64 {
             meta["luma_grid_64x36_b64"] = .string(lumaGrid64x36B64)
+        }
+        if stateLock.withLock({ visionShmStagingEnabled }),
+           let shmDesc = visionShmRing.stage(
+               jpegData: jpegData,
+               width: publishedImage.width,
+               height: publishedImage.height
+           ) {
+            meta["vision_shm"] = shmDesc.toJSONValue()
         }
 
         roiPublishGate.withLock {

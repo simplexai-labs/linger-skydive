@@ -3,7 +3,9 @@
 use crate::startup::Target;
 use skydive_proto::Result;
 use std::{
+    collections::VecDeque,
     mem::size_of,
+    ptr,
     thread,
     time::{Duration, Instant},
 };
@@ -15,7 +17,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{HMODULE, RECT},
+        Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, INVALID_HANDLE_VALUE, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -27,6 +29,197 @@ use windows::{
         UI::WindowsAndMessaging::*,
     },
 };
+
+pub const VISION_SHM_MAX_BYTES: usize = 4 * 1024 * 1024;
+const VISION_SHM_DEFAULT_SLOTS: usize = 4;
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const FILE_MAP_READ: u32 = 0x0004;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileMappingW(
+        hfile: *mut core::ffi::c_void,
+        lpfilemappingattributes: *const core::ffi::c_void,
+        flprotect: u32,
+        dwmaximumsizehigh: u32,
+        dwmaximumsizelow: u32,
+        lpname: *const u16,
+    ) -> *mut core::ffi::c_void;
+    #[allow(dead_code)]
+    fn OpenFileMappingW(
+        dwdesiredaccess: u32,
+        binherithandle: i32,
+        lpname: *const u16,
+    ) -> *mut core::ffi::c_void;
+    fn MapViewOfFile(
+        hfilemappingobject: *mut core::ffi::c_void,
+        dwdesiredaccess: u32,
+        dwfileoffsethigh: u32,
+        dwfileoffsetlow: u32,
+        dwnumberofbytestomap: usize,
+    ) -> *mut core::ffi::c_void;
+    fn UnmapViewOfFile(lpbaseaddress: *const core::ffi::c_void) -> i32;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisionShmDescriptor {
+    pub name: String,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub fmt: &'static str,
+}
+
+impl VisionShmDescriptor {
+    #[allow(dead_code)]
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "len": self.len,
+            "width": self.width,
+            "height": self.height,
+            "fmt": self.fmt,
+        })
+    }
+}
+
+pub fn is_valid_win_shm_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    if name.bytes().any(|b| b <= b' ' || b == b':' || b == b',') {
+        return false;
+    }
+    let Some(tail) = name.strip_prefix("Local\\") else {
+        return false;
+    };
+    !tail.is_empty()
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+struct WinShmSlot {
+    name: String,
+    handle: *mut core::ffi::c_void,
+}
+
+impl Drop for WinShmSlot {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle));
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+pub struct VisionShmStagingRing {
+    max_slots: usize,
+    seq: u64,
+    slots: VecDeque<WinShmSlot>,
+}
+
+impl VisionShmStagingRing {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots: max_slots.max(1),
+            seq: 0,
+            slots: VecDeque::new(),
+        }
+    }
+
+    fn next_name(&mut self) -> String {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let pid = std::process::id();
+        let nanos = Instant::now().elapsed().subsec_nanos() ^ (self.seq as u32).wrapping_mul(0x9E37_79B9);
+        format!("Local\\sv_in_{pid:x}_{:x}_{nanos:08x}", self.seq)
+    }
+
+    pub fn stage(&mut self, jpeg: &[u8], width: u32, height: u32) -> Option<VisionShmDescriptor> {
+        if jpeg.is_empty() || jpeg.len() > VISION_SHM_MAX_BYTES || width == 0 || height == 0 {
+            return None;
+        }
+        let name = self.next_name();
+        if !is_valid_win_shm_name(&name) {
+            return None;
+        }
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+
+        let size_u64 = jpeg.len() as u64;
+        let hi = (size_u64 >> 32) as u32;
+        let lo = (size_u64 & 0xFFFF_FFFF) as u32;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE.0,
+                ptr::null(),
+                PAGE_READWRITE,
+                hi,
+                lo,
+                wide.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle));
+            }
+            return None;
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, jpeg.len()) };
+        if view.is_null() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle));
+            }
+            return None;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(jpeg.as_ptr(), view.cast::<u8>(), jpeg.len());
+            let _ = UnmapViewOfFile(view);
+        }
+
+        self.slots.push_back(WinShmSlot {
+            name: name.clone(),
+            handle,
+        });
+        while self.slots.len() > self.max_slots {
+            self.slots.pop_front();
+        }
+
+        Some(VisionShmDescriptor {
+            name,
+            len: jpeg.len(),
+            width,
+            height,
+            fmt: "jpeg",
+        })
+    }
+
+    pub fn active_names(&self) -> Vec<&str> {
+        self.slots.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+fn env_vision_shm_enabled() -> bool {
+    std::env::var("SKYDIVE_VISION_SHM")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedFrame<T = Instant> {
@@ -87,6 +280,8 @@ pub struct Capture {
     runtime: bool,
     last_frame_fresh: bool,
     last_captured_at: Option<Instant>,
+    vision_shm_enabled: bool,
+    vision_shm_ring: VisionShmStagingRing,
 }
 
 impl Capture {
@@ -102,7 +297,35 @@ impl Capture {
             runtime,
             last_frame_fresh: false,
             last_captured_at: None,
+            vision_shm_enabled: env_vision_shm_enabled(),
+            vision_shm_ring: VisionShmStagingRing::new(VISION_SHM_DEFAULT_SLOTS),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_vision_shm_enabled(&mut self, enabled: bool) {
+        self.vision_shm_enabled = enabled;
+        if !enabled {
+            self.vision_shm_ring.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn vision_shm_enabled(&self) -> bool {
+        self.vision_shm_enabled
+    }
+
+    #[allow(dead_code)]
+    pub fn stage_vision_shm(
+        &mut self,
+        jpeg: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<VisionShmDescriptor> {
+        if !self.vision_shm_enabled {
+            return None;
+        }
+        self.vision_shm_ring.stage(jpeg, width, height)
     }
 
     #[allow(dead_code)]
@@ -202,6 +425,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.vision_shm_ring.clear();
         self.gpu.take();
         if self.runtime {
             unsafe { RoUninitialize() };
@@ -672,5 +896,105 @@ mod tests {
         assert!(!stale2.is_fresh);
         assert_eq!(stale2.captured_at, 1_250);
         assert_eq!(stale2.rgb, vec![40, 50, 60]);
+    }
+
+    fn read_win_shm(name: &str, len: usize) -> Option<Vec<u8>> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, len) };
+        let data = if !view.is_null() {
+            let slice = unsafe { std::slice::from_raw_parts(view.cast::<u8>(), len) };
+            let vec = slice.to_vec();
+            unsafe {
+                let _ = UnmapViewOfFile(view);
+            }
+            Some(vec)
+        } else {
+            None
+        };
+        unsafe {
+            let _ = CloseHandle(HANDLE(handle));
+        }
+        data
+    }
+
+    #[test]
+    fn win_shm_name_validation_matches_poly_strata() {
+        assert!(is_valid_win_shm_name("Local\\sv_in_1a2b_1_00000001"));
+        assert!(!is_valid_win_shm_name("Local\\"));
+        assert!(!is_valid_win_shm_name("/sv_in_posix"));
+        assert!(!is_valid_win_shm_name("Global\\sv_in_1"));
+        assert!(!is_valid_win_shm_name("Local\\bad:colon"));
+        assert!(!is_valid_win_shm_name("Local\\bad space"));
+    }
+
+    #[test]
+    fn win_shm_staging_ring_writes_rotates_and_cleans_up_on_drop() {
+        let mut ring = VisionShmStagingRing::new(2);
+        let jpeg1 = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x10, 0x11, 0xFF, 0xD9];
+        let jpeg2 = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x20, 0x21, 0xFF, 0xD9];
+        let jpeg3 = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x30, 0x31, 0xFF, 0xD9];
+
+        let d1 = ring.stage(&jpeg1, 1280, 720).expect("stage 1");
+        assert!(is_valid_win_shm_name(&d1.name));
+        assert_eq!(d1.fmt, "jpeg");
+        assert_eq!(d1.len, jpeg1.len());
+        assert_eq!(
+            d1.to_json_value(),
+            serde_json::json!({
+                "name": d1.name,
+                "len": jpeg1.len(),
+                "width": 1280,
+                "height": 720,
+                "fmt": "jpeg",
+            })
+        );
+        assert_eq!(read_win_shm(&d1.name, d1.len).as_deref(), Some(&jpeg1[..]));
+
+        let d2 = ring.stage(&jpeg2, 1280, 720).expect("stage 2");
+        assert_ne!(d1.name, d2.name);
+        assert_eq!(ring.active_names(), vec![d1.name.as_str(), d2.name.as_str()]);
+        assert_eq!(read_win_shm(&d2.name, d2.len).as_deref(), Some(&jpeg2[..]));
+
+        // 3rd push rotates out d1 handle so OpenFileMappingW returns None for d1
+        let d3 = ring.stage(&jpeg3, 1280, 720).expect("stage 3");
+        assert_eq!(ring.active_names(), vec![d2.name.as_str(), d3.name.as_str()]);
+        assert_eq!(read_win_shm(&d1.name, d1.len), None);
+        assert_eq!(read_win_shm(&d2.name, d2.len).as_deref(), Some(&jpeg2[..]));
+        assert_eq!(read_win_shm(&d3.name, d3.len).as_deref(), Some(&jpeg3[..]));
+
+        let name2 = d2.name.clone();
+        let name3 = d3.name.clone();
+        drop(ring);
+        assert_eq!(read_win_shm(&name2, jpeg2.len()), None);
+        assert_eq!(read_win_shm(&name3, jpeg3.len()), None);
+    }
+
+    #[test]
+    fn win_shm_staging_rejects_empty_and_oversized_and_respects_opt_in() {
+        let mut ring = VisionShmStagingRing::new(2);
+        assert!(ring.stage(&[], 100, 100).is_none());
+        let huge = vec![0xAAu8; VISION_SHM_MAX_BYTES + 1];
+        assert!(ring.stage(&huge, 100, 100).is_none());
+
+        let mut cap = Capture {
+            gpu: None,
+            runtime: false,
+            last_frame_fresh: false,
+            last_captured_at: None,
+            vision_shm_enabled: false,
+            vision_shm_ring: VisionShmStagingRing::new(2),
+        };
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x42, 0xFF, 0xD9];
+        assert!(cap.stage_vision_shm(&jpeg, 640, 360).is_none());
+        cap.set_vision_shm_enabled(true);
+        let desc = cap.stage_vision_shm(&jpeg, 640, 360).expect("opt-in stage");
+        assert_eq!(read_win_shm(&desc.name, desc.len).as_deref(), Some(&jpeg[..]));
+        cap.set_vision_shm_enabled(false);
+        assert_eq!(read_win_shm(&desc.name, desc.len), None);
     }
 }

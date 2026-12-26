@@ -33,6 +33,10 @@ import {
   createSkydiveSettingsState,
   type SkydiveSettingsState,
 } from "../settings/schema.js";
+import {
+  isValidVisionShmDescriptor,
+  type VisionShmDescriptor,
+} from "../protocol/types.js";
 import { parseLiveText } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -137,6 +141,8 @@ export interface PreencodeFrameOptions {
   readonly sessionId?: string;
   /** Optional priority override (`"background"` default for preencode). */
   readonly priority?: SkydivePriority;
+  /** Optional native shared-memory frame descriptor (`SKYDIVE_VISION_SHM=1`). */
+  readonly visionShm?: VisionShmDescriptor;
 }
 
 export interface PreencodeFrameResult {
@@ -153,6 +159,7 @@ export interface PreencodeFrameResult {
   readonly imageId?: string;
   readonly tokens?: number;
   readonly cached?: boolean;
+  readonly usedVisionShm?: boolean;
 }
 
 /**
@@ -272,6 +279,12 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
    * the message part does not specify its own `detail`.
    */
   readonly imageDetail?: "auto" | "low" | "high";
+  /**
+   * When `true`, sends `vision_shm://` descriptors + `X-Skydive-Vision-Shm: 1`
+   * on loopback endpoints when a `VisionShmDescriptor` is provided.
+   * When `undefined` (default), auto-detects `"vision_shm": true` on loopback `/health`.
+   */
+  readonly visionShm?: boolean;
 }
 
 interface SseChatDelta {
@@ -366,15 +379,51 @@ function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean 
   for (const msg of messages) {
     if (typeof msg.content === "string") continue;
     for (const part of msg.content) {
+      if (part.type !== "image_url") continue;
+      const imgUrl = part.image_url as {
+        readonly url: string;
+        readonly vision_shm?: VisionShmDescriptor;
+      };
       if (
-        part.type === "image_url" &&
-        part.image_url.url.startsWith("data:image/")
+        imgUrl.url.startsWith("data:image/") ||
+        imgUrl.vision_shm !== undefined
       ) {
         return true;
       }
     }
   }
   return false;
+}
+
+export function isLoopbackBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  try {
+    const rawHost = new URL(baseUrl).hostname.toLowerCase();
+    const host =
+      rawHost.startsWith("[") && rawHost.endsWith("]")
+        ? rawHost.slice(1, -1)
+        : rawHost;
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+      return true;
+    }
+    if (host.startsWith("127.")) {
+      const octets = host.split(".");
+      return (
+        octets.length === 4 &&
+        octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function buildVisionShmUrl(descriptor: VisionShmDescriptor): string {
+  if (!isValidVisionShmDescriptor(descriptor)) {
+    throw new Error("Invalid VisionShmDescriptor");
+  }
+  return `vision_shm://${descriptor.name}?w=${String(descriptor.width)}&h=${String(descriptor.height)}&fmt=jpeg&len=${String(descriptor.len)}`;
 }
 
 function supportsFastReasoningEffortNone(
@@ -1137,6 +1186,7 @@ export class LiveModelClient implements LiveModel {
   readonly #detectTimeoutMs: number;
   readonly #requestTimeoutMs: number;
   readonly #frameDedupOption: boolean | undefined;
+  readonly #visionShmOption: boolean | undefined;
   readonly #preserveThinkingOption: boolean | undefined;
   readonly #imageDetail: "auto" | "low" | "high" | undefined;
   readonly #defaultPriority: SkydivePriority;
@@ -1155,6 +1205,8 @@ export class LiveModelClient implements LiveModel {
   readonly #probedWithoutDedupOrigins = new Set<string>();
   readonly #disabledDedupOrigins = new Set<string>();
   readonly #disabledPreencodeOrigins = new Set<string>();
+  readonly #autoDetectedVisionShmOrigins = new Set<string>();
+  readonly #disabledVisionShmOrigins = new Set<string>();
   readonly #unsupportedLoadsOrigins = new Set<string>();
   readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
@@ -1182,6 +1234,7 @@ export class LiveModelClient implements LiveModel {
         ? Math.round(rawReqTimeout)
         : 0;
     this.#frameDedupOption = options.frameDedup;
+    this.#visionShmOption = options.visionShm;
     this.#preserveThinkingOption = options.preserveThinking;
     this.#imageDetail = options.imageDetail;
     this.#endpoints = this.#buildEndpoints(options);
@@ -1257,6 +1310,8 @@ export class LiveModelClient implements LiveModel {
       this.#probedWithoutDedupOrigins.clear();
       this.#disabledDedupOrigins.clear();
       this.#disabledPreencodeOrigins.clear();
+      this.#autoDetectedVisionShmOrigins.clear();
+      this.#disabledVisionShmOrigins.clear();
       this.#unsupportedLoadsOrigins.clear();
       this.#resetAllFrameDedupClients();
     }
@@ -1780,7 +1835,6 @@ export class LiveModelClient implements LiveModel {
 
     const cfg = this.resolvedConfig;
     if (
-      this.#frameDedupOption === false ||
       cfg.transport !== "http" ||
       cfg.wireProtocol !== "openai-chat" ||
       !cfg.baseUrl ||
@@ -1793,24 +1847,44 @@ export class LiveModelClient implements LiveModel {
     if (!origin) {
       return { ok: false, status: "skipped_disabled" };
     }
-    if (
-      this.#disabledPreencodeOrigins.has(origin) ||
-      this.#disabledDedupOrigins.has(origin)
-    ) {
+    const canUseShm =
+      this.#canUseVisionShm(cfg) && isValidVisionShmDescriptor(opts.visionShm);
+    const canUseDedup =
+      this.#frameDedupOption !== false &&
+      !this.#disabledPreencodeOrigins.has(origin) &&
+      !this.#disabledDedupOrigins.has(origin) &&
+      (this.#frameDedupOption === true ||
+        this.#autoDetectedDedupOrigins.has(origin));
+
+    if (!canUseShm) {
+      if (
+        this.#frameDedupOption === false ||
+        this.#disabledPreencodeOrigins.has(origin) ||
+        this.#disabledDedupOrigins.has(origin)
+      ) {
+        return {
+          ok: false,
+          status:
+            this.#disabledPreencodeOrigins.has(origin) ||
+            this.#disabledDedupOrigins.has(origin)
+              ? "circuit_broken"
+              : "skipped_disabled",
+        };
+      }
+      if (!canUseDedup) {
+        return { ok: false, status: "skipped_disabled" };
+      }
+    } else if (this.#disabledPreencodeOrigins.has(origin)) {
       return { ok: false, status: "circuit_broken" };
-    }
-    if (
-      this.#frameDedupOption !== true &&
-      !this.#autoDetectedDedupOrigins.has(origin)
-    ) {
-      return { ok: false, status: "skipped_disabled" };
     }
 
     const mimeType = opts.mimeType || "image/jpeg";
-    const dataUrl =
+    const inlineDataUrl =
       opts.dataUrl ??
-      `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`;
-    if (dataUrl.length > MAX_PREENCODE_DATA_URL_BYTES) {
+      (jpegBytes.byteLength > 0
+        ? `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`
+        : undefined);
+    if (!canUseShm && (!inlineDataUrl || inlineDataUrl.length > MAX_PREENCODE_DATA_URL_BYTES)) {
       return { ok: false, status: "skipped_too_large" };
     }
 
@@ -1830,19 +1904,55 @@ export class LiveModelClient implements LiveModel {
       sanitizeLiveAsciiHeaderField(opts.sessionId) || this.#sessionId;
     const dedupClient = this.#getFrameDedupClient(effectiveSessionId);
 
-    try {
-      const res = await fetchFn(preencodeUrl, {
+    const postPreencode = async (
+      imageUrl: string,
+      withShmHeader: boolean,
+    ): Promise<Response> => {
+      const hdrs = this.#buildHeaders(cfg, {
+        sessionId: effectiveSessionId,
+        priority: opts.priority ?? "background",
+      });
+      if (withShmHeader) {
+        hdrs["x-skydive-vision-shm"] = "1";
+      }
+      return fetchFn(preencodeUrl, {
         method: "POST",
-        headers: this.#buildHeaders(cfg, {
-          sessionId: effectiveSessionId,
-          priority: opts.priority ?? "background",
-        }),
+        headers: hdrs,
         body: JSON.stringify({
           model: cfg.model,
-          image_url: dataUrl,
+          image_url: imageUrl,
         }),
         signal: combinedSignal,
       });
+    };
+
+    try {
+      let usedShm = canUseShm;
+      let res = usedShm
+        ? await postPreencode(buildVisionShmUrl(opts.visionShm!), true)
+        : await postPreencode(inlineDataUrl!, false);
+
+      // Transparent fallback to inline Base64 data URL if SHM rejected/unavailable.
+      if (
+        usedShm &&
+        (res.status === 400 || res.status === 403 || res.status === 404)
+      ) {
+        if (res.status === 403 || res.status === 404) {
+          this.#disabledVisionShmOrigins.add(origin);
+          this.#autoDetectedVisionShmOrigins.delete(origin);
+        }
+        await res.body?.cancel?.().catch(() => undefined);
+        usedShm = false;
+        if (
+          this.#frameDedupOption !== false &&
+          inlineDataUrl &&
+          inlineDataUrl.length <= MAX_PREENCODE_DATA_URL_BYTES
+        ) {
+          res = await postPreencode(inlineDataUrl, false);
+        } else {
+          return { ok: false, status: "circuit_broken", httpStatus: res.status };
+        }
+      }
 
       if (res.status === 404 || res.status === 403) {
         this.#disabledPreencodeOrigins.add(origin);
@@ -1868,26 +1978,35 @@ export class LiveModelClient implements LiveModel {
         readonly cached?: unknown;
       } | null;
 
-      const localKey = computeFrameBlobKey(dataUrl);
+      const localKey = inlineDataUrl
+        ? computeFrameBlobKey(inlineDataUrl)
+        : undefined;
       const serverImageId =
         typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
           ? json.image_id
           : undefined;
-      dedupClient.recordConfirmed(localKey, dataUrl.length);
+      const trackedBytes =
+        inlineDataUrl?.length ??
+        Math.ceil(((opts.visionShm?.len ?? 0) * 4) / 3) + 23;
+      if (localKey) {
+        dedupClient.recordConfirmed(localKey, trackedBytes);
+      }
       if (serverImageId && serverImageId !== localKey) {
-        dedupClient.recordConfirmed(serverImageId, dataUrl.length);
+        dedupClient.recordConfirmed(serverImageId, trackedBytes);
       }
       if (this.#frameDedupOption === undefined) {
         this.#autoDetectedDedupOrigins.add(origin);
       }
 
+      const resolvedId = serverImageId ?? localKey;
       return {
         ok: true,
         status: "ready",
         httpStatus: res.status,
-        imageId: serverImageId ?? localKey,
+        ...(resolvedId !== undefined ? { imageId: resolvedId } : {}),
         ...(typeof json?.tokens === "number" ? { tokens: json.tokens } : {}),
         ...(typeof json?.cached === "boolean" ? { cached: json.cached } : {}),
+        ...(usedShm ? { usedVisionShm: true } : {}),
       };
     } catch {
       return { ok: false, status: "error" };
@@ -2025,8 +2144,11 @@ export class LiveModelClient implements LiveModel {
   }
 
   #maybeProbeLoopbackFrameDedup(cfg: ResolvedLiveModelConfig): void {
+    const wantsDedupProbe = this.#frameDedupOption === undefined;
+    const wantsShmProbe =
+      this.#visionShmOption === undefined && isLoopbackBaseUrl(cfg.baseUrl);
     if (
-      this.#frameDedupOption !== undefined ||
+      (!wantsDedupProbe && !wantsShmProbe) ||
       cfg.transport !== "http" ||
       cfg.fetchFn !== undefined ||
       cfg.wireProtocol !== "openai-chat" ||
@@ -2039,7 +2161,8 @@ export class LiveModelClient implements LiveModel {
     if (
       !origin ||
       this.#probedDedupOrigins.has(origin) ||
-      this.#disabledDedupOrigins.has(origin)
+      (this.#disabledDedupOrigins.has(origin) &&
+        (!wantsShmProbe || this.#disabledVisionShmOrigins.has(origin)))
     ) {
       return;
     }
@@ -2064,28 +2187,181 @@ export class LiveModelClient implements LiveModel {
           return;
         }
         const headerFlag = res.headers.get("x-linger-frame-dedup");
-        if (headerFlag === "1" || headerFlag?.toLowerCase() === "true") {
-          this.#autoDetectedDedupOrigins.add(origin);
-          return;
-        }
+        const shmHeaderFlag = res.headers.get("x-skydive-vision-shm");
         const json = (await res.json().catch(() => null)) as {
           readonly linger_frame_dedup?: unknown;
+          readonly vision_shm?: unknown;
           readonly service?: unknown;
         } | null;
+
         if (
+          headerFlag === "1" ||
+          headerFlag?.toLowerCase() === "true" ||
           json?.linger_frame_dedup === true ||
           json?.service === "linger-skydive-dedup-gateway"
         ) {
           this.#autoDetectedDedupOrigins.add(origin);
-          return;
+        } else {
+          this.#probedWithoutDedupOrigins.add(origin);
         }
-        this.#probedWithoutDedupOrigins.add(origin);
+
+        if (
+          isLoopbackBaseUrl(cfg.baseUrl) &&
+          (shmHeaderFlag === "1" ||
+            shmHeaderFlag?.toLowerCase() === "true" ||
+            json?.vision_shm === true)
+        ) {
+          this.#autoDetectedVisionShmOrigins.add(origin);
+        }
       } catch {
         // Non-blocking best-effort probe: silently ignore non-gateway servers.
       } finally {
         clearTimeout(timer);
       }
     })();
+  }
+
+  #canUseVisionShm(cfg: ResolvedLiveModelConfig): boolean {
+    if (
+      this.#visionShmOption === false ||
+      cfg.transport !== "http" ||
+      !cfg.baseUrl ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !isLoopbackBaseUrl(cfg.baseUrl)
+    ) {
+      return false;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#disabledVisionShmOrigins.has(origin)) {
+      return false;
+    }
+    if (this.#visionShmOption === true) {
+      return true;
+    }
+    return this.#autoDetectedVisionShmOrigins.has(origin);
+  }
+
+  #stripVisionShmForWire(
+    messages: readonly ChatMessage[],
+  ): readonly ChatMessage[] {
+    let anyChanged = false;
+    const mapped = messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      let msgChanged = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+          readonly vision_shm?: VisionShmDescriptor;
+        };
+        if (imgUrl.vision_shm === undefined) return part;
+        msgChanged = true;
+        anyChanged = true;
+        return {
+          type: "image_url",
+          image_url: {
+            url: imgUrl.url,
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+            ...(imgUrl.blob_key !== undefined
+              ? { blob_key: imgUrl.blob_key }
+              : {}),
+          },
+        };
+      });
+      return msgChanged ? { ...msg, content: nextParts } : msg;
+    });
+    return anyChanged ? mapped : messages;
+  }
+
+  #applyVisionShmToMessages(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+  ): {
+    readonly wireMessages: readonly ChatMessage[];
+    readonly fallbackMessages: readonly ChatMessage[];
+    readonly active: boolean;
+  } {
+    const fallbackMessages = this.#stripVisionShmForWire(messages);
+    if (!this.#canUseVisionShm(cfg)) {
+      return {
+        wireMessages: fallbackMessages,
+        fallbackMessages,
+        active: false,
+      };
+    }
+    let active = false;
+    const wireMessages = messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      let msgChanged = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+          readonly vision_shm?: VisionShmDescriptor;
+        };
+        if (imgUrl.url.startsWith("linger-blob://")) {
+          if (imgUrl.vision_shm === undefined) return part;
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+              ...(imgUrl.blob_key !== undefined
+                ? { blob_key: imgUrl.blob_key }
+                : {}),
+            },
+          };
+        }
+        if (imgUrl.url.startsWith("vision_shm://")) {
+          active = true;
+          if (imgUrl.vision_shm === undefined && imgUrl.blob_key === undefined) {
+            return part;
+          }
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+            },
+          };
+        }
+        if (!isValidVisionShmDescriptor(imgUrl.vision_shm)) {
+          if (imgUrl.vision_shm === undefined) return part;
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+              ...(imgUrl.blob_key !== undefined
+                ? { blob_key: imgUrl.blob_key }
+                : {}),
+            },
+          };
+        }
+        active = true;
+        msgChanged = true;
+        return {
+          type: "image_url",
+          image_url: {
+            url: buildVisionShmUrl(imgUrl.vision_shm),
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+          },
+        };
+      });
+      return msgChanged ? { ...msg, content: nextParts } : msg;
+    });
+    return {
+      wireMessages: active ? wireMessages : fallbackMessages,
+      fallbackMessages,
+      active,
+    };
   }
 
   #canUseFrameDedup(cfg: ResolvedLiveModelConfig): boolean {
@@ -3625,9 +3901,15 @@ export class LiveModelClient implements LiveModel {
         undefined,
         callState.sessionId,
       );
-      let wireMessages = initialDedup.messages;
+      const initialShm = this.#applyVisionShmToMessages(
+        cfg,
+        initialDedup.messages,
+      );
+      let wireMessages = initialShm.wireMessages;
+      let fallbackShmWireMessages = initialShm.fallbackMessages;
       let uploadedKeys = initialDedup.uploadedKeys;
       let dedupActive = initialDedup.enabled;
+      let shmActive = initialShm.active;
 
       const buildAttemptHeaders = (): Record<string, string> => {
         const nextHeaders: Record<string, string> = { ...headers };
@@ -3636,6 +3918,12 @@ export class LiveModelClient implements LiveModel {
         } else {
           delete nextHeaders["x-skydive-frames"];
           delete nextHeaders["X-Skydive-Frames"];
+        }
+        if (shmActive) {
+          nextHeaders["x-skydive-vision-shm"] = "1";
+        } else {
+          delete nextHeaders["x-skydive-vision-shm"];
+          delete nextHeaders["X-Skydive-Vision-Shm"];
         }
         return nextHeaders;
       };
@@ -3662,6 +3950,43 @@ export class LiveModelClient implements LiveModel {
       });
       resetIdleTimer();
 
+      // Transparent fallback to inline Base64 / linger-blob:// if vision_shm fails with 400/403/404.
+      if (
+        !response.ok &&
+        shmActive &&
+        (response.status === 400 ||
+          response.status === 403 ||
+          response.status === 404)
+      ) {
+        if ((response.status === 403 || response.status === 404) && origin) {
+          this.#disabledVisionShmOrigins.add(origin);
+          this.#autoDetectedVisionShmOrigins.delete(origin);
+        }
+        await response.body?.cancel?.().catch(() => undefined);
+        shmActive = false;
+        wireMessages = fallbackShmWireMessages;
+        currentBody = this.#buildRequestBody(
+          cfg,
+          wireMessages,
+          gear,
+          omitReasoningEffort,
+          omitStreamOptions,
+          omitResponseFormat,
+          omitChatTemplateKwargs,
+          forceUnitTemperature,
+          maxTokensOverride,
+          omitPreserveThinking,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers: buildAttemptHeaders(),
+          body: JSON.stringify(currentBody),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
+      }
+
       // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):
       // - non-empty missingKeys: invalidate ONLY those keys and re-hydrate once with X-Skydive-Frames: 1.
       // - empty missingKeys: reset dedup client, strip X-Skydive-Frames + blob_key, send raw inline messages,
@@ -3685,8 +4010,14 @@ export class LiveModelClient implements LiveModel {
             new Set(parsedMissing),
             callState.sessionId,
           );
-          wireMessages = retried.messages;
+          const retriedShm = this.#applyVisionShmToMessages(
+            cfg,
+            retried.messages,
+          );
+          wireMessages = retriedShm.wireMessages;
+          fallbackShmWireMessages = retriedShm.fallbackMessages;
           uploadedKeys = retried.uploadedKeys;
+          shmActive = retriedShm.active;
         } else {
           dedupClient.reset();
           if (origin) {
@@ -3695,7 +4026,11 @@ export class LiveModelClient implements LiveModel {
           }
           dedupActive = false;
           uploadedKeys = [];
-          wireMessages = this.#stripBlobKeysForRawFallback(preparedMessages);
+          const rawFallback = this.#stripBlobKeysForRawFallback(preparedMessages);
+          const rawShm = this.#applyVisionShmToMessages(cfg, rawFallback);
+          wireMessages = rawShm.wireMessages;
+          fallbackShmWireMessages = rawShm.fallbackMessages;
+          shmActive = rawShm.active;
         }
         currentBody = this.#buildRequestBody(
           cfg,
@@ -3748,11 +4083,15 @@ export class LiveModelClient implements LiveModel {
                 undefined,
                 callState.sessionId,
               );
-              wireMessages = nextDedup.enabled
+              const baseNextWire = nextDedup.enabled
                 ? nextDedup.messages
                 : this.#stripBlobKeysForRawFallback(preparedMessages);
+              const nextShm = this.#applyVisionShmToMessages(cfg, baseNextWire);
+              wireMessages = nextShm.wireMessages;
+              fallbackShmWireMessages = nextShm.fallbackMessages;
               uploadedKeys = nextDedup.uploadedKeys;
               dedupActive = nextDedup.enabled;
+              shmActive = nextShm.active;
               currentBody = this.#buildRequestBody(
                 cfg,
                 wireMessages,
