@@ -4,7 +4,9 @@
  */
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import type { TokenBudgetGuard, TokenBudgetStatus } from "../models/provider-matrix.js";
 import type { SkydiveMode } from "../protocol/types.js";
+import { ContextOverflowError } from "./model-client.js";
 import { createSafeBashRunner } from "./safe-bash.js";
 import { cropJpegRegion } from "./frames.js";
 import { parseLiveLine } from "./grammar.js";
@@ -83,6 +85,20 @@ export type LiveRoiInspector = (params: {
   readonly signal: AbortSignal;
 }) => Promise<LiveRoiZoomResult | undefined>;
 
+export class TokenBudgetExceededError extends Error {
+  readonly status: TokenBudgetStatus;
+
+  constructor(status: TokenBudgetStatus) {
+    super(
+      status.reason === "daily_budget_exceeded"
+        ? `budget_exceeded: daily token cap reached (${String(status.dailyTokensUsed)}/${String(status.dailyTokenBudget)})`
+        : `budget_exceeded: task token cap reached (${String(status.taskTokensUsed)}/${String(status.taskTokenBudget)})`,
+    );
+    this.name = "TokenBudgetExceededError";
+    this.status = status;
+  }
+}
+
 export interface SlowGearOptions {
   readonly model: LiveModel;
   readonly ledger: LiveLedger;
@@ -95,6 +111,7 @@ export interface SlowGearOptions {
   readonly clock?: LiveClock;
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   readonly getMode?: () => SkydiveMode;
+  readonly tokenBudgetGuard?: TokenBudgetGuard;
 }
 
 export interface SlowGearReflectInput {
@@ -602,6 +619,7 @@ export class SlowGear {
   readonly #clock: LiveClock;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  #tokenBudgetGuard: TokenBudgetGuard | undefined;
 
   constructor(options: SlowGearOptions) {
     this.#model = options.model;
@@ -614,6 +632,7 @@ export class SlowGear {
     this.#clock = options.clock ?? Date.now;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#tokenBudgetGuard = options.tokenBudgetGuard;
     this.#shellRunner =
       options.shellRunner ??
       createSafeBashRunner({
@@ -623,6 +642,10 @@ export class SlowGear {
 
   setModel(model: LiveModel): void {
     this.#model = model;
+  }
+
+  setTokenBudgetGuard(guard: TokenBudgetGuard | undefined): void {
+    this.#tokenBudgetGuard = guard;
   }
 
   /**
@@ -827,15 +850,48 @@ export class SlowGear {
   // -------------------------------------------------------------------------
 
   async #callSlowModel(signal: AbortSignal): Promise<LiveSlowCompletion> {
+    if (this.#tokenBudgetGuard) {
+      const preCheck = this.#tokenBudgetGuard.checkBudget();
+      if (!preCheck.allowed) {
+        throw new TokenBudgetExceededError(preCheck);
+      }
+    }
     if (this.#ledger.evictIfNeeded()) {
       this.#metrics?.increment("evictions");
     }
-    const messages = this.#ledger.messages();
+    let messages = this.#ledger.messages();
     this.#metrics?.increment("slowGearCalls");
-    const completion = await this.#model.completeSlow(messages, signal);
+    let completion: LiveSlowCompletion;
+    try {
+      completion = await this.#model.completeSlow(messages, signal);
+    } catch (err) {
+      if (
+        err instanceof ContextOverflowError &&
+        !signal.aborted &&
+        this.#ledger.compactForContextOverflow()
+      ) {
+        this.#metrics?.increment("evictions");
+        messages = this.#ledger.messages();
+        completion = await this.#model.completeSlow(messages, signal);
+      } else {
+        throw err;
+      }
+    }
     this.#ledger.recordUsage(completion.usage);
     if (completion.usage) {
       this.#metrics?.recordUsage?.(completion.usage);
+      if (this.#tokenBudgetGuard) {
+        const uncached =
+          Math.max(
+            0,
+            Math.floor(completion.usage.promptTokens || 0) -
+              Math.floor(completion.usage.cachedTokens ?? 0),
+          ) + Math.max(0, Math.floor(completion.usage.completionTokens || 0));
+        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
+        if (!postStatus.allowed) {
+          throw new TokenBudgetExceededError(postStatus);
+        }
+      }
     }
     return completion;
   }

@@ -287,6 +287,20 @@ export class LiveLedger {
   }
 
   /**
+   * Returns the wire messages for the active call, re-incorporating any pending
+   * ephemeral user turn (`#pending`) if one is currently open.
+   */
+  currentRequestMessages(): ChatMessage[] {
+    const out = this.messages();
+    if (!this.#pending) return out;
+    if (this.lastRole === "user") {
+      out.push({ role: "assistant", content: SYNTHETIC_ASSISTANT_TEXT });
+    }
+    out.push(toWire("user", this.#pending.text, this.#pending.images));
+    return out;
+  }
+
+  /**
    * Committed conversation plus an extra user turn that is NOT committed.
    * Call `commitEphemeral()` to keep it, `discardEphemeral()` to drop it.
    */
@@ -385,7 +399,7 @@ export class LiveLedger {
     threshold = this.#params.localImageStripThreshold,
     keepTurns = this.#params.localImageKeepTurns,
   ): number {
-    return this.#pruneImages(threshold, keepTurns, true);
+    return this.#pruneImages(threshold, keepTurns, true, true);
   }
 
   /**
@@ -398,13 +412,141 @@ export class LiveLedger {
     keepTurns = this.#params.remoteImageKeepTurns,
     preservePinned = true,
   ): number {
-    return this.#pruneImages(threshold, keepTurns, preservePinned);
+    return this.#pruneImages(threshold, keepTurns, preservePinned, false);
+  }
+
+  /**
+   * Emergency compaction invoked on HTTP 400 context-overflow errors.
+   * Aggressively strips older screenshots (keeping at most 1 latest image
+   * when no pending ephemeral turn already carries images) and collapses all
+   * older turn pairs before the immediate tail into the summary pair.
+   */
+  compactForContextOverflow(): boolean {
+    let changed = false;
+
+    if (this.#pending && this.#pending.images.length > 1) {
+      const latestImg = this.#pending.images[this.#pending.images.length - 1]!;
+      this.#pending = {
+        ...this.#pending,
+        images: [latestImg],
+      };
+      changed = true;
+    }
+
+    let keepLatestImageBudget =
+      this.#pending && this.#pending.images.length > 0 ? 0 : 1;
+    for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      if (keepLatestImageBudget > 0) {
+        if (turn.images.length > 1) {
+          const lastImg = turn.images[turn.images.length - 1]!;
+          const archivedSeqs = turn.images
+            .slice(0, -1)
+            .map((img) => String(img.seq))
+            .join(",");
+          turn.text = `${turn.text}\n[screenshot seq=${archivedSeqs} archived]`;
+          turn.images = [lastImg];
+          turn.wire = undefined;
+          changed = true;
+        }
+        keepLatestImageBudget = 0;
+        continue;
+      }
+      const seqs = turn.images.map((img) => String(img.seq)).join(",");
+      turn.text = `${turn.text}\n[screenshot seq=${seqs} archived]`;
+      turn.images = [];
+      turn.wire = undefined;
+      changed = true;
+    }
+
+    for (const turn of this.#turns) {
+      if (turn.pinned) {
+        turn.pinned = false;
+      }
+    }
+
+    const pinnedEnd = this.#pinnedEnd();
+    let start = pinnedEnd;
+    const existingSummary =
+      this.#turns[pinnedEnd]?.tag === LEDGER_SUMMARY_TAG
+        ? this.#turns[pinnedEnd]
+        : undefined;
+    const existingSummaryAck =
+      existingSummary &&
+      this.#turns[pinnedEnd + 1]?.tag === LEDGER_SUMMARY_ACK_TAG
+        ? this.#turns[pinnedEnd + 1]
+        : undefined;
+    if (existingSummary) start += existingSummaryAck ? 2 : 1;
+
+    let end = this.#turns.length;
+    if (this.#pending === undefined && this.#turns[end - 1]?.role === "user") {
+      end -= 1;
+    } else if (
+      end - start > 2 &&
+      this.#turns[end - 2]?.role === "user" &&
+      this.#turns[end - 1]?.role === "assistant"
+    ) {
+      end -= 2;
+    }
+
+    const evicted: Turn[] = [];
+    let cursor = start;
+    while (cursor + 1 < end) {
+      const user = this.#turns[cursor];
+      const assistant = this.#turns[cursor + 1];
+      if (user?.role !== "user" || assistant?.role !== "assistant") break;
+      evicted.push(user, assistant);
+      cursor += 2;
+    }
+
+    if (evicted.length > 0) {
+      const summaryText = this.#buildSummary(existingSummary?.text, evicted);
+      const summaryTs = evicted[0] ? evicted[0].ts : this.#clock();
+      const summaryUser: Turn = {
+        role: "user",
+        text: summaryText,
+        images: [],
+        ts: summaryTs,
+        pinned: false,
+        tag: LEDGER_SUMMARY_TAG,
+      };
+      const summaryAck: Turn = {
+        role: "assistant",
+        text: SUMMARY_ACK_TEXT,
+        images: [],
+        ts: summaryTs,
+        pinned: false,
+        tag: LEDGER_SUMMARY_ACK_TAG,
+      };
+      this.#turns = [
+        ...this.#turns.slice(0, pinnedEnd),
+        summaryUser,
+        summaryAck,
+        ...this.#turns.slice(cursor),
+      ];
+      this.#evictions += 1;
+      changed = true;
+    } else if (!changed && existingSummary && this.#turns.length > start) {
+      // Nothing left to fold except an existing summary pair — drop it to
+      // shrink context below the server's hard token ceiling.
+      this.#turns = this.#turns.slice(start);
+      this.#evictions += 1;
+      changed = true;
+    }
+
+    if (changed) {
+      this.#prefixEpoch += 1;
+      this.#needsPrefill = true;
+    }
+    return changed;
   }
 
   #pruneImages(
     threshold: number,
     keepTurns: number,
     preservePinned: boolean,
+    markNeedsPrefill = true,
   ): number {
     if (threshold <= 0 || this.#attachedImages() <= threshold) return 0;
     // Cap both kept turns AND kept unpinned image count (<= half of threshold)
@@ -437,6 +579,9 @@ export class LiveLedger {
     }
     if (stripped > 0) {
       this.#prefixEpoch += 1;
+      if (markNeedsPrefill) {
+        this.#needsPrefill = true;
+      }
     }
     return stripped;
   }

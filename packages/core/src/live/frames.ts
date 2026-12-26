@@ -5,10 +5,18 @@
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import * as jpegJs from "jpeg-js";
+import type {
+  DownscaleWorkerItem,
+  DownscaleWorkerResult,
+  FramesWorkerRequest,
+  FramesWorkerResponse,
+} from "./frames-worker.js";
 import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,
@@ -42,6 +50,186 @@ const WALL_CLOCK_EPOCH_THRESHOLD_MS = 100_000_000_000;
 const DEFAULT_PERSISTENT_MOTION_MIN_MS = 3000;
 const MAX_PERSISTENT_MOTION_FRACTION = 0.25;
 const DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS = 600;
+const MIN_WORKER_JPEG_BYTES = 512;
+const MAX_FRAMES_WORKER_POOL_SIZE = 2;
+
+function isWorkerCandidateJpeg(jpeg: Uint8Array): boolean {
+  return (
+    jpeg.byteLength >= MIN_WORKER_JPEG_BYTES &&
+    jpeg[0] === 0xff &&
+    jpeg[1] === 0xd8
+  );
+}
+
+interface WorkerPendingJob {
+  readonly resolve: (res: FramesWorkerResponse) => void;
+  readonly reject: (err: Error) => void;
+}
+
+interface PooledWorkerSlot {
+  readonly worker: Worker;
+  readonly pending: Map<number, WorkerPendingJob>;
+}
+
+const workerPool: PooledWorkerSlot[] = [];
+let nextWorkerJobId = 1;
+let workerRoundRobin = 0;
+let workerEntryDisabled = false;
+let completedWorkerJobsCount = 0;
+let syncFallbackJobsCount = 0;
+
+function resolveFramesWorkerUrls(): readonly URL[] {
+  const candidates = [
+    new URL("./frames-worker.js", import.meta.url),
+    new URL("./frames-worker.ts", import.meta.url),
+    new URL("../../dist/live/frames-worker.js", import.meta.url),
+  ];
+  const existing: URL[] = [];
+  for (const url of candidates) {
+    try {
+      if (existsSync(url)) {
+        existing.push(url);
+      }
+    } catch {
+      // Ignore invalid URL checks in bundled runtimes.
+    }
+  }
+  return existing;
+}
+
+function createPooledWorkerSlot(url: URL): PooledWorkerSlot {
+  const worker = new Worker(url);
+  worker.unref();
+  const pending = new Map<number, WorkerPendingJob>();
+  const slot: PooledWorkerSlot = { worker, pending };
+
+  const failAllPending = (reason: string): void => {
+    const idx = workerPool.indexOf(slot);
+    if (idx !== -1) {
+      workerPool.splice(idx, 1);
+    }
+    for (const [id, job] of pending) {
+      pending.delete(id);
+      job.reject(new Error(reason));
+    }
+  };
+
+  worker.on("message", (msg: FramesWorkerResponse) => {
+    const job = pending.get(msg.id);
+    if (!job) return;
+    pending.delete(msg.id);
+    if (pending.size === 0) {
+      worker.unref();
+    }
+    if ("error" in msg) {
+      job.reject(new Error(msg.error));
+    } else {
+      job.resolve(msg);
+    }
+  });
+
+  worker.on("error", (err) => {
+    failAllPending(
+      err instanceof Error ? err.message : "frames_worker_error",
+    );
+  });
+
+  worker.on("exit", (code) => {
+    if (pending.size > 0) {
+      failAllPending(`frames_worker_exited:${String(code)}`);
+    } else {
+      const idx = workerPool.indexOf(slot);
+      if (idx !== -1) {
+        workerPool.splice(idx, 1);
+      }
+    }
+  });
+
+  return slot;
+}
+
+function acquireWorkerSlot(): PooledWorkerSlot | undefined {
+  if (workerEntryDisabled) return undefined;
+  for (const slot of workerPool) {
+    if (slot.pending.size === 0) {
+      return slot;
+    }
+  }
+  if (workerPool.length < MAX_FRAMES_WORKER_POOL_SIZE) {
+    const urls = resolveFramesWorkerUrls();
+    for (const url of urls) {
+      try {
+        const slot = createPooledWorkerSlot(url);
+        workerPool.push(slot);
+        return slot;
+      } catch {
+        // Try next candidate URL (e.g. compiled dist worker).
+      }
+    }
+    workerEntryDisabled = true;
+    return undefined;
+  }
+  const slot = workerPool[workerRoundRobin % workerPool.length];
+  workerRoundRobin += 1;
+  return slot;
+}
+
+async function runFramesWorkerOp(
+  buildRequest: (id: number) => FramesWorkerRequest,
+): Promise<FramesWorkerResponse | undefined> {
+  const slot = acquireWorkerSlot();
+  if (!slot) return undefined;
+  const id = nextWorkerJobId;
+  nextWorkerJobId += 1;
+  const req = buildRequest(id);
+  return new Promise<FramesWorkerResponse | undefined>((resolve) => {
+    slot.pending.set(id, {
+      resolve: (res) => {
+        completedWorkerJobsCount += 1;
+        resolve(res);
+      },
+      reject: () => {
+        resolve(undefined);
+      },
+    });
+    slot.worker.ref();
+    try {
+      slot.worker.postMessage(req);
+    } catch {
+      slot.pending.delete(id);
+      if (slot.pending.size === 0) {
+        slot.worker.unref();
+      }
+      resolve(undefined);
+    }
+  });
+}
+
+export function getFramesWorkerPoolStats(): {
+  readonly activeWorkers: number;
+  readonly completedWorkerJobs: number;
+  readonly syncFallbackJobs: number;
+} {
+  return {
+    activeWorkers: workerPool.length,
+    completedWorkerJobs: completedWorkerJobsCount,
+    syncFallbackJobs: syncFallbackJobsCount,
+  };
+}
+
+export async function shutdownFramesWorkerPool(): Promise<void> {
+  const slots = workerPool.splice(0, workerPool.length);
+  await Promise.all(
+    slots.map(async (slot) => {
+      for (const [id, job] of slot.pending) {
+        slot.pending.delete(id);
+        job.reject(new Error("frames_worker_shutdown"));
+      }
+      await slot.worker.terminate().catch(() => undefined);
+    }),
+  );
+  workerEntryDisabled = false;
+}
 
 interface DecodedRgbaImage {
   readonly width: number;
@@ -497,6 +685,48 @@ export function downscaleJpeg(
   quality: number = LIVE_PARAMS.frameJpegQuality,
 ): Uint8Array {
   return downscaleJpegWithDimensions(jpeg, maxEdge, quality).jpeg;
+}
+
+/**
+ * Offloads JPEG decode + Lanczos-3 downscale + re-encode to the pooled
+ * `worker_threads` helper when the input is a non-trivial JPEG (`>= 512` bytes),
+ * falling back synchronously for tiny buffers, non-JPEG fixtures, or
+ * worker-unavailable environments.
+ */
+export async function downscaleJpegWithDimensionsAsync(
+  jpeg: Uint8Array,
+  maxEdge: number = LIVE_PARAMS.frameMaxEdge,
+  quality: number = LIVE_PARAMS.frameJpegQuality,
+  fallbackDims?: { readonly width: number; readonly height: number },
+): Promise<DownscaledJpegResult> {
+  if (!isWorkerCandidateJpeg(jpeg)) {
+    syncFallbackJobsCount += 1;
+    return downscaleJpegWithDimensions(jpeg, maxEdge, quality, fallbackDims);
+  }
+  const copy = new Uint8Array(jpeg.byteLength);
+  copy.set(jpeg);
+  const item: DownscaleWorkerItem = {
+    jpeg: copy,
+    maxEdge,
+    quality,
+    width: Math.max(0, Math.round(fallbackDims?.width ?? 0)),
+    height: Math.max(0, Math.round(fallbackDims?.height ?? 0)),
+  };
+  const response = await runFramesWorkerOp((id) => ({
+    id,
+    op: "downscaleBatch",
+    items: [item],
+  }));
+  if (
+    response &&
+    "op" in response &&
+    response.op === "downscaleBatch" &&
+    response.results[0]
+  ) {
+    return response.results[0];
+  }
+  syncFallbackJobsCount += 1;
+  return downscaleJpegWithDimensions(jpeg, maxEdge, quality, fallbackDims);
 }
 
 function setPixelRgba(
@@ -1439,6 +1669,150 @@ export class LiveFrameStore implements LiveFrameSource {
         height: scaled.height,
       };
     });
+
+    if (result.length >= 2) {
+      this.#metrics?.increment("motionSamplesRecorded", result.length);
+    }
+    return result;
+  }
+
+  /**
+   * Async motion sampler that offloads uncached luma-grid extraction and
+   * intermediate Lanczos-3 JPEG downscaling to the pooled `worker_threads`
+   * worker (`frames-worker.ts`), keeping Node's event loop unblocked for 50 Hz
+   * audio/SSE while falling back synchronously for tiny/synthetic fixtures.
+   */
+  async sampleMotionAsync(
+    frames: readonly LiveFrame[],
+    maxFrames: number = this.#params.motionSampleMaxFrames,
+  ): Promise<LiveFrame[]> {
+    const attachable = frames.filter((f) => !f.secureInput);
+    if (attachable.length === 0) return [];
+    if (attachable.length === 1) return [...attachable];
+
+    // Pre-populate missing luma grids via worker thread for candidate JPEGs so
+    // `selectSettledMotionKeyframes` runs purely from cached 64x36 grids.
+    const uncachedIndices: number[] = [];
+    const uncachedJpegs: Uint8Array[] = [];
+    for (let i = 0; i < attachable.length; i += 1) {
+      const frame = attachable[i]!;
+      if (!lumaGridCache.has(frame.jpeg) && isWorkerCandidateJpeg(frame.jpeg)) {
+        const copy = new Uint8Array(frame.jpeg.byteLength);
+        copy.set(frame.jpeg);
+        uncachedIndices.push(i);
+        uncachedJpegs.push(copy);
+      }
+    }
+    if (uncachedJpegs.length > 0) {
+      const gridRes = await runFramesWorkerOp((id) => ({
+        id,
+        op: "lumaGridBatch",
+        items: uncachedJpegs,
+      }));
+      if (gridRes && "op" in gridRes && gridRes.op === "lumaGridBatch") {
+        for (let j = 0; j < uncachedIndices.length; j += 1) {
+          const grid = gridRes.results[j];
+          const frame = attachable[uncachedIndices[j]!]!;
+          if (grid) {
+            lumaGridCache.set(frame.jpeg, grid);
+          }
+        }
+      }
+    }
+
+    const cap = Math.min(
+      HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+      Math.max(1, Math.floor(maxFrames)),
+    );
+    const picked = selectSettledMotionKeyframes(
+      attachable,
+      (prev, curr) =>
+        computeVisualDiffRatio(prev.jpeg, curr.jpeg, {
+          nativeSelfExcluded: this.#nativeSelfExcluded,
+        }),
+      { maxFrames: cap },
+    );
+
+    if (picked.length <= 1) {
+      return [...picked];
+    }
+
+    const intermediatesCount = picked.length - 1;
+    const result: LiveFrame[] = new Array<LiveFrame>(picked.length);
+    result[intermediatesCount] = picked[intermediatesCount]!;
+
+    const workerIndices: number[] = [];
+    const workerItems: DownscaleWorkerItem[] = [];
+
+    for (let i = 0; i < intermediatesCount; i += 1) {
+      const frame = picked[i]!;
+      if (isWorkerCandidateJpeg(frame.jpeg)) {
+        const copy = new Uint8Array(frame.jpeg.byteLength);
+        copy.set(frame.jpeg);
+        workerIndices.push(i);
+        workerItems.push({
+          jpeg: copy,
+          maxEdge: this.#params.motionFrameMaxEdge,
+          quality: this.#params.motionFrameJpegQuality,
+          width: frame.width,
+          height: frame.height,
+        });
+      } else {
+        syncFallbackJobsCount += 1;
+        const scaled = downscaleJpegWithDimensions(
+          frame.jpeg,
+          this.#params.motionFrameMaxEdge,
+          this.#params.motionFrameJpegQuality,
+          { width: frame.width, height: frame.height },
+        );
+        result[i] = {
+          ...frame,
+          jpeg: scaled.jpeg,
+          width: scaled.width,
+          height: scaled.height,
+        };
+      }
+    }
+
+    if (workerItems.length > 0) {
+      const workerRes = await runFramesWorkerOp((id) => ({
+        id,
+        op: "downscaleBatch",
+        items: workerItems,
+      }));
+      for (let j = 0; j < workerIndices.length; j += 1) {
+        const idx = workerIndices[j]!;
+        const frame = picked[idx]!;
+        const scaled: DownscaleWorkerResult | undefined =
+          workerRes &&
+          "op" in workerRes &&
+          workerRes.op === "downscaleBatch"
+            ? workerRes.results[j]
+            : undefined;
+        if (scaled) {
+          result[idx] = {
+            ...frame,
+            jpeg: scaled.jpeg,
+            width: scaled.width,
+            height: scaled.height,
+          };
+        } else {
+          syncFallbackJobsCount += 1;
+          const fallback = downscaleJpegWithDimensions(
+            frame.jpeg,
+            this.#params.motionFrameMaxEdge,
+            this.#params.motionFrameJpegQuality,
+            { width: frame.width, height: frame.height },
+          );
+          result[idx] = {
+            ...frame,
+            jpeg: fallback.jpeg,
+            width: fallback.width,
+            height: fallback.height,
+          };
+        }
+      }
+    }
 
     if (result.length >= 2) {
       this.#metrics?.increment("motionSamplesRecorded", result.length);

@@ -9,7 +9,12 @@
  * prefill.
  */
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import {
+  TokenBudgetGuard,
+  type TokenBudgetGuardOptions,
+} from "../models/provider-matrix.js";
 import type { SkydiveMode } from "../protocol/types.js";
+import { ContextOverflowError } from "./model-client.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -48,6 +53,7 @@ import {
 } from "./prompts.js";
 import {
   SlowGear,
+  TokenBudgetExceededError,
   sanitizeSlowPlanForFastGear,
   type LiveRoiInspector,
   type LiveShellRunner,
@@ -79,6 +85,7 @@ export interface LivePushUpdate {
   readonly wakeWait?: boolean;
   readonly frame?: LiveFrame;
   readonly ratio?: number;
+  readonly continuousSpeechMs?: number;
 }
 
 /**
@@ -100,7 +107,7 @@ export type LiveDiffRatioFn = (
 export type LiveSampleMotionFn = (
   frames: readonly LiveFrame[],
   maxFrames?: number,
-) => LiveFrame[];
+) => LiveFrame[] | Promise<LiveFrame[]>;
 
 export interface LiveLoopOptions {
   readonly model: LiveModel;
@@ -137,6 +144,14 @@ export interface LiveLoopOptions {
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
   ) => boolean;
+  /** Optional shared per-task and UTC-daily token budget guard. */
+  readonly tokenBudgetGuard?: TokenBudgetGuard;
+  /** Optional token budget overrides used when `tokenBudgetGuard` is not supplied. */
+  readonly tokenBudget?: Partial<TokenBudgetGuardOptions>;
+  /** Optional `/v1/loads` idle probe callback used by the HOL-blocking preencode guard. */
+  readonly isServerIdle?: (
+    signal?: AbortSignal,
+  ) => boolean | undefined | Promise<boolean | undefined>;
 }
 
 interface ActiveRunHandle {
@@ -170,6 +185,7 @@ interface FastStepOutcome {
   readonly sawDone: boolean;
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
+  readonly budgetExceeded?: boolean;
   readonly lastPointerLanding?: readonly [number, number];
   readonly ttftMs?: number;
 }
@@ -418,6 +434,14 @@ export class LiveLoop {
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
   #prefillAbort: AbortController | undefined;
+  #preencodeAbort: AbortController | undefined;
+  #lastPreencodedFrameSeq: number | undefined;
+  #tokenBudgetGuard: TokenBudgetGuard;
+  readonly #isServerIdle:
+    | ((
+        signal?: AbortSignal,
+      ) => boolean | undefined | Promise<boolean | undefined>)
+    | undefined;
   #listeners = new Set<LiveLoopEventListener>();
   #closed = false;
 
@@ -437,6 +461,14 @@ export class LiveLoop {
     this.#getMode = options.getMode ?? (() => "drive");
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
+    this.#isServerIdle = options.isServerIdle;
+    this.#tokenBudgetGuard =
+      options.tokenBudgetGuard ??
+      new TokenBudgetGuard({
+        taskTokenBudget: options.tokenBudget?.taskTokenBudget ?? 2_000_000,
+        dailyTokenBudget: options.tokenBudget?.dailyTokenBudget ?? 20_000_000,
+        nowMs: options.tokenBudget?.nowMs ?? this.#clock,
+      });
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
 
@@ -495,7 +527,20 @@ export class LiveLoop {
         clock: this.#clock,
         getCoordinateSpace: this.#getCoordinateSpace,
         getMode: this.#getMode,
+        tokenBudgetGuard: this.#tokenBudgetGuard,
       });
+    if (options.slowGear) {
+      this.#slowGear.setTokenBudgetGuard(this.#tokenBudgetGuard);
+    }
+  }
+
+  get tokenBudgetGuard(): TokenBudgetGuard {
+    return this.#tokenBudgetGuard;
+  }
+
+  setTokenBudgetGuard(guard: TokenBudgetGuard): void {
+    this.#tokenBudgetGuard = guard;
+    this.#slowGear.setTokenBudgetGuard(guard);
   }
 
   get state(): LiveLoopState {
@@ -716,6 +761,16 @@ export class LiveLoop {
       }
       this.#lastLiveFrameAt = this.#clock();
       this.#wakeWait("frame");
+      if (frame.secureInput !== true) {
+        if (update.continuousSpeechMs !== undefined) {
+          void this.maybePreencodeIdleFrame(frame, {
+            continuousSpeechMs: update.continuousSpeechMs,
+            diffRatio: update.ratio ?? 0,
+          });
+        } else if (this.#state === "idle" && this.#lastActionFinishedAt > 0) {
+          void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
+        }
+      }
     }
   }
 
@@ -811,6 +866,7 @@ export class LiveLoop {
     }
     const trimmed = text.trim();
     this.#cancelPrefill();
+    this.#cancelPreencode();
     this.#consecutiveWatchNoops = 0;
     this.#dropQueuedPartial("superseded", "superseded_by_task");
     this.softPause(false);
@@ -874,6 +930,7 @@ export class LiveLoop {
     }
     const trimmed = text.trim();
     this.#cancelPrefill();
+    this.#cancelPreencode();
     this.#consecutiveWatchNoops = 0;
 
     if (trimmed.length < this.#params.speculativeMinChars) {
@@ -956,6 +1013,7 @@ export class LiveLoop {
     }
 
     this.#cancelPrefill();
+    this.#cancelPreencode();
     return this.#launchRun({
       kind: "watch",
       text: "",
@@ -966,6 +1024,7 @@ export class LiveLoop {
 
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
+    this.#cancelPreencode();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
 
@@ -989,9 +1048,11 @@ export class LiveLoop {
 
   clearMemory(): void {
     this.#cancelPrefill();
+    this.#cancelPreencode();
     this.#ledger.reset();
     this.#history.clear();
     this.#lastCommittedFrame = undefined;
+    this.#lastPreencodedFrameSeq = undefined;
     this.#hasUserRequests = false;
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
@@ -1005,6 +1066,7 @@ export class LiveLoop {
     if (this.#closed) return;
     this.#closed = true;
     this.#cancelPrefill();
+    this.#cancelPreencode();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
     if (this.#activeRun) {
@@ -1046,10 +1108,10 @@ export class LiveLoop {
       : this.#isRemoteEndpoint;
   }
 
-  #sampleMotionFrames(frames: readonly LiveFrame[]): LiveFrame[] {
+  async #sampleMotionFrames(frames: readonly LiveFrame[]): Promise<LiveFrame[]> {
     if (frames.length <= 1) return [...frames];
     if (this.#customSampleMotion) {
-      return this.#customSampleMotion(
+      return await this.#customSampleMotion(
         frames,
         this.#params.motionSampleMaxFrames,
       );
@@ -1128,10 +1190,35 @@ export class LiveLoop {
     clearCmd: LiveCommand,
   ): Promise<LiveTaskCompletedEvent> {
     const taskId = this.#nextTaskId();
-    const startedAt = this.#clock();
     const ac = new AbortController();
-
+    const handle: ActiveRunHandle = {
+      taskId,
+      kind: "task",
+      abortController: ac,
+      donePromise: Promise.resolve(this.#syntheticCompletion("task", "noop")),
+    };
+    this.#activeRun = handle;
     this.#setState("running");
+
+    handle.donePromise = this.#executeInstantClear(
+      handle,
+      text,
+      source,
+      clearCmd,
+    );
+    return handle.donePromise;
+  }
+
+  async #executeInstantClear(
+    handle: ActiveRunHandle,
+    text: string,
+    source: LiveTaskSource,
+    clearCmd: LiveCommand,
+  ): Promise<LiveTaskCompletedEvent> {
+    const { taskId } = handle;
+    const signal = handle.abortController.signal;
+    const startedAt = this.#clock();
+
     this.#emit({
       type: "task.started",
       taskId,
@@ -1153,24 +1240,37 @@ export class LiveLoop {
 
     this.#executor.beginTask();
     try {
-      firstActionMs = Math.max(0, this.#clock() - startedAt);
-      this.#emit({
-        type: "command.dispatched",
-        taskId,
-        command: clearCmd,
-        step: 1,
-      });
-      const res = await this.#executor.execute(clearCmd, undefined, ac.signal);
-      this.#lastActionFinishedAt = res.finishedAt;
-      this.#history.recordActionResult(1, res);
-      this.#emit({ type: "command.result", taskId, result: res });
-      if (!res.ok) {
-        status = "failed";
-        reason = res.error ?? "clear_failed";
+      if (signal.aborted) {
+        status = handle.interruptStatus ?? "cancelled";
+        reason = handle.interruptReason ?? "cancelled";
+      } else {
+        firstActionMs = Math.max(0, this.#clock() - startedAt);
+        this.#emit({
+          type: "command.dispatched",
+          taskId,
+          command: clearCmd,
+          step: 1,
+        });
+        const res = await this.#executor.execute(clearCmd, undefined, signal);
+        this.#lastActionFinishedAt = res.finishedAt;
+        this.#history.recordActionResult(1, res);
+        this.#emit({ type: "command.result", taskId, result: res });
+        if (signal.aborted || handle.interruptStatus) {
+          status = handle.interruptStatus ?? "cancelled";
+          reason = handle.interruptReason ?? "cancelled";
+        } else if (!res.ok) {
+          status = "failed";
+          reason = res.error ?? "clear_failed";
+        }
       }
     } catch (err) {
-      status = "failed";
-      reason = err instanceof Error ? err.message : "clear_failed";
+      if (signal.aborted || handle.interruptStatus) {
+        status = handle.interruptStatus ?? "cancelled";
+        reason = handle.interruptReason ?? "cancelled";
+      } else {
+        status = "failed";
+        reason = err instanceof Error ? err.message : "clear_failed";
+      }
     } finally {
       try {
         await this.#executor.releaseAll();
@@ -1186,6 +1286,9 @@ export class LiveLoop {
 
     const totalMs = Math.max(0, this.#clock() - startedAt);
     this.#metrics?.recordTaskTotal?.(totalMs);
+    if (this.#activeRun === handle) {
+      this.#activeRun = undefined;
+    }
     this.#setState("idle");
 
     const completed: LiveTaskCompletedEvent = {
@@ -1208,6 +1311,7 @@ export class LiveLoop {
       ...(firstActionMs !== undefined ? { firstActionMs } : {}),
       totalMs,
       cacheHitRatio: completed.cacheHitRatio,
+      ...(reason !== undefined ? { reason } : {}),
     });
     return completed;
   }
@@ -1356,9 +1460,16 @@ export class LiveLoop {
     try {
       await this.#ensureMaxModelLenDetected();
 
+      if (kind === "task") {
+        this.#tokenBudgetGuard.resetTask();
+      }
+
       if (signal.aborted) {
         status = handle.interruptStatus ?? "cancelled";
         finishReason = handle.interruptReason ?? "cancelled";
+      } else if (kind === "task" && !this.#tokenBudgetGuard.checkBudget().allowed) {
+        status = "failed";
+        finishReason = "budget_exceeded";
       } else {
         const initial = await this.#selectInitialFrame(
           kind,
@@ -1424,6 +1535,9 @@ export class LiveLoop {
       if (signal.aborted || handle.interruptStatus) {
         status = handle.interruptStatus ?? "cancelled";
         finishReason = handle.interruptReason ?? "cancelled";
+      } else if (err instanceof TokenBudgetExceededError) {
+        status = "failed";
+        finishReason = "budget_exceeded";
       } else {
         status = "failed";
         finishReason = err instanceof Error ? err.message : "loop_error";
@@ -1468,12 +1582,14 @@ export class LiveLoop {
       !this.#closed;
 
     // Idle rollover + background prefill (§4 & §9.9) when returning to idle.
+    let startedPrefill = false;
     if (!willDrainPartial && status !== "superseded" && !this.#closed) {
       if (this.#ledger.rolloverIfIdle()) {
         this.#metrics?.increment("evictions");
       }
       if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
         this.#startBackgroundPrefill();
+        startedPrefill = true;
       }
     }
 
@@ -1484,6 +1600,19 @@ export class LiveLoop {
       this.#activeRun = undefined;
     }
     this.#setState("idle");
+
+    if (
+      !willDrainPartial &&
+      !startedPrefill &&
+      status !== "superseded" &&
+      !this.#closed &&
+      kind === "task"
+    ) {
+      const idleFrame = this.#frames.latest();
+      if (idleFrame && idleFrame.secureInput !== true) {
+        void this.maybePreencodeIdleFrame(idleFrame, { idlePostSettle: true });
+      }
+    }
 
     const completed: LiveTaskCompletedEvent = {
       type: "task.completed",
@@ -1890,6 +2019,16 @@ export class LiveLoop {
             .join(" -> ")}`;
 
     while (step < maxSteps && !signal.aborted) {
+      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
@@ -2052,6 +2191,15 @@ export class LiveLoop {
         };
       }
 
+      if (stepRes.budgetExceeded) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
+
       prevExecutedInfos = [...stepRes.executedInfos];
       burstExecutedAccumulator.push(...stepRes.executedInfos);
 
@@ -2209,6 +2357,11 @@ export class LiveLoop {
         consecutiveWaitSteps = 0;
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
+        const freshAfterTs = lastGui.completedMonotonicMs ?? actionEnd;
+        const nativeSettled =
+          (lastGui.settledFrameSeq !== undefined &&
+            lastGui.settledFrameSeq > 0) ||
+          lastGui.completedMonotonicMs !== undefined;
         const latestBeforeWait = this.#frames.latest();
         const isOpenCommand =
           lastGui.command.verb === "open_app" ||
@@ -2249,7 +2402,7 @@ export class LiveLoop {
         } else if (succeededGuiResults.length === 0) {
           // All GUI actions failed: skip post-action UI settle sleep.
           const freshRes = await this.#frames.waitFresh(
-            actionEnd,
+            freshAfterTs,
             Math.min(80, this.#params.postActionFreshTimeoutMs),
           );
           if (freshRes.frame && freshRes.fresh) {
@@ -2259,22 +2412,24 @@ export class LiveLoop {
             consecutiveStaleContextSteps = 0;
           }
         } else {
-          await this.#sleep(this.#params.postActionSettleMs, signal);
-          if (signal.aborted) {
-            return {
-              steps: step,
-              ...(firstStepTtftMs !== undefined
-                ? { ttftMs: firstStepTtftMs }
-                : {}),
-              status: handle.interruptStatus ?? "cancelled",
-              ...(handle.interruptReason !== undefined
-                ? { reason: handle.interruptReason }
-                : {}),
-            };
+          if (!nativeSettled) {
+            await this.#sleep(this.#params.postActionSettleMs, signal);
+            if (signal.aborted) {
+              return {
+                steps: step,
+                ...(firstStepTtftMs !== undefined
+                  ? { ttftMs: firstStepTtftMs }
+                  : {}),
+                status: handle.interruptStatus ?? "cancelled",
+                ...(handle.interruptReason !== undefined
+                  ? { reason: handle.interruptReason }
+                  : {}),
+              };
+            }
           }
 
           const freshRes = await this.#frames.waitFresh(
-            actionEnd,
+            freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
           );
           if (freshRes.frame) {
@@ -2379,7 +2534,7 @@ export class LiveLoop {
       }
       const nextMotionFrames =
         candidateFrames.length > 1
-          ? this.#sampleMotionFrames(candidateFrames)
+          ? await this.#sampleMotionFrames(candidateFrames)
           : candidateFrames;
       if (nextMotionFrames.length > 0) {
         currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
@@ -2542,6 +2697,15 @@ export class LiveLoop {
         }
       })();
 
+      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
+
       let slowRes;
       try {
         slowRes = await this.#slowGear.reflect({
@@ -2565,6 +2729,16 @@ export class LiveLoop {
             ...(handle.interruptReason !== undefined
               ? { reason: handle.interruptReason }
               : {}),
+          };
+        }
+        if (err instanceof TokenBudgetExceededError) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: "failed",
+            reason: "budget_exceeded",
           };
         }
         throw err;
@@ -2703,7 +2877,7 @@ export class LiveLoop {
       const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
       pendingFrames =
         attachableThink.length > 1
-          ? this.#sampleMotionFrames(attachableThink)
+          ? await this.#sampleMotionFrames(attachableThink)
           : attachableThink;
       if (thinkFrames.length > 0) {
         currentFrame = thinkFrames[thinkFrames.length - 1];
@@ -2781,10 +2955,11 @@ export class LiveLoop {
       requestMessages = this.#ledger.messages();
     }
 
-    const parser = this.#parserFactory();
+    let parser = this.#parserFactory();
     const queue: LiveCommand[] = [];
     let streamFinished = false;
     let wakeWorker: (() => void) | undefined;
+    let abortStreamForTerminalCommand: (() => void) | undefined;
 
     const rawChunks: string[] = [];
     const results: LiveActionResult[] = [];
@@ -2823,6 +2998,16 @@ export class LiveLoop {
         const w = wakeWorker;
         wakeWorker = undefined;
         w();
+      }
+      if (
+        !input.speculative &&
+        cmds.some(
+          (c) =>
+            c.kind === "control" &&
+            (c.verb === "done" || c.verb === "escalate"),
+        )
+      ) {
+        abortStreamForTerminalCommand?.();
       }
     };
 
@@ -2909,6 +3094,7 @@ export class LiveLoop {
             case "done":
               sawDone = true;
               stopStepCommands = true;
+              abortStreamForTerminalCommand?.();
               this.#emit({
                 type: "command.dispatched",
                 taskId: handle.taskId,
@@ -2922,6 +3108,7 @@ export class LiveLoop {
                 escalateReason = cmd.args.reason;
               }
               stopStepCommands = true;
+              abortStreamForTerminalCommand?.();
               break;
             case "wait": {
               const reqMs =
@@ -3054,35 +3241,88 @@ export class LiveLoop {
 
     this.#metrics?.increment("dualGearTurns");
 
-    try {
-      const iterable = this.#model.streamFast(requestMessages, signal);
-      const iterator = iterable[Symbol.asyncIterator]();
+    for (let overflowAttempt = 0; overflowAttempt < 2; overflowAttempt += 1) {
+      const stepStreamAc = new AbortController();
+      const onParentSignalAbort = (): void => {
+        stepStreamAc.abort(signal.reason);
+      };
+      if (signal.aborted) {
+        stepStreamAc.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onParentSignalAbort, { once: true });
+      }
+      let earlyStopStream = false;
+      let activeIterator: AsyncIterator<string> | undefined;
+      streamError = undefined;
+      abortedMidStream = false;
+      abortStreamForTerminalCommand = (): void => {
+        if (earlyStopStream) return;
+        earlyStopStream = true;
+        if (!stepStreamAc.signal.aborted) {
+          stepStreamAc.abort(new Error("step_terminal_command"));
+        }
+        void activeIterator?.return?.().catch(() => {});
+      };
+
       try {
-        while (true) {
-          const next = await nextChunkOrAbort(iterator, signal);
-          if (next === "aborted") {
-            abortedMidStream = true;
+        const iterable = this.#model.streamFast(
+          requestMessages,
+          stepStreamAc.signal,
+        );
+        const iterator = iterable[Symbol.asyncIterator]();
+        activeIterator = iterator;
+        try {
+          while (true) {
+            const next = await nextChunkOrAbort(iterator, stepStreamAc.signal);
+            if (next === "aborted") {
+              if (!earlyStopStream) {
+                abortedMidStream = true;
+              }
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+            if (next.done) break;
+            const delta = next.value;
+            if (delta) {
+              rawChunks.push(delta);
+              enqueue(parser.feed(delta));
+            }
+          }
+        } finally {
+          if (signal.aborted || earlyStopStream) {
             void iterator.return?.().catch(() => {});
-            break;
           }
-          if (next.done) break;
-          const delta = next.value;
-          if (delta) {
-            rawChunks.push(delta);
-            enqueue(parser.feed(delta));
-          }
+        }
+      } catch (err) {
+        if (earlyStopStream && !signal.aborted) {
+          // Expected early abort immediately after `done` / `escalate`.
+        } else if (signal.aborted) {
+          abortedMidStream = true;
+        } else if (
+          err instanceof ContextOverflowError &&
+          overflowAttempt === 0 &&
+          results.length === 0 &&
+          waitCount === 0 &&
+          this.#ledger.compactForContextOverflow()
+        ) {
+          this.#metrics?.increment("evictions");
+          requestMessages = this.#ledger.currentRequestMessages();
+          parser = this.#parserFactory();
+          queue.length = 0;
+          rawChunks.length = 0;
+          noopCount = 0;
+          parseErrorCount = 0;
+          deferredCount = 0;
+          continue;
+        } else {
+          streamError = err;
         }
       } finally {
-        if (signal.aborted) {
-          void iterator.return?.().catch(() => {});
-        }
+        signal.removeEventListener("abort", onParentSignalAbort);
+        abortStreamForTerminalCommand = undefined;
+        activeIterator = undefined;
       }
-    } catch (err) {
-      if (signal.aborted) {
-        abortedMidStream = true;
-      } else {
-        streamError = err;
-      }
+      break;
     }
 
     if (!abortedMidStream && streamError === undefined && !signal.aborted) {
@@ -3110,8 +3350,19 @@ export class LiveLoop {
     }
     const usage = this.#model.lastUsage;
     this.#ledger.recordUsage(usage);
+    let budgetExceeded = false;
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
+      const uncachedTokens =
+        Math.max(
+          0,
+          Math.floor(usage.promptTokens || 0) -
+            Math.floor(usage.cachedTokens ?? 0),
+        ) + Math.max(0, Math.floor(usage.completionTokens || 0));
+      const budgetStatus = this.#tokenBudgetGuard.recordTokens(uncachedTokens);
+      if (!budgetStatus.allowed) {
+        budgetExceeded = true;
+      }
     }
 
     const interrupted =
@@ -3199,6 +3450,7 @@ export class LiveLoop {
     return {
       interrupted: false,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
+      ...(budgetExceeded ? { budgetExceeded: true } : {}),
       results,
       executedInfos,
       deferredCount,
@@ -3356,6 +3608,116 @@ export class LiveLoop {
     if (!this.#prefillAbort) return;
     this.#prefillAbort.abort();
     this.#prefillAbort = undefined;
+  }
+
+  #cancelPreencode(): void {
+    if (!this.#preencodeAbort) return;
+    this.#preencodeAbort.abort();
+    this.#preencodeAbort = undefined;
+  }
+
+  /**
+   * Triggers `M0A-1` `model.preencodeFrame` strictly under the HOL-blocking guard:
+   * only when `(a)` `idlePostSettle` while loop is `"idle"`, OR `(b)` continuous
+   * speech `>= 450 ms` with static screen (`diffRatio < 0.005`), AND server load
+   * probe (`/v1/loads` when available) does not report busy (`serverIdle !== false`).
+   */
+  async maybePreencodeIdleFrame(
+    frame: LiveFrame,
+    opts: {
+      readonly idlePostSettle?: boolean;
+      readonly continuousSpeechMs?: number;
+      readonly diffRatio?: number;
+    } = {},
+  ): Promise<boolean> {
+    if (this.#closed || frame.secureInput === true) return false;
+    if (this.#lastPreencodedFrameSeq === frame.seq) return false;
+
+    const preencodeFn = (
+      this.#model as LiveModel & {
+        preencodeFrame?: (
+          jpegBytes: Uint8Array,
+          opts?: {
+            readonly signal?: AbortSignal;
+            readonly idlePostSettle?: boolean;
+            readonly continuousSpeechMs?: number;
+            readonly diffRatio?: number;
+            readonly serverIdle?: boolean;
+          },
+        ) => Promise<unknown>;
+      }
+    ).preencodeFrame;
+    if (typeof preencodeFn !== "function") return false;
+
+    const isIdlePostSettle =
+      opts.idlePostSettle === true &&
+      this.#state === "idle" &&
+      this.#activeRun === undefined;
+    const isStaticSpeech =
+      typeof opts.continuousSpeechMs === "number" &&
+      Number.isFinite(opts.continuousSpeechMs) &&
+      opts.continuousSpeechMs >= 450 &&
+      typeof opts.diffRatio === "number" &&
+      Number.isFinite(opts.diffRatio) &&
+      opts.diffRatio >= 0 &&
+      opts.diffRatio < 0.005 &&
+      (this.#state === "idle" || this.#waitWaker !== undefined);
+
+    if (!isIdlePostSettle && !isStaticSpeech) {
+      return false;
+    }
+
+    this.#cancelPreencode();
+    const ac = new AbortController();
+    this.#preencodeAbort = ac;
+
+    try {
+      const probeFn =
+        this.#isServerIdle ??
+        (
+          this.#model as LiveModel & {
+            probeLoadsIdle?: (
+              signal?: AbortSignal,
+            ) => Promise<boolean | undefined>;
+          }
+        ).probeLoadsIdle;
+      let serverIdle: boolean | undefined;
+      if (probeFn) {
+        serverIdle = await Promise.resolve(probeFn(ac.signal)).catch(
+          () => undefined,
+        );
+        if (ac.signal.aborted || serverIdle === false) {
+          return false;
+        }
+      }
+
+      if (this.#closed || ac.signal.aborted) return false;
+      const res = await preencodeFn.call(this.#model, frame.jpeg, {
+        signal: ac.signal,
+        ...(isIdlePostSettle ? { idlePostSettle: true } : {}),
+        ...(opts.continuousSpeechMs !== undefined
+          ? { continuousSpeechMs: opts.continuousSpeechMs }
+          : {}),
+        ...(opts.diffRatio !== undefined ? { diffRatio: opts.diffRatio } : {}),
+        ...(serverIdle !== undefined ? { serverIdle } : {}),
+      });
+      if (
+        typeof res === "object" &&
+        res !== null &&
+        "ok" in res &&
+        (res as { readonly ok?: unknown }).ok === false
+      ) {
+        return false;
+      }
+      this.#lastPreencodedFrameSeq = frame.seq;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (this.#preencodeAbort === ac) {
+        this.#preencodeAbort = undefined;
+      }
+    }
   }
 
   #startBackgroundPrefill(): void {

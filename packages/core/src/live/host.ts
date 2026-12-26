@@ -25,6 +25,7 @@ import {
   type SkydiveSessionHistoryEntry,
 } from "../models/adapters.js";
 import { closeAllCodexAppServers } from "../models/codex-app-server.js";
+import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import type {
   ParsedCommand,
   ParsedCommandCategory,
@@ -499,7 +500,16 @@ export class LiveSkydiveHost extends EventEmitter {
   #explicitAdapter: ModelAdapter | undefined;
   #proactiveWatchEnabled = true;
   #lastIngestedCompanionSeq = -1;
-  #lastPointerLanding: [number, number] | undefined;
+  #lastPointerLanding:
+    | {
+        readonly point: [number, number];
+        readonly minFrameSeq?: number;
+        readonly completedMonotonicMs?: number;
+      }
+    | undefined;
+  #speechActiveStartedAtMs: number | undefined;
+  #activeBudgetProfileKey = "local-vllm";
+  readonly #unsupportedLoadsOrigins = new Set<string>();
 
   #speechHoldEpoch = 0;
   #speechHeld = false;
@@ -756,12 +766,24 @@ export class LiveSkydiveHost extends EventEmitter {
       onFailover: () => {
         this.#metrics.recordFailoverSwitch();
       },
+      onContextOverflow: () => {
+        if (!this.#loop.ledger.compactForContextOverflow()) {
+          return undefined;
+        }
+        this.#metrics.increment("evictions");
+        return this.#loop.ledger.currentRequestMessages();
+      },
       logger: liveLogger,
       clock: this.#clock,
     });
 
     const initialResolved = this.#resolveEffectiveModelConfig();
+    this.#activeBudgetProfileKey = initialResolved.providerProfile.key;
     this.#metrics.setProviderProfile(initialResolved.providerProfile.key);
+    const tokenBudgetGuard = TokenBudgetGuard.fromProfile(
+      initialResolved.providerProfile,
+      { nowMs: this.#clock },
+    );
 
     this.#executor = new CompanionExecutor({
       transport: this.#server,
@@ -994,7 +1016,10 @@ export class LiveSkydiveHost extends EventEmitter {
       clock: this.#clock,
       isRemoteEndpoint: () => this.#isCurrentEndpointRemote(),
       diffRatio: (prev, curr) => this.#frameStore.diffRatio(prev, curr),
-      sampleMotion: (frames, max) => this.#frameStore.sampleMotion(frames, max),
+      sampleMotion: (frames, max) =>
+        this.#frameStore.sampleMotionAsync(frames, max),
+      tokenBudgetGuard,
+      isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
       onSoftPauseAutoResume: () => {
         this.#releaseSpeechHold();
       },
@@ -1182,6 +1207,9 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#logger.info("skydive.voice.vad_start", {
           vadBackend: this.#voice.vadBackend,
         });
+        if (this.#speechActiveStartedAtMs === undefined) {
+          this.#speechActiveStartedAtMs = this.#clock();
+        }
         this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
@@ -1190,12 +1218,16 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       },
       onSpeechOnset: () => {
+        if (this.#speechActiveStartedAtMs === undefined) {
+          this.#speechActiveStartedAtMs = this.#clock();
+        }
         this.#holdForSpeech();
       },
       onNoSpeech: (reason) => {
         this.#logger.info("skydive.voice.no_speech", { reason });
         this.#resetPartialStopTracker();
         if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
+          this.#speechActiveStartedAtMs = undefined;
           this.#releaseSpeechHold("allow");
         }
       },
@@ -1260,6 +1292,9 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       onBargeIn: () => {
         if (this.#micSuppressed()) return;
+        if (this.#speechActiveStartedAtMs === undefined) {
+          this.#speechActiveStartedAtMs = this.#clock();
+        }
         this.#holdForSpeech();
       },
       onVoiceError: (code) => {
@@ -1574,6 +1609,8 @@ export class LiveSkydiveHost extends EventEmitter {
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
     this.#resetPartialStopTracker();
+    this.#speechActiveStartedAtMs = undefined;
+    this.#lastPointerLanding = undefined;
     this.#recentDroppedVoiceTimestamps = [];
     this.#adaptiveHoldBypassUntilMs = 0;
     this.#directActionAbort?.abort();
@@ -4322,7 +4359,20 @@ export class LiveSkydiveHost extends EventEmitter {
 
         case "command.result": {
           if (event.result.landing) {
-            this.#lastPointerLanding = event.result.landing;
+            const settledSeq = event.result.settledFrameSeq;
+            const minFrameSeq =
+              settledSeq !== undefined && settledSeq > 0
+                ? settledSeq
+                : this.#lastIngestedCompanionSeq >= 0
+                  ? this.#lastIngestedCompanionSeq + 1
+                  : undefined;
+            this.#lastPointerLanding = {
+              point: [event.result.landing[0], event.result.landing[1]],
+              ...(minFrameSeq !== undefined ? { minFrameSeq } : {}),
+              ...(event.result.completedMonotonicMs !== undefined
+                ? { completedMonotonicMs: event.result.completedMonotonicMs }
+                : {}),
+            };
           }
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
@@ -4415,6 +4465,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionConnected = true;
       this.#captureFramesClosed = false;
       this.#lastIngestedCompanionSeq = -1;
+      this.#lastPointerLanding = undefined;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         DEFAULT_HOST_CAPABILITIES,
@@ -4897,7 +4948,10 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         if (this.#micSuppressed()) break;
-        this.#triggerRouter.setUserSpeaking(false);
+        if (!this.#voice.isVadActive) {
+      this.#speechActiveStartedAtMs = undefined;
+    }
+    this.#triggerRouter.setUserSpeaking(false);
         this.#triggerRouter.setAsrInFlight(true);
         void this.#voice.handleAudioEnd(msg.data.commit).finally(() => {
           this.#triggerRouter.setAsrInFlight(false);
@@ -5243,27 +5297,37 @@ export class LiveSkydiveHost extends EventEmitter {
     let jpegBytes = completed.jpeg;
 
     // Spec §9.5: When the companion did not draw `last_pointer_marker`, stamp
-    // a local red crosshair at the last pointer landing point on post-action frames.
-    if (
-      !meta.secure_input &&
-      meta.last_pointer_marker === undefined &&
-      this.#lastPointerLanding !== undefined
-    ) {
-      const [lx, ly] = this.#lastPointerLanding;
-      this.#lastPointerLanding = undefined;
-      const latestStored = this.#frameStore.latest();
-      const scaleX =
-        latestStored && latestStored.width > 0
-          ? meta.width / latestStored.width
-          : 1;
-      const scaleY =
-        latestStored && latestStored.height > 0
-          ? meta.height / latestStored.height
-          : 1;
-      const cx = Math.round(lx * scaleX);
-      const cy = Math.round(ly * scaleY);
-      jpegBytes = drawPointerCrosshair(jpegBytes, cx, cy);
-      meta = { ...meta, last_pointer_marker: [cx, cy] };
+    // a local red crosshair at the last pointer landing point on post-action frames,
+    // verifying frame seq / monotonic timestamp so pre-action in-flight frames
+    // are never stamped.
+    if (this.#lastPointerLanding !== undefined) {
+      const pending = this.#lastPointerLanding;
+      const seqTooOld =
+        pending.minFrameSeq !== undefined &&
+        completed.seq < pending.minFrameSeq;
+      const monoTooOld =
+        pending.completedMonotonicMs !== undefined &&
+        meta.capture_monotonic_ms !== undefined &&
+        meta.capture_monotonic_ms < pending.completedMonotonicMs;
+      if (!seqTooOld && !monoTooOld) {
+        this.#lastPointerLanding = undefined;
+        if (!meta.secure_input && meta.last_pointer_marker === undefined) {
+          const [lx, ly] = pending.point;
+          const latestStored = this.#frameStore.latest();
+          const scaleX =
+            latestStored && latestStored.width > 0
+              ? meta.width / latestStored.width
+              : 1;
+          const scaleY =
+            latestStored && latestStored.height > 0
+              ? meta.height / latestStored.height
+              : 1;
+          const cx = Math.round(lx * scaleX);
+          const cy = Math.round(ly * scaleY);
+          jpegBytes = drawPointerCrosshair(jpegBytes, cx, cy);
+          meta = { ...meta, last_pointer_marker: [cx, cy] };
+        }
+      }
     }
 
     if (
@@ -5282,6 +5346,27 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#voice.sendVideoFrame(ingested.frame.jpeg, {
         lumaDiffRatio: ingested.diffRatio,
       });
+      if (this.#speechActiveStartedAtMs !== undefined && this.#voice.isVadActive) {
+        const continuousSpeechMs = Math.max(
+          0,
+          this.#clock() - this.#speechActiveStartedAtMs,
+        );
+        if (continuousSpeechMs >= 450 && ingested.diffRatio < 0.005) {
+          void this.#loop.maybePreencodeIdleFrame(ingested.frame, {
+            continuousSpeechMs,
+            diffRatio: ingested.diffRatio,
+          });
+        }
+      } else if (
+        this.#loop.state === "idle" &&
+        !this.#voice.isVadActive &&
+        !this.#voice.hasInFlightStt &&
+        this.#loop.lastActionFinishedAt > 0
+      ) {
+        void this.#loop.maybePreencodeIdleFrame(ingested.frame, {
+          idlePostSettle: true,
+        });
+      }
     }
     if (ingested.deduplicated) {
       this.#metrics.recordFrameDeduped();
@@ -5391,6 +5476,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #handleFinalVoiceUtterance(rawText: string): void {
     const now = this.#clock();
     const trimmed = rawText.trim();
+    this.#speechActiveStartedAtMs = undefined;
     this.#resetPartialStopTracker();
     this.#logger.info("skydive.voice.final", { text: trimmed });
     if (!trimmed) {
@@ -5765,6 +5851,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#speechHoldStartedAtMs = undefined;
       this.#metrics.recordSpeechHoldDuration(heldMs);
     }
+    if (!this.#voice.isVadActive) {
+      this.#speechActiveStartedAtMs = undefined;
+    }
     this.#triggerRouter.setUserSpeaking(false);
     this.#triggerRouter.setAsrInFlight(false);
     this.#loop.softPause(false);
@@ -5869,6 +5958,14 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     this.#metrics.setProviderProfile(updated.providerProfile.key);
+    if (updated.providerProfile.key !== this.#activeBudgetProfileKey) {
+      this.#activeBudgetProfileKey = updated.providerProfile.key;
+      this.#loop.setTokenBudgetGuard(
+        TokenBudgetGuard.fromProfile(updated.providerProfile, {
+          nowMs: this.#clock,
+        }),
+      );
+    }
     this.#loop.setRemoteEndpoint(
       updated.providerProfile.key !== "local-vllm" &&
         updated.providerProfile.key !== "polystrata",
@@ -6175,6 +6272,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ttsAdapter = this.#voice.ttsAdapter;
+    this.#abortStreamingTts();
     if (!ttsAdapter) {
       if (!this.#companionCapabilities.has("playback_state")) {
         const now = this.#clock();
@@ -6449,6 +6547,79 @@ export class LiveSkydiveHost extends EventEmitter {
         return "Configure a speech provider in Voice settings";
       default:
         return "Voice connection error";
+    }
+  }
+
+  async #probeServerLoadsIdle(
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
+    const cfg = this.#modelClient.resolvedConfig;
+    if (
+      cfg.transport !== "http" ||
+      cfg.wireProtocol !== "openai-chat" ||
+      cfg.fetchFn !== undefined ||
+      !cfg.baseUrl
+    ) {
+      return undefined;
+    }
+    const lower = cfg.baseUrl.toLowerCase();
+    if (
+      lower.includes("api.openai.com") ||
+      lower.includes("generativelanguage.googleapis.com") ||
+      lower.includes("api.x.ai") ||
+      lower.includes("api.anthropic.com") ||
+      lower.includes("opencode.ai")
+    ) {
+      return undefined;
+    }
+    let origin: string;
+    try {
+      origin = new URL(cfg.baseUrl).origin.toLowerCase();
+    } catch {
+      return undefined;
+    }
+    if (this.#unsupportedLoadsOrigins.has(origin)) {
+      return undefined;
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 150);
+    timer.unref?.();
+    const combined = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.apiKey.length > 0) {
+        headers.authorization = `Bearer ${cfg.apiKey}`;
+      }
+      const res = await fetch(`${origin}/v1/loads`, {
+        method: "GET",
+        headers,
+        signal: combined,
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        this.#unsupportedLoadsOrigins.add(origin);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      const json = (await res.json().catch(() => null)) as {
+        readonly idle?: unknown;
+        readonly busy?: unknown;
+        readonly in_flight?: unknown;
+        readonly queued?: unknown;
+      } | null;
+      if (!json || typeof json !== "object") return undefined;
+      if (json.idle === false || json.busy === true) return false;
+      if (
+        (typeof json.in_flight === "number" && json.in_flight > 0) ||
+        (typeof json.queued === "number" && json.queued > 0)
+      ) {
+        return false;
+      }
+      if (json.idle === true) return true;
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
