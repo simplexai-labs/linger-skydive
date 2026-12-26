@@ -521,7 +521,6 @@ export class LiveSkydiveHost extends EventEmitter {
     | undefined;
   #speechActiveStartedAtMs: number | undefined;
   #activeBudgetProfileKey = "local-vllm";
-  readonly #unsupportedLoadsOrigins = new Set<string>();
 
   #speechHoldEpoch = 0;
   #speechHeld = false;
@@ -6968,74 +6967,10 @@ export class LiveSkydiveHost extends EventEmitter {
   async #probeServerLoadsIdle(
     signal?: AbortSignal,
   ): Promise<boolean | undefined> {
-    const cfg = this.#modelClient.resolvedConfig;
-    if (
-      cfg.transport !== "http" ||
-      cfg.wireProtocol !== "openai-chat" ||
-      cfg.fetchFn !== undefined ||
-      !cfg.baseUrl
-    ) {
+    if (this.#modelClient.resolvedConfig.fetchFn !== undefined) {
       return undefined;
     }
-    const lower = cfg.baseUrl.toLowerCase();
-    if (
-      lower.includes("api.openai.com") ||
-      lower.includes("generativelanguage.googleapis.com") ||
-      lower.includes("api.x.ai") ||
-      lower.includes("api.anthropic.com") ||
-      lower.includes("opencode.ai")
-    ) {
-      return undefined;
-    }
-    let origin: string;
-    try {
-      origin = new URL(cfg.baseUrl).origin.toLowerCase();
-    } catch {
-      return undefined;
-    }
-    if (this.#unsupportedLoadsOrigins.has(origin)) {
-      return undefined;
-    }
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 150);
-    timer.unref?.();
-    const combined = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
-    try {
-      const headers: Record<string, string> = {};
-      if (cfg.apiKey.length > 0) {
-        headers.authorization = `Bearer ${cfg.apiKey}`;
-      }
-      const res = await fetch(`${origin}/v1/loads`, {
-        method: "GET",
-        headers,
-        signal: combined,
-      });
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
-        this.#unsupportedLoadsOrigins.add(origin);
-        return undefined;
-      }
-      if (!res.ok) return undefined;
-      const json = (await res.json().catch(() => null)) as {
-        readonly idle?: unknown;
-        readonly busy?: unknown;
-        readonly in_flight?: unknown;
-        readonly queued?: unknown;
-      } | null;
-      if (!json || typeof json !== "object") return undefined;
-      if (json.idle === false || json.busy === true) return false;
-      if (
-        (typeof json.in_flight === "number" && json.in_flight > 0) ||
-        (typeof json.queued === "number" && json.queued > 0)
-      ) {
-        return false;
-      }
-      if (json.idle === true) return true;
-      return undefined;
-    } catch {
-      return undefined;
-    } finally {
-      clearTimeout(timer);
-    }
+    return this.#modelClient.probeLoadsIdle(signal);
   }
 
   #emitStatus(): void {

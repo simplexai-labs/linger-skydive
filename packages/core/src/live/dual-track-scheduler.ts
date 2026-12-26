@@ -140,7 +140,13 @@ interface SessionTrackRecord {
   readonly track: "foreground" | "background";
   readonly workerKind?: BackgroundWorkerKind;
   readonly priority: SkydivePriority;
-  readonly loop: LiveLoop;
+  loop: LiveLoop;
+  loopClosed?: boolean;
+  /** Mutable foreground lease/executor binding updated on every reused-session run. */
+  foregroundBinding?: {
+    lease: DesktopActuatorLease;
+    executor: LiveExecutor;
+  };
   active: boolean;
   managedForegroundRun?: boolean;
   tasksCompleted: number;
@@ -441,19 +447,25 @@ export class DualTrackScheduler {
       throw new Error(leaseResult.error);
     }
 
-    const guardedExecutor = this.#wrapForegroundExecutorWithLease(
-      sessionId,
-      leaseResult.lease,
-      executor,
-    );
-
     const existingRec = this.#sessions.get(sessionId);
     let loop: LiveLoop;
     let rec: SessionTrackRecord;
     if (existingRec && existingRec.track === "foreground") {
+      if (existingRec.foregroundBinding) {
+        existingRec.foregroundBinding.lease = leaseResult.lease;
+        existingRec.foregroundBinding.executor = executor;
+      }
       loop = existingRec.loop;
       rec = existingRec;
     } else {
+      const foregroundBinding = {
+        lease: leaseResult.lease,
+        executor,
+      };
+      const guardedExecutor = this.#wrapForegroundExecutorWithLease(
+        sessionId,
+        foregroundBinding,
+      );
       loop = new LiveLoop({
         ...(input.loopOptions ?? {}),
         model: this.#model,
@@ -479,6 +491,7 @@ export class DualTrackScheduler {
         priority: "foreground",
         loop,
       });
+      rec.foregroundBinding = foregroundBinding;
       this.#sessions.set(sessionId, rec);
     }
 
@@ -572,7 +585,11 @@ export class DualTrackScheduler {
       sessionId,
     };
 
-    if (this.#activeBackgroundIds.size < this.#maxBackgroundWorkers) {
+    if (
+      this.#activeBackgroundIds.size < this.#maxBackgroundWorkers &&
+      !this.#activeBackgroundIds.has(sessionId) &&
+      !this.#backgroundQueue.some((q) => q.sessionId === sessionId)
+    ) {
       return this.#executeBackgroundTask(normalizedInput);
     }
 
@@ -657,11 +674,8 @@ export class DualTrackScheduler {
     const existingRec = this.#sessions.get(sessionId);
     let loop: LiveLoop;
     let rec: SessionTrackRecord;
-    if (existingRec && existingRec.track === "background") {
-      loop = existingRec.loop;
-      rec = existingRec;
-    } else {
-      loop = new LiveLoop({
+    const createBgLoop = (): LiveLoop =>
+      new LiveLoop({
         ...(input.loopOptions ?? {}),
         model: this.#model,
         executor: guardedExecutor,
@@ -681,6 +695,20 @@ export class DualTrackScheduler {
         logger: this.#logger,
         clock: this.#clock,
       });
+
+    if (existingRec && existingRec.track === "background") {
+      if (existingRec.loopClosed) {
+        existingRec.offEvents?.();
+        loop = createBgLoop();
+        existingRec.loop = loop;
+        existingRec.loopClosed = false;
+        this.#attachSessionEventListener(existingRec);
+      } else {
+        loop = existingRec.loop;
+      }
+      rec = existingRec;
+    } else {
+      loop = createBgLoop();
       rec = this.#createSessionRecord({
         sessionId,
         track: "background",
@@ -728,9 +756,13 @@ export class DualTrackScheduler {
     } finally {
       rec.active = false;
       this.#activeBackgroundIds.delete(sessionId);
-      if (existingRec === undefined) {
-        // Close ephemeral background loop only if it's not meant to persist;
+      const hasQueuedForSession = this.#backgroundQueue.some(
+        (job) => job.sessionId === sessionId,
+      );
+      if (existingRec === undefined && !hasQueuedForSession) {
+        // Close ephemeral background loop only when no queued task awaits the same session;
         // keep session record in `#sessions` for metric inspection while freeing history.
+        rec.loopClosed = true;
         await loop.close().catch(() => undefined);
       }
       this.#drainBackgroundQueue();
@@ -743,7 +775,11 @@ export class DualTrackScheduler {
       this.#activeBackgroundIds.size < this.#maxBackgroundWorkers &&
       this.#backgroundQueue.length > 0
     ) {
-      const next = this.#backgroundQueue.shift();
+      const readyIdx = this.#backgroundQueue.findIndex(
+        (job) => !this.#activeBackgroundIds.has(job.sessionId),
+      );
+      if (readyIdx < 0) break;
+      const [next] = this.#backgroundQueue.splice(readyIdx, 1);
       if (!next) break;
       void this.#executeBackgroundTask(next.input).then(
         next.resolve,
@@ -773,10 +809,15 @@ export class DualTrackScheduler {
       cachedTokensTotal: 0,
       completionTokensTotal: 0,
     };
-    rec.offEvents = input.loop.on((evt) => {
+    this.#attachSessionEventListener(rec);
+    return rec;
+  }
+
+  #attachSessionEventListener(rec: SessionTrackRecord): void {
+    rec.offEvents = rec.loop.on((evt) => {
       if (evt.type === "task.started") {
         if (
-          input.track === "foreground" &&
+          rec.track === "foreground" &&
           !rec.managedForegroundRun &&
           !rec.active
         ) {
@@ -798,7 +839,7 @@ export class DualTrackScheduler {
           rec.lastTtftMs = evt.ttftMs;
         }
         if (
-          input.track === "foreground" &&
+          rec.track === "foreground" &&
           !rec.managedForegroundRun &&
           rec.active
         ) {
@@ -811,22 +852,21 @@ export class DualTrackScheduler {
         }
       }
     });
-    return rec;
   }
 
   #wrapForegroundExecutorWithLease(
     sessionId: string,
-    lease: DesktopActuatorLease,
-    base: LiveExecutor,
+    binding: { lease: DesktopActuatorLease; executor: LiveExecutor },
   ): LiveExecutor {
     const leaseManager = this.#leaseManager;
     const clock = this.#clock;
     return {
-      beginTask: () => base.beginTask(),
-      endTask: () => base.endTask(),
-      releaseAll: () => base.releaseAll(),
+      beginTask: () => binding.executor.beginTask(),
+      endTask: () => binding.executor.endTask(),
+      releaseAll: () => binding.executor.releaseAll(),
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui") {
+          const { lease } = binding;
           const check = leaseManager.validateEpoch(lease.owner, lease.epoch);
           if (!check.ok || check.lease.leaseId !== lease.leaseId) {
             const now = clock();
@@ -840,7 +880,7 @@ export class DualTrackScheduler {
           }
           leaseManager.heartbeat(lease.leaseId, lease.epoch);
         }
-        return base.execute(cmd, frame, signal);
+        return binding.executor.execute(cmd, frame, signal);
       },
     };
   }

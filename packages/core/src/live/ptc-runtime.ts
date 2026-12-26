@@ -15,7 +15,7 @@ import { Worker } from "node:worker_threads";
 import type { ParsedCommand } from "../parser/line-parser.js";
 import type { SkydiveMode } from "../protocol/types.js";
 import { SafetyGate } from "../safety/safety-gate.js";
-import { checkDangerousShellCommand } from "./safe-bash.js";
+import { checkDangerousShellCommand, redactShellSecrets } from "./safe-bash.js";
 
 export const DEFAULT_PTC_TIMEOUT_MS = 2_000;
 export const MAX_PTC_TIMEOUT_MS = 15_000;
@@ -23,6 +23,8 @@ export const DEFAULT_PTC_MAX_OUTPUT_BYTES = 32_768;
 export const DEFAULT_PTC_MAX_OLD_GEN_MB = 64;
 export const DEFAULT_PTC_MAX_YOUNG_GEN_MB = 16;
 export const DEFAULT_PTC_MAX_READ_BYTES = 65_536;
+const MAX_PTC_CONCURRENT_FS_READS = 8;
+const MAX_PTC_TOTAL_FS_READS = 64;
 
 export interface PtcExecutionResult {
   readonly ok: boolean;
@@ -794,6 +796,16 @@ async function readGatedFileForPtc(params: {
     if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       return { ok: false, error: "safety_blocked:escaped_read_root" };
     }
+    const resolvedSegments = rel.replace(/\\/g, "/").split("/").filter(Boolean);
+    for (const seg of resolvedSegments) {
+      if (
+        seg === ".." ||
+        SENSITIVE_PATH_SEGMENT_RE.test(seg) ||
+        SENSITIVE_FILE_EXT_RE.test(seg)
+      ) {
+        return { ok: false, error: `safety_blocked:sensitive_path:${seg}` };
+      }
+    }
     const stat = await fsPromises.stat(realTarget);
     if (!stat.isFile()) {
       return { ok: false, error: "not_a_regular_file" };
@@ -802,7 +814,7 @@ async function readGatedFileForPtc(params: {
       return { ok: false, error: `file_too_large:${String(stat.size)}` };
     }
     const text = await fsPromises.readFile(realTarget, "utf8");
-    return { ok: true, text };
+    return { ok: true, text: redactShellSecrets(text) };
   } catch (err) {
     return {
       ok: false,
@@ -948,7 +960,43 @@ async function runInProcessVm(params: {
       }
     }
 
-    const normalized = normalizeJsonSafeValue(resolved, params.maxOutputBytes);
+    const remainingTimeoutMs = Math.max(
+      1,
+      Math.ceil(params.timeoutMs - (performance.now() - startedAt)),
+    );
+    // Serialize result INSIDE the VM context under `timeout` so hostile objects
+    // (e.g. `{ toJSON() { while (true) {} } }`) cannot escape the VM timeout and
+    // freeze the host Node.js event loop in `JSON.stringify`.
+    let serializedResult: string | undefined;
+    try {
+      sandbox.__ptc_raw_result = resolved;
+      const serializeScript = new vm.Script(
+        `(function() {
+          "use strict";
+          const v = __ptc_raw_result;
+          if (v === undefined) return "null";
+          const s = JSON.stringify(v);
+          return s === undefined ? "null" : s;
+        })()`,
+        { filename: "ptc-serialize.js" },
+      );
+      serializedResult = serializeScript.runInContext(context, {
+        timeout: remainingTimeoutMs,
+        breakOnSigint: true,
+      }) as string;
+    } finally {
+      delete sandbox.__ptc_raw_result;
+    }
+    const byteLen = Buffer.byteLength(serializedResult ?? "null", "utf8");
+    const normalized:
+      | { readonly ok: true; readonly data: unknown }
+      | { readonly ok: false; readonly error: string } =
+      byteLen > params.maxOutputBytes
+        ? {
+            ok: false,
+            error: `output_too_large:${String(byteLen)}>${String(params.maxOutputBytes)}`,
+          }
+        : { ok: true, data: JSON.parse(serializedResult ?? "null") as unknown };
     const logs = collectLogs();
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
     if (!normalized.ok) {
@@ -968,7 +1016,40 @@ async function runInProcessVm(params: {
       durationMs,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    // Extract error message without invoking hostile user-defined `.message` getters
+    // or `.toString()` hooks on the host event loop outside VM timeout.
+    let message: string;
+    try {
+      if (typeof err === "string") {
+        message = err;
+      } else if (err instanceof Error) {
+        const desc = Object.getOwnPropertyDescriptor(err, "message");
+        if (desc && typeof desc.value === "string") {
+          message = desc.value;
+        } else if (
+          Object.getPrototypeOf(err) === Error.prototype ||
+          Object.getPrototypeOf(err) === TypeError.prototype ||
+          Object.getPrototypeOf(err) === SyntaxError.prototype ||
+          Object.getPrototypeOf(err) === RangeError.prototype ||
+          Object.getPrototypeOf(err) === ReferenceError.prototype
+        ) {
+          message = err.message;
+        } else {
+          message = err.name || "Error";
+        }
+      } else if (err !== null && typeof err === "object") {
+        const desc = Object.getOwnPropertyDescriptor(err, "message");
+        if (desc && typeof desc.value === "string") {
+          message = desc.value;
+        } else {
+          message = Object.prototype.toString.call(err);
+        }
+      } else {
+        message = String(err);
+      }
+    } catch {
+      message = "sandbox_error";
+    }
     const timedOut = /timed out/i.test(message);
     let logs: string[];
     try {
@@ -1080,6 +1161,9 @@ async function runInWorkerIsolate(params: {
 
     params.signal?.addEventListener("abort", onAbort, { once: true });
 
+    let activeFsReads = 0;
+    let totalFsReads = 0;
+
     worker.on("message", (msg: unknown) => {
       if (!msg || typeof msg !== "object") return;
       const rec = msg as Record<string, unknown>;
@@ -1095,22 +1179,40 @@ async function runInWorkerIsolate(params: {
           });
           return;
         }
+        if (
+          activeFsReads >= MAX_PTC_CONCURRENT_FS_READS ||
+          totalFsReads >= MAX_PTC_TOTAL_FS_READS
+        ) {
+          worker?.postMessage({
+            kind: "fs_read_reply",
+            id: reqId,
+            ok: false,
+            error: "safety_blocked:fs_rate_limited",
+          });
+          return;
+        }
+        activeFsReads += 1;
+        totalFsReads += 1;
         void readGatedFileForPtc({
           relPath,
           allowedReadRoot: params.allowedReadRoot,
           safetyGate: params.safetyGate,
           mode: params.mode,
-        }).then((readRes) => {
-          if (settled) return;
-          worker?.postMessage({
-            kind: "fs_read_reply",
-            id: reqId,
-            ok: readRes.ok,
-            ...(readRes.ok
-              ? { text: readRes.text }
-              : { error: readRes.error }),
+        })
+          .then((readRes) => {
+            if (settled) return;
+            worker?.postMessage({
+              kind: "fs_read_reply",
+              id: reqId,
+              ok: readRes.ok,
+              ...(readRes.ok
+                ? { text: readRes.text }
+                : { error: readRes.error }),
+            });
+          })
+          .finally(() => {
+            activeFsReads = Math.max(0, activeFsReads - 1);
           });
-        });
         return;
       }
 

@@ -139,9 +139,11 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     );
     expect(res2.ok).toBe(true);
     expect(res2.error).toBeUndefined();
-    expect(leaseNotices).toHaveLength(2);
+    // Acquire #1 (lock_display: true), EndTask #1 (lock_display: false), Acquire #2 (lock_display: true)
+    expect(leaseNotices).toHaveLength(3);
     expect(leaseNotices[0]?.lease_id).toBe("live-skydive-sess-late-receipt");
-    expect(leaseNotices[1]?.lease_id).toBe("live-skydive-sess-late-receipt");
+    expect(leaseNotices[1]?.lock_display).toBe(false);
+    expect(leaseNotices[2]?.lease_id).toBe("live-skydive-sess-late-receipt");
     await executor.endTask();
     executor.dispose();
   });

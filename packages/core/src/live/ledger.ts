@@ -12,6 +12,7 @@ import {
 } from "./frames.js";
 import { LIVE_PARAMS, type LiveParams } from "./params.js";
 import { formatLocalClock } from "./prompts.js";
+import type { VisionShmDescriptor } from "../protocol/types.js";
 import type {
   ChatContentPart,
   ChatMessage,
@@ -25,6 +26,8 @@ export interface LedgerImage {
   readonly width: number;
   readonly height: number;
   readonly dataUrl: string;
+  /** Optional loopback zero-copy shared-memory descriptor (stripped for non-SHM endpoints). */
+  readonly visionShm?: VisionShmDescriptor;
 }
 
 export interface LedgerAppendOptions {
@@ -175,7 +178,15 @@ function toWire(
   const parts: ChatContentPart[] = [];
   if (text.length > 0) parts.push({ type: "text", text });
   for (const image of images) {
-    parts.push({ type: "image_url", image_url: { url: image.dataUrl } });
+    parts.push({
+      type: "image_url",
+      image_url: {
+        url: image.dataUrl,
+        ...(image.visionShm !== undefined
+          ? { vision_shm: image.visionShm }
+          : {}),
+      },
+    });
   }
   return { role, content: parts };
 }

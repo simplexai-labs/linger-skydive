@@ -5,7 +5,7 @@
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type { TokenBudgetGuard, TokenBudgetStatus } from "../models/provider-matrix.js";
-import type { SkydiveMode } from "../protocol/types.js";
+import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
 import { SafetyGate } from "../safety/safety-gate.js";
 import { ContextOverflowError } from "./model-client.js";
 import {
@@ -135,6 +135,7 @@ export interface SlowGearReflectInput {
   readonly maxSteps: number;
   readonly executed: readonly ExecutedLineInfo[];
   readonly postFrame?: LiveFrame;
+  readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
   readonly warnings: readonly string[];
   readonly signal: AbortSignal;
@@ -144,6 +145,7 @@ export interface SlowGearReflectOutput {
   readonly decision: LiveSlowDecision;
   readonly elapsedMs: number;
   readonly toolRounds: number;
+  readonly usedRoiZoom?: boolean;
   readonly recalledSummary?: string;
 }
 
@@ -634,7 +636,10 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
   return joined.length > 0 ? joined : FALLBACK_SANITIZED_PLAN;
 }
 
-function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+function frameToLedgerImage(
+  frame: LiveFrame,
+  visionShm?: VisionShmDescriptor,
+): LedgerImage {
   const b64 = Buffer.from(
     frame.jpeg.buffer,
     frame.jpeg.byteOffset,
@@ -646,6 +651,7 @@ function frameToLedgerImage(frame: LiveFrame): LedgerImage {
     width: frame.width,
     height: frame.height,
     dataUrl: `data:image/jpeg;base64,${b64}`,
+    ...(visionShm !== undefined ? { visionShm } : {}),
   };
 }
 
@@ -783,7 +789,7 @@ export class SlowGear {
       : undefined;
     const images: LedgerImage[] =
       attachableFrame && input.attachPostFrame !== false
-        ? [frameToLedgerImage(attachableFrame)]
+        ? [frameToLedgerImage(attachableFrame, input.postFrameVisionShm)]
         : [];
 
     const reflectText = slowReflectTurn({
@@ -811,6 +817,7 @@ export class SlowGear {
       input.signal,
     );
     let toolRounds = 0;
+    let usedRoiZoom = false;
     const recalledSnippets: string[] = [];
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds);
 
@@ -821,6 +828,7 @@ export class SlowGear {
       const roiDirective = parseRoiZoomDirective(plan);
       if (roiDirective) {
         toolRounds += 1;
+        usedRoiZoom = true;
         this.#metrics?.increment("toolRounds");
         await this.#executeRoiZoomTool(
           roiDirective,
@@ -909,6 +917,7 @@ export class SlowGear {
       decision,
       elapsedMs,
       toolRounds,
+      ...(usedRoiZoom ? { usedRoiZoom: true } : {}),
       ...(recalledSnippets.length > 0
         ? { recalledSummary: recalledSnippets.join("\n---\n") }
         : {}),
@@ -1094,7 +1103,7 @@ export class SlowGear {
     );
     const images = recalled.frames
       .filter((f) => f.secureInput !== true)
-      .map(frameToLedgerImage);
+      .map((f) => frameToLedgerImage(f));
     const turnText = slowToolResultTurn({
       ts,
       directive: directive.raw,

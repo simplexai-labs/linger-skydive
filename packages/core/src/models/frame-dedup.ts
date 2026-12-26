@@ -229,6 +229,9 @@ export class FrameDedupClient {
           ...(part.image_url.detail !== undefined
             ? { detail: part.image_url.detail }
             : {}),
+          ...(part.image_url.vision_shm !== undefined
+            ? { vision_shm: part.image_url.vision_shm }
+            : {}),
         };
         return {
           type: "image_url",

@@ -422,6 +422,55 @@ export function isLoopbackBaseUrl(baseUrl: string): boolean {
   }
 }
 
+/**
+ * True only for loopback or private LAN / self-hosted local network origins
+ * (`localhost`, `127.0.0.0/8`, `::1`, RFC1918 `10/8`, `172.16/12`, `192.168/16`,
+ * CGNAT `100.64/10`, link-local `169.254/16`/`fe80:`, `.local`/`.lan`/`.internal`,
+ * or bare single-label hostnames). Prevents sending unsolicited Bearer-authenticated
+ * `/health` or `/v1/loads` probes to third-party public cloud APIs (DeepSeek,
+ * OpenRouter, Groq, Together, OpenAI, Anthropic, etc.).
+ */
+export function isLocalOrPrivateLanBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  if (isLoopbackBaseUrl(baseUrl)) return true;
+  try {
+    const rawHost = new URL(baseUrl).hostname.toLowerCase();
+    const host =
+      rawHost.startsWith("[") && rawHost.endsWith("]")
+        ? rawHost.slice(1, -1)
+        : rawHost;
+    if (!host) return false;
+    if (
+      host.endsWith(".local") ||
+      host.endsWith(".lan") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".localhost") ||
+      (!host.includes(".") && !host.includes(":"))
+    ) {
+      return true;
+    }
+    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+      return host.includes(":");
+    }
+    const ipv4 = host.split(".");
+    if (
+      ipv4.length === 4 &&
+      ipv4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)
+    ) {
+      const a = Number(ipv4[0]);
+      const b = Number(ipv4[1]);
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a === 169 && b === 254) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function buildVisionShmUrl(descriptor: VisionShmDescriptor): string {
   if (!isValidVisionShmDescriptor(descriptor)) {
     throw new Error("Invalid VisionShmDescriptor");
@@ -1683,7 +1732,7 @@ export class LiveModelClient implements LiveModel {
       cfg.transport !== "http" ||
       cfg.wireProtocol !== "openai-chat" ||
       !cfg.baseUrl ||
-      this.#isPublicCloudHost(cfg.baseUrl)
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
       return undefined;
     }
@@ -1841,7 +1890,7 @@ export class LiveModelClient implements LiveModel {
       cfg.transport !== "http" ||
       cfg.wireProtocol !== "openai-chat" ||
       !cfg.baseUrl ||
-      this.#isPublicCloudHost(cfg.baseUrl)
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
       return { ok: false, status: "skipped_disabled" };
     }
@@ -2129,16 +2178,8 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
-  #isPublicCloudHost(baseUrl: string): boolean {
-    if (!baseUrl) return true;
-    const lower = baseUrl.toLowerCase();
-    return (
-      lower.includes("api.openai.com") ||
-      lower.includes("generativelanguage.googleapis.com") ||
-      lower.includes("api.x.ai") ||
-      lower.includes("api.anthropic.com") ||
-      lower.includes("opencode.ai")
-    );
+  #isSelfHostedProbeTarget(baseUrl: string): boolean {
+    return isLocalOrPrivateLanBaseUrl(baseUrl);
   }
 
   #buildPreencodeUrl(baseUrl: string): string {
@@ -2159,7 +2200,7 @@ export class LiveModelClient implements LiveModel {
       cfg.fetchFn !== undefined ||
       cfg.wireProtocol !== "openai-chat" ||
       !cfg.baseUrl ||
-      this.#isPublicCloudHost(cfg.baseUrl)
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
       return;
     }
@@ -2375,7 +2416,7 @@ export class LiveModelClient implements LiveModel {
       this.#frameDedupOption === false ||
       !cfg.baseUrl ||
       cfg.wireProtocol !== "openai-chat" ||
-      this.#isPublicCloudHost(cfg.baseUrl)
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
       return false;
     }
@@ -3962,7 +4003,8 @@ export class LiveModelClient implements LiveModel {
       });
       resetIdleTimer();
 
-      // Transparent fallback to inline Base64 / linger-blob:// if vision_shm fails with 400/403/404.
+      // Transparent fallback to inline Base64 / linger-blob:// if vision_shm fails with 400/403/404,
+      // UNLESS the 400 is already a context-length overflow (which must route directly to overflow compaction).
       if (
         !response.ok &&
         shmActive &&
@@ -3970,33 +4012,43 @@ export class LiveModelClient implements LiveModel {
           response.status === 403 ||
           response.status === 404)
       ) {
-        if ((response.status === 403 || response.status === 404) && origin) {
-          this.#disabledVisionShmOrigins.add(origin);
-          this.#autoDetectedVisionShmOrigins.delete(origin);
+        let isOverflow400 = false;
+        if (response.status === 400 && typeof response.clone === "function") {
+          const errPeek = await response
+            .clone()
+            .text()
+            .catch(() => "");
+          isOverflow400 = isContextOverflowErrorMessage(errPeek);
         }
-        await response.body?.cancel?.().catch(() => undefined);
-        shmActive = false;
-        wireMessages = fallbackShmWireMessages;
-        currentBody = this.#buildRequestBody(
-          cfg,
-          wireMessages,
-          gear,
-          omitReasoningEffort,
-          omitStreamOptions,
-          omitResponseFormat,
-          omitChatTemplateKwargs,
-          forceUnitTemperature,
-          maxTokensOverride,
-          omitPreserveThinking,
-        );
-        resetIdleTimer();
-        response = await fetchFn(url, {
-          method: "POST",
-          headers: buildAttemptHeaders(),
-          body: JSON.stringify(currentBody),
-          signal: requestSignal,
-        });
-        resetIdleTimer();
+        if (!isOverflow400) {
+          if ((response.status === 403 || response.status === 404) && origin) {
+            this.#disabledVisionShmOrigins.add(origin);
+            this.#autoDetectedVisionShmOrigins.delete(origin);
+          }
+          await response.body?.cancel?.().catch(() => undefined);
+          shmActive = false;
+          wireMessages = fallbackShmWireMessages;
+          currentBody = this.#buildRequestBody(
+            cfg,
+            wireMessages,
+            gear,
+            omitReasoningEffort,
+            omitStreamOptions,
+            omitResponseFormat,
+            omitChatTemplateKwargs,
+            forceUnitTemperature,
+            maxTokensOverride,
+            omitPreserveThinking,
+          );
+          resetIdleTimer();
+          response = await fetchFn(url, {
+            method: "POST",
+            headers: buildAttemptHeaders(),
+            body: JSON.stringify(currentBody),
+            signal: requestSignal,
+          });
+          resetIdleTimer();
+        }
       }
 
       // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):

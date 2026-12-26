@@ -1891,6 +1891,7 @@ export class CompanionExecutor implements LiveExecutor {
         await this.releaseAll();
       }
     } finally {
+      const hadDisplayLock = this.#displayLocked;
       this.#taskActive = false;
       this.#displayLocked = false;
       this.#lockedDisplayId = undefined;
@@ -1900,7 +1901,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#anyHeldDuringTask = false;
       this.#calculatorEvaluatedByTypeAtMs = undefined;
       this.#heldModifiers.clear();
-      this.#releaseTaskLease("completed");
+      this.#releaseTaskLease("completed", hadDisplayLock);
     }
   }
 
@@ -4349,11 +4350,29 @@ export class CompanionExecutor implements LiveExecutor {
     return acquired.lease;
   }
 
-  #releaseTaskLease(reason: ActuatorLeaseReleaseReason): void {
+  #releaseTaskLease(
+    reason: ActuatorLeaseReleaseReason,
+    unlockDisplay = false,
+  ): void {
     this.#stopLeaseHeartbeatTimer();
     const active = this.#taskLease;
     this.#taskLease = undefined;
     if (!active) return;
+    if (
+      unlockDisplay &&
+      this.#transport.isClientConnected &&
+      this.#shouldSendSessionLease()
+    ) {
+      // Unlock macOS ScreenCaptureManager immediately instead of waiting for 30s TTL expiry.
+      this.#transport.sendJson("session.lease", {
+        session_id: this.#getSessionId(),
+        owner: active.owner,
+        lease_id: active.leaseId,
+        epoch: active.epoch,
+        expires_at_ms: Math.max(Date.now() + 1_000, active.expiresAtWallMs + 1),
+        lock_display: false,
+      });
+    }
     this.#leaseManager.release(active.leaseId, active.epoch, reason);
   }
 

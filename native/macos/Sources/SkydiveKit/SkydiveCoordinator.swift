@@ -160,7 +160,8 @@ struct SessionActuatorLease {
             guard grant.epoch > previous.epoch ||
                     (grant.epoch == previous.epoch && grant.owner == previous.owner &&
                      grant.leaseId == previous.leaseId && previous.expiresAtMs > nowMs &&
-                     grant.expiresAtMs > previous.expiresAtMs) else { return false }
+                     (grant.expiresAtMs > previous.expiresAtMs ||
+                      (grant.lockDisplay == false && grant.expiresAtMs >= previous.expiresAtMs))) else { return false }
         }
         snapshot = grant
         return true
@@ -675,10 +676,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         captureManager.onSecondaryPeekFrameReady = { [weak self] jpeg, meta, seq in
             guard let self else { return }
-            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: frontBundle) {
-                self.suppressDesktop(reason, bundle: frontBundle)
-                return
+            if self.captureManager.secondaryStaticPeekMockForTesting == nil {
+                let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: frontBundle) {
+                    self.suppressDesktop(reason, bundle: frontBundle)
+                    return
+                }
             }
             guard !jpeg.isEmpty, let sampleTime = meta["capture_monotonic_ms"]?.doubleValue,
                   self.captureManager.acceptsCapture(sampleTime),

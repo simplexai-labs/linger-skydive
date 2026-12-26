@@ -375,6 +375,25 @@ export class AccountDatabase {
           }
 
           if (this.multiSession) {
+            // Prune stale dead-PID rows left behind by crashed processes before registering this writer.
+            const staleWriterIds: string[] = [];
+            for (const row of this.sql
+              .prepare("SELECT writer_id, writer_pid, writer_process FROM session_writers")
+              .all()) {
+              const wid = String(row.writer_id);
+              const wpid = row.writer_pid;
+              const wproc = row.writer_process;
+              const sameProcAlive =
+                wpid === process.pid && Boolean(inProcessOwners?.has(wid));
+              if (!sameProcAlive && !anotherWriterIsLive(wpid, wproc)) {
+                staleWriterIds.push(wid);
+              }
+            }
+            for (const wid of staleWriterIds) {
+              this.sql
+                .prepare("DELETE FROM session_writers WHERE writer_id=?")
+                .run(wid);
+            }
             this.sql
               .prepare(
                 `INSERT OR REPLACE INTO session_writers(writer_id,session_id,writer_epoch,writer_pid,writer_process,revision,updated_at)
@@ -570,6 +589,10 @@ export class AccountDatabase {
     readonly revision: number;
     readonly updatedAt: number;
   }> {
+    const inProcessOwners =
+      this.path !== ":memory:"
+        ? activeInProcessWriters.get(this.path)
+        : undefined;
     const out: Array<{
       readonly writerId: string;
       readonly sessionId: string;
@@ -578,12 +601,20 @@ export class AccountDatabase {
       readonly updatedAt: number;
     }> = [];
     for (const row of this.rows(
-      "SELECT writer_id, session_id, writer_pid, revision, updated_at FROM session_writers ORDER BY updated_at DESC",
+      "SELECT writer_id, session_id, writer_pid, writer_process, revision, updated_at FROM session_writers ORDER BY updated_at DESC",
     )) {
+      const wid = String(row.writer_id);
+      const wpid = typeof row.writer_pid === "number" ? row.writer_pid : null;
+      const isSelfOrInProc =
+        wid === this.runId ||
+        (wpid === process.pid && Boolean(inProcessOwners?.has(wid)));
+      if (!isSelfOrInProc && !anotherWriterIsLive(row.writer_pid, row.writer_process)) {
+        continue;
+      }
       out.push({
-        writerId: String(row.writer_id),
+        writerId: wid,
         sessionId: String(row.session_id),
-        pid: typeof row.writer_pid === "number" ? row.writer_pid : null,
+        pid: wpid,
         revision: Number(row.revision ?? 0),
         updatedAt: Number(row.updated_at ?? 0),
       });

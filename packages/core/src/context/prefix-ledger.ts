@@ -54,6 +54,7 @@ export interface ChatWireImageUrl {
   readonly url: string;
   readonly detail?: "auto" | "low" | "high";
   readonly blob_key?: string;
+  readonly vision_shm?: unknown;
 }
 
 export interface ChatWireImagePart {

@@ -14,7 +14,7 @@ import {
   TokenBudgetGuard,
   type TokenBudgetGuardOptions,
 } from "../models/provider-matrix.js";
-import type { SkydiveMode } from "../protocol/types.js";
+import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
 import {
   ContextOverflowError,
   type LiveModelCallMetrics,
@@ -337,7 +337,10 @@ function evenlySampleFrames(
   return out;
 }
 
-function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+function frameToLedgerImage(
+  frame: LiveFrame,
+  visionShm?: VisionShmDescriptor,
+): LedgerImage {
   const b64 = Buffer.from(
     frame.jpeg.buffer,
     frame.jpeg.byteOffset,
@@ -349,6 +352,7 @@ function frameToLedgerImage(frame: LiveFrame): LedgerImage {
     width: frame.width,
     height: frame.height,
     dataUrl: `data:image/jpeg;base64,${b64}`,
+    ...(visionShm !== undefined ? { visionShm } : {}),
   };
 }
 
@@ -2237,6 +2241,7 @@ export class LiveLoop {
         : [];
 
     let justReflected = false;
+    let skipNext4KRoiZoom = false;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
@@ -2392,6 +2397,8 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      const shouldSkip4KRoiZoom = skipNext4KRoiZoom;
+      skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
         handle,
         step,
@@ -2403,7 +2410,7 @@ export class LiveLoop {
         ephemeral: false,
         speculative: false,
         targetGoal: effectiveGoal,
-        skipAuto4KRoiZoom: appendOptions.tag === "after_slow",
+        skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         onFirstAction,
       });
 
@@ -2906,6 +2913,17 @@ export class LiveLoop {
         slowPostFrame.secureInput !== true &&
         slowPostFrame.seq !== this.#lastCommittedImageSeq();
 
+      // Check token budget BEFORE starting background thinkRecorderPromise / abort listener
+      // so a budget rejection never leaks a running recorder coroutine or listener.
+      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
+
       // Background 220 ms think-frame recorder (§9.8).
       const thinkFrames: LiveFrame[] = [];
       let lastKeptThinkFrame = slowPostFrame;
@@ -2951,23 +2969,21 @@ export class LiveLoop {
         }
       })();
 
-      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
-        return {
-          steps: step,
-          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "failed",
-          reason: "budget_exceeded",
-        };
-      }
-
       let slowRes;
       try {
+        const slowPostVisionShm =
+          slowPostFrame !== undefined
+            ? this.#frames.getVisionShm?.(slowPostFrame)
+            : undefined;
         slowRes = await this.#slowGear.reflect({
           goal: resolveEffectiveGoal(),
           step,
           maxSteps,
           executed: burstExecutedAccumulator,
           ...(slowPostFrame !== undefined ? { postFrame: slowPostFrame } : {}),
+          ...(slowPostVisionShm !== undefined
+            ? { postFrameVisionShm: slowPostVisionShm }
+            : {}),
           attachPostFrame: attachPostToSlow,
           warnings: slowWarnings,
           signal,
@@ -3127,6 +3143,12 @@ export class LiveLoop {
 
       activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
+      const slowPlanHasExplicitCoords =
+        /\b(?:click|double_click|right_click|move|hover)\s+\d+\s+\d+\b/i.test(
+          activePlan,
+        );
+      skipNext4KRoiZoom =
+        slowRes.usedRoiZoom === true || slowPlanHasExplicitCoords;
       burst = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
@@ -3178,7 +3200,9 @@ export class LiveLoop {
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
-    const images = safeFrames.map(frameToLedgerImage);
+    const images = safeFrames.map((frame) =>
+      frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
+    );
 
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {
@@ -3629,12 +3653,12 @@ export class LiveLoop {
       scheduleTerminalStreamAbort = (): void => {
         if (earlyStopStream || sawTerminalInStream) return;
         sawTerminalInStream = true;
-        // Brief 35ms grace window so healthy `[DONE]` + final `usage` + server KV commit
-        // complete cleanly, while runaway trailing tokens or stalled streams abort immediately.
+        // 200ms grace window so healthy WAN/cloud `[DONE]` + final `usage` + server KV commit
+        // complete cleanly, while runaway trailing non-whitespace tokens still cut immediately at 0ms.
         terminalAbortTimer = setTimeout(() => {
           terminalAbortTimer = undefined;
           abortStreamForTerminalCommand?.();
-        }, 35);
+        }, 200);
         terminalAbortTimer.unref?.();
       };
 
@@ -3706,6 +3730,7 @@ export class LiveLoop {
             }
           }
         } finally {
+          clearTerminalAbortTimer();
           if (signal.aborted || earlyStopStream || stepStreamAc.signal.aborted) {
             const settlePromises: Array<Promise<unknown>> = [];
             if (iterator.return) {
@@ -4568,10 +4593,12 @@ export class LiveLoop {
       }
 
       if (this.#closed || ac.signal.aborted) return false;
+      const frameVisionShm = this.#frames.getVisionShm?.(frame);
       const res = await preencodeFn.call(this.#model, frame.jpeg, {
         signal: ac.signal,
         sessionId: this.#sessionId,
         priority: "background",
+        ...(frameVisionShm !== undefined ? { visionShm: frameVisionShm } : {}),
         ...(isIdlePostSettle ? { idlePostSettle: true } : {}),
         ...(opts.continuousSpeechMs !== undefined
           ? { continuousSpeechMs: opts.continuousSpeechMs }

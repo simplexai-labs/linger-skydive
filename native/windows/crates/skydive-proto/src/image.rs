@@ -341,7 +341,7 @@ impl Frame {
         } else {
             (0, 0, self.width, self.height)
         };
-        let budget = if inspect { 2048 } else { 768 };
+        let budget = if inspect { 2048 } else { 1024 };
         let (mut width, mut height) = (w, h);
         while tiles(width, height) > budget {
             width = (width * 97 / 100).max(1);
