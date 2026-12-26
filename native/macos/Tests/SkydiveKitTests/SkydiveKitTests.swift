@@ -1097,7 +1097,7 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 32 * 256, height: 64))
         XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 32 * 65, height: 32 * 64))
 
-        // M5 Retina 3024x1964 cruising tier <= 768 tiles
+        // M5 Retina 3024x1964 cruising tier <= TileBudgetScaler.cruiseCap
         let stdM5 = TileBudgetScaler.scaleToBudget(
             maxTiles: TileBudgetScaler.cruiseCap,
             srcW: 3024,
@@ -1107,10 +1107,10 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(Int(stdM5.height) % 2, 0)
         XCTAssertTrue(TileBudgetScaler.isValidFrameSize(width: Int(stdM5.width), height: Int(stdM5.height)))
         let stdM5Tiles = TileBudgetScaler.tileCount(width: Int(stdM5.width), height: Int(stdM5.height))
-        XCTAssertLessThanOrEqual(stdM5Tiles, 768)
+        XCTAssertLessThanOrEqual(stdM5Tiles, TileBudgetScaler.cruiseCap)
         XCTAssertGreaterThan(stdM5Tiles, 650)
 
-        // 4K 3840x2160 cruising tier <= 768 tiles
+        // 4K 3840x2160 cruising tier <= TileBudgetScaler.cruiseCap
         let std4K = TileBudgetScaler.scaleToBudget(
             maxTiles: TileBudgetScaler.cruiseCap,
             srcW: 3840,
@@ -1118,7 +1118,7 @@ final class SkydiveKitTests: XCTestCase {
         )
         XCTAssertEqual(Int(std4K.width) % 2, 0)
         XCTAssertEqual(Int(std4K.height) % 2, 0)
-        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(std4K.width), height: Int(std4K.height)), 768)
+        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(std4K.width), height: Int(std4K.height)), TileBudgetScaler.cruiseCap)
 
         // Inspect tier <= 2,048 tiles is strictly larger than standard on 3024x1964
         let refM5 = CGSize(width: 3024, height: 1964)
@@ -1145,7 +1145,7 @@ final class SkydiveKitTests: XCTestCase {
             ref: refM5,
             src: refM5
         )
-        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(shrunk.width), height: Int(shrunk.height)), 768)
+        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(shrunk.width), height: Int(shrunk.height)), TileBudgetScaler.cruiseCap)
     }
 
     func testWave4StreamingLiveTypingOverlapCancelAndStreamingInk() {

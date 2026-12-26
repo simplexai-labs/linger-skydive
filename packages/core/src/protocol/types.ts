@@ -274,6 +274,8 @@ export interface SessionLeaseData {
   readonly lease_id: string;
   readonly epoch: number;
   readonly expires_at_ms: number;
+  readonly lock_display?: boolean;
+  readonly locked_display_id?: number;
 }
 
 export interface UiExcludedWindowsData {
@@ -394,6 +396,8 @@ export interface ComputerHoldData {
 export interface ComputerInspectRequestData {
   /** Switch the observed view only. This must never synthesize pointer input. */
   readonly peek_display_id?: number;
+  /** When true, capture a single static frame of `peek_display_id` without tearing down the primary stream. */
+  readonly peek_static?: boolean;
   readonly source_frame_gen?: number;
   readonly request_id: string;
   readonly tier: SkydiveTileBudgetTier;
@@ -661,6 +665,10 @@ export interface MediaFrameMetaData {
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
   readonly roi_native_1x?: boolean;
+  readonly peek_static?: boolean;
+  readonly primary_display_id?: number;
+  readonly source_width?: number;
+  readonly source_height?: number;
   /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
   readonly last_pointer_marker?: readonly [number, number];
   /** Optional base64-encoded top-down 64x36 8-bit grayscale grid (2,304 raw bytes) for zero-decode diffing. */

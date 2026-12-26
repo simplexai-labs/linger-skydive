@@ -45,6 +45,7 @@ import {
   type SkydiveBuddyState,
   type SkydiveLogger,
   type SkydiveMode,
+  type SkydiveTileBudgetTier,
 } from "../protocol/types.js";
 import {
   SafetyGate,
@@ -432,6 +433,14 @@ interface FreshMetaWaiter {
   readonly prevMono: number | undefined;
   readonly requiredDisplayId?: number;
   readonly resolve: (fresh: boolean) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly cleanupAbort: () => void;
+}
+
+interface SecondaryPeekWaiter {
+  readonly requestId: string;
+  readonly displayId: number;
+  readonly resolve: (meta: MediaFrameMetaData | undefined) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
 }
@@ -881,6 +890,10 @@ export class CompanionExecutor implements LiveExecutor {
   #secureInputFlag = false;
 
   #taskActive = false;
+  #displayLocked = false;
+  #lockedDisplayId: number | undefined;
+  #switchingDisplayToId: number | undefined;
+  #lastSecondaryPeekMeta: MediaFrameMetaData | undefined;
   #taskLease: DesktopActuatorLease | undefined;
   #lastLeaseRefreshClockMs = 0;
   #leaseHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -892,6 +905,7 @@ export class CompanionExecutor implements LiveExecutor {
   #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
+  readonly #secondaryPeekWaiters = new Set<SecondaryPeekWaiter>();
   readonly #axAlignWaiters = new Set<FreshAxWaiter>();
   readonly #axUpdateWaiters = new Set<() => void>();
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
@@ -970,6 +984,18 @@ export class CompanionExecutor implements LiveExecutor {
 
   get latestAxElements(): AxElementsData | undefined {
     return this.#latestAx;
+  }
+
+  get isDisplayLocked(): boolean {
+    return this.#displayLocked;
+  }
+
+  get lockedDisplayId(): number | undefined {
+    return this.#displayLocked ? this.#lockedDisplayId : undefined;
+  }
+
+  get lastSecondaryPeekMeta(): MediaFrameMetaData | undefined {
+    return this.#lastSecondaryPeekMeta;
   }
 
   get hasHeldInput(): boolean {
@@ -1055,6 +1081,34 @@ export class CompanionExecutor implements LiveExecutor {
     if (meta.roi_native_1x === true || meta.roi_rect !== undefined) {
       // ROI crop inspect frames do not replace the full-screen click-authorizing snapshot.
       return;
+    }
+    if (meta.peek_static === true) {
+      // Non-destructive secondary display static peek preserves the primary display snapshot.
+      this.#lastSecondaryPeekMeta = meta;
+      for (const waiter of [...this.#secondaryPeekWaiters]) {
+        if (
+          waiter.displayId === meta.display_id &&
+          (meta.request_id === undefined || meta.request_id === waiter.requestId)
+        ) {
+          this.#secondaryPeekWaiters.delete(waiter);
+          clearTimeout(waiter.timer);
+          waiter.cleanupAbort();
+          waiter.resolve(meta);
+        }
+      }
+      return;
+    }
+    if (
+      this.#displayLocked &&
+      this.#lockedDisplayId !== undefined &&
+      meta.display_id !== this.#lockedDisplayId &&
+      this.#switchingDisplayToId !== meta.display_id
+    ) {
+      // Suppress accidental mid-task cursor-triggered display switches while locked.
+      return;
+    }
+    if (this.#displayLocked && this.#lockedDisplayId === undefined) {
+      this.#lockedDisplayId = meta.display_id;
     }
     this.#latestMeta = meta;
     if (
@@ -1524,6 +1578,10 @@ export class CompanionExecutor implements LiveExecutor {
     this.#flushAllMetaAndAxWaiters();
     this.#unsettledByCmdId.clear();
     this.#releaseTaskLease("ipc_disconnected");
+    this.#displayLocked = false;
+    this.#lockedDisplayId = undefined;
+    this.#switchingDisplayToId = undefined;
+    this.#lastSecondaryPeekMeta = undefined;
     this.#batchSeq = 0;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
@@ -1541,6 +1599,9 @@ export class CompanionExecutor implements LiveExecutor {
       this.#releaseTaskLease("completed");
     }
     this.#taskActive = true;
+    this.#displayLocked = true;
+    this.#lockedDisplayId = this.#latestMeta?.display_id;
+    this.#switchingDisplayToId = undefined;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
@@ -1560,6 +1621,9 @@ export class CompanionExecutor implements LiveExecutor {
       }
     } finally {
       this.#taskActive = false;
+      this.#displayLocked = false;
+      this.#lockedDisplayId = undefined;
+      this.#switchingDisplayToId = undefined;
       this.#mouseHeld = false;
       this.#anyHeldDuringTask = false;
       this.#calculatorEvaluatedByTypeAtMs = undefined;
@@ -2655,6 +2719,103 @@ export class CompanionExecutor implements LiveExecutor {
     return undefined;
   }
 
+  /**
+   * Non-destructive static peek of a secondary display (`peek_static: true`)
+   * without tearing down or replacing the primary display stream.
+   */
+  async peekSecondaryDisplayStatic(
+    targetDisplayId: number,
+    signal: AbortSignal,
+    options?: {
+      readonly tier?: SkydiveTileBudgetTier;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly meta?: MediaFrameMetaData;
+    readonly preservedPrimaryDisplayId?: number;
+  }> {
+    const primaryDisplayId = this.#latestMeta?.display_id;
+    if (
+      signal.aborted ||
+      !this.#transport.isClientConnected ||
+      !Number.isInteger(targetDisplayId) ||
+      targetDisplayId <= 0
+    ) {
+      return {
+        ok: false,
+        ...(primaryDisplayId !== undefined
+          ? { preservedPrimaryDisplayId: primaryDisplayId }
+          : {}),
+      };
+    }
+    const meta = this.#latestMeta;
+    const frameGen = meta?.frame_gen ?? 1;
+    const requestId = `peek-static-${this.#randomId()}`;
+    const timeoutMs = Math.max(
+      50,
+      Math.round(
+        options?.timeoutMs ?? Math.max(1_500, this.#postOpenFreshMetaTimeoutMs),
+      ),
+    );
+    const waitMeta = new Promise<MediaFrameMetaData | undefined>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.#secondaryPeekWaiters.delete(waiter)) return;
+        clearTimeout(timer);
+        resolve(undefined);
+      };
+      const timer = setTimeout(() => {
+        if (!this.#secondaryPeekWaiters.delete(waiter)) return;
+        signal.removeEventListener("abort", onAbort);
+        resolve(undefined);
+      }, timeoutMs);
+      timer.unref?.();
+
+      const waiter: SecondaryPeekWaiter = {
+        requestId,
+        displayId: targetDisplayId,
+        resolve,
+        timer,
+        cleanupAbort: () => signal.removeEventListener("abort", onAbort),
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#secondaryPeekWaiters.add(waiter);
+    });
+
+    const sent = this.#transport.sendJson("computer.inspect.request", {
+      request_id: requestId,
+      tier: options?.tier ?? "standard",
+      peek_display_id: targetDisplayId,
+      peek_static: true,
+      source_frame_gen: frameGen,
+    });
+    if (!sent) {
+      for (const w of [...this.#secondaryPeekWaiters]) {
+        if (w.requestId === requestId) {
+          this.#secondaryPeekWaiters.delete(w);
+          clearTimeout(w.timer);
+          w.cleanupAbort();
+          w.resolve(undefined);
+        }
+      }
+      return {
+        ok: false,
+        ...(primaryDisplayId !== undefined
+          ? { preservedPrimaryDisplayId: primaryDisplayId }
+          : {}),
+      };
+    }
+
+    const received = await waitMeta;
+    return {
+      ok: received !== undefined,
+      ...(received ? { meta: received } : {}),
+      ...(primaryDisplayId !== undefined
+        ? { preservedPrimaryDisplayId: primaryDisplayId }
+        : {}),
+    };
+  }
+
   async #switchCaptureToDisplay(
     targetDisplayId: number,
     frame: LiveFrame | undefined,
@@ -2662,28 +2823,45 @@ export class CompanionExecutor implements LiveExecutor {
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) return false;
     const meta = this.#latestMeta;
-    if (meta?.display_id === targetDisplayId) return true;
+    if (meta?.display_id === targetDisplayId) {
+      if (this.#displayLocked) {
+        this.#lockedDisplayId = targetDisplayId;
+      }
+      return true;
+    }
     const frameSeq = meta?.seq ?? frame?.companionSeq ?? 0;
     const frameGen = meta?.frame_gen ?? frame?.frameGen ?? 0;
     const captureMonotonicMs =
       meta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
     if (frameGen <= 0) return false;
-    const sent = this.#transport.sendJson("computer.inspect.request", {
-      request_id: `switch-display-${this.#randomId()}`,
-      tier: "standard",
-      peek_display_id: targetDisplayId,
-      source_frame_gen: frameGen,
-    });
-    if (!sent) return false;
-    return await this.#waitForFreshFrameMeta(
-      frameSeq,
-      frameGen,
-      captureMonotonicMs,
-      Math.max(1_500, this.#postOpenFreshMetaTimeoutMs),
-      signal,
-      "switch_display",
-      targetDisplayId,
-    );
+    const prevSwitch = this.#switchingDisplayToId;
+    this.#switchingDisplayToId = targetDisplayId;
+    try {
+      const sent = this.#transport.sendJson("computer.inspect.request", {
+        request_id: `switch-display-${this.#randomId()}`,
+        tier: "standard",
+        peek_display_id: targetDisplayId,
+        source_frame_gen: frameGen,
+      });
+      if (!sent) return false;
+      const switched = await this.#waitForFreshFrameMeta(
+        frameSeq,
+        frameGen,
+        captureMonotonicMs,
+        Math.max(1_500, this.#postOpenFreshMetaTimeoutMs),
+        signal,
+        "switch_display",
+        targetDisplayId,
+      );
+      if (switched && this.#displayLocked) {
+        this.#lockedDisplayId = targetDisplayId;
+      }
+      return switched;
+    } finally {
+      if (this.#switchingDisplayToId === targetDisplayId) {
+        this.#switchingDisplayToId = prevSwitch;
+      }
+    }
   }
 
   async #executeSwitchDisplay(
@@ -3658,6 +3836,42 @@ export class CompanionExecutor implements LiveExecutor {
     ];
   }
 
+  /**
+   * Returns `true` when the latest aligned AX/UIA tree has an actionable, enabled
+   * control hit at the coarse point `(x, y)` (used to skip redundant 4K ROI zoom).
+   */
+  hasHighConfidenceAxHit(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ): boolean {
+    if (
+      cmd.kind !== "gui" ||
+      (cmd.verb !== "click" &&
+        cmd.verb !== "double_click" &&
+        cmd.verb !== "right_click")
+    ) {
+      return false;
+    }
+    const rawX = cmd.args.x;
+    const rawY = cmd.args.y;
+    if (
+      typeof rawX !== "number" ||
+      typeof rawY !== "number" ||
+      !Number.isFinite(rawX) ||
+      !Number.isFinite(rawY)
+    ) {
+      return false;
+    }
+    const pt = this.#projectPoint(rawX, rawY, frame);
+    const hit = this.#resolveAxHit(pt.gx, pt.gy);
+    return (
+      hit !== undefined &&
+      hit.element.enabled !== false &&
+      hit.element.bounds[2] > 0 &&
+      hit.element.bounds[3] > 0
+    );
+  }
+
   #resolveAxHit(
     gx: number,
     gy: number,
@@ -3780,6 +3994,14 @@ export class CompanionExecutor implements LiveExecutor {
             lease_id: hb.lease.leaseId,
             epoch: hb.lease.epoch,
             expires_at_ms: hb.lease.expiresAtWallMs,
+            ...(this.#displayLocked
+              ? {
+                  lock_display: true,
+                  ...(this.#lockedDisplayId !== undefined
+                    ? { locked_display_id: this.#lockedDisplayId }
+                    : {}),
+                }
+              : {}),
           });
         }
         this.#startLeaseHeartbeatTimer();
@@ -3842,6 +4064,14 @@ export class CompanionExecutor implements LiveExecutor {
         lease_id: acquired.lease.leaseId,
         epoch: acquired.lease.epoch,
         expires_at_ms: acquired.lease.expiresAtWallMs,
+        ...(this.#displayLocked
+          ? {
+              lock_display: true,
+              ...(this.#lockedDisplayId !== undefined
+                ? { locked_display_id: this.#lockedDisplayId }
+                : {}),
+            }
+          : {}),
       });
     }
     return acquired.lease;
@@ -4095,6 +4325,12 @@ export class CompanionExecutor implements LiveExecutor {
       waiter.resolve(false);
     }
     this.#frameMetaWaiters.clear();
+    for (const waiter of this.#secondaryPeekWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.cleanupAbort();
+      waiter.resolve(undefined);
+    }
+    this.#secondaryPeekWaiters.clear();
     for (const waiter of this.#axAlignWaiters) {
       clearTimeout(waiter.timer);
       waiter.cleanupAbort();

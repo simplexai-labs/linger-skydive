@@ -23,8 +23,10 @@ import {
 } from "../perception/temporal-frame-pipeline.js";
 import type { MediaFrameMetaData } from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
   LiveClock,
+  LiveCommand,
   LiveFrame,
   LiveFrameSource,
   LiveFreshFrameResult,
@@ -475,6 +477,360 @@ export function cropJpegRegion(
     sourceWidth: srcW,
     sourceHeight: srcH,
   };
+}
+
+export const DEFAULT_4K_ROI_MIN_SOURCE_EDGE = 2560;
+export const DEFAULT_4K_ROI_CROP_SIZE = 512;
+export const DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE = 0.45;
+
+export interface Conditional4KRoiGateInput {
+  readonly command: LiveCommand;
+  readonly frame: LiveFrame | undefined;
+  readonly hasHighConfidenceAxHit: boolean;
+  readonly isMotionTurn: boolean;
+  readonly isTaskKind: boolean;
+  readonly isSpeculative: boolean;
+  readonly hasQueuedGuiFollowup?: boolean;
+  readonly minSourceEdge?: number;
+}
+
+const ROI_POINT_CLICK_VERBS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+]);
+
+/**
+ * Strictly gated 4K ROI zoom trigger: returns `true` ONLY when ALL 3 conditions hold:
+ * (1) `max(sourceWidth, sourceHeight) > 2560` (4K/5K display),
+ * (2) no high-confidence AX/UIA control hit at the coarse coordinate, AND
+ * (3) non-motion / non-continuous drag/game turn on a single-action task step.
+ */
+export function shouldTriggerConditional4KRoiZoom(
+  input: Conditional4KRoiGateInput,
+): boolean {
+  if (!input.isTaskKind || input.isSpeculative) return false;
+  if (input.hasQueuedGuiFollowup) return false;
+  if (input.hasHighConfidenceAxHit) return false;
+  if (input.isMotionTurn) return false;
+
+  const frame = input.frame;
+  if (!frame || frame.secureInput === true) return false;
+  if (
+    input.command.kind !== "gui" ||
+    !ROI_POINT_CLICK_VERBS.has(input.command.verb)
+  ) {
+    return false;
+  }
+  const rawX = input.command.args.x;
+  const rawY = input.command.args.y;
+  if (
+    typeof rawX !== "number" ||
+    typeof rawY !== "number" ||
+    !Number.isFinite(rawX) ||
+    !Number.isFinite(rawY)
+  ) {
+    return false;
+  }
+
+  const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
+  const srcW = frame.sourceWidth ?? frame.width;
+  const srcH = frame.sourceHeight ?? frame.height;
+  return Math.max(srcW, srcH) > minEdge;
+}
+
+export interface Roi512Plan {
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
+  readonly sourcePixelRect: readonly [number, number, number, number];
+  readonly coordRect: readonly [number, number, number, number];
+  readonly coarseSourcePx: readonly [number, number];
+}
+
+/**
+ * Computes a clamped `512x512` 1:1 native-resolution ROI crop rectangle centered
+ * on the coarse coordinate `(coarseX, coarseY)` in `coordinateSpace`.
+ */
+export function computeRoi512Plan(input: {
+  readonly frame: LiveFrame;
+  readonly coarseX: number;
+  readonly coarseY: number;
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly cropSize?: number;
+}): Roi512Plan {
+  const srcW = Math.max(1, input.frame.sourceWidth ?? input.frame.width);
+  const srcH = Math.max(1, input.frame.sourceHeight ?? input.frame.height);
+  const frameW = Math.max(1, input.frame.width > 0 ? input.frame.width : srcW);
+  const frameH = Math.max(
+    1,
+    input.frame.height > 0 ? input.frame.height : srcH,
+  );
+  const targetSize = Math.max(
+    32,
+    Math.round(input.cropSize ?? DEFAULT_4K_ROI_CROP_SIZE),
+  );
+
+  let coarseSrcX: number;
+  let coarseSrcY: number;
+  if (input.coordinateSpace === "norm1000") {
+    coarseSrcX = (Math.max(0, Math.min(1000, input.coarseX)) / 1000) * srcW;
+    coarseSrcY = (Math.max(0, Math.min(1000, input.coarseY)) / 1000) * srcH;
+  } else {
+    coarseSrcX =
+      (Math.max(0, Math.min(frameW, input.coarseX)) / frameW) * srcW;
+    coarseSrcY =
+      (Math.max(0, Math.min(frameH, input.coarseY)) / frameH) * srcH;
+  }
+
+  const roiSrcW = Math.min(targetSize, srcW);
+  const roiSrcH = Math.min(targetSize, srcH);
+  const x0 = Math.max(
+    0,
+    Math.min(srcW - roiSrcW, Math.round(coarseSrcX - roiSrcW / 2)),
+  );
+  const y0 = Math.max(
+    0,
+    Math.min(srcH - roiSrcH, Math.round(coarseSrcY - roiSrcH / 2)),
+  );
+
+  const coordRect: readonly [number, number, number, number] =
+    input.coordinateSpace === "norm1000"
+      ? [
+          +((x0 / srcW) * 1000).toFixed(3),
+          +((y0 / srcH) * 1000).toFixed(3),
+          +((roiSrcW / srcW) * 1000).toFixed(3),
+          +((roiSrcH / srcH) * 1000).toFixed(3),
+        ]
+      : [
+          +((x0 / srcW) * frameW).toFixed(3),
+          +((y0 / srcH) * frameH).toFixed(3),
+          +((roiSrcW / srcW) * frameW).toFixed(3),
+          +((roiSrcH / srcH) * frameH).toFixed(3),
+        ];
+
+  return {
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+    sourcePixelRect: [x0, y0, roiSrcW, roiSrcH],
+    coordRect,
+    coarseSourcePx: [coarseSrcX, coarseSrcY],
+  };
+}
+
+export interface RoiConsistencyResult {
+  readonly accepted: boolean;
+  readonly reason: "accepted" | "stage2_refused" | "out_of_bounds" | "diverged";
+  readonly x: number;
+  readonly y: number;
+  /** Normalized Euclidean distance `||p2 - m||_2` in `[0, 1]` crop units. */
+  readonly centerConsistencyNorm: number;
+  /** Euclidean distance `||p2 - m||_2` in 512px native crop pixel units. */
+  readonly centerConsistencyPx: number;
+}
+
+/**
+ * Evaluates Stage-2 ROI refinement consistency metric `c = ||p2 - m||_2` and
+ * maps valid refined coordinates back to full-screen `coordinateSpace`, safely
+ * falling back to `(coarseX, coarseY)` if Stage-2 refuses or diverges wildly.
+ */
+export function resolveRoiConsistencyRefinement(input: {
+  readonly coarseX: number;
+  readonly coarseY: number;
+  readonly roiRectCoord: readonly [number, number, number, number];
+  readonly roiImageWidth: number;
+  readonly roiImageHeight: number;
+  readonly stage2X: number | undefined;
+  readonly stage2Y: number | undefined;
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly frameWidth?: number;
+  readonly frameHeight?: number;
+  readonly maxDivergenceNorm?: number;
+}): RoiConsistencyResult {
+  const {
+    coarseX,
+    coarseY,
+    roiRectCoord,
+    roiImageWidth,
+    roiImageHeight,
+    stage2X,
+    stage2Y,
+    coordinateSpace,
+  } = input;
+
+  if (
+    stage2X === undefined ||
+    stage2Y === undefined ||
+    !Number.isFinite(stage2X) ||
+    !Number.isFinite(stage2Y)
+  ) {
+    return {
+      accepted: false,
+      reason: "stage2_refused",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: Number.POSITIVE_INFINITY,
+      centerConsistencyPx: Number.POSITIVE_INFINITY,
+    };
+  }
+
+  const u2 =
+    coordinateSpace === "norm1000"
+      ? stage2X / 1000
+      : stage2X / Math.max(1, roiImageWidth);
+  const v2 =
+    coordinateSpace === "norm1000"
+      ? stage2Y / 1000
+      : stage2Y / Math.max(1, roiImageHeight);
+
+  if (u2 < 0 || u2 > 1 || v2 < 0 || v2 > 1) {
+    return {
+      accepted: false,
+      reason: "out_of_bounds",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: Number.POSITIVE_INFINITY,
+      centerConsistencyPx: Number.POSITIVE_INFINITY,
+    };
+  }
+
+  const [rx, ry, rw, rh] = roiRectCoord;
+  const uCoarse = Math.max(0, Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)));
+  const vCoarse = Math.max(0, Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)));
+
+  const cNorm = Math.hypot(u2 - uCoarse, v2 - vCoarse);
+  const cPx = Math.hypot(
+    (u2 - uCoarse) * Math.max(1, roiImageWidth),
+    (v2 - vCoarse) * Math.max(1, roiImageHeight),
+  );
+  const maxDiv =
+    input.maxDivergenceNorm ?? DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE;
+
+  if (cNorm > maxDiv) {
+    return {
+      accepted: false,
+      reason: "diverged",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: cNorm,
+      centerConsistencyPx: cPx,
+    };
+  }
+
+  const maxX =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : Math.max(1, input.frameWidth ?? roiImageWidth);
+  const maxY =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : Math.max(1, input.frameHeight ?? roiImageHeight);
+
+  const refinedX = Math.max(0, Math.min(maxX, Math.round(rx + u2 * rw)));
+  const refinedY = Math.max(0, Math.min(maxY, Math.round(ry + v2 * rh)));
+
+  return {
+    accepted: true,
+    reason: "accepted",
+    x: refinedX,
+    y: refinedY,
+    centerConsistencyNorm: cNorm,
+    centerConsistencyPx: cPx,
+  };
+}
+
+/**
+ * Computes exact clamped ROI `[cx, cy, cw, ch]` from a `cropJpegRegion` pixel
+ * result or raw bounds in `coordinateSpace`.
+ */
+export function clampRoiRectToBounds(input: {
+  readonly rect: readonly [number, number, number, number];
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly cropped?: Pick<
+    CroppedJpegRegionResult,
+    "pixelRect" | "sourceWidth" | "sourceHeight"
+  >;
+  readonly referenceDimensions?: {
+    readonly width: number;
+    readonly height: number;
+  };
+}): readonly [number, number, number, number] {
+  const { coordinateSpace, cropped, referenceDimensions } = input;
+  if (cropped && cropped.sourceWidth > 0 && cropped.sourceHeight > 0) {
+    const [x0, y0, cropW, cropH] = cropped.pixelRect;
+    const x1 = x0 + cropW;
+    const y1 = y0 + cropH;
+    if (coordinateSpace === "norm1000") {
+      const cx = Math.max(
+        0,
+        Math.min(999, Math.round((x0 / cropped.sourceWidth) * 1000)),
+      );
+      const cy = Math.max(
+        0,
+        Math.min(999, Math.round((y0 / cropped.sourceHeight) * 1000)),
+      );
+      const cxEnd = Math.max(
+        cx + 1,
+        Math.min(1000, Math.round((x1 / cropped.sourceWidth) * 1000)),
+      );
+      const cyEnd = Math.max(
+        cy + 1,
+        Math.min(1000, Math.round((y1 / cropped.sourceHeight) * 1000)),
+      );
+      return [cx, cy, cxEnd - cx, cyEnd - cy];
+    }
+    const refW =
+      referenceDimensions && referenceDimensions.width > 0
+        ? referenceDimensions.width
+        : cropped.sourceWidth;
+    const refH =
+      referenceDimensions && referenceDimensions.height > 0
+        ? referenceDimensions.height
+        : cropped.sourceHeight;
+    const cx = Math.max(
+      0,
+      Math.min(refW - 1, Math.round((x0 / cropped.sourceWidth) * refW)),
+    );
+    const cy = Math.max(
+      0,
+      Math.min(refH - 1, Math.round((y0 / cropped.sourceHeight) * refH)),
+    );
+    const cxEnd = Math.max(
+      cx + 1,
+      Math.min(refW, Math.round((x1 / cropped.sourceWidth) * refW)),
+    );
+    const cyEnd = Math.max(
+      cy + 1,
+      Math.min(refH, Math.round((y1 / cropped.sourceHeight) * refH)),
+    );
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+
+  const [rx, ry, rw, rh] = input.rect;
+  if (coordinateSpace === "norm1000") {
+    const cx = Math.max(0, Math.min(999, Math.round(rx)));
+    const cy = Math.max(0, Math.min(999, Math.round(ry)));
+    const cxEnd = Math.max(cx + 1, Math.min(1000, Math.round(rx + rw)));
+    const cyEnd = Math.max(cy + 1, Math.min(1000, Math.round(ry + rh)));
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+  if (
+    referenceDimensions &&
+    referenceDimensions.width > 0 &&
+    referenceDimensions.height > 0
+  ) {
+    const refW = referenceDimensions.width;
+    const refH = referenceDimensions.height;
+    const cx = Math.max(0, Math.min(refW - 1, Math.round(rx)));
+    const cy = Math.max(0, Math.min(refH - 1, Math.round(ry)));
+    const cxEnd = Math.max(cx + 1, Math.min(refW, Math.round(rx + rw)));
+    const cyEnd = Math.max(cy + 1, Math.min(refH, Math.round(ry + rh)));
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+  const cx = Math.max(0, Math.round(rx));
+  const cy = Math.max(0, Math.round(ry));
+  const cw = Math.max(1, Math.round(rw));
+  const ch = Math.max(1, Math.round(rh));
+  return [cx, cy, cw, ch];
 }
 
 const LANCZOS_A = 3;
@@ -1551,8 +1907,8 @@ export class LiveFrameStore implements LiveFrameSource {
       height: scaledHeight,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.width,
-      sourceHeight: meta.height,
+      sourceWidth: meta.source_width ?? meta.width,
+      sourceHeight: meta.source_height ?? meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
@@ -1849,8 +2205,8 @@ export class LiveFrameStore implements LiveFrameSource {
       ts,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.width,
-      sourceHeight: meta.height,
+      sourceWidth: meta.source_width ?? meta.width,
+      sourceHeight: meta.source_height ?? meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       displays: meta.displays.length > 0 ? meta.displays : undefined,

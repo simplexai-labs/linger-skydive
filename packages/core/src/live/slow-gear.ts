@@ -8,7 +8,11 @@ import type { TokenBudgetGuard, TokenBudgetStatus } from "../models/provider-mat
 import type { SkydiveMode } from "../protocol/types.js";
 import { ContextOverflowError } from "./model-client.js";
 import { createSafeBashRunner } from "./safe-bash.js";
-import { cropJpegRegion } from "./frames.js";
+import {
+  clampRoiRectToBounds,
+  cropJpegRegion,
+  type CroppedJpegRegionResult,
+} from "./frames.js";
 import { parseLiveLine } from "./grammar.js";
 import {
   parseRecallDirective,
@@ -76,6 +80,7 @@ export interface LiveRoiZoomResult {
   readonly width: number;
   readonly height: number;
   readonly source: "companion_inspect" | "frame_crop";
+  readonly clampedRect?: readonly [number, number, number, number];
 }
 
 export type LiveRoiInspector = (params: {
@@ -1030,6 +1035,7 @@ export class SlowGear {
     ] as const;
 
     let roiRes: LiveRoiZoomResult | undefined;
+    let croppedResult: CroppedJpegRegionResult | undefined;
     if (this.#inspectRoi) {
       try {
         roiRes = await this.#inspectRoi({
@@ -1056,11 +1062,25 @@ export class SlowGear {
           : {}),
       });
       if (cropped) {
+        croppedResult = cropped;
         roiRes = {
           jpeg: cropped.jpeg,
           width: cropped.width,
           height: cropped.height,
           source: "frame_crop",
+          clampedRect: clampRoiRectToBounds({
+            rect,
+            coordinateSpace: coordSpace,
+            cropped,
+            ...(frame.width > 0 && frame.height > 0
+              ? {
+                  referenceDimensions: {
+                    width: frame.width,
+                    height: frame.height,
+                  },
+                }
+              : {}),
+          }),
         };
       }
     }
@@ -1086,9 +1106,25 @@ export class SlowGear {
       return;
     }
 
+    const [cx, cy, cw, ch] =
+      roiRes.clampedRect ??
+      clampRoiRectToBounds({
+        rect,
+        coordinateSpace: coordSpace,
+        ...(croppedResult ? { cropped: croppedResult } : {}),
+        ...(frame && frame.width > 0 && frame.height > 0
+          ? {
+              referenceDimensions: {
+                width: frame.width,
+                height: frame.height,
+              },
+            }
+          : {}),
+      });
+
     this.#history.recordProbe(
       "roi_zoom",
-      `${directive.raw} -> ${String(roiRes.width)}x${String(roiRes.height)} (${roiRes.source})`,
+      `${directive.raw} -> ${String(roiRes.width)}x${String(roiRes.height)} (${roiRes.source}) clamped=[${String(cx)},${String(cy)},${String(cw)},${String(ch)}]`,
       ts,
     );
     const b64 = Buffer.from(
@@ -1103,11 +1139,11 @@ export class SlowGear {
       height: roiRes.height,
       dataUrl: `data:image/jpeg;base64,${b64}`,
     };
-    const xEnd = directive.x + directive.width;
-    const yEnd = directive.y + directive.height;
+    const xEnd = cx + cw;
+    const yEnd = cy + ch;
     const resultText =
       `Attached 1:1 high-resolution crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
-      `x=${String(directive.x)}..${String(xEnd)}, y=${String(directive.y)}..${String(yEnd)}. ` +
+      `x=${String(cx)}..${String(xEnd)}, y=${String(cy)}..${String(yEnd)}. ` +
       `Map any target inside this crop back into full-screen ${coordSpace} coordinates when writing next_plan.`;
     const turnText = slowToolResultTurn({
       ts,

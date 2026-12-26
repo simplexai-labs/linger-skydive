@@ -28,6 +28,12 @@ import {
   matchStandaloneInstantCommand,
   parseLiveCommand,
 } from "./grammar.js";
+import {
+  computeRoi512Plan,
+  cropJpegRegion,
+  resolveRoiConsistencyRefinement,
+  shouldTriggerConditional4KRoiZoom,
+} from "./frames.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
 import {
   LiveLedger,
@@ -141,6 +147,11 @@ export interface LiveLoopOptions {
   readonly getMode?: () => SkydiveMode;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ) => boolean;
+  /** Optional high-confidence AX/UIA hit predicate used to gate 4K ROI zoom. */
+  readonly hasHighConfidenceAxHit?: (
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
   ) => boolean;
@@ -430,6 +441,10 @@ export class LiveLoop {
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
     | undefined;
+  readonly #inspectRoi: LiveRoiInspector | undefined;
+  readonly #customHasHighConfidenceAxHit:
+    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | undefined;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
@@ -460,6 +475,8 @@ export class LiveLoop {
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
+    this.#inspectRoi = options.inspectRoi;
+    this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#isServerIdle = options.isServerIdle;
     this.#tokenBudgetGuard =
@@ -2959,6 +2976,7 @@ export class LiveLoop {
     const queue: LiveCommand[] = [];
     let streamFinished = false;
     let wakeWorker: (() => void) | undefined;
+    const streamFinishedWaiters: Array<() => void> = [];
     let abortStreamForTerminalCommand: (() => void) | undefined;
 
     const rawChunks: string[] = [];
@@ -2975,6 +2993,29 @@ export class LiveLoop {
     let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
+    let roiZoomUsedInStep = false;
+    let stage2BudgetExceeded = false;
+
+    const MOTION_OR_DRAG_VERBS = new Set([
+      "drag",
+      "stroke",
+      "circle",
+      "ellipse",
+      "mouse_down",
+      "mouse_up",
+      "hold_key",
+      "key_down",
+      "key_up",
+    ]);
+
+    const resolveStreamFinishedWaiters = (): void => {
+      for (const notify of streamFinishedWaiters.splice(
+        0,
+        streamFinishedWaiters.length,
+      )) {
+        notify();
+      }
+    };
 
     const drainParserErrors = (): void => {
       const errors = parser.drainErrors?.() ?? [];
@@ -3019,6 +3060,7 @@ export class LiveLoop {
       }
     };
     const onSignalAbort = (): void => {
+      resolveStreamFinishedWaiters();
       finishWorkerWait();
     };
     signal.addEventListener("abort", onSignalAbort, { once: true });
@@ -3165,17 +3207,71 @@ export class LiveLoop {
           continue;
         }
 
+        let effectiveCmd = cmd;
+        const executorHasHeldInput =
+          (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
+        const hasMotionContext =
+          input.attachFrames.length > 1 ||
+          this.#liveFrames.length > 0 ||
+          executorHasHeldInput ||
+          results.some(
+            (r) =>
+              isLiveGuiCommand(r.command) ||
+              MOTION_OR_DRAG_VERBS.has(r.command.verb),
+          ) ||
+          queue.some(
+            (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
+          );
+        const axHit = this.#hasHighConfidenceAxHit(cmd, input.executionFrame);
+        if (
+          !roiZoomUsedInStep &&
+          shouldTriggerConditional4KRoiZoom({
+            command: cmd,
+            frame: input.executionFrame,
+            hasHighConfidenceAxHit: axHit,
+            isMotionTurn: hasMotionContext,
+            isTaskKind: handle.kind === "task",
+            isSpeculative: input.speculative,
+            hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+          })
+        ) {
+          if (!streamFinished && !signal.aborted) {
+            await new Promise<void>((resolve) => {
+              streamFinishedWaiters.push(resolve);
+            });
+          }
+          if (
+            !signal.aborted &&
+            !stopStepCommands &&
+            !queue.some((c) => c.kind === "gui") &&
+            results.length === 0 &&
+            this.#liveFrames.length === 0
+          ) {
+            roiZoomUsedInStep = true;
+            const roiRefinement = await this.#maybeRefine4KRoiCommand(
+              cmd,
+              input.executionFrame!,
+              signal,
+            );
+            effectiveCmd = roiRefinement.command;
+            if (roiRefinement.budgetExceeded) {
+              stage2BudgetExceeded = true;
+            }
+          }
+        }
+        if (signal.aborted || stopStepCommands) break;
+
         const dispatchAt = this.#clock();
         input.onFirstAction(dispatchAt);
         this.#emit({
           type: "command.dispatched",
           taskId: handle.taskId,
-          command: cmd,
+          command: effectiveCmd,
           step,
         });
 
         const res = await this.#executor.execute(
-          cmd,
+          effectiveCmd,
           input.executionFrame,
           signal,
         );
@@ -3183,7 +3279,7 @@ export class LiveLoop {
 
         const rawInferred = res.landing
           ? undefined
-          : inferCommandTargetPoint(cmd);
+          : inferCommandTargetPoint(effectiveCmd);
         const targetPoint: readonly [number, number] | undefined =
           res.landing ??
           (rawInferred &&
@@ -3200,13 +3296,13 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (targetPoint && isLiveGuiCommand(cmd)) {
+        if (targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
         }
 
-        executedLinesForInterrupt.push(cmd.raw);
+        executedLinesForInterrupt.push(effectiveCmd.raw);
         executedInfos.push({
-          raw: cmd.raw,
+          raw: effectiveCmd.raw,
           ok: res.ok,
           ...(res.error !== undefined ? { error: res.error } : {}),
           at: res.finishedAt,
@@ -3331,7 +3427,10 @@ export class LiveLoop {
       drainParserErrors();
     }
 
+    const ttftMs = this.#model.lastTtftMs;
+    const usage = this.#model.lastUsage;
     streamFinished = true;
+    resolveStreamFinishedWaiters();
     finishWorkerWait();
 
     try {
@@ -3344,13 +3443,11 @@ export class LiveLoop {
       signal.removeEventListener("abort", onSignalAbort);
     }
 
-    const ttftMs = this.#model.lastTtftMs;
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    const usage = this.#model.lastUsage;
     this.#ledger.recordUsage(usage);
-    let budgetExceeded = false;
+    let budgetExceeded = stage2BudgetExceeded;
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
       const uncachedTokens =
@@ -3462,6 +3559,232 @@ export class LiveLoop {
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
+    };
+  }
+
+  #hasHighConfidenceAxHit(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ): boolean {
+    if (this.#customHasHighConfidenceAxHit) {
+      return this.#customHasHighConfidenceAxHit(cmd, frame);
+    }
+    const candidate = this.#executor as {
+      hasHighConfidenceAxHit?: (
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+      ) => boolean;
+    };
+    if (typeof candidate.hasHighConfidenceAxHit === "function") {
+      return candidate.hasHighConfidenceAxHit(cmd, frame);
+    }
+    return false;
+  }
+
+  async #maybeRefine4KRoiCommand(
+    cmd: LiveCommand,
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ): Promise<{ readonly command: LiveCommand; readonly budgetExceeded: boolean }> {
+    const coarseX = Number(cmd.args.x);
+    const coarseY = Number(cmd.args.y);
+    if (!Number.isFinite(coarseX) || !Number.isFinite(coarseY)) {
+      return { command: cmd, budgetExceeded: false };
+    }
+    if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+      return { command: cmd, budgetExceeded: true };
+    }
+
+    const coordSpace = this.#getCoordinateSpace();
+    const plan = computeRoi512Plan({
+      frame,
+      coarseX,
+      coarseY,
+      coordinateSpace: coordSpace,
+    });
+
+    let roiJpeg: Uint8Array | undefined;
+    let roiW = 0;
+    let roiH = 0;
+    if (this.#inspectRoi) {
+      try {
+        const res = await this.#inspectRoi({
+          rect: plan.coordRect,
+          coordinateSpace: coordSpace,
+          frame,
+          signal,
+        });
+        if (res && res.jpeg.byteLength > 0 && res.width > 0 && res.height > 0) {
+          roiJpeg = res.jpeg;
+          roiW = res.width;
+          roiH = res.height;
+        }
+      } catch {
+        roiJpeg = undefined;
+      }
+    }
+    if (!roiJpeg && frame.secureInput !== true) {
+      const cropped = cropJpegRegion(frame.jpeg, plan.coordRect, coordSpace, {
+        quality: 90,
+        maxEdge: 2048,
+        ...(frame.width > 0 && frame.height > 0
+          ? {
+              referenceDimensions: {
+                width: frame.width,
+                height: frame.height,
+              },
+            }
+          : {}),
+      });
+      if (cropped) {
+        roiJpeg = cropped.jpeg;
+        roiW = cropped.width;
+        roiH = cropped.height;
+      }
+    }
+    if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
+      return { command: cmd, budgetExceeded: false };
+    }
+
+    const b64 = Buffer.from(
+      roiJpeg.buffer,
+      roiJpeg.byteOffset,
+      roiJpeg.byteLength,
+    ).toString("base64");
+    const coordSpec =
+      coordSpace === "norm1000"
+        ? "normalized 0..1000 coordinates relative to this zoomed ROI crop"
+        : `pixel coordinates 0..${String(roiW)}, 0..${String(roiH)} relative to this zoomed ROI crop`;
+    const roiMessages: ChatMessage[] = [
+      {
+        role: "system",
+        content: `You are refining a desktop click target inside a 1:1 native 512x512 zoomed crop. Output strictly ONE DSL line: \`${cmd.verb} X Y\` using ${coordSpec}, or \`noop\` if the target is not visible.`,
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `Refine the target center inside this ${String(roiW)}x${String(roiH)} zoomed crop (${coordSpec}).`,
+          },
+          {
+            type: "image_url",
+            image_url: { url: `data:image/jpeg;base64,${b64}` },
+          },
+        ],
+      },
+    ];
+
+    const stage2Ac = new AbortController();
+    const onAbort = (): void => stage2Ac.abort(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    let stage2Cmd: LiveCommand | undefined;
+    let stage2BudgetExceeded = false;
+    try {
+      const stage2Parser = this.#parserFactory();
+      const iterable = this.#model.streamFast(roiMessages, stage2Ac.signal);
+      const iterator = iterable[Symbol.asyncIterator]();
+      try {
+        while (!stage2Ac.signal.aborted) {
+          const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
+          if (next === "aborted" || next.done) break;
+          if (next.value) {
+            const parsed = stage2Parser.feed(next.value);
+            if (parsed.length > 0) {
+              stage2Cmd = parsed[0];
+              stage2Ac.abort(new Error("roi_stage2_parsed"));
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+          }
+        }
+        if (!stage2Cmd && !stage2Ac.signal.aborted) {
+          const flushed = stage2Parser.flush();
+          if (flushed.length > 0) {
+            stage2Cmd = flushed[0];
+          }
+        }
+      } finally {
+        if (stage2Ac.signal.aborted) {
+          void iterator.return?.().catch(() => {});
+        }
+      }
+    } catch {
+      if (!signal.aborted && stage2Cmd === undefined) {
+        stage2Cmd = undefined;
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+
+    const stage2Usage = this.#model.lastUsage;
+    if (stage2Usage) {
+      this.#ledger.recordUsage(stage2Usage);
+      this.#metrics?.recordUsage?.(stage2Usage);
+      const uncachedTokens =
+        Math.max(
+          0,
+          Math.floor(stage2Usage.promptTokens || 0) -
+            Math.floor(stage2Usage.cachedTokens ?? 0),
+        ) + Math.max(0, Math.floor(stage2Usage.completionTokens || 0));
+      if (!this.#tokenBudgetGuard.recordTokens(uncachedTokens).allowed) {
+        stage2BudgetExceeded = true;
+      }
+    }
+
+    const isRefusableStage2 =
+      !stage2Cmd ||
+      stage2Cmd.kind !== "gui" ||
+      typeof stage2Cmd.args.x !== "number" ||
+      typeof stage2Cmd.args.y !== "number";
+
+    const consistency = resolveRoiConsistencyRefinement({
+      coarseX,
+      coarseY,
+      roiRectCoord: plan.coordRect,
+      roiImageWidth: roiW,
+      roiImageHeight: roiH,
+      stage2X: isRefusableStage2 ? undefined : Number(stage2Cmd!.args.x),
+      stage2Y: isRefusableStage2 ? undefined : Number(stage2Cmd!.args.y),
+      coordinateSpace: coordSpace,
+      ...(frame.width > 0 ? { frameWidth: frame.width } : {}),
+      ...(frame.height > 0 ? { frameHeight: frame.height } : {}),
+    });
+
+    this.#logger?.info("skydive.live.roi_refinement", {
+      coarse: [coarseX, coarseY],
+      refined: [consistency.x, consistency.y],
+      accepted: consistency.accepted,
+      reason: consistency.reason,
+      centerConsistencyNorm: Number.isFinite(consistency.centerConsistencyNorm)
+        ? Number(consistency.centerConsistencyNorm.toFixed(4))
+        : null,
+      centerConsistencyPx: Number.isFinite(consistency.centerConsistencyPx)
+        ? Number(consistency.centerConsistencyPx.toFixed(2))
+        : null,
+    });
+
+    if (!consistency.accepted) {
+      return { command: cmd, budgetExceeded: stage2BudgetExceeded };
+    }
+
+    const buttonSuffix =
+      cmd.verb === "click" && typeof cmd.args.button === "string"
+        ? ` ${cmd.args.button}`
+        : "";
+    const refinedRaw = `${cmd.verb} ${String(consistency.x)} ${String(consistency.y)}${buttonSuffix}`;
+    return {
+      command: {
+        ...cmd,
+        args: {
+          ...cmd.args,
+          x: consistency.x,
+          y: consistency.y,
+        },
+        raw: refinedRaw,
+      },
+      budgetExceeded: stage2BudgetExceeded,
     };
   }
 
