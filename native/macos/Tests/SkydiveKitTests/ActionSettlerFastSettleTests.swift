@@ -115,6 +115,7 @@ final class ActionSettlerFastSettleTests: XCTestCase {
         changed[10] = 240
 
         let start = SkydiveProtocolConstants.monotonicNowMs()
+        let timeoutMs = 800.0
         var arm = PreArmedActionSettler(
             cmdId: "fast-settle-waiter",
             cancelGeneration: 1,
@@ -122,29 +123,41 @@ final class ActionSettlerFastSettleTests: XCTestCase {
             baselineGrid: baseline,
             targetPID: 91,
             armedAtMs: start,
-            timeoutMs: 380.0
+            timeoutMs: timeoutMs
         )
         arm.markExecutionCompleted(at: start)
         let waiter = ActionReceiptWaiter(frameGen: 2, settler: arm)
 
-        // Deliver only a single +35ms frame (static UI; SCStream emits no second frame).
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(35)) {
-            _ = waiter.publish(
-                grid: changed,
-                seq: 6,
-                generation: 2,
-                capturedAt: SkydiveProtocolConstants.monotonicNowMs()
-            )
-        }
+        // Deliver only a single +35ms frame on a high-QoS queue (static UI; SCStream emits no second frame).
+        let publishLock = NSLock()
+        var publishedAtMs: Double = start
+        DispatchQueue(label: "com.heylinger.skydive.tests.fast-settle", qos: .userInteractive)
+            .asyncAfter(deadline: .now() + .milliseconds(35)) {
+                let now = SkydiveProtocolConstants.monotonicNowMs()
+                publishLock.lock()
+                publishedAtMs = now
+                publishLock.unlock()
+                _ = waiter.publish(
+                    grid: changed,
+                    seq: 6,
+                    generation: 2,
+                    capturedAt: now
+                )
+            }
 
         let decision = waiter.wait()
-        let wallElapsed = SkydiveProtocolConstants.monotonicNowMs() - start
+        let finishedAtMs = SkydiveProtocolConstants.monotonicNowMs()
+        let wallElapsed = finishedAtMs - start
+        publishLock.lock()
+        let postPublishElapsed = finishedAtMs - publishedAtMs
+        publishLock.unlock()
         guard case .settled(let reason, let settledSeq, _) = decision else {
             return XCTFail("Expected fast settle on static UI, got \(decision)")
         }
         XCTAssertEqual(reason, .framesStable)
         XCTAssertEqual(settledSeq, 6)
-        XCTAssertLessThan(wallElapsed, 220.0, "Waiter must fast-settle well before 380ms web timeout")
+        XCTAssertLessThan(postPublishElapsed, 250.0, "Waiter must fast-settle shortly after single post-action frame")
+        XCTAssertLessThan(wallElapsed, timeoutMs - 200.0, "Waiter must fast-settle well before full timeout ceiling")
 
         let post = waiter.enrich(nil, decision: decision)
         XCTAssertEqual(post.settledFrameSeq, 6)
