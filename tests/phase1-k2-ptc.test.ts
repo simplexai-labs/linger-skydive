@@ -721,6 +721,82 @@ describe("Phase 1 M1-2: Extended K2 Form Chunking, ms_since_last_action Header &
     );
     expect(blockedTraversal.ok).toBe(false);
     expect(blockedTraversal.error).toContain("safety_blocked");
+
+    // In-process VM mode must also enforce identical fs.readText + confinement
+    const vmOkRead = await runPtcCode(
+      `return await fs.readText("metrics.csv");`,
+      { allowedReadRoot: tmpDir, useWorker: false },
+    );
+    expect(vmOkRead.ok).toBe(true);
+    expect(vmOkRead.data).toContain("a,10");
+  });
+
+  it("blocks outer-realm constructor escapes across Promise, rejected Error, async function, fs.readText, and input in both worker and VM modes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skydive-ptc-vm-"));
+    tempDirs.push(tmpDir);
+    fs.writeFileSync(path.join(tmpDir, "ok.txt"), "hello\n");
+
+    for (const useWorker of [true, false]) {
+      const promiseEscape = await runPtcCode(
+        `
+          const p = fs.readText("ok.txt");
+          return p.constructor.constructor("return process")();
+        `,
+        { allowedReadRoot: tmpDir, useWorker },
+      );
+      expect(promiseEscape.ok).toBe(false);
+      expect(promiseEscape.data).toBeNull();
+      expect(promiseEscape.error).toMatch(/disallowed/i);
+
+      const errorEscape = await runPtcCode(
+        `
+          try {
+            await fs.readText("missing.txt");
+          } catch (err) {
+            return err.constructor.constructor("return process")();
+          }
+        `,
+        { allowedReadRoot: tmpDir, useWorker },
+      );
+      expect(errorEscape.ok).toBe(false);
+      expect(errorEscape.data).toBeNull();
+      expect(errorEscape.error).toMatch(/disallowed/i);
+
+      const asyncEscape = await runPtcCode(
+        `return (async () => {}).constructor("return process")();`,
+        { allowedReadRoot: tmpDir, useWorker },
+      );
+      expect(asyncEscape.ok).toBe(false);
+      expect(asyncEscape.data).toBeNull();
+      expect(asyncEscape.error).toMatch(/disallowed/i);
+
+      const fsFnEscape = await runPtcCode(
+        `return fs.readText.constructor("return process")();`,
+        { allowedReadRoot: tmpDir, useWorker },
+      );
+      expect(fsFnEscape.ok).toBe(false);
+      expect(fsFnEscape.data).toBeNull();
+      expect(fsFnEscape.error).toMatch(/disallowed/i);
+
+      const inputEscape = await runPtcCode(
+        `return input.constructor.constructor("return process")();`,
+        { allowedReadRoot: tmpDir, input: { nested: [1, 2, 3] }, useWorker },
+      );
+      expect(inputEscape.ok).toBe(false);
+      expect(inputEscape.data).toBeNull();
+      expect(inputEscape.error).toMatch(/disallowed/i);
+
+      const noHostBridgeGlobal = await runPtcCode(
+        `return { hasCb: typeof __fsReadTextCb, hasBridge: typeof __fsBridgeFn, hasHostRead: typeof __hostReadText };`,
+        { allowedReadRoot: tmpDir, useWorker },
+      );
+      expect(noHostBridgeGlobal.ok).toBe(true);
+      expect(noHostBridgeGlobal.data).toEqual({
+        hasCb: "undefined",
+        hasBridge: "undefined",
+        hasHostRead: "undefined",
+      });
+    }
   });
 
   it("keeps run_code code-exclusive to Arbiter (SlowGear), strips leaked run_code from Fast plans, and enforces SafetyGate on both run_shell and run_code", async () => {

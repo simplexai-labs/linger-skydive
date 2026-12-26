@@ -250,6 +250,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var micSuspendedByPrivacy = false
     private var micSuspendedManual = false
     var micStarterOverrideForTesting: (@Sendable () -> Bool)?
+    var onSecondaryPeekEmittedForTesting: (@Sendable (_ meta: [String: JSONValue], _ seq: UInt32, _ jpeg: Data) -> Void)?
     private var hostMicrophone = HostMicrophoneGate()
     private var micPausedForTTS = false
     private var micPausedPlaybackGeneration: UInt64 = 0
@@ -670,6 +671,35 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             } else {
                 self.stateLock.withLock { self.axObservations.reset() }
             }
+        }
+
+        captureManager.onSecondaryPeekFrameReady = { [weak self] jpeg, meta, seq in
+            guard let self else { return }
+            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: frontBundle) {
+                self.suppressDesktop(reason, bundle: frontBundle)
+                return
+            }
+            guard !jpeg.isEmpty, let sampleTime = meta["capture_monotonic_ms"]?.doubleValue,
+                  self.captureManager.acceptsCapture(sampleTime),
+                  (self.captureManager.secondaryStaticPeekMockForTesting != nil || CGPreflightScreenCaptureAccess()) else {
+                return
+            }
+            let frameGenNow = UInt64(meta["frame_gen"]?.intValue ?? 0)
+            guard self.frameFence.validate(commandFrameGen: frameGenNow) else { return }
+            guard self.stateLock.withLock({ !self.voicePrivacy.blocked }) else { return }
+            var outgoing = meta
+            self.takeover.stamp(&outgoing, tracker: self.inputTap.quietTracker)
+            self.socketClient.sendScreenFrame(
+                meta: outgoing,
+                frame: MediaFrame(
+                    kind: .screenJPEG,
+                    timestamp: Date().timeIntervalSince1970,
+                    seq: seq,
+                    payload: jpeg
+                )
+            )
+            self.onSecondaryPeekEmittedForTesting?(outgoing, seq, jpeg)
         }
 
         captureManager.excludedOverlayRectsProvider = { [weak self] in
@@ -1976,7 +2006,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if replacing { pointerLeaseEpoch = nil }
             return (replacing, isNewSession)
         }
-        if changed { cancelActiveExecutionFromHost() }
+        if changed {
+            captureManager.setDisplayLock(locked: false, displayID: nil)
+            cancelActiveExecutionFromHost()
+        }
         if newSession {
             commandExecutor.resetHostSpeechHold()
             stopMicIfNeeded(commit: false)
@@ -2082,7 +2115,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         guard update.accepted else { return }
         if let retired = update.retired { retireLease(epoch: retired) }
-        guard grant.owner == "skydive" else { return }
+        guard grant.owner == "skydive" else {
+            captureManager.setDisplayLock(locked: false, displayID: nil)
+            return
+        }
+        if let lockDisplay = grant.lockDisplay {
+            captureManager.setDisplayLock(
+                locked: lockDisplay,
+                displayID: lockDisplay ? grant.lockedDisplayId : nil
+            )
+        }
         scheduleLeaseExpiry(grant)
     }
 
@@ -2091,6 +2133,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if pointerLeaseEpoch == epoch { pointerLeaseEpoch = nil }
             return activeCommandLeaseEpoch == epoch
         }
+        captureManager.setDisplayLock(locked: false, displayID: nil)
         cancelPendingConfirmIfAny()
         // An idle lease expiring between ordinary turns must not advance
         // the interruption boundary past the next turn's fresh observation.
@@ -2554,6 +2597,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         wakeCaptureIfNeeded(reason: "inspect_request")
         if let displayID = payload.peekDisplayID {
+            if payload.peekStatic == true {
+                guard payload.axFrameSeq == nil, payload.readLabels != true, !payload.requestId.isEmpty else { return }
+                captureManager.peekSecondaryDisplayStatic(
+                    displayID: displayID,
+                    requestId: payload.requestId,
+                    tier: payload.tier
+                )
+                return
+            }
             guard let gen = payload.sourceFrameGen, payload.tier == .standard, payload.axFrameSeq == nil,
                   payload.readLabels != true, !payload.requestId.isEmpty else { return }
             if captureManager.peek(displayID: displayID, generation: gen, requestID: payload.requestId, allowSingleDisplay: true) {
@@ -3811,6 +3863,32 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func isCaptureHibernatedForTesting() -> Bool {
         captureManager.isHibernated
+    }
+
+    func isDisplayLockedForTesting() -> (locked: Bool, displayID: CGDirectDisplayID?) {
+        (captureManager.isDisplayLocked, captureManager.currentLockedDisplayID)
+    }
+
+    func configureCaptureForStaticPeekTesting(
+        activeDisplayID: CGDirectDisplayID,
+        knownDisplayIDs: [CGDirectDisplayID],
+        frameGen: UInt64,
+        mockStaticPeek: (@Sendable (_ displayID: CGDirectDisplayID, _ requestId: String, _ tier: TileBudgetTier) -> (jpeg: Data, width: Int, height: Int, rect: CGRect, scale: Double)?)?
+    ) {
+        captureManager.configureForPeekCoalescingTesting(
+            isRunning: true,
+            mode: .drive,
+            activeDisplayID: activeDisplayID,
+            knownDisplayIDs: knownDisplayIDs,
+            isSwitching: false,
+            frameGen: frameGen
+        )
+        captureManager.secondaryStaticPeekMockForTesting = mockStaticPeek
+        captureManager.setDisplayLock(locked: true, displayID: activeDisplayID)
+    }
+
+    func currentCapturePeekStateForTesting() -> (pendingPeek: (id: CGDirectDisplayID, request: String)?, pendingStreamSwitch: Bool, frameGen: UInt64) {
+        captureManager.currentPeekStateForTesting()
     }
 
     func simulateInFlightCaptureForTesting() -> @Sendable () -> Void {

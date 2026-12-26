@@ -9,7 +9,7 @@ mod audio;
 #[cfg(windows)]
 mod capsule;
 #[cfg(windows)]
-mod capture;
+pub mod capture;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
@@ -31,10 +31,23 @@ mod win_platform {
     use serde_json::{json, Value};
     use skydive_proto::{Backend, Cancel, Frame, Result};
     use std::{
+        cell::Cell,
         sync::mpsc::Receiver,
         time::{Duration, Instant},
     };
     use windows::Win32::Foundation::POINT;
+
+    thread_local! {
+        static LAST_CAPTURE_STAMP: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
+    }
+
+    pub fn record_last_capture_stamp(is_fresh: bool, captured_at: Instant) {
+        LAST_CAPTURE_STAMP.with(|cell| cell.set(Some((is_fresh, captured_at))));
+    }
+
+    pub fn take_last_capture_stamp() -> Option<(bool, Instant)> {
+        LAST_CAPTURE_STAMP.with(|cell| cell.take())
+    }
 
     pub struct Platform {
         hooks: hooks::Hooks,
@@ -336,6 +349,7 @@ mod win_platform {
         }
 
         fn capture(&mut self) -> Result<Frame> {
+            let _ = take_last_capture_stamp();
             if !self.active {
                 return Err("tcc_denied");
             }
@@ -343,7 +357,13 @@ mod win_platform {
                 let target = startup::Target::current_with_peek(true, self.peek_display_id)?;
                 self.interrupted_at = None;
                 let before = self.automation.inspect(&target, None, true)?;
-                let mut rgb = self.capture.image(&target)?;
+                let captured = self.capture.image_stamped(&target)?;
+                let mut rgb = captured.rgb;
+                let is_fresh = self.capture.last_capture_is_fresh();
+                let captured_at = self
+                    .capture
+                    .last_captured_at()
+                    .unwrap_or(captured.captured_at);
                 if startup::has_visible_protected_window() {
                     return Err("privacy_suppressed");
                 }
@@ -362,6 +382,7 @@ mod win_platform {
                 let r = target.window;
                 self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
                 let table = self.recent.resolve(&before.focus, before.table);
+                record_last_capture_stamp(is_fresh, captured_at);
                 return Ok(Frame {
                     rgb,
                     width: rect[2] as u32,
@@ -400,7 +421,13 @@ mod win_platform {
             self.owner = Some((hwnd.0 as usize, target.pid));
             self.interrupted_at = None;
             let before = self.automation.inspect(&target, None, true)?;
-            let rgb = self.capture.image(&target)?;
+            let captured = self.capture.image_stamped(&target)?;
+            let rgb = captured.rgb;
+            let is_fresh = self.capture.last_capture_is_fresh();
+            let captured_at = self
+                .capture
+                .last_captured_at()
+                .unwrap_or(captured.captured_at);
             let after = self.automation.inspect(&target, None, false)?;
             if before.focus != after.focus || startup::Target::current()? != target {
                 return Err("stale_context");
@@ -410,6 +437,7 @@ mod win_platform {
             let r = target.window;
             self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
             let table = self.recent.resolve(&before.focus, before.table);
+            record_last_capture_stamp(is_fresh, captured_at);
             Ok(Frame {
                 rgb,
                 width: rect[2] as u32,
@@ -488,6 +516,25 @@ mod win_platform {
         }
     }
 
+    impl Platform {
+        pub fn set_vision_shm_enabled(&mut self, enabled: bool) {
+            self.capture.set_vision_shm_enabled(enabled);
+        }
+
+        pub fn vision_shm_enabled(&self) -> bool {
+            self.capture.vision_shm_enabled()
+        }
+
+        pub fn stage_vision_shm(
+            &mut self,
+            jpeg: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Option<capture::VisionShmDescriptor> {
+            self.capture.stage_vision_shm(jpeg, width, height)
+        }
+    }
+
     impl Drop for Platform {
         fn drop(&mut self) {
             let _ = self.hooks.set_driving(false);
@@ -515,4 +562,4 @@ mod win_platform {
 }
 
 #[cfg(windows)]
-pub use win_platform::Platform;
+pub use win_platform::{record_last_capture_stamp, take_last_capture_stamp, Platform};

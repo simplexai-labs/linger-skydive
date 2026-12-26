@@ -369,6 +369,8 @@ describe("Phase 3 M3-2: Multi-Session Decoupling & Foreground/Background Dual-Tr
       readonly prompt: string;
     }> = [];
 
+    let ptcGuardAttempt = 0;
+
     const modelClient = new LiveModelClient({
       baseUrl: "http://127.0.0.1:19002/v1",
       model: "qwen4-test",
@@ -421,6 +423,30 @@ describe("Phase 3 M3-2: Multi-Session Decoupling & Foreground/Background Dual-Tr
               data:
                 'data: {"choices":[{"delta":{"content":"click 400 300 left\\ndone \\"fg-done\\"\\n"},"finish_reason":"stop"}],' +
                 '"usage":{"prompt_tokens":150,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":120}}}\n\n' +
+                "data: [DONE]\n\n",
+            },
+          ]);
+        }
+
+        if (sessionId === "bg-ptc-guard-check") {
+          const attempt = ptcGuardAttempt++;
+          if (attempt === 0) {
+            return createSseStreamResponse([
+              {
+                delayMs: 2,
+                data:
+                  'data: {"choices":[{"delta":{"content":"click 100 100 left\\n"},"finish_reason":"stop"}],' +
+                  '"usage":{"prompt_tokens":90,"completion_tokens":8}}\n\n' +
+                  "data: [DONE]\n\n",
+              },
+            ]);
+          }
+          return createSseStreamResponse([
+            {
+              delayMs: 2,
+              data:
+                'data: {"choices":[{"delta":{"content":"say \\"ptc-guard-ok\\"\\ndone \\"ptc-guard-done\\"\\n"},"finish_reason":"stop"}],' +
+                '"usage":{"prompt_tokens":95,"completion_tokens":10}}\n\n' +
                 "data: [DONE]\n\n",
             },
           ]);
@@ -483,7 +509,8 @@ describe("Phase 3 M3-2: Multi-Session Decoupling & Foreground/Background Dual-Tr
       ).rejects.toBeInstanceOf(BackgroundPhysicalLockError);
 
       // 3. Pure compute / PTC background worker blocks any GUI action attempt.
-      const ptcGuardedExecutor = makeRecordingExecutor(bg3Actions);
+      const ptcGuardActions: string[] = [];
+      const ptcGuardedExecutor = makeRecordingExecutor(ptcGuardActions);
       const ptcGuiGuardResult = await scheduler.submitBackgroundTask({
         sessionId: "bg-ptc-guard-check",
         workerKind: "ptc",
@@ -493,8 +520,15 @@ describe("Phase 3 M3-2: Multi-Session Decoupling & Foreground/Background Dual-Tr
           ...ptcGuardedExecutor,
           execute: (cmd, f, s) => ptcGuardedExecutor.execute(cmd, f, s),
         },
+        loopOptions: { params: { reflectMode: "off" } },
       });
       expect(ptcGuiGuardResult.priority).toBe("background");
+      expect(ptcGuiGuardResult.event.status).toBe("completed");
+      expect(ptcGuardActions.some((a) => a.startsWith("click"))).toBe(false);
+      expect(ptcGuardActions).toContain('say "ptc-guard-ok"');
+      expect(JSON.stringify(ptcGuiGuardResult.ledgerMessages)).toContain(
+        "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN",
+      );
 
       // 4. Launch 1 foreground physical desktop + 3 concurrent background headless workers simultaneously.
       const fgPromise = scheduler.runForegroundTask({
@@ -703,6 +737,183 @@ describe("Phase 3 M3-2: Multi-Session Decoupling & Foreground/Background Dual-Tr
       expect(fgReq?.priority).toBe("foreground");
       expect(bgReq?.priority).toBe("background");
     } finally {
+      await host.stop("shutdown");
+    }
+  });
+
+  it("isolates background HTTP 400 context overflow, tracks foreground runTurn lease exclusivity, and preserves early-abort TTFT", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const requestLog: Array<{
+      readonly sessionId: string | null;
+      readonly bodyText: string;
+    }> = [];
+    let bgCalls = 0;
+    let releaseFgTurn!: () => void;
+    const fgTurnGate = new Promise<void>((resolve) => {
+      releaseFgTurn = resolve;
+    });
+    let notifyFgStarted!: () => void;
+    const fgStartedPromise = new Promise<void>((resolve) => {
+      notifyFgStarted = resolve;
+    });
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      modelConfigResolver: () => ({
+        provider: "openai-compatible",
+        baseUrl: "http://127.0.0.1:19004/v1",
+        model: "qwen4-test",
+        fetchFn: async (_input, init) => {
+          const headers = new Headers(init?.headers);
+          const sessionId = headers.get("x-linger-skydive-session-id");
+          const rawBody = typeof init?.body === "string" ? init.body : "{}";
+          requestLog.push({ sessionId, bodyText: rawBody });
+          const parsedBody = JSON.parse(rawBody) as {
+            readonly response_format?: { readonly type?: string };
+            readonly chat_template_kwargs?: { readonly enable_thinking?: boolean };
+          };
+          const isSlow =
+            parsedBody.response_format?.type === "json_object" ||
+            parsedBody.chat_template_kwargs?.enable_thinking === true;
+
+          if (isSlow) {
+            const goalMet = sessionId !== "bg-overflow-worker" || bgCalls >= 4;
+            return createSseStreamResponse([
+              {
+                delayMs: 2,
+                data:
+                  `data: {"choices":[{"delta":{"content":"{\\"goal_met\\":${String(goalMet)},\\"keep_running\\":${String(!goalMet)},\\"next_plan\\":\\"continue\\",\\"user_reply\\":\\"${goalMet ? "slow-ok" : ""}\\"}"},"finish_reason":"stop"}],` +
+                  '"usage":{"prompt_tokens":25,"completion_tokens":5}}\n\n' +
+                  "data: [DONE]\n\n",
+              },
+            ]);
+          }
+
+          if (sessionId === "bg-overflow-worker") {
+            const step = bgCalls++;
+            if (step < 3) {
+              return createSseStreamResponse([
+                {
+                  delayMs: 2,
+                  data:
+                    `data: {"choices":[{"delta":{"content":"say \\"bg-step-${String(step)}\\"\\nwait 1\\n"},"finish_reason":"stop"}],` +
+                    '"usage":{"prompt_tokens":50,"completion_tokens":5}}\n\n' +
+                    "data: [DONE]\n\n",
+                },
+              ]);
+            }
+            if (step === 3) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    message:
+                      "This model's maximum context length is 4096 tokens (context_length_exceeded)",
+                  },
+                }),
+                {
+                  status: 400,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            return createSseStreamResponse([
+              {
+                delayMs: 2,
+                data:
+                  'data: {"choices":[{"delta":{"content":"done \\"bg-recovered\\"\\n"},"finish_reason":"stop"}],' +
+                  '"usage":{"prompt_tokens":30,"completion_tokens":4}}\n\n' +
+                  "data: [DONE]\n\n",
+              },
+            ]);
+          }
+
+          if (rawBody.includes("Foreground gated turn")) {
+            notifyFgStarted();
+            await fgTurnGate;
+            // Emit `done` immediately while keeping trailing output pending so
+            // `abortStreamForTerminalCommand()` aborts the stream mid-response.
+            return createSseStreamResponse([
+              {
+                delayMs: 12,
+                data:
+                  'data: {"choices":[{"delta":{"content":"done \\"fg-early-done\\"\\n"},"finish_reason":null}]}\n\n',
+              },
+              {
+                delayMs: 500,
+                data:
+                  'data: {"choices":[{"delta":{"content":"say \\"should-not-run\\"\\n"},"finish_reason":"stop"}]}\n\n' +
+                  "data: [DONE]\n\n",
+              },
+            ]);
+          }
+
+          return createSseStreamResponse([
+            {
+              delayMs: 5,
+              data:
+                'data: {"choices":[{"delta":{"content":"say \\"fg-note\\"\\ndone \\"fg-ok\\"\\n"},"finish_reason":"stop"}],' +
+                '"usage":{"prompt_tokens":40,"completion_tokens":4}}\n\n' +
+                "data: [DONE]\n\n",
+            },
+          ]);
+        },
+      }),
+      liveExecutor: makeRecordingExecutor([], 5),
+    });
+    await host.start();
+
+    try {
+      // Seed foreground LiveLedger with multiple turns so it would visibly change if compacted.
+      expect((await host.runTurn("Foreground seed 1")).ok).toBe(true);
+      expect((await host.runTurn("Foreground seed 2")).ok).toBe(true);
+      expect((await host.runTurn("Foreground seed 3")).ok).toBe(true);
+      const fgSnapshotBefore = JSON.stringify(host.loop.ledger.messages());
+
+      // Background HTTP 400 context overflow must compact ONLY the background ledger,
+      // never mutating or leaking the foreground LiveLedger.
+      const bgRes = await host.runBackgroundSessionTask({
+        sessionId: "bg-overflow-worker",
+        workerKind: "headless_worker",
+        prompt: "Background multi-step overflow check",
+        executor: makeRecordingExecutor([], 2),
+        loopOptions: { params: { reflectMode: "off" } },
+      });
+      expect(bgRes.event.status).toBe("completed");
+      expect(JSON.stringify(host.loop.ledger.messages())).toBe(
+        fgSnapshotBefore,
+      );
+      const bgReqs = requestLog.filter(
+        (r) => r.sessionId === "bg-overflow-worker",
+      );
+      expect(bgReqs.length).toBeGreaterThanOrEqual(5);
+      for (const req of bgReqs) {
+        expect(req.bodyText).not.toContain("Foreground seed 1");
+      }
+
+      // While host.runTurn(...) is running, DualTrackScheduler must report foregroundActive
+      // and reject concurrent tryAcquirePhysicalLease("other-fg") with FOREGROUND_LEASE_HELD.
+      const fgTurnPromise = host.runTurn("Foreground gated turn");
+      await fgStartedPromise;
+      expect(host.dualTrackScheduler.foregroundActive).toBe(true);
+      expect(
+        host.dualTrackScheduler.tryAcquirePhysicalLease("other-fg"),
+      ).toMatchObject({
+        ok: false,
+        code: "FOREGROUND_LEASE_HELD",
+      });
+
+      releaseFgTurn();
+      const fgTurnResult = await fgTurnPromise;
+      expect(fgTurnResult.ok).toBe(true);
+      expect(fgTurnResult.telemetry.firstOutputMs).toBeTypeOf("number");
+      expect(fgTurnResult.telemetry.firstOutputMs).toBeGreaterThanOrEqual(5);
+      expect(host.loop.lastCallMetrics?.ttftMs).toBeTypeOf("number");
+      expect(host.dualTrackScheduler.foregroundActive).toBe(false);
+      expect(
+        host.dualTrackScheduler.tryAcquirePhysicalLease("other-fg"),
+      ).toMatchObject({ ok: true });
+    } finally {
+      releaseFgTurn?.();
       await host.stop("shutdown");
     }
   });

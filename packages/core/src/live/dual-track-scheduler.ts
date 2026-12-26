@@ -142,6 +142,7 @@ interface SessionTrackRecord {
   readonly priority: SkydivePriority;
   readonly loop: LiveLoop;
   active: boolean;
+  managedForegroundRun?: boolean;
   tasksCompleted: number;
   lastStatus?: LiveTaskCompletedEvent["status"];
   lastTtftMs?: number;
@@ -153,6 +154,7 @@ interface SessionTrackRecord {
 }
 
 interface QueuedBackgroundJob {
+  readonly sessionId: string;
   readonly input: BackgroundWorkerTaskInput;
   readonly resolve: (result: DualTrackTaskResult) => void;
   readonly reject: (err: unknown) => void;
@@ -194,6 +196,7 @@ export class DualTrackScheduler {
 
   readonly #sessions = new Map<string, SessionTrackRecord>();
   readonly #activeBackgroundIds = new Set<string>();
+  readonly #knownBackgroundIds = new Set<string>();
   readonly #backgroundQueue: QueuedBackgroundJob[] = [];
 
   #foregroundLoop: LiveLoop | undefined;
@@ -233,12 +236,15 @@ export class DualTrackScheduler {
   }
 
   get foregroundActive(): boolean {
-    return this.#foregroundActiveCount > 0;
+    return (
+      this.#foregroundActiveCount > 0 ||
+      Boolean(this.#foregroundLoop?.hasActiveTask)
+    );
   }
 
   getSnapshot(): DualTrackSchedulerSnapshot {
     return {
-      foregroundActive: this.#foregroundActiveCount > 0,
+      foregroundActive: this.foregroundActive,
       ...(this.#foregroundSessionId !== undefined
         ? { foregroundSessionId: this.#foregroundSessionId }
         : {}),
@@ -286,6 +292,13 @@ export class DualTrackScheduler {
     const existing = this.#sessions.get(sessionId);
     if (existing) {
       existing.offEvents?.();
+      if (existing.active && !existing.managedForegroundRun) {
+        existing.active = false;
+        this.#foregroundActiveCount = Math.max(
+          0,
+          this.#foregroundActiveCount - 1,
+        );
+      }
     }
     this.#foregroundLoop = loop;
     this.#foregroundSessionId = sessionId;
@@ -295,6 +308,10 @@ export class DualTrackScheduler {
       priority: "foreground",
       loop,
     });
+    if (loop.hasActiveTask) {
+      rec.active = true;
+      this.#foregroundActiveCount += 1;
+    }
     this.#sessions.set(sessionId, rec);
   }
 
@@ -322,9 +339,14 @@ export class DualTrackScheduler {
       };
     }
     const existing = this.#sessions.get(sessionId);
+    const isQueuedBackground = this.#backgroundQueue.some(
+      (entry) => entry.sessionId === sessionId,
+    );
     if (
       existing?.track === "background" ||
       this.#activeBackgroundIds.has(sessionId) ||
+      this.#knownBackgroundIds.has(sessionId) ||
+      isQueuedBackground ||
       sessionId.startsWith("bg_") ||
       sessionId.startsWith("bg-")
     ) {
@@ -338,7 +360,7 @@ export class DualTrackScheduler {
     if (
       this.#foregroundSessionId !== undefined &&
       this.#foregroundSessionId !== sessionId &&
-      this.#foregroundActiveCount > 0
+      this.foregroundActive
     ) {
       return {
         ok: false,
@@ -462,8 +484,11 @@ export class DualTrackScheduler {
 
     this.#foregroundLoop = loop;
     this.#foregroundSessionId = sessionId;
-    this.#foregroundActiveCount += 1;
-    rec.active = true;
+    rec.managedForegroundRun = true;
+    if (!rec.active) {
+      rec.active = true;
+      this.#foregroundActiveCount += 1;
+    }
     this.#recordDbSessionState(sessionId, {
       track: "foreground",
       priority: "foreground",
@@ -494,8 +519,14 @@ export class DualTrackScheduler {
         metrics: this.getSessionMetrics(sessionId)!,
       };
     } finally {
-      rec.active = false;
-      this.#foregroundActiveCount = Math.max(0, this.#foregroundActiveCount - 1);
+      rec.managedForegroundRun = false;
+      if (rec.active) {
+        rec.active = false;
+        this.#foregroundActiveCount = Math.max(
+          0,
+          this.#foregroundActiveCount - 1,
+        );
+      }
       this.releasePhysicalLease(sessionId);
       releaseChain();
     }
@@ -513,22 +544,45 @@ export class DualTrackScheduler {
     if (this.#closed) {
       return Promise.reject(new Error("DualTrackScheduler is closed"));
     }
+    const sessionId =
+      input.sessionId?.trim() ||
+      `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
     if (isPhysicalExecutorLike(input.executor)) {
-      const sid = input.sessionId?.trim() || "background";
       return Promise.reject(
         new BackgroundPhysicalLockError(
-          sid,
+          sessionId,
           "Physical desktop executor cannot be attached to a background worker track",
         ),
       );
     }
+    if (
+      sessionId === this.#foregroundSessionId &&
+      this.foregroundActive
+    ) {
+      return Promise.reject(
+        new BackgroundPhysicalLockError(
+          sessionId,
+          "Background worker cannot reuse active foreground sessionId",
+        ),
+      );
+    }
+    this.#knownBackgroundIds.add(sessionId);
+    const normalizedInput: BackgroundWorkerTaskInput = {
+      ...input,
+      sessionId,
+    };
 
     if (this.#activeBackgroundIds.size < this.#maxBackgroundWorkers) {
-      return this.#executeBackgroundTask(input);
+      return this.#executeBackgroundTask(normalizedInput);
     }
 
     return new Promise<DualTrackTaskResult>((resolve, reject) => {
-      this.#backgroundQueue.push({ input, resolve, reject });
+      this.#backgroundQueue.push({
+        sessionId,
+        input: normalizedInput,
+        resolve,
+        reject,
+      });
     });
   }
 
@@ -566,6 +620,7 @@ export class DualTrackScheduler {
     await Promise.allSettled(closes);
     this.#sessions.clear();
     this.#activeBackgroundIds.clear();
+    this.#knownBackgroundIds.clear();
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
     }
@@ -580,13 +635,14 @@ export class DualTrackScheduler {
       input.sessionId?.trim() || `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
     if (
       sessionId === this.#foregroundSessionId &&
-      this.#foregroundActiveCount > 0
+      this.foregroundActive
     ) {
       throw new BackgroundPhysicalLockError(
         sessionId,
         "Background worker cannot reuse active foreground sessionId",
       );
     }
+    this.#knownBackgroundIds.add(sessionId);
 
     const allowVirtualGui =
       input.allowVirtualGui ?? input.workerKind === "playwright";
@@ -718,7 +774,16 @@ export class DualTrackScheduler {
       completionTokensTotal: 0,
     };
     rec.offEvents = input.loop.on((evt) => {
-      if (evt.type === "fast_step") {
+      if (evt.type === "task.started") {
+        if (
+          input.track === "foreground" &&
+          !rec.managedForegroundRun &&
+          !rec.active
+        ) {
+          rec.active = true;
+          this.#foregroundActiveCount += 1;
+        }
+      } else if (evt.type === "fast_step") {
         if (rec.lastTtftMs === undefined && evt.ttftMs !== undefined) {
           rec.lastTtftMs = evt.ttftMs;
         }
@@ -731,6 +796,18 @@ export class DualTrackScheduler {
         rec.lastStatus = evt.status;
         if (evt.ttftMs !== undefined) {
           rec.lastTtftMs = evt.ttftMs;
+        }
+        if (
+          input.track === "foreground" &&
+          !rec.managedForegroundRun &&
+          rec.active
+        ) {
+          rec.active = false;
+          this.#foregroundActiveCount = Math.max(
+            0,
+            this.#foregroundActiveCount - 1,
+          );
+          rec.tasksCompleted += 1;
         }
       }
     });

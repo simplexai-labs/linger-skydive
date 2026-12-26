@@ -114,6 +114,7 @@ export interface ContextOverflowRecoveryInfo {
   readonly messages: readonly ChatMessage[];
   readonly gear: LiveGearKind;
   readonly attempt: number;
+  readonly sessionId?: string;
 }
 
 export type ContextOverflowRecoveryHandler = (
@@ -219,6 +220,7 @@ export interface LiveModelCallOptions {
   readonly priority?: SkydivePriority;
   readonly sessionId?: string;
   readonly onMetrics?: (metrics: LiveModelCallMetrics) => void;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
 }
 
 export interface LiveModelCallResult {
@@ -331,6 +333,7 @@ interface CallMetricsState {
   finishReason?: string;
   readonly priority: SkydivePriority;
   readonly sessionId: string;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
   startedAt: number;
 }
 
@@ -2068,6 +2071,9 @@ export class LiveModelClient implements LiveModel {
       priority: options?.priority ?? fallbackPriority,
       sessionId:
         sanitizeLiveAsciiHeaderField(options?.sessionId) || this.#sessionId,
+      ...(options?.onContextOverflow
+        ? { onContextOverflow: options.onContextOverflow }
+        : {}),
       startedAt: this.#clock(),
     };
   }
@@ -3025,13 +3031,16 @@ export class LiveModelClient implements LiveModel {
       ) {
         const errText = await response.text().catch(() => "");
         if (isContextOverflowErrorMessage(errText)) {
-          if (!didContextOverflowRetry && this.#onContextOverflow) {
-            const compacted = await this.#onContextOverflow({
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
               messages: activeMessages,
               gear,
               attempt: 0,
+              sessionId: callState.sessionId,
             });
             if (Array.isArray(compacted) && compacted.length > 0) {
               didContextOverflowRetry = true;
@@ -3560,13 +3569,16 @@ export class LiveModelClient implements LiveModel {
       ) {
         const errText = await response.text().catch(() => "");
         if (isContextOverflowErrorMessage(errText)) {
-          if (!didContextOverflowRetry && this.#onContextOverflow) {
-            const compacted = await this.#onContextOverflow({
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
               messages: activeMessages,
               gear,
               attempt: 0,
+              sessionId: callState.sessionId,
             });
             if (Array.isArray(compacted) && compacted.length > 0) {
               didContextOverflowRetry = true;
@@ -3645,7 +3657,7 @@ export class LiveModelClient implements LiveModel {
 
         currentBody = this.#buildOpenAiResponsesBody(
           cfg,
-          messages,
+          activeMessages,
           gear,
           omitReasoning,
           omitTextFormat,
@@ -4065,13 +4077,16 @@ export class LiveModelClient implements LiveModel {
       ) {
         const errText = await response.text().catch(() => "");
         if (isContextOverflowErrorMessage(errText)) {
-          if (!didContextOverflowRetry && this.#onContextOverflow) {
-            const compacted = await this.#onContextOverflow({
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
               messages: activeMessages,
               gear,
               attempt: 0,
+              sessionId: callState.sessionId,
             });
             if (Array.isArray(compacted) && compacted.length > 0) {
               didContextOverflowRetry = true;

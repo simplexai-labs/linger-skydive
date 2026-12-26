@@ -1403,6 +1403,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private let roiPublishGate = NSLock()
     /// Test hook simulating an active `SCStream.stopCapture()` invocation in headless unit tests [Round-2 P1-7].
     var simulatedStreamStopHookForTesting: (@Sendable () async throws -> Void)?
+    /// Test hook bypassing live ScreenCaptureKit display capture in `peekSecondaryDisplayStatic` for unit tests.
+    var secondaryStaticPeekMockForTesting: (@Sendable (_ displayID: CGDirectDisplayID, _ requestId: String, _ tier: TileBudgetTier) -> (jpeg: Data, width: Int, height: Int, rect: CGRect, scale: Double)?)?
 
     /// Leak-proof once-only token tracking an in-flight still/ROI capture (`SCScreenshotManager`).
     /// Guarantees `inFlightCaptureCount` decrements even if a framework callback is dropped on teardown [D4-08].
@@ -3137,6 +3139,90 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard let (primaryDisplayID, displays, fps, showCursor, capturedPowerGen, epoch,
                        parentPID, capturedExclusions) = context else {
                 inFlightToken.complete()
+                return
+            }
+            if let mockHook = self.secondaryStaticPeekMockForTesting,
+               let mocked = mockHook(displayID, requestId, tier) {
+                defer { inFlightToken.complete() }
+                let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+                let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
+                let frontAfter = self.readFrontmostAndCursor()
+                let effectiveDisplays = displays.isEmpty
+                    ? [
+                        DisplayDescriptor(displayId: primaryDisplayID, rect: [0, 0, 1440, 900], scale: 2.0, isActive: true),
+                        DisplayDescriptor(
+                            displayId: displayID,
+                            rect: [
+                                Double(mocked.rect.origin.x),
+                                Double(mocked.rect.origin.y),
+                                Double(mocked.rect.width),
+                                Double(mocked.rect.height),
+                            ],
+                            scale: mocked.scale,
+                            isActive: false
+                        ),
+                    ]
+                    : displays
+                _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
+                    let pub = self.stateLock.withLock { () -> (UInt32, UInt64)? in
+                        guard self.isRunning, !self.isHibernatedState,
+                              self.powerGeneration == capturedPowerGen,
+                              self.streamEpoch == epoch,
+                              self.composerGate.accepts(captureMonoMs),
+                              self.lastSuppressedReason == nil else { return nil }
+                        return (self.nextMediaSeqLocked(), self.frameFence.currentSnapshot().frameGen)
+                    }
+                    guard let (allocatedSeq, fGen) = pub else { return false }
+                    let displayJSON: [JSONValue] = effectiveDisplays.map { d in
+                        .object([
+                            "display_id": .int(Int64(d.displayId)),
+                            "rect": .array(d.rect.map { .double($0) }),
+                            "scale": .double(d.scale),
+                            "is_active": .bool(d.displayId == primaryDisplayID),
+                        ])
+                    }
+                    let sourcePixelW = max(mocked.width, Int((Double(mocked.rect.width) * mocked.scale).rounded()))
+                    let sourcePixelH = max(mocked.height, Int((Double(mocked.rect.height) * mocked.scale).rounded()))
+                    var meta: [String: JSONValue] = [
+                        "seq": .int(Int64(allocatedSeq)),
+                        "frame_gen": .int(Int64(fGen)),
+                        "display_id": .int(Int64(displayID)),
+                        "primary_display_id": .int(Int64(primaryDisplayID)),
+                        "peek_static": .bool(true),
+                        "request_id": .string(requestId),
+                        "width": .int(Int64(mocked.width)),
+                        "height": .int(Int64(mocked.height)),
+                        "source_width": .int(Int64(sourcePixelW)),
+                        "source_height": .int(Int64(sourcePixelH)),
+                        "scale": .double(mocked.scale),
+                        "active_display_rect": .array([
+                            .double(Double(mocked.rect.origin.x)),
+                            .double(Double(mocked.rect.origin.y)),
+                            .double(Double(mocked.rect.width)),
+                            .double(Double(mocked.rect.height)),
+                        ]),
+                        "displays": .array(displayJSON),
+                        "cursor": .object([
+                            "x": .double(Double(frontAfter.cursor.x)),
+                            "y": .double(Double(frontAfter.cursor.y)),
+                        ]),
+                        "secure_input": .bool(false),
+                        "capture_monotonic_ms": .double(captureMonoMs),
+                        "capture_ntp_ms": .double(captureNtpMs),
+                        "tile_budget_tier": .string(tier.rawValue),
+                        "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: mocked.width, height: mocked.height))),
+                    ]
+                    capturedExclusions.stamp(&meta)
+                    if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
+                    if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
+                    completion?(mocked.jpeg, meta, allocatedSeq)
+                    if let secondaryHandler = self.onSecondaryPeekFrameReady {
+                        secondaryHandler(mocked.jpeg, meta, allocatedSeq)
+                    } else {
+                        self.onFrameReady?(mocked.jpeg, meta, allocatedSeq)
+                    }
+                    return true
+                }
                 return
             }
             guard CGPreflightScreenCaptureAccess() else {

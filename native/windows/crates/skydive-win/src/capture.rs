@@ -34,6 +34,7 @@ pub const VISION_SHM_MAX_BYTES: usize = 4 * 1024 * 1024;
 const VISION_SHM_DEFAULT_SLOTS: usize = 4;
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+#[cfg(test)]
 const FILE_MAP_READ: u32 = 0x0004;
 
 #[link(name = "kernel32")]
@@ -46,7 +47,7 @@ extern "system" {
         dwmaximumsizelow: u32,
         lpname: *const u16,
     ) -> *mut core::ffi::c_void;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn OpenFileMappingW(
         dwdesiredaccess: u32,
         binherithandle: i32,
@@ -72,7 +73,6 @@ pub struct VisionShmDescriptor {
 }
 
 impl VisionShmDescriptor {
-    #[allow(dead_code)]
     pub fn to_json_value(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
@@ -210,7 +210,13 @@ impl VisionShmStagingRing {
     }
 }
 
-fn env_vision_shm_enabled() -> bool {
+impl Default for VisionShmStagingRing {
+    fn default() -> Self {
+        Self::new(VISION_SHM_DEFAULT_SLOTS)
+    }
+}
+
+pub fn env_vision_shm_enabled() -> bool {
     std::env::var("SKYDIVE_VISION_SHM")
         .map(|v| {
             matches!(
@@ -302,7 +308,6 @@ impl Capture {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_vision_shm_enabled(&mut self, enabled: bool) {
         self.vision_shm_enabled = enabled;
         if !enabled {
@@ -310,12 +315,10 @@ impl Capture {
         }
     }
 
-    #[allow(dead_code)]
     pub fn vision_shm_enabled(&self) -> bool {
         self.vision_shm_enabled
     }
 
-    #[allow(dead_code)]
     pub fn stage_vision_shm(
         &mut self,
         jpeg: &[u8],
@@ -328,12 +331,10 @@ impl Capture {
         self.vision_shm_ring.stage(jpeg, width, height)
     }
 
-    #[allow(dead_code)]
     pub fn last_capture_is_fresh(&self) -> bool {
         self.last_frame_fresh
     }
 
-    #[allow(dead_code)]
     pub fn last_captured_at(&self) -> Option<Instant> {
         self.last_captured_at
     }

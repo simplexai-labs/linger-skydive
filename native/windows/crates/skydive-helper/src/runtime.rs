@@ -21,6 +21,85 @@ pub fn monotonic_ms() -> f64 {
     ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_CAPTURE_STAMP_OVERRIDE: std::cell::Cell<Option<(bool, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn clear_runtime_capture_stamp() {
+    #[cfg(windows)]
+    {
+        let _ = skydive_win::take_last_capture_stamp();
+    }
+}
+
+fn take_runtime_capture_stamp() -> Option<(bool, Instant)> {
+    #[cfg(all(windows, test))]
+    if let Some(stamp) = TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.take()) {
+        return Some(stamp);
+    }
+    #[cfg(windows)]
+    {
+        return skydive_win::take_last_capture_stamp();
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn compute_capture_monotonic_ms(
+    fallback_mono_ms: f64,
+    stamp: Option<(bool, Instant)>,
+    now_mono_ms: f64,
+    now_instant: Instant,
+) -> (f64, bool) {
+    if let Some((is_fresh, captured_at)) = stamp {
+        let age_ms = now_instant
+            .checked_duration_since(captured_at)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        ((now_mono_ms - age_ms).max(0.0), is_fresh)
+    } else {
+        (fallback_mono_ms, true)
+    }
+}
+
+#[cfg(windows)]
+struct VisionShmSessionState {
+    enabled: bool,
+    ring: skydive_win::capture::VisionShmStagingRing,
+}
+
+#[cfg(windows)]
+impl Default for VisionShmSessionState {
+    fn default() -> Self {
+        Self {
+            enabled: skydive_win::capture::env_vision_shm_enabled(),
+            ring: skydive_win::capture::VisionShmStagingRing::default(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl VisionShmSessionState {
+    fn stage(
+        &mut self,
+        jpeg: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<skydive_win::capture::VisionShmDescriptor> {
+        if !self.enabled {
+            return None;
+        }
+        self.ring.stage(jpeg, width, height)
+    }
+
+    fn clear(&mut self) {
+        self.ring.clear();
+    }
+}
+
 const DOUBLE_ESCAPE_WINDOW_MS: f64 = 450.0;
 
 fn paint_delay(d: &Value) -> Duration {
@@ -191,6 +270,8 @@ struct Session {
     last_escape_mono_ms: Option<f64>,
     pending_confirm: Option<PendingConfirm>,
     approved_guardian: Option<ApprovedGuardian>,
+    #[cfg(windows)]
+    vision_shm: VisionShmSessionState,
 }
 
 impl Session {
@@ -224,6 +305,8 @@ impl Session {
         self.has_held_inputs = false;
         self.tts_speaking = false;
         self.last_escape_mono_ms = None;
+        #[cfg(windows)]
+        self.vision_shm.clear();
         Ok(())
     }
 
@@ -674,8 +757,16 @@ impl Session {
         w: &mut Wire<impl Write>,
         request: &Value,
     ) -> Result<()> {
+        clear_runtime_capture_stamp();
         let capture_started = monotonic_ms();
         let f = b.capture()?;
+        let capture_stamp = take_runtime_capture_stamp();
+        let (capture_mono_ms, frame_is_fresh) = compute_capture_monotonic_ms(
+            capture_started,
+            capture_stamp,
+            monotonic_ms(),
+            Instant::now(),
+        );
         self.safe(&f)?;
         if self.privacy_suppressed {
             self.privacy_suppressed = false;
@@ -733,9 +824,17 @@ impl Session {
             "active_display_rect":f.rect,"displays":displays,
             "width":image.width,"height":image.height,"scale":f.scale,"cursor":{"x":f.cursor[0],"y":f.cursor[1]},
             "capture_pid":f.pid,"frontmost_bundle_id":f.app_id,"capture_bundle_id":f.app_id,
-            "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_started,"tile_count":image.tiles,
+            "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_mono_ms,"tile_count":image.tiles,
             "tile_budget_tier":if inspect{"inspect"}else{"standard"}
         });
+        #[cfg(windows)]
+        if frame_is_fresh && roi.is_none() {
+            if let Some(desc) = self.vision_shm.stage(&image.jpeg, image.width, image.height) {
+                meta["vision_shm"] = desc.to_json_value();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = frame_is_fresh;
         if !other_display_windows.is_empty() {
             meta["other_display_windows"] = json!(other_display_windows);
         }
@@ -2739,5 +2838,94 @@ mod tests {
             .collect();
         assert_eq!(frame_metas.first().unwrap()["data"]["exclusion_epoch"], 0);
         assert_eq!(frame_metas.last().unwrap()["data"]["exclusion_epoch"], 4);
+    }
+
+    #[test]
+    fn compute_capture_monotonic_ms_preserves_stale_cached_timestamp() {
+        let now_inst = Instant::now();
+        let now_ms = 2_000.0;
+        let fallback = 1_990.0;
+
+        // No stamp -> falls back to capture_started, treated as fresh
+        assert_eq!(
+            compute_capture_monotonic_ms(fallback, None, now_ms, now_inst),
+            (fallback, true)
+        );
+
+        // Stale cached frame captured 450 ms earlier -> preserves ~1_550.0 ms and is_fresh=false
+        let stale_inst = now_inst - Duration::from_millis(450);
+        let (ts, is_fresh) =
+            compute_capture_monotonic_ms(fallback, Some((false, stale_inst)), now_ms, now_inst);
+        assert!(!is_fresh);
+        assert!((ts - 1_550.0).abs() < 0.01, "expected ~1550ms, got {ts}");
+
+        // Fresh frame captured 2 ms earlier -> ~1_998.0 ms and is_fresh=true
+        let fresh_inst = now_inst - Duration::from_millis(2);
+        let (ts2, is_fresh2) =
+            compute_capture_monotonic_ms(fallback, Some((true, fresh_inst)), now_ms, now_inst);
+        assert!(is_fresh2);
+        assert!((ts2 - 1_998.0).abs() < 0.01, "expected ~1998ms, got {ts2}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_observe_propagates_stamped_timestamp_and_stages_vision_shm_only_when_fresh() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.active(true).unwrap();
+
+        let mut s = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        s.vision_shm.enabled = true;
+
+        let mut wire_buf: Vec<u8> = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut wire_buf,
+                seq: 0,
+            };
+
+            // Anchor process monotonic ORIGIN before capturing timestamps (as in real runtime).
+            let _ = monotonic_ms();
+            let stale_inst = Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            let fresh_inst = Instant::now();
+
+            // 1. Fresh capture: emits vision_shm metadata with Local\sv_in_... name
+            TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((true, fresh_inst))));
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+
+            // 2. Stale cached fallback (is_fresh=false, captured 80ms earlier): preserves older timestamp and omits vision_shm
+            TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, stale_inst))));
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        }
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let metas: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .collect();
+        assert_eq!(metas.len(), 2);
+
+        let m_fresh = &metas[0]["data"];
+        let shm = &m_fresh["vision_shm"];
+        let shm_name = shm["name"].as_str().expect("fresh frame must attach vision_shm.name");
+        assert!(skydive_win::capture::is_valid_win_shm_name(shm_name));
+        assert!(shm_name.starts_with("Local\\sv_in_"));
+        assert_eq!(shm["fmt"], "jpeg");
+        assert!(shm["len"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(shm["width"], m_fresh["width"]);
+        assert_eq!(shm["height"], m_fresh["height"]);
+
+        let m_stale = &metas[1]["data"];
+        assert!(m_stale.get("vision_shm").is_none(), "stale cached frame must not re-stage vision_shm");
+        let fresh_ts = m_fresh["capture_monotonic_ms"].as_f64().unwrap();
+        let stale_ts = m_stale["capture_monotonic_ms"].as_f64().unwrap();
+        assert!(
+            stale_ts < fresh_ts - 50.0,
+            "stale frame timestamp ({stale_ts}) must reflect original older capture vs fresh ({fresh_ts})"
+        );
     }
 }

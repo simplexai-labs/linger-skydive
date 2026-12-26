@@ -21,8 +21,17 @@ import {
 } from "../packages/core/src/live/frames.js";
 import { parseLiveCommand } from "../packages/core/src/live/grammar.js";
 import { LiveLoop } from "../packages/core/src/live/loop.js";
+import { LiveSkydiveHost } from "../packages/core/src/live/host.js";
 import { CompanionExecutor } from "../packages/core/src/live/companion-executor.js";
 import { SlowGear } from "../packages/core/src/live/slow-gear.js";
+import { createInMemoryCompanionTransportPair } from "../packages/core/src/transport/companion-transport.js";
+import {
+  BINARY_KIND_JPEG,
+  type AxElementsData,
+  type ComputerCommandsData,
+  type MediaFrameMetaData,
+  type SessionLeaseData,
+} from "../packages/core/src/protocol/types.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -34,12 +43,6 @@ import type {
   LiveModel,
   LiveSlowCompletion,
 } from "../packages/core/src/live/types.js";
-import type {
-  AxElementsData,
-  ComputerCommandsData,
-  MediaFrameMetaData,
-  SessionLeaseData,
-} from "../packages/core/src/protocol/types.js";
 
 function createTestJpeg(width: number, height: number, seed = 17): Uint8Array {
   const rgba = new Uint8Array(width * height * 4);
@@ -607,5 +610,164 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(executor.isDisplayLocked).toBe(false);
     expect(executor.lockedDisplayId).toBeUndefined();
     executor.dispose();
+  });
+
+  it("LiveSkydiveHost ignores peek_static frames for primary frameStore, composition, and #lastPointerLanding", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+
+    const peekEvents: Array<{
+      readonly seq: number;
+      readonly meta: MediaFrameMetaData;
+    }> = [];
+    let turnStep = 0;
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      modelAdapter: {
+        id: "peek-static-mock",
+        supportsNativeTools: false,
+        supportsStreaming: true,
+        supportsVision: true,
+        async *planStream() {
+          if (turnStep++ === 0) {
+            yield 'click 200 150 left\ndone "clicked"\n';
+          } else {
+            yield 'done "done"\n';
+          }
+        },
+        async plan() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"ok"}',
+          };
+        },
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          const now = Date.now();
+          if (cmd.kind === "gui") {
+            return {
+              command: cmd,
+              ok: true,
+              landing: [200, 150],
+              settledFrameSeq: 2,
+              startedAt: now,
+              finishedAt: now,
+            };
+          }
+          return {
+            command: cmd,
+            ok: true,
+            startedAt: now,
+            finishedAt: now,
+          };
+        },
+      },
+    });
+    host.on("peekFrame", (completed: { seq: number; meta: MediaFrameMetaData }) => {
+      peekEvents.push({ seq: completed.seq, meta: completed.meta });
+    });
+
+    await host.start();
+    const companion = createCompanionClient();
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9001,
+      capabilities: [],
+    });
+
+    try {
+      // 1. Primary frame seq=1 establishes primary Display 1 state.
+      const primaryMeta1: MediaFrameMetaData = {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        active_display_rect: [0, 0, 1280, 720],
+        width: 1280,
+        height: 720,
+        scale: 2,
+        displays: [
+          { display_id: 1, rect: [0, 0, 1280, 720], scale: 2, is_active: true },
+          { display_id: 2, rect: [1280, 0, 1920, 1080], scale: 1, is_active: false },
+        ],
+        frontmost_bundle_id: "com.apple.calculator",
+        frontmost_app: "Calculator",
+        capture_pid: 4242,
+        capture_bundle_id: "com.apple.calculator",
+        cursor: { x: 100, y: 100 },
+      };
+      companion.sendEnvelope("media.frame.meta", primaryMeta1);
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        1,
+        createTestJpeg(1280, 720, 11),
+      );
+      await new Promise<void>((r) => setTimeout(r, 15));
+      expect(host.frameStore.latest()?.seq).toBe(1);
+      expect(host.composition.activeDisplayId).toBe(1);
+
+      // 2. Execute a click turn so LiveSkydiveHost arms #lastPointerLanding ([200, 150], minFrameSeq: 2).
+      const turn = await host.runTurn("Click target");
+      expect(turn.ok).toBe(true);
+
+      // 3. Emit a secondary static peek frame (seq=2, peek_static=true, display_id=2).
+      //    Must emit `peekFrame` WITHOUT mutating frameStore.latest(), composition, or consuming #lastPointerLanding!
+      const peekMeta2: MediaFrameMetaData = {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 2,
+        active_display_rect: [1280, 0, 1920, 1080],
+        width: 1920,
+        height: 1080,
+        scale: 1,
+        displays: primaryMeta1.displays,
+        cursor: { x: 100, y: 100 },
+        peek_static: true,
+        request_id: "peek-static-host-1",
+      };
+      companion.sendEnvelope("media.frame.meta", peekMeta2);
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        2,
+        createTestJpeg(1920, 1080, 22),
+      );
+      await new Promise<void>((r) => setTimeout(r, 15));
+
+      expect(peekEvents).toHaveLength(1);
+      expect(peekEvents[0]?.seq).toBe(2);
+      expect(peekEvents[0]?.meta.peek_static).toBe(true);
+      expect(host.frameStore.latest()?.seq).toBe(1);
+      expect(host.composition.activeDisplayId).toBe(1);
+
+      // 4. Subsequent primary frame seq=3 MUST still receive the untouched #lastPointerLanding crosshair stamp!
+      const primaryMeta3: MediaFrameMetaData = {
+        ...primaryMeta1,
+        seq: 3,
+      };
+      companion.sendEnvelope("media.frame.meta", primaryMeta3);
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        3,
+        createTestJpeg(1280, 720, 33),
+      );
+      await new Promise<void>((r) => setTimeout(r, 15));
+
+      const latest = host.frameStore.latest();
+      expect(latest?.companionSeq).toBe(3);
+      expect(latest?.pointerMarker).toEqual([200, 150]);
+    } finally {
+      await host.stop("shutdown");
+    }
   });
 });

@@ -782,7 +782,13 @@ export class LiveSkydiveHost extends EventEmitter {
       onFailover: () => {
         this.#metrics.recordFailoverSwitch();
       },
-      onContextOverflow: () => {
+      onContextOverflow: (info) => {
+        if (
+          info.sessionId !== undefined &&
+          info.sessionId !== this.#sessionId
+        ) {
+          return undefined;
+        }
         if (!this.#loop.ledger.compactForContextOverflow()) {
           return undefined;
         }
@@ -3267,6 +3273,8 @@ export class LiveSkydiveHost extends EventEmitter {
     messages: ChatMessage[],
     signal: AbortSignal,
     options?: LiveModelCallOptions,
+    onBaseHandle?: (handle: LiveModelStreamHandle) => void,
+    onFirstChunk?: () => void,
   ): AsyncIterable<string> {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
@@ -3509,6 +3517,9 @@ export class LiveSkydiveHost extends EventEmitter {
         priority: options?.priority ?? "foreground",
         sessionId: options?.sessionId ?? this.#sessionId,
         ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
+        ...(options?.onContextOverflow
+          ? { onContextOverflow: options.onContextOverflow }
+          : {}),
       });
       if (
         typeof baseIterable === "object" &&
@@ -3516,8 +3527,12 @@ export class LiveSkydiveHost extends EventEmitter {
         "done" in baseIterable
       ) {
         baseStreamHandle = baseIterable;
+        onBaseHandle?.(baseIterable);
       }
       for await (const delta of baseIterable) {
+        if (delta.trim().length > 0) {
+          onFirstChunk?.();
+        }
         if (this.#fastStepPreempted) {
           stepAbort.abort();
           return;
@@ -3536,8 +3551,9 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       }
       if (buffer.trim().length > 0) {
-        const effectiveFinishReason =
-          baseStreamHandle?.metrics.finishReason ?? baseModel.lastFinishReason;
+        const effectiveFinishReason = baseStreamHandle
+          ? baseStreamHandle.metrics.finishReason
+          : baseModel.lastFinishReason;
         if (effectiveFinishReason === "length") {
           this.#fastStepStreamPreempted = true;
           this.#logger.warn("skydive.live.truncated_tail_dropped", {
@@ -3613,28 +3629,102 @@ export class LiveSkydiveHost extends EventEmitter {
         signal: AbortSignal,
         options?: LiveModelCallOptions,
       ): LiveModelStreamHandle => {
+        const callStartedAt = this.#clock();
+        const priority = options?.priority ?? "foreground";
+        const sessionId = options?.sessionId ?? this.#sessionId;
         let latestMetrics: LiveModelCallMetrics = {
           elapsedMs: 0,
-          priority: options?.priority ?? "foreground",
-          sessionId: options?.sessionId ?? this.#sessionId,
+          priority,
+          sessionId,
         };
+        let firstChunkTtftMs: number | undefined;
+        let capturedHandle: LiveModelStreamHandle | undefined;
+        let metricsCallbackFired = false;
         let resolveDone!: (m: LiveModelCallMetrics) => void;
         const done = new Promise<LiveModelCallMetrics>((resolve) => {
           resolveDone = resolve;
         });
         const effOpts: LiveModelCallOptions = {
-          priority: options?.priority ?? "foreground",
-          sessionId: options?.sessionId ?? this.#sessionId,
+          priority,
+          sessionId,
+          ...(options?.onContextOverflow
+            ? { onContextOverflow: options.onContextOverflow }
+            : {}),
           onMetrics: (m) => {
+            metricsCallbackFired = true;
             latestMetrics = m;
             options?.onMetrics?.(m);
           },
         };
-        const iter = this.#guardedStreamFast(baseModel, messages, signal, effOpts);
+        const iter = this.#guardedStreamFast(
+          baseModel,
+          messages,
+          signal,
+          effOpts,
+          (handle) => {
+            capturedHandle = handle;
+          },
+          () => {
+            if (firstChunkTtftMs === undefined) {
+              firstChunkTtftMs =
+                capturedHandle?.metrics.ttftMs ??
+                Math.max(0, Math.round(this.#clock() - callStartedAt));
+              if (latestMetrics.ttftMs === undefined) {
+                latestMetrics = {
+                  ...latestMetrics,
+                  ttftMs: firstChunkTtftMs,
+                };
+              }
+            }
+          },
+        );
+        const clock = this.#clock;
         const wrapped = (async function* (): AsyncIterable<string> {
           try {
             yield* iter;
           } finally {
+            if (capturedHandle) {
+              let settledHandleMetrics: LiveModelCallMetrics | undefined;
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([
+                capturedHandle.done
+                  .then((m) => {
+                    settledHandleMetrics = m;
+                  })
+                  .catch(() => undefined),
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 15);
+                  timer.unref?.();
+                }),
+              ]);
+              if (timer !== undefined) clearTimeout(timer);
+              const handleMetrics =
+                settledHandleMetrics ?? capturedHandle.metrics;
+              if (!metricsCallbackFired || latestMetrics.ttftMs === undefined) {
+                const resolvedTtft =
+                  handleMetrics.ttftMs ??
+                  latestMetrics.ttftMs ??
+                  firstChunkTtftMs;
+                latestMetrics = {
+                  ...handleMetrics,
+                  ...(resolvedTtft !== undefined
+                    ? { ttftMs: resolvedTtft }
+                    : {}),
+                };
+              }
+            } else if (
+              latestMetrics.ttftMs === undefined &&
+              firstChunkTtftMs !== undefined
+            ) {
+              latestMetrics = {
+                ...latestMetrics,
+                ttftMs: firstChunkTtftMs,
+                elapsedMs: Math.max(
+                  latestMetrics.elapsedMs,
+                  Math.round(clock() - callStartedAt),
+                ),
+              };
+            }
             resolveDone(latestMetrics);
           }
         })();
@@ -3657,6 +3747,9 @@ export class LiveSkydiveHost extends EventEmitter {
           priority: options?.priority ?? "foreground",
           sessionId: options?.sessionId ?? this.#sessionId,
           ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
+          ...(options?.onContextOverflow
+            ? { onContextOverflow: options.onContextOverflow }
+            : {}),
         }),
       prefill: (
         messages: ChatMessage[],
@@ -4983,6 +5076,19 @@ export class LiveSkydiveHost extends EventEmitter {
           return;
         }
 
+        if (msg.data.peek_static === true) {
+          this.#executor.onFrameMeta(msg.data);
+          this.#frameRing.pushMeta(msg.data, msg.ts);
+
+          const completed = this.#frameRing.latestComplete(
+            (f) => f.seq === msg.data.seq,
+          );
+          if (completed) {
+            this.#ingestCompleteCompanionFrame(completed);
+          }
+          break;
+        }
+
         const isPrivacyProtected =
           Boolean(msg.data.secure_input) ||
           isProtectedBundleId(msg.data.frontmost_bundle_id) ||
@@ -5589,6 +5695,10 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #ingestCompleteCompanionFrame(completed: CompleteFrame): void {
     if (this.#retiring) return;
+    if (completed.meta.peek_static === true) {
+      this.emit("peekFrame", completed);
+      return;
+    }
     if (completed.seq === this.#lastIngestedCompanionSeq) return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {

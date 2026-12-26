@@ -546,9 +546,21 @@ const SANDBOX_HELPERS_SOURCE = `
   globalThis.data = parsedInput;
 
   if (__hasFsBridge && typeof __fsBridgeFn === "function") {
+    const __hostReadText = __fsBridgeFn;
     globalThis.fs = Object.freeze({
       readText(relPath) {
-        return __fsBridgeFn(String(relPath ?? ""));
+        const pathStr = String(relPath ?? "");
+        return new Promise((resolve, reject) => {
+          try {
+            __hostReadText(
+              pathStr,
+              (text) => resolve(String(text ?? "")),
+              (errMsg) => reject(new Error(String(errMsg || "fs_read_denied"))),
+            );
+          } catch (_err) {
+            reject(new Error("fs_read_denied"));
+          }
+        });
       },
     });
   }
@@ -590,16 +602,18 @@ function createRpcBridge() {
     const entry = pending.get(msg.id);
     if (!entry) return;
     pending.delete(msg.id);
-    if (msg.ok) entry.resolve(msg.text);
-    else entry.reject(new Error(msg.error || "fs_read_denied"));
+    try {
+      if (msg.ok) entry.onOk(String(msg.text ?? ""));
+      else entry.onErr(String(msg.error || "fs_read_denied"));
+    } catch {
+      // Never propagate sandbox callback faults into host listener.
+    }
   });
   return Object.freeze(
-    Object.setPrototypeOf((relPath) => {
+    Object.setPrototypeOf((relPath, onOk, onErr) => {
       const id = ++reqSeq;
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        parentPort.postMessage({ kind: "fs_read_req", id, relPath: String(relPath ?? "") });
-      });
+      pending.set(id, { onOk, onErr });
+      parentPort.postMessage({ kind: "fs_read_req", id, relPath: String(relPath ?? "") });
     }, null),
   );
 }
@@ -809,6 +823,7 @@ async function runInProcessVm(params: {
 }): Promise<PtcExecutionResult> {
   const startedAt = performance.now();
   let collectLogs: () => string[] = () => [];
+  let disposed = false;
   try {
     const sandbox = Object.create(null) as Record<string, unknown>;
     const context = vm.createContext(sandbox, {
@@ -821,24 +836,53 @@ async function runInProcessVm(params: {
     }).runInContext(context, { timeout: 500 }) as (
       inputJson: string | undefined,
       hasFsBridge: boolean,
-      fsBridgeFn?: (relPath: string) => Promise<string>,
+      fsBridgeFn?: (
+        relPath: string,
+        onOk: (text: string) => void,
+        onErr: (error: string) => void,
+      ) => void,
     ) => () => string[];
 
     const hasFsBridge = params.allowedReadRoot !== undefined;
     const bridge = hasFsBridge
       ? Object.freeze(
-          Object.setPrototypeOf(async (relPath: string): Promise<string> => {
-            const res = await readGatedFileForPtc({
-              relPath,
-              allowedReadRoot: params.allowedReadRoot!,
-              safetyGate: params.safetyGate,
-              mode: params.mode,
-            });
-            if (!res.ok) {
-              throw new Error(res.error);
-            }
-            return res.text;
-          }, null),
+          Object.setPrototypeOf(
+            (
+              relPath: string,
+              onOk: (text: string) => void,
+              onErr: (error: string) => void,
+            ): void => {
+              if (disposed) return;
+              void readGatedFileForPtc({
+                relPath,
+                allowedReadRoot: params.allowedReadRoot!,
+                safetyGate: params.safetyGate,
+                mode: params.mode,
+              }).then(
+                (res) => {
+                  if (disposed) return;
+                  try {
+                    if (res.ok) {
+                      onOk(String(res.text));
+                    } else {
+                      onErr(String(res.error));
+                    }
+                  } catch {
+                    // Ignore sandbox callback disposal/errors.
+                  }
+                },
+                (err: unknown) => {
+                  if (disposed) return;
+                  try {
+                    onErr(err instanceof Error ? err.message : String(err));
+                  } catch {
+                    // Ignore sandbox callback disposal/errors.
+                  }
+                },
+              );
+            },
+            null,
+          ),
         )
       : undefined;
 
@@ -940,6 +984,8 @@ async function runInProcessVm(params: {
       ...(timedOut ? { timedOut: true } : {}),
       durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     };
+  } finally {
+    disposed = true;
   }
 }
 

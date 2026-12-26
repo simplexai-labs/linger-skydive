@@ -684,20 +684,48 @@ export class LiveLoop {
       get lastStepPreempted(): boolean | undefined {
         return baseModel.lastStepPreempted;
       },
-      streamFast: (messages, signal) =>
+      streamFast: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
         ext.streamFast(messages, signal, {
-          priority: this.#priority,
-          sessionId: this.#sessionId,
+          priority: options?.priority ?? this.#priority,
+          sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.onContextOverflow
+            ? { onContextOverflow: options.onContextOverflow }
+            : {}),
           onMetrics: (metrics) => {
             this.#lastCallMetrics = metrics;
+            options?.onMetrics?.(metrics);
           },
         }),
-      completeSlow: (messages, signal) =>
+      completeSlow: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
         ext.completeSlow(messages, signal, {
-          priority: this.#priority,
-          sessionId: this.#sessionId,
+          priority: options?.priority ?? this.#priority,
+          sessionId: options?.sessionId ?? this.#sessionId,
+          onContextOverflow:
+            options?.onContextOverflow ??
+            ((info) => {
+              if (
+                info.sessionId !== undefined &&
+                info.sessionId !== this.#sessionId
+              ) {
+                return undefined;
+              }
+              if (!this.#ledger.compactForContextOverflow()) {
+                return undefined;
+              }
+              this.#metrics?.increment("evictions");
+              return this.#ledger.currentRequestMessages();
+            }),
           onMetrics: (metrics) => {
             this.#lastCallMetrics = metrics;
+            options?.onMetrics?.(metrics);
           },
         }),
       prefill: (messages, signal) =>
@@ -3551,6 +3579,8 @@ export class LiveLoop {
     let abortedMidStream = false;
     let stepCallMetrics: LiveModelCallMetrics | undefined;
     let stepStreamHandle: LiveModelStreamHandle | undefined;
+    let firstVisibleDeltaTtftMs: number | undefined;
+    const stepCallStartedAt = this.#clock();
 
     this.#metrics?.increment("dualGearTurns");
 
@@ -3565,11 +3595,13 @@ export class LiveLoop {
         signal.addEventListener("abort", onParentSignalAbort, { once: true });
       }
       let earlyStopStream = false;
+      let didInlineOverflowCompact = false;
       let activeIterator: AsyncIterator<string> | undefined;
       streamError = undefined;
       abortedMidStream = false;
       stepCallMetrics = undefined;
       stepStreamHandle = undefined;
+      firstVisibleDeltaTtftMs = undefined;
       abortStreamForTerminalCommand = (): void => {
         if (earlyStopStream) return;
         earlyStopStream = true;
@@ -3586,6 +3618,22 @@ export class LiveLoop {
           {
             priority: this.#priority,
             sessionId: this.#sessionId,
+            onContextOverflow: (info) => {
+              if (
+                (info.sessionId !== undefined &&
+                  info.sessionId !== this.#sessionId) ||
+                overflowAttempt !== 0 ||
+                didInlineOverflowCompact ||
+                results.length > 0 ||
+                waitCount > 0 ||
+                !this.#ledger.compactForContextOverflow()
+              ) {
+                return undefined;
+              }
+              didInlineOverflowCompact = true;
+              this.#metrics?.increment("evictions");
+              return this.#ledger.currentRequestMessages();
+            },
             onMetrics: (m) => {
               stepCallMetrics = m;
               this.#lastCallMetrics = m;
@@ -3608,19 +3656,44 @@ export class LiveLoop {
               if (!earlyStopStream) {
                 abortedMidStream = true;
               }
-              void iterator.return?.().catch(() => {});
               break;
             }
             if (next.done) break;
             const delta = next.value;
             if (delta) {
+              if (
+                firstVisibleDeltaTtftMs === undefined &&
+                delta.trim().length > 0
+              ) {
+                firstVisibleDeltaTtftMs = Math.max(
+                  0,
+                  Math.round(this.#clock() - stepCallStartedAt),
+                );
+              }
               rawChunks.push(delta);
               enqueue(parser.feed(delta));
             }
           }
         } finally {
-          if (signal.aborted || earlyStopStream) {
-            void iterator.return?.().catch(() => {});
+          if (signal.aborted || earlyStopStream || stepStreamAc.signal.aborted) {
+            const settlePromises: Array<Promise<unknown>> = [];
+            if (iterator.return) {
+              settlePromises.push(iterator.return().catch(() => undefined));
+            }
+            if (stepStreamHandle?.done) {
+              settlePromises.push(stepStreamHandle.done.catch(() => undefined));
+            }
+            if (settlePromises.length > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([
+                Promise.allSettled(settlePromises),
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 25);
+                  timer.unref?.();
+                }),
+              ]);
+              if (timer !== undefined) clearTimeout(timer);
+            }
           }
         }
       } catch (err) {
@@ -3630,6 +3703,7 @@ export class LiveLoop {
           abortedMidStream = true;
         } else if (
           err instanceof ContextOverflowError &&
+          !didInlineOverflowCompact &&
           overflowAttempt === 0 &&
           results.length === 0 &&
           waitCount === 0 &&
@@ -3663,11 +3737,40 @@ export class LiveLoop {
 
     const resolvedCallMetrics =
       stepCallMetrics ?? stepStreamHandle?.metrics ?? undefined;
-    if (resolvedCallMetrics) {
-      this.#lastCallMetrics = resolvedCallMetrics;
+    const effectiveTtftMs =
+      resolvedCallMetrics?.ttftMs ??
+      firstVisibleDeltaTtftMs ??
+      (stepStreamHandle === undefined ? this.#model.lastTtftMs : undefined);
+    const effectiveUsage =
+      resolvedCallMetrics?.usage ??
+      (stepStreamHandle === undefined ? this.#model.lastUsage : undefined);
+    const normalizedCallMetrics: LiveModelCallMetrics | undefined =
+      resolvedCallMetrics
+        ? {
+            ...resolvedCallMetrics,
+            ...(effectiveTtftMs !== undefined
+              ? { ttftMs: effectiveTtftMs }
+              : {}),
+          }
+        : firstVisibleDeltaTtftMs !== undefined || effectiveUsage !== undefined
+          ? {
+              ...(effectiveTtftMs !== undefined
+                ? { ttftMs: effectiveTtftMs }
+                : {}),
+              ...(effectiveUsage ? { usage: effectiveUsage } : {}),
+              elapsedMs: Math.max(
+                0,
+                Math.round(this.#clock() - stepCallStartedAt),
+              ),
+              priority: this.#priority,
+              sessionId: this.#sessionId,
+            }
+          : undefined;
+    if (normalizedCallMetrics) {
+      this.#lastCallMetrics = normalizedCallMetrics;
     }
-    const ttftMs = resolvedCallMetrics?.ttftMs ?? this.#model.lastTtftMs;
-    const usage = resolvedCallMetrics?.usage ?? this.#model.lastUsage;
+    const ttftMs = effectiveTtftMs;
+    const usage = effectiveUsage;
     streamFinished = true;
     resolveStreamFinishedWaiters();
     finishWorkerWait();
@@ -3966,7 +4069,24 @@ export class LiveLoop {
         }
       } finally {
         if (stage2Ac.signal.aborted) {
-          void iterator.return?.().catch(() => {});
+          const settlePromises: Array<Promise<unknown>> = [];
+          if (iterator.return) {
+            settlePromises.push(iterator.return().catch(() => undefined));
+          }
+          if (stage2StreamHandle?.done) {
+            settlePromises.push(stage2StreamHandle.done.catch(() => undefined));
+          }
+          if (settlePromises.length > 0) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              Promise.allSettled(settlePromises),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, 25);
+                timer.unref?.();
+              }),
+            ]);
+            if (timer !== undefined) clearTimeout(timer);
+          }
         }
       }
     } catch {
@@ -3980,7 +4100,7 @@ export class LiveLoop {
     const stage2Usage =
       stage2CallMetrics?.usage ??
       stage2StreamHandle?.metrics.usage ??
-      this.#model.lastUsage;
+      (stage2StreamHandle === undefined ? this.#model.lastUsage : undefined);
     if (stage2Usage) {
       this.#ledger.recordUsage(stage2Usage);
       this.#metrics?.recordUsage?.(stage2Usage);
