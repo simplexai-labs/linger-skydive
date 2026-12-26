@@ -67,9 +67,15 @@ export interface FrameDims {
   readonly width: number;
   readonly height: number;
   readonly ts?: number;
+  readonly msSinceLastAction?: number;
   readonly activeDisplayId?: number;
   readonly displays?: readonly DisplayInfo[];
   readonly otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
+}
+
+export function formatMsSinceLastAction(ms: number | undefined): string | undefined {
+  if (ms === undefined || !Number.isFinite(ms)) return undefined;
+  return `ms_since_last_action=${String(Math.max(0, Math.round(ms)))}`;
 }
 
 export function resolutionNote(
@@ -78,9 +84,11 @@ export function resolutionNote(
 ): string {
   if (!frame) return "Screen: no screenshot attached for this turn.";
   const isNorm = coordinateSpace === "norm1000";
+  const msTag = formatMsSinceLastAction(frame.msSinceLastAction);
+  const msSuffix = msTag ? `, ${msTag}` : "";
   const base = isNorm
-    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
-    : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
+    ? `Screen: frame seq=${String(frame.seq)}${msSuffix}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
+    : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}${msSuffix} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   const otherDisplays = (frame.displays ?? []).filter(
     (d) =>
       frame.activeDisplayId === undefined ||
@@ -197,6 +205,7 @@ export function buildLiveSystemPrompt(options: {
   const arbiterCoordNote = isNorm
     ? "normalized `X Y` coordinates in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
+  const selectAllShortcut = resolvedOs === "macos" ? "cmd+a" : "ctrl+a";
 
   return [
     profile.roleSummary,
@@ -222,7 +231,9 @@ export function buildLiveSystemPrompt(options: {
     profile.environmentRules,
     '- Direct Q&A requiring no UI mutation: output `say "…"` (1–3 crisp sentences) followed on the next line by `done "answered"`. Never fabricate URLs, file paths, or identifiers.',
     '- Filesystem, git, logs, terminal tasks, or archived timeline lookup: never click around guessing — emit `escalate "exact shell probe or recall_history query"` right away.',
-    '- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn (still omitting `done`; runtime AX/UIA geometry guards abort remaining clicks automatically if the layout shifts). Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
+    '- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey ' +
+      selectAllShortcut +
+      '` → `type "…"` → optional `press Enter` / `press Tab`) (still omitting `done`; runtime AX/UIA geometry and focus guards abort remaining steps automatically if the window, focus, dialog, or layout shifts). Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
     `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands (use \`${hudEllipseCall}\` to frame wide or rectangular widgets). Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
     `- **In-App Canvas Sketching**: Launch ${profile.requestedCanvasHint} only when an editable canvas app is requested, then draw with \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\`.`,
     '- **Live Audio/Motion & Watch Standby**: Use `wait MS` when tracking ongoing motion or waiting for an imminent audio cue; for open-ended watch requests whose trigger condition has not occurred yet, acknowledge once with `say "…"` + `done "watching"` so passive screen-change watch wakes you automatically.',
@@ -233,7 +244,7 @@ export function buildLiveSystemPrompt(options: {
     "Visual quality arbiter and multi-step planner. Audit the user's full objective against executed receipts and the newest frame (HUD overlay ink is intentionally excluded from captured screenshots, so `OK` receipts confirm HUD rendering). Reject premature completion whenever a requested UI state change is not yet visible.",
     'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
-    `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, or \`run_shell <command>\`.${shellNote}`,
+    `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, \`run_shell <command>\`, or \`run_code <js>\` (isolated deterministic JS sandbox with \`math\`, \`json\`, \`csv\`, \`dom\`, \`text\` helpers returning structured JSON).${shellNote}`,
     `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
     "",
     "## Ambient Screen-Change Watch",
@@ -314,6 +325,20 @@ function liveNotesBlock(notes: readonly string[]): string[] {
   return ["Live notes (newest last):", ...notes.map((n) => `  - ${n}`)];
 }
 
+function withMsSinceLastAction(
+  frame: FrameDims | undefined,
+  msSinceLastAction: number | undefined,
+): FrameDims | undefined {
+  if (
+    !frame ||
+    msSinceLastAction === undefined ||
+    frame.msSinceLastAction !== undefined
+  ) {
+    return frame;
+  }
+  return { ...frame, msSinceLastAction };
+}
+
 export function firstTaskTurn(input: {
   readonly ts: number;
   readonly request: string;
@@ -321,14 +346,24 @@ export function firstTaskTurn(input: {
   readonly frame: FrameDims | undefined;
   readonly step: number;
   readonly maxSteps: number;
+  readonly msSinceLastAction?: number;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly surfaceMode?: SkydiveMode;
 }): string {
+  const effectiveFrame = withMsSinceLastAction(
+    input.frame,
+    input.msSinceLastAction,
+  );
+  const msLine =
+    !effectiveFrame && input.msSinceLastAction !== undefined
+      ? formatMsSinceLastAction(input.msSinceLastAction)
+      : undefined;
   return [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
     `User request (${input.source}): ${input.request}`,
-    `Initial frame seq: ${input.frame ? String(input.frame.seq) : "none"}`,
-    resolutionNote(input.frame, input.coordinateSpace),
+    `Initial frame seq: ${effectiveFrame ? String(effectiveFrame.seq) : "none"}`,
+    resolutionNote(effectiveFrame, input.coordinateSpace),
+    ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
     REFLEX_OUTPUT_CONTRACT,
   ].join("\n");
@@ -341,14 +376,24 @@ export function newTaskTurn(input: {
   readonly frame: FrameDims | undefined;
   readonly step: number;
   readonly maxSteps: number;
+  readonly msSinceLastAction?: number;
   readonly notes?: readonly string[];
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly surfaceMode?: SkydiveMode;
 }): string {
+  const effectiveFrame = withMsSinceLastAction(
+    input.frame,
+    input.msSinceLastAction,
+  );
+  const msLine =
+    !effectiveFrame && input.msSinceLastAction !== undefined
+      ? formatMsSinceLastAction(input.msSinceLastAction)
+      : undefined;
   return [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
     `New user request (${input.source}): ${input.request}`,
-    resolutionNote(input.frame, input.coordinateSpace),
+    resolutionNote(effectiveFrame, input.coordinateSpace),
+    ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
     ...(input.notes ?? []),
     REFLEX_OUTPUT_CONTRACT,
@@ -364,6 +409,7 @@ export function fastContinuationTurn(input: {
   readonly burst: number;
   readonly maxBurst: number;
   readonly previous: readonly ExecutedLineInfo[];
+  readonly msSinceLastAction?: number;
   readonly landing?: readonly [number, number];
   readonly motionFrames?: readonly FrameDims[];
   readonly stale?: boolean;
@@ -373,10 +419,19 @@ export function fastContinuationTurn(input: {
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly surfaceMode?: SkydiveMode;
 }): string {
+  const effectiveFrame = withMsSinceLastAction(
+    input.frame,
+    input.msSinceLastAction,
+  );
+  const msLine =
+    !effectiveFrame && input.msSinceLastAction !== undefined
+      ? formatMsSinceLastAction(input.msSinceLastAction)
+      : undefined;
   const lines = [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
     `Goal: ${input.goal}`,
-    resolutionNote(input.frame, input.coordinateSpace),
+    resolutionNote(effectiveFrame, input.coordinateSpace),
+    ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps, input.burst, input.maxBurst),
   ];
   if (input.previous.length > 0) {
@@ -409,16 +464,26 @@ export function afterSlowTurn(input: {
   readonly step: number;
   readonly maxSteps: number;
   readonly plan: string;
+  readonly msSinceLastAction?: number;
   readonly thinkFrames?: readonly FrameDims[];
   readonly liveNotes?: readonly string[];
   readonly recalled?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly surfaceMode?: SkydiveMode;
 }): string {
+  const effectiveFrame = withMsSinceLastAction(
+    input.frame,
+    input.msSinceLastAction,
+  );
+  const msLine =
+    !effectiveFrame && input.msSinceLastAction !== undefined
+      ? formatMsSinceLastAction(input.msSinceLastAction)
+      : undefined;
   const lines = [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
     `Goal: ${input.goal}`,
-    resolutionNote(input.frame, input.coordinateSpace),
+    resolutionNote(effectiveFrame, input.coordinateSpace),
+    ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
   ];
   const frames = input.thinkFrames ?? [];
@@ -475,7 +540,7 @@ export function watchTurn(input: {
 }
 
 export const SLOW_TOOLS_DESCRIPTION =
-  "Arbiter probes: roi_zoom X Y W H | recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (read-only / bounded 30 s timeout).";
+  "Arbiter probes: roi_zoom X Y W H | recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> | run_code <js> (sandboxed deterministic math/JSON/CSV/DOM transform; bounded timeout).";
 
 const ARBITER_JSON_CONTRACT =
   'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string}.';
@@ -503,11 +568,13 @@ export function slowReflectTurn(input: {
   } else {
     lines.push("Executed lines: (none)");
   }
+  const postMsTag = formatMsSinceLastAction(input.postFrame?.msSinceLastAction);
+  const postMsSuffix = postMsTag ? `, ${postMsTag}` : "";
   lines.push(
     input.postFrame
       ? isNorm
-        ? `Post-action frame seq=${String(input.postFrame.seq)} (latest image above; coordinates are normalized 0..1000).`
-        : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above).`
+        ? `Post-action frame seq=${String(input.postFrame.seq)}${postMsSuffix} (latest image above; coordinates are normalized 0..1000).`
+        : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).`
       : "Post-action frame: none.",
   );
   for (const w of input.warnings) lines.push(`Warning: ${w}`);

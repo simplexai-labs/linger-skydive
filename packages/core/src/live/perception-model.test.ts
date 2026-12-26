@@ -24,6 +24,7 @@ import {
   computeVisualDiffRatio,
   downscaleJpeg,
   drawPointerCrosshair,
+  getFramesWorkerPoolStats,
   LiveFrameStore,
   LUMA_GRID_64X36_BYTES,
   parseLumaGrid64x36Base64,
@@ -2039,5 +2040,60 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       rmSync(tmpDirA, { recursive: true, force: true });
       rmSync(tmpDirB, { recursive: true, force: true });
     }
+  });
+
+  it("offloads sampleMotionAsync JPEG decode/Lanczos-3 to worker_threads and falls back cleanly on synthetic fixtures", async () => {
+    const store = new LiveFrameStore({
+      params: { frameMaxEdge: 1280, motionFrameMaxEdge: 640 },
+    });
+    const baseFrames: LiveFrame[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const jpeg = makeSolidJpeg(
+        1280,
+        720,
+        [20 + i * 20, 40, 80],
+        [{ x: i * 100, y: 100, w: 220, h: 160, r: 240, g: 200, b: 40 }],
+      );
+      baseFrames.push({
+        seq: i,
+        ts: 1_000 + i * 100,
+        jpeg,
+        width: 1280,
+        height: 720,
+        companionSeq: i,
+        frameGen: 1,
+      });
+    }
+
+    const beforeStats = getFramesWorkerPoolStats();
+    const sampledAsync = await store.sampleMotionAsync(baseFrames, 4);
+    const afterStats = getFramesWorkerPoolStats();
+
+    expect(afterStats.completedWorkerJobs).toBeGreaterThan(
+      beforeStats.completedWorkerJobs,
+    );
+    expect(sampledAsync).toHaveLength(4);
+    for (let i = 0; i < 3; i += 1) {
+      expect(sampledAsync[i]?.width).toBe(640);
+      expect(sampledAsync[i]?.height).toBe(360);
+    }
+    expect(sampledAsync[3]?.width).toBe(1280);
+    expect(sampledAsync[3]?.height).toBe(720);
+
+    // Synthetic non-JPEG tiny fixtures fall back synchronously without failing.
+    const tinyFrames: LiveFrame[] = [1, 2, 3].map((seq) => ({
+      seq: 100 + seq,
+      ts: 2_000 + seq * 50,
+      jpeg: new Uint8Array([0xff, 0xd8, seq, 0xff, 0xd9]),
+      width: 1280,
+      height: 720,
+      companionSeq: 100 + seq,
+      frameGen: 1,
+    }));
+    const beforeFallback = getFramesWorkerPoolStats().syncFallbackJobs;
+    const sampledTiny = await store.sampleMotionAsync(tinyFrames, 3);
+    const afterFallback = getFramesWorkerPoolStats().syncFallbackJobs;
+    expect(sampledTiny).toHaveLength(3);
+    expect(afterFallback).toBeGreaterThan(beforeFallback);
   });
 });

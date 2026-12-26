@@ -689,6 +689,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let readLabels: Bool?
     public let axFrameSeq: UInt64?
     public let peekDisplayID: UInt32?
+    public let peekStatic: Bool?
     public let sourceFrameGen: UInt64?
     public let rect: [Double]?
     public let roiNative1x: Bool?
@@ -700,6 +701,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         case readLabels = "read_labels"
         case axFrameSeq = "ax_frame_seq"
         case peekDisplayID = "peek_display_id"
+        case peekStatic = "peek_static"
         case sourceFrameGen = "source_frame_gen"
         case rect
         case roiNative1x = "roi_native_1x"
@@ -713,6 +715,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         readLabels: Bool? = nil,
         axFrameSeq: UInt64? = nil,
         peekDisplayID: UInt32? = nil,
+        peekStatic: Bool? = nil,
         sourceFrameGen: UInt64? = nil,
         roiNative1x: Bool? = nil,
         captureMonotonicMs: Double? = nil
@@ -723,6 +726,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         self.readLabels = readLabels
         self.axFrameSeq = axFrameSeq
         self.peekDisplayID = peekDisplayID
+        self.peekStatic = peekStatic
         self.sourceFrameGen = sourceFrameGen
         self.roiNative1x = roiNative1x
         self.captureMonotonicMs = captureMonotonicMs
@@ -834,6 +838,8 @@ public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
     public let leaseId: String
     public let epoch: Int64
     public let expiresAtMs: Double
+    public let lockDisplay: Bool?
+    public let lockedDisplayId: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -841,14 +847,26 @@ public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
         case leaseId = "lease_id"
         case epoch
         case expiresAtMs = "expires_at_ms"
+        case lockDisplay = "lock_display"
+        case lockedDisplayId = "locked_display_id"
     }
 
-    public init(sessionId: String, owner: String, leaseId: String, epoch: Int64, expiresAtMs: Double) {
+    public init(
+        sessionId: String,
+        owner: String,
+        leaseId: String,
+        epoch: Int64,
+        expiresAtMs: Double,
+        lockDisplay: Bool? = nil,
+        lockedDisplayId: UInt32? = nil
+    ) {
         self.sessionId = sessionId
         self.owner = owner
         self.leaseId = leaseId
         self.epoch = epoch
         self.expiresAtMs = expiresAtMs
+        self.lockDisplay = lockDisplay
+        self.lockedDisplayId = lockedDisplayId
     }
 }
 

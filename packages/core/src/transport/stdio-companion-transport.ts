@@ -37,6 +37,7 @@ export interface StdioCompanionTransportOptions {
   readonly authTimeoutMs?: number;
   readonly logger?: SkydiveLogger;
   readonly spawnFn?: typeof spawn;
+  readonly platform?: NodeJS.Platform;
 }
 
 /**
@@ -60,6 +61,7 @@ export class StdioCompanionTransport
   readonly #authTimeoutMs: number;
   readonly #logger: SkydiveLogger;
   readonly #spawnFn: typeof spawn;
+  readonly #platform: NodeJS.Platform;
 
   #child: ChildProcess | undefined;
   #authenticated = false;
@@ -78,6 +80,7 @@ export class StdioCompanionTransport
     this.#authTimeoutMs = options.authTimeoutMs ?? AUTH_TIMEOUT_MS;
     this.#logger = options.logger ?? createNoopLogger();
     this.#spawnFn = options.spawnFn ?? spawn;
+    this.#platform = options.platform ?? process.platform;
   }
 
   get endpoint(): string {
@@ -240,13 +243,58 @@ export class StdioCompanionTransport
       }
       await new Promise<void>((resolve) => {
         let settled = false;
+        let killFallbackTimer: NodeJS.Timeout | undefined;
         const finish = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          if (killFallbackTimer) {
+            clearTimeout(killFallbackTimer);
+            killFallbackTimer = undefined;
+          }
           resolve();
         };
         const timer = setTimeout(() => {
+          if (this.#platform === "win32" && child.pid !== undefined) {
+            try {
+              const killer = this.#spawnFn(
+                "taskkill.exe",
+                ["/F", "/T", "/PID", String(child.pid)],
+                { stdio: "ignore", windowsHide: true },
+              );
+              const onTaskkillDone = () => {
+                finish();
+              };
+              killer.once("close", onTaskkillDone);
+              killer.once("exit", onTaskkillDone);
+              killer.once("error", () => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // Process may have exited already.
+                }
+                finish();
+              });
+              killFallbackTimer = setTimeout(() => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // Process may have exited already.
+                }
+                finish();
+              }, 500);
+              killFallbackTimer.unref?.();
+              return;
+            } catch {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Process may have exited already.
+              }
+              finish();
+              return;
+            }
+          }
           try {
             child.kill("SIGTERM");
           } catch {

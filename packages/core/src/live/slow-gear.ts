@@ -4,9 +4,22 @@
  */
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
-import type { SkydiveMode } from "../protocol/types.js";
+import type { TokenBudgetGuard, TokenBudgetStatus } from "../models/provider-matrix.js";
+import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
+import { SafetyGate } from "../safety/safety-gate.js";
+import { ContextOverflowError } from "./model-client.js";
+import {
+  createPtcCodeRunner,
+  DEFAULT_PTC_MAX_OUTPUT_BYTES,
+  type PtcCodeRunner,
+  type PtcExecutionResult,
+} from "./ptc-runtime.js";
 import { createSafeBashRunner } from "./safe-bash.js";
-import { cropJpegRegion } from "./frames.js";
+import {
+  clampRoiRectToBounds,
+  cropJpegRegion,
+  type CroppedJpegRegionResult,
+} from "./frames.js";
 import { parseLiveLine } from "./grammar.js";
 import {
   parseRecallDirective,
@@ -74,6 +87,7 @@ export interface LiveRoiZoomResult {
   readonly width: number;
   readonly height: number;
   readonly source: "companion_inspect" | "frame_crop";
+  readonly clampedRect?: readonly [number, number, number, number];
 }
 
 export type LiveRoiInspector = (params: {
@@ -83,6 +97,20 @@ export type LiveRoiInspector = (params: {
   readonly signal: AbortSignal;
 }) => Promise<LiveRoiZoomResult | undefined>;
 
+export class TokenBudgetExceededError extends Error {
+  readonly status: TokenBudgetStatus;
+
+  constructor(status: TokenBudgetStatus) {
+    super(
+      status.reason === "daily_budget_exceeded"
+        ? `budget_exceeded: daily token cap reached (${String(status.dailyTokensUsed)}/${String(status.dailyTokenBudget)})`
+        : `budget_exceeded: task token cap reached (${String(status.taskTokensUsed)}/${String(status.taskTokenBudget)})`,
+    );
+    this.name = "TokenBudgetExceededError";
+    this.status = status;
+  }
+}
+
 export interface SlowGearOptions {
   readonly model: LiveModel;
   readonly ledger: LiveLedger;
@@ -90,11 +118,15 @@ export interface SlowGearOptions {
   readonly params?: LiveParams;
   readonly sessionDir?: string;
   readonly shellRunner?: LiveShellRunner;
+  readonly codeRunner?: PtcCodeRunner;
+  readonly safetyGate?: SafetyGate;
+  readonly allowedCodeReadRoot?: string;
   readonly inspectRoi?: LiveRoiInspector;
   readonly metrics?: LiveMetricsSink;
   readonly clock?: LiveClock;
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   readonly getMode?: () => SkydiveMode;
+  readonly tokenBudgetGuard?: TokenBudgetGuard;
 }
 
 export interface SlowGearReflectInput {
@@ -103,6 +135,7 @@ export interface SlowGearReflectInput {
   readonly maxSteps: number;
   readonly executed: readonly ExecutedLineInfo[];
   readonly postFrame?: LiveFrame;
+  readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
   readonly warnings: readonly string[];
   readonly signal: AbortSignal;
@@ -112,6 +145,7 @@ export interface SlowGearReflectOutput {
   readonly decision: LiveSlowDecision;
   readonly elapsedMs: number;
   readonly toolRounds: number;
+  readonly usedRoiZoom?: boolean;
   readonly recalledSummary?: string;
 }
 
@@ -120,7 +154,10 @@ const THINK_BLOCK_RE =
 const CODE_FENCE_RE = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
 const SHELL_FENCE_UNWRAP_RE =
   /^```(?:bash|sh|zsh|shell|cmd|bat|powershell|ps1)?\s*\r?\n([\s\S]*?)\r?\n```$/;
+const CODE_FENCE_UNWRAP_RE =
+  /^```(?:js|javascript|ts|typescript)?\s*\r?\n([\s\S]*?)\r?\n```$/i;
 const EXPLICIT_SHELL_DIRECTIVE_RE = /^run_(?:shell|bash)(?:\s+([\s\S]+))?$/i;
+const EXPLICIT_CODE_DIRECTIVE_RE = /^run_code(?:\s+([\s\S]+))?$/i;
 const BARE_BASH_DIRECTIVE_RE = /^bash(?:\s+([\s\S]+))$/i;
 const ROI_ZOOM_DIRECTIVE_RE =
   /^roi_zoom\s+[([{\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s,]*[,;\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s]*$/i;
@@ -420,6 +457,41 @@ export function parseShellDirective(plan: string): string | undefined {
 }
 
 /**
+ * Parses Arbiter-exclusive `run_code <js>` (including multi-line or fenced JS
+ * blocks) when `nextActionPlan` is a PTC `run_code` directive.
+ */
+export function parseCodeDirective(plan: string): string | undefined {
+  let trimmed = plan.trim();
+  const outerFence = CODE_FENCE_UNWRAP_RE.exec(trimmed);
+  if (outerFence?.[1] !== undefined) {
+    trimmed = outerFence[1].trim();
+  } else if (
+    !trimmed.includes("\n") &&
+    ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed) return undefined;
+
+  const match = EXPLICIT_CODE_DIRECTIVE_RE.exec(trimmed);
+  if (!match) return undefined;
+  let body = (match[1] ?? "").trim();
+  const innerFence = CODE_FENCE_UNWRAP_RE.exec(body);
+  if (innerFence?.[1] !== undefined) {
+    body = innerFence[1].trim();
+  } else if (
+    !body.includes("\n") &&
+    body.length >= 2 &&
+    body.startsWith("`") &&
+    body.endsWith("`")
+  ) {
+    body = body.slice(1, -1).trim();
+  }
+  return body;
+}
+
+/**
  * Parses `roi_zoom X Y W H` (supporting optional parentheses/commas or `0..1`
  * fractional coordinates scaled to `0..1000`).
  */
@@ -471,8 +543,8 @@ const HEREDOC_START_RE = /<<-?\s*(?:(['"])([A-Za-z_]\w*)\1|([A-Za-z_]\w*))/;
 
 /**
  * Strips any unexecuted Slow-gear tool directive (`recall_history`,
- * `run_shell`, `run_bash`, or `bash`, including multi-line scripts and Heredocs)
- * before handing `nextActionPlan` to Fast gear.
+ * `run_shell`, `run_bash`, `bash`, or `run_code`, including multi-line scripts
+ * and Heredocs) before handing `nextActionPlan` to Fast gear.
  */
 export function sanitizeSlowPlanForFastGear(plan: string): string {
   const trimmed = plan.trim();
@@ -484,8 +556,10 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
     return FALLBACK_SANITIZED_PLAN;
   }
   if (
-    SHELL_FENCE_UNWRAP_RE.test(trimmed) &&
-    parseShellDirective(trimmed) !== undefined
+    (SHELL_FENCE_UNWRAP_RE.test(trimmed) &&
+      parseShellDirective(trimmed) !== undefined) ||
+    (CODE_FENCE_UNWRAP_RE.test(trimmed) &&
+      parseCodeDirective(trimmed) !== undefined)
   ) {
     return FALLBACK_SANITIZED_PLAN;
   }
@@ -493,6 +567,8 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
   const lines = trimmed.split(/\r?\n/);
   const keptLines: string[] = [];
   let inMultilineShell = false;
+  let inMultilineCode = false;
+  let inCodeFence = false;
   let heredocDelimiter: string | undefined;
 
   for (const line of lines) {
@@ -503,6 +579,22 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
         inMultilineShell = false;
       }
       continue;
+    }
+    if (inMultilineCode) {
+      if (candidate.startsWith("```")) {
+        inCodeFence = !inCodeFence;
+        if (!inCodeFence) {
+          inMultilineCode = false;
+        }
+        continue;
+      }
+      if (inCodeFence) continue;
+      if (!candidate) continue;
+      if (parseLiveLine(candidate).type === "command") {
+        inMultilineCode = false;
+      } else {
+        continue;
+      }
     }
     if (inMultilineShell) {
       if (!candidate) continue;
@@ -522,6 +614,13 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
     ) {
       continue;
     }
+    if (parseCodeDirective(candidate) !== undefined) {
+      inMultilineCode = true;
+      if (candidate.includes("```")) {
+        inCodeFence = true;
+      }
+      continue;
+    }
     if (parseShellDirective(candidate) !== undefined) {
       const heredoc = HEREDOC_START_RE.exec(candidate);
       if (heredoc) {
@@ -537,7 +636,10 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
   return joined.length > 0 ? joined : FALLBACK_SANITIZED_PLAN;
 }
 
-function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+function frameToLedgerImage(
+  frame: LiveFrame,
+  visionShm?: VisionShmDescriptor,
+): LedgerImage {
   const b64 = Buffer.from(
     frame.jpeg.buffer,
     frame.jpeg.byteOffset,
@@ -549,6 +651,7 @@ function frameToLedgerImage(frame: LiveFrame): LedgerImage {
     width: frame.width,
     height: frame.height,
     dataUrl: `data:image/jpeg;base64,${b64}`,
+    ...(visionShm !== undefined ? { visionShm } : {}),
   };
 }
 
@@ -590,6 +693,27 @@ function formatShellOutputForPrompt(res: LiveShellExecutionResult): string {
   return lines.join("\n");
 }
 
+function formatCodeOutputForPrompt(res: PtcExecutionResult): string {
+  const payload = {
+    ok: res.ok,
+    data: res.data ?? null,
+    error: res.error ?? null,
+    ...(res.logs && res.logs.length > 0 ? { logs: res.logs } : {}),
+    ...(res.timedOut ? { timedOut: true } : {}),
+    durationMs: res.durationMs,
+  };
+  let text = JSON.stringify(payload, null, 2);
+  if (text.length > DEFAULT_PTC_MAX_OUTPUT_BYTES) {
+    text = JSON.stringify({
+      ok: false,
+      data: null,
+      error: `output_too_large:${String(text.length)}>${String(DEFAULT_PTC_MAX_OUTPUT_BYTES)}`,
+      durationMs: res.durationMs,
+    });
+  }
+  return text;
+}
+
 export class SlowGear {
   #model: LiveModel;
   readonly #ledger: LiveLedger;
@@ -597,11 +721,14 @@ export class SlowGear {
   readonly #params: LiveParams;
   readonly #sessionDir: string | undefined;
   readonly #shellRunner: LiveShellRunner;
+  readonly #codeRunner: PtcCodeRunner;
+  readonly #safetyGate: SafetyGate;
   readonly #inspectRoi: LiveRoiInspector | undefined;
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #clock: LiveClock;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  #tokenBudgetGuard: TokenBudgetGuard | undefined;
 
   constructor(options: SlowGearOptions) {
     this.#model = options.model;
@@ -614,15 +741,29 @@ export class SlowGear {
     this.#clock = options.clock ?? Date.now;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#tokenBudgetGuard = options.tokenBudgetGuard;
+    this.#safetyGate = options.safetyGate ?? new SafetyGate();
     this.#shellRunner =
       options.shellRunner ??
       createSafeBashRunner({
         defaultCwd: this.#sessionDir ?? os.homedir(),
       });
+    this.#codeRunner =
+      options.codeRunner ??
+      createPtcCodeRunner({
+        safetyGate: this.#safetyGate,
+        ...(options.allowedCodeReadRoot !== undefined
+          ? { allowedReadRoot: options.allowedCodeReadRoot }
+          : {}),
+      });
   }
 
   setModel(model: LiveModel): void {
     this.#model = model;
+  }
+
+  setTokenBudgetGuard(guard: TokenBudgetGuard | undefined): void {
+    this.#tokenBudgetGuard = guard;
   }
 
   /**
@@ -648,7 +789,7 @@ export class SlowGear {
       : undefined;
     const images: LedgerImage[] =
       attachableFrame && input.attachPostFrame !== false
-        ? [frameToLedgerImage(attachableFrame)]
+        ? [frameToLedgerImage(attachableFrame, input.postFrameVisionShm)]
         : [];
 
     const reflectText = slowReflectTurn({
@@ -676,6 +817,7 @@ export class SlowGear {
       input.signal,
     );
     let toolRounds = 0;
+    let usedRoiZoom = false;
     const recalledSnippets: string[] = [];
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds);
 
@@ -686,6 +828,7 @@ export class SlowGear {
       const roiDirective = parseRoiZoomDirective(plan);
       if (roiDirective) {
         toolRounds += 1;
+        usedRoiZoom = true;
         this.#metrics?.increment("toolRounds");
         await this.#executeRoiZoomTool(
           roiDirective,
@@ -736,6 +879,24 @@ export class SlowGear {
         continue;
       }
 
+      const codeBody = parseCodeDirective(plan);
+      if (codeBody !== undefined) {
+        toolRounds += 1;
+        this.#metrics?.increment("toolRounds");
+        await this.#executeCodeTool(
+          plan,
+          codeBody,
+          toolRounds,
+          maxRounds,
+          input.signal,
+        );
+        decision = await this.#completeAndCommitDecision(
+          input.step,
+          input.signal,
+        );
+        continue;
+      }
+
       break;
     }
 
@@ -756,6 +917,7 @@ export class SlowGear {
       decision,
       elapsedMs,
       toolRounds,
+      ...(usedRoiZoom ? { usedRoiZoom: true } : {}),
       ...(recalledSnippets.length > 0
         ? { recalledSummary: recalledSnippets.join("\n---\n") }
         : {}),
@@ -827,15 +989,48 @@ export class SlowGear {
   // -------------------------------------------------------------------------
 
   async #callSlowModel(signal: AbortSignal): Promise<LiveSlowCompletion> {
+    if (this.#tokenBudgetGuard) {
+      const preCheck = this.#tokenBudgetGuard.checkBudget();
+      if (!preCheck.allowed) {
+        throw new TokenBudgetExceededError(preCheck);
+      }
+    }
     if (this.#ledger.evictIfNeeded()) {
       this.#metrics?.increment("evictions");
     }
-    const messages = this.#ledger.messages();
+    let messages = this.#ledger.messages();
     this.#metrics?.increment("slowGearCalls");
-    const completion = await this.#model.completeSlow(messages, signal);
+    let completion: LiveSlowCompletion;
+    try {
+      completion = await this.#model.completeSlow(messages, signal);
+    } catch (err) {
+      if (
+        err instanceof ContextOverflowError &&
+        !signal.aborted &&
+        this.#ledger.compactForContextOverflow()
+      ) {
+        this.#metrics?.increment("evictions");
+        messages = this.#ledger.messages();
+        completion = await this.#model.completeSlow(messages, signal);
+      } else {
+        throw err;
+      }
+    }
     this.#ledger.recordUsage(completion.usage);
     if (completion.usage) {
       this.#metrics?.recordUsage?.(completion.usage);
+      if (this.#tokenBudgetGuard) {
+        const uncached =
+          Math.max(
+            0,
+            Math.floor(completion.usage.promptTokens || 0) -
+              Math.floor(completion.usage.cachedTokens ?? 0),
+          ) + Math.max(0, Math.floor(completion.usage.completionTokens || 0));
+        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
+        if (!postStatus.allowed) {
+          throw new TokenBudgetExceededError(postStatus);
+        }
+      }
     }
     return completion;
   }
@@ -908,7 +1103,7 @@ export class SlowGear {
     );
     const images = recalled.frames
       .filter((f) => f.secureInput !== true)
-      .map(frameToLedgerImage);
+      .map((f) => frameToLedgerImage(f));
     const turnText = slowToolResultTurn({
       ts,
       directive: directive.raw,
@@ -930,18 +1125,46 @@ export class SlowGear {
     maxRounds: number,
     signal: AbortSignal,
   ): Promise<void> {
-    const shellRes =
-      command.length === 0
-        ? {
-            ok: false,
-            summary: "Shell command must not be empty.",
-            reason: "empty_shell_command",
-          }
-        : await this.#shellRunner(command, {
-            ...(this.#sessionDir ? { cwd: this.#sessionDir } : {}),
-            timeoutMs: this.#params.slowShellTimeoutMs,
-            signal,
-          });
+    let shellRes: LiveShellExecutionResult;
+    if (command.length === 0) {
+      shellRes = {
+        ok: false,
+        summary: "Shell command must not be empty.",
+        reason: "empty_shell_command",
+      };
+    } else {
+      const gateVerdict = await this.#safetyGate.assess(
+        {
+          line: directiveRaw,
+          verb: "open",
+          category: "acting",
+          args: [command],
+          text: command,
+        },
+        {
+          mode: this.#getMode(),
+          provenance: "model_turn",
+          userRequest: command,
+        },
+        signal,
+      );
+      if (
+        gateVerdict.outcome === "block" ||
+        gateVerdict.outcome === "confirm"
+      ) {
+        shellRes = {
+          ok: false,
+          reason: `safety_blocked:${gateVerdict.reason}`,
+          summary: `Blocked shell command by SafetyGate (${gateVerdict.reason})`,
+        };
+      } else {
+        shellRes = await this.#shellRunner(command, {
+          ...(this.#sessionDir ? { cwd: this.#sessionDir } : {}),
+          timeoutMs: this.#params.slowShellTimeoutMs,
+          signal,
+        });
+      }
+    }
     const ts = this.#clock();
     this.#history.recordShellProbe(command, shellRes.summary, shellRes.ok, ts);
     const turnText = slowToolResultTurn({
@@ -954,6 +1177,60 @@ export class SlowGear {
     this.#ledger.appendUser(turnText, [], {
       ts,
       tag: "slow_tool_shell",
+    });
+  }
+
+  async #executeCodeTool(
+    directiveRaw: string,
+    code: string,
+    round: number,
+    maxRounds: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const mode = this.#getMode();
+    let codeRes: PtcExecutionResult;
+    if (code.length === 0) {
+      codeRes = {
+        ok: false,
+        data: null,
+        error: "empty_code",
+        durationMs: 0,
+      };
+    } else {
+      try {
+        codeRes = await this.#codeRunner(code, {
+          safetyGate: this.#safetyGate,
+          mode,
+          signal,
+        });
+      } catch (err) {
+        codeRes = {
+          ok: false,
+          data: null,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: 0,
+        };
+      }
+    }
+    const ts = this.#clock();
+    const summaryStatus = codeRes.ok
+      ? "ok"
+      : `error(${codeRes.error ?? "failed"})`;
+    this.#history.recordProbe(
+      "code",
+      `run_code (${String(code.length)} chars) -> ${summaryStatus}`,
+      ts,
+    );
+    const turnText = slowToolResultTurn({
+      ts,
+      directive: directiveRaw,
+      result: formatCodeOutputForPrompt(codeRes),
+      round,
+      maxRounds,
+    });
+    this.#ledger.appendUser(turnText, [], {
+      ts,
+      tag: "slow_tool_code",
     });
   }
 
@@ -974,6 +1251,7 @@ export class SlowGear {
     ] as const;
 
     let roiRes: LiveRoiZoomResult | undefined;
+    let croppedResult: CroppedJpegRegionResult | undefined;
     if (this.#inspectRoi) {
       try {
         roiRes = await this.#inspectRoi({
@@ -1000,11 +1278,25 @@ export class SlowGear {
           : {}),
       });
       if (cropped) {
+        croppedResult = cropped;
         roiRes = {
           jpeg: cropped.jpeg,
           width: cropped.width,
           height: cropped.height,
           source: "frame_crop",
+          clampedRect: clampRoiRectToBounds({
+            rect,
+            coordinateSpace: coordSpace,
+            cropped,
+            ...(frame.width > 0 && frame.height > 0
+              ? {
+                  referenceDimensions: {
+                    width: frame.width,
+                    height: frame.height,
+                  },
+                }
+              : {}),
+          }),
         };
       }
     }
@@ -1030,9 +1322,25 @@ export class SlowGear {
       return;
     }
 
+    const [cx, cy, cw, ch] =
+      roiRes.clampedRect ??
+      clampRoiRectToBounds({
+        rect,
+        coordinateSpace: coordSpace,
+        ...(croppedResult ? { cropped: croppedResult } : {}),
+        ...(frame && frame.width > 0 && frame.height > 0
+          ? {
+              referenceDimensions: {
+                width: frame.width,
+                height: frame.height,
+              },
+            }
+          : {}),
+      });
+
     this.#history.recordProbe(
       "roi_zoom",
-      `${directive.raw} -> ${String(roiRes.width)}x${String(roiRes.height)} (${roiRes.source})`,
+      `${directive.raw} -> ${String(roiRes.width)}x${String(roiRes.height)} (${roiRes.source}) clamped=[${String(cx)},${String(cy)},${String(cw)},${String(ch)}]`,
       ts,
     );
     const b64 = Buffer.from(
@@ -1047,11 +1355,11 @@ export class SlowGear {
       height: roiRes.height,
       dataUrl: `data:image/jpeg;base64,${b64}`,
     };
-    const xEnd = directive.x + directive.width;
-    const yEnd = directive.y + directive.height;
+    const xEnd = cx + cw;
+    const yEnd = cy + ch;
     const resultText =
       `Attached 1:1 high-resolution crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
-      `x=${String(directive.x)}..${String(xEnd)}, y=${String(directive.y)}..${String(yEnd)}. ` +
+      `x=${String(cx)}..${String(xEnd)}, y=${String(cy)}..${String(yEnd)}. ` +
       `Map any target inside this crop back into full-screen ${coordSpace} coordinates when writing next_plan.`;
     const turnText = slowToolResultTurn({
       ts,

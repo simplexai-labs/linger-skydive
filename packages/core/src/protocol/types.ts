@@ -274,6 +274,8 @@ export interface SessionLeaseData {
   readonly lease_id: string;
   readonly epoch: number;
   readonly expires_at_ms: number;
+  readonly lock_display?: boolean;
+  readonly locked_display_id?: number;
 }
 
 export interface UiExcludedWindowsData {
@@ -394,6 +396,8 @@ export interface ComputerHoldData {
 export interface ComputerInspectRequestData {
   /** Switch the observed view only. This must never synthesize pointer input. */
   readonly peek_display_id?: number;
+  /** When true, capture a single static frame of `peek_display_id` without tearing down the primary stream. */
+  readonly peek_static?: boolean;
   readonly source_frame_gen?: number;
   readonly request_id: string;
   readonly tier: SkydiveTileBudgetTier;
@@ -661,6 +665,10 @@ export interface MediaFrameMetaData {
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
   readonly roi_native_1x?: boolean;
+  readonly peek_static?: boolean;
+  readonly primary_display_id?: number;
+  readonly source_width?: number;
+  readonly source_height?: number;
   /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
   readonly last_pointer_marker?: readonly [number, number];
   /** Optional base64-encoded top-down 64x36 8-bit grayscale grid (2,304 raw bytes) for zero-decode diffing. */
@@ -685,6 +693,49 @@ export interface MediaFrameMetaData {
   readonly capture_ntp_ms?: number;
   readonly tile_budget_tier?: SkydiveTileBudgetTier;
   readonly tile_count?: number;
+  readonly vision_shm?: VisionShmDescriptor;
+}
+
+export interface VisionShmDescriptor {
+  readonly name: string;
+  readonly len: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fmt: "jpeg";
+}
+
+const MAX_VISION_SHM_FRAME_BYTES = 4 * 1024 * 1024;
+const POSIX_SHM_NAME_RE = /^\/[a-zA-Z0-9_.-]{1,29}$/;
+const WIN_SHM_NAME_RE = /^Local\\[a-zA-Z0-9_.-]{1,58}$/;
+
+export function isValidVisionShmName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    (POSIX_SHM_NAME_RE.test(name) || WIN_SHM_NAME_RE.test(name))
+  );
+}
+
+export function isValidVisionShmDescriptor(
+  value: unknown,
+): value is VisionShmDescriptor {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    isValidVisionShmName(v.name) &&
+    typeof v.len === "number" &&
+    Number.isInteger(v.len) &&
+    v.len > 0 &&
+    v.len <= MAX_VISION_SHM_FRAME_BYTES &&
+    typeof v.width === "number" &&
+    Number.isInteger(v.width) &&
+    v.width > 0 &&
+    v.width <= 16384 &&
+    typeof v.height === "number" &&
+    Number.isInteger(v.height) &&
+    v.height > 0 &&
+    v.height <= 16384 &&
+    v.fmt === "jpeg"
+  );
 }
 
 export function isSecureTextRole(role: string | undefined): boolean {

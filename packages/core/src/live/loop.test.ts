@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
+import { ContextOverflowError } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
@@ -182,6 +184,12 @@ class FakeExecutor implements LiveExecutor {
       startedAt,
       finishedAt,
       ...(custom?.landing !== undefined ? { landing: custom.landing } : {}),
+      ...(custom?.completedMonotonicMs !== undefined
+        ? { completedMonotonicMs: custom.completedMonotonicMs }
+        : {}),
+      ...(custom?.settledFrameSeq !== undefined
+        ? { settledFrameSeq: custom.settledFrameSeq }
+        : {}),
     };
   }
 }
@@ -1432,5 +1440,305 @@ describe("LiveLoop & SlowGear", () => {
     expect(step2Text).not.toContain("seq=2");
 
     await loop.close();
+  });
+
+  it("passes completedMonotonicMs to waitFresh, skips redundant postActionSettleMs sleep, and serializes #runInstantClear in #activeRun", async () => {
+    const clock = new FakeClock();
+    const monotonicFrameSource = new FakeFrameSource(
+      clock,
+      { ...makeFrame(1, clock.now), captureMonotonicMs: 50_000 },
+    );
+    const executor = new FakeExecutor(clock);
+    executor.onExecute = (cmd) => {
+      if (cmd.verb === "click") {
+        return {
+          completedMonotonicMs: 50_180,
+          settledFrameSeq: 2,
+        };
+      }
+      return undefined;
+    };
+    monotonicFrameSource.nextFreshQueue.push({
+      frame: {
+        ...makeFrame(2, clock.now + 10),
+        companionSeq: 2,
+        captureMonotonicMs: 50_200,
+      },
+      fresh: true,
+    });
+
+    const sleptDurations: number[] = [];
+    const model = new FakeModel();
+    model.enqueueFast(["click 100 100\n"], ['done "clicked"\n']);
+    model.enqueueSlow({
+      content:
+        '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}',
+      elapsedMs: 5,
+    });
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: monotonicFrameSource,
+      params: { postActionSettleMs: 180 },
+      clock: clock.fn,
+      sleep: (ms) => {
+        sleptDurations.push(ms);
+        clock.advance(ms);
+        return Promise.resolve();
+      },
+    });
+
+    const clickRes = await loop.submitTask("Click target");
+    expect(clickRes.status).toBe("completed");
+    expect(monotonicFrameSource.waitFreshCalls).toHaveLength(1);
+    expect(monotonicFrameSource.waitFreshCalls[0]?.afterTs).toBe(50_180);
+    expect(sleptDurations).not.toContain(180);
+
+    // Concurrent submitTask during in-flight `#runInstantClear` must wait for clear's
+    // `releaseAll()` + `endTask()` to finish before starting its own `beginTask()`.
+    const lifecycle: string[] = [];
+    let releaseClear!: () => void;
+    const clearGate = new Promise<void>((resolve) => {
+      releaseClear = resolve;
+    });
+
+    const clearExecutor: LiveExecutor = {
+      beginTask() {
+        lifecycle.push("beginTask");
+      },
+      async releaseAll() {
+        lifecycle.push("releaseAll");
+      },
+      async endTask() {
+        await Promise.resolve();
+        lifecycle.push("endTask");
+      },
+      async execute(cmd) {
+        lifecycle.push(`execute:${cmd.verb}`);
+        if (cmd.verb === "clear") {
+          await clearGate;
+        }
+        return {
+          command: cmd,
+          ok: true,
+          startedAt: clock.now,
+          finishedAt: clock.advance(5),
+        };
+      },
+    };
+
+    const clearModel = new FakeModel();
+    clearModel.enqueueFast(['say "done"\ndone "ok"\n']);
+    const clearLoop = new LiveLoop({
+      model: clearModel,
+      executor: clearExecutor,
+      frames: monotonicFrameSource,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+
+    const pClear = clearLoop.submitTask("clear");
+    await Promise.resolve();
+    const pFollow = clearLoop.submitTask("say hi");
+    releaseClear();
+    const [resClear, resFollow] = await Promise.all([pClear, pFollow]);
+
+    expect(resClear.status).toBe("superseded");
+    expect(resFollow.status).toBe("completed");
+    expect(lifecycle).toEqual([
+      "beginTask",
+      "execute:clear",
+      "releaseAll",
+      "endTask",
+      "beginTask",
+      "execute:say",
+      "releaseAll",
+      "endTask",
+    ]);
+
+    await loop.close();
+    await clearLoop.close();
+  });
+
+  it("aborts streamFast iterator + AbortSignal on done/escalate, enforces TokenBudgetGuard, and compacts on ContextOverflowError", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+
+    // 1) Early SSE abort when `done` is parsed and committed before trailing chunks settle.
+    let iteratorReturned = false;
+    let signalAbortedOnStream = false;
+    const hangingTailModel: LiveModel = {
+      lastTtftMs: 12,
+      lastUsage: { promptTokens: 200, completionTokens: 10 },
+      streamFast(_messages, signal) {
+        signal.addEventListener(
+          "abort",
+          () => {
+            signalAbortedOnStream = true;
+          },
+          { once: true },
+        );
+        return {
+          [Symbol.asyncIterator](): AsyncIterator<string> {
+            let idx = 0;
+            return {
+              next(): Promise<IteratorResult<string>> {
+                idx += 1;
+                if (idx === 1) {
+                  return Promise.resolve({
+                    value: 'done "early"\n',
+                    done: false,
+                  });
+                }
+                return new Promise<IteratorResult<string>>(() => {
+                  // Never resolves unless aborted / returned.
+                });
+              },
+              return(): Promise<IteratorResult<string>> {
+                iteratorReturned = true;
+                return Promise.resolve({ value: undefined, done: true });
+              },
+            };
+          },
+        };
+      },
+      async completeSlow() {
+        return {
+          content:
+            '{"goal_met": true, "keep_running": false, "next_plan": ""}',
+          elapsedMs: 1,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return undefined;
+      },
+    };
+
+    const earlyLoop = new LiveLoop({
+      model: hangingTailModel,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const earlyRes = await earlyLoop.submitTask("Finish immediately");
+    expect(earlyRes.status).toBe("completed");
+    expect(iteratorReturned).toBe(true);
+    expect(signalAbortedOnStream).toBe(true);
+    await earlyLoop.close();
+
+    // 2) TokenBudgetGuard terminates cleanly with `failed` (`budget_exceeded`).
+    const budgetModel = new FakeModel();
+    budgetModel.enqueueFast(
+      ["click 10 10\n"],
+      ["click 20 20\n"],
+    );
+    const guard = new TokenBudgetGuard({
+      taskTokenBudget: 150,
+      dailyTokenBudget: 10_000,
+      nowMs: clock.fn,
+    });
+    const budgetLoop = new LiveLoop({
+      model: budgetModel,
+      executor,
+      frames,
+      tokenBudgetGuard: guard,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    // Patch FakeModel's usage via custom wrapper exceeding 150 uncached tokens on step 1.
+    const cappedModel: LiveModel = {
+      get lastTtftMs() {
+        return 10;
+      },
+      get lastUsage() {
+        return { promptTokens: 220, cachedTokens: 100, completionTokens: 60 };
+      },
+      streamFast(m, s) {
+        return budgetModel.streamFast(m, s);
+      },
+      completeSlow(m, s) {
+        return budgetModel.completeSlow(m, s);
+      },
+      prefill(m, s) {
+        return budgetModel.prefill(m, s);
+      },
+      detectMaxModelLen() {
+        return budgetModel.detectMaxModelLen();
+      },
+    };
+    budgetLoop.setModel(cappedModel);
+    const budgetRes = await budgetLoop.submitTask("Exceed budget");
+    expect(budgetRes.status).toBe("failed");
+    expect(budgetRes.reason).toBe("budget_exceeded");
+    expect(budgetModel.fastRequests).toHaveLength(1);
+    expect(budgetModel.slowRequests).toHaveLength(0);
+    await budgetLoop.close();
+
+    // 3) ContextOverflowError on Fast triggers compactForContextOverflow() and retries cleanly.
+    let overflowAttempts = 0;
+    let seenCompactedMessages: ChatMessage[] = [];
+    const overflowModel: LiveModel = {
+      lastTtftMs: 5,
+      lastUsage: { promptTokens: 100, completionTokens: 5 },
+      streamFast(messages) {
+        overflowAttempts += 1;
+        seenCompactedMessages = [...messages];
+        if (overflowAttempts === 1) {
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                next: () =>
+                  Promise.reject(
+                    new ContextOverflowError(400, "context_length_exceeded"),
+                  ),
+              };
+            },
+          };
+        }
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield 'done "recovered"\n';
+          },
+        };
+      },
+      async completeSlow() {
+        return {
+          content:
+            '{"goal_met": true, "keep_running": false, "next_plan": ""}',
+          elapsedMs: 1,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return undefined;
+      },
+    };
+    const overflowLoop = new LiveLoop({
+      model: overflowModel,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    overflowLoop.ledger.appendUser("Old turn 1", [
+      { seq: 91, ts: clock.now, width: 100, height: 100, dataUrl: "data:image/jpeg;base64,AAA" },
+    ]);
+    overflowLoop.ledger.appendAssistant("click 1 1");
+    overflowLoop.ledger.appendUser("Old turn 2", [
+      { seq: 92, ts: clock.now, width: 100, height: 100, dataUrl: "data:image/jpeg;base64,BBB" },
+    ]);
+    overflowLoop.ledger.appendAssistant("click 2 2");
+
+    const overflowRes = await overflowLoop.submitTask("Recover from 400");
+    expect(overflowRes.status).toBe("completed");
+    expect(overflowAttempts).toBe(2);
+    expect(seenCompactedMessages.some((m) =>
+      typeof m.content === "string" && m.content.includes("Compacted earlier timeline"),
+    )).toBe(true);
+    await overflowLoop.close();
   });
 });

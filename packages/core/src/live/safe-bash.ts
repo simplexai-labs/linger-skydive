@@ -172,6 +172,7 @@ export function createSafeBashRunner(
         : spawn(posixShell, ["-c", normalized], {
             cwd,
             stdio: ["ignore", "pipe", "pipe"],
+            detached: true,
           });
 
       const stdoutChunks: Buffer[] = [];
@@ -180,6 +181,7 @@ export function createSafeBashRunner(
       let stderrBytes = 0;
       let timedOut = false;
       let settled = false;
+      let killTimer: NodeJS.Timeout | undefined;
 
       const decodeCollected = (chunks: readonly Buffer[]): string => {
         if (chunks.length === 0) return "";
@@ -191,11 +193,19 @@ export function createSafeBashRunner(
           : full;
       };
 
-      const finish = (res: LiveShellExecutionResult): void => {
+      const finish = (
+        res: LiveShellExecutionResult,
+        detachPipes = false,
+      ): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         runOpts.signal.removeEventListener("abort", onAbort);
+        if (detachPipes) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref?.();
+        }
         resolve(res);
       };
 
@@ -211,13 +221,54 @@ export function createSafeBashRunner(
           } catch {
             // Fall through to child.kill below.
           }
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          killTimer = setTimeout(() => {
+            try {
+              if (child.exitCode === null) child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }, 500);
+          killTimer.unref?.();
+          return;
         }
+
+        if (!isWin && child.pid !== undefined) {
+          const pgid = child.pid;
+          try {
+            process.kill(-pgid, "SIGTERM");
+          } catch {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+          killTimer = setTimeout(() => {
+            try {
+              process.kill(-pgid, "SIGKILL");
+            } catch {
+              try {
+                if (child.exitCode === null) child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+          }, 500);
+          killTimer.unref?.();
+          return;
+        }
+
         try {
           child.kill("SIGTERM");
         } catch {
           // ignore
         }
-        const killTimer = setTimeout(() => {
+        killTimer = setTimeout(() => {
           try {
             if (child.exitCode === null) child.kill("SIGKILL");
           } catch {
@@ -228,19 +279,38 @@ export function createSafeBashRunner(
       };
 
       const onAbort = (): void => {
+        const stdout = decodeCollected(stdoutChunks);
+        const stderr = decodeCollected(stderrChunks);
         terminate();
-        finish({
-          ok: false,
-          reason: "aborted",
-          summary: "Shell command aborted",
-          stdout: decodeCollected(stdoutChunks),
-          stderr: decodeCollected(stderrChunks),
-        });
+        finish(
+          {
+            ok: false,
+            reason: "aborted",
+            summary: "Shell command aborted",
+            stdout,
+            stderr,
+          },
+          true,
+        );
       };
 
       const timer = setTimeout(() => {
         timedOut = true;
+        const stdout = decodeCollected(stdoutChunks);
+        const stderr = decodeCollected(stderrChunks);
         terminate();
+        finish(
+          {
+            ok: false,
+            exitCode: child.exitCode,
+            timedOut: true,
+            reason: "timeout",
+            stdout,
+            stderr,
+            summary: `Command timed out after ${String(timeoutMs)}ms`,
+          },
+          true,
+        );
       }, timeoutMs);
       timer.unref?.();
 
@@ -262,6 +332,7 @@ export function createSafeBashRunner(
       });
 
       child.once("error", (err) => {
+        if (killTimer) clearTimeout(killTimer);
         finish({
           ok: false,
           reason: "spawn_error",
@@ -271,6 +342,7 @@ export function createSafeBashRunner(
       });
 
       child.once("close", (code) => {
+        if (killTimer) clearTimeout(killTimer);
         const outTrim = decodeCollected(stdoutChunks);
         const errTrim = decodeCollected(stderrChunks);
         const ok = !timedOut && code === 0;

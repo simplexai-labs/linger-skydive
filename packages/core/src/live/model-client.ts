@@ -20,7 +20,11 @@ import {
   type TurnHistoryEntry,
 } from "../models/adapters.js";
 import { isDefaultFailoverError } from "../models/failover-adapter.js";
-import { FrameDedupClient } from "../models/frame-dedup.js";
+import {
+  computeFrameBlobKey,
+  FrameDedupClient,
+  isValidFrameBlobKey,
+} from "../models/frame-dedup.js";
 import {
   resolveProviderProfile,
   type ProviderCapabilityProfile,
@@ -29,6 +33,10 @@ import {
   createSkydiveSettingsState,
   type SkydiveSettingsState,
 } from "../settings/schema.js";
+import {
+  isValidVisionShmDescriptor,
+  type VisionShmDescriptor,
+} from "../protocol/types.js";
 import { parseLiveText } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -89,14 +97,164 @@ export interface LiveModelFailoverInfo {
 
 export const DEFAULT_LIVE_MODEL_REQUEST_TIMEOUT_MS = 60_000;
 const FRAME_DEDUP_AUTO_PROBE_TIMEOUT_MS = 800;
+const MAX_PREENCODE_DATA_URL_BYTES = 4 * 1024 * 1024;
+const PREENCODE_SPEECH_MS_THRESHOLD = 450;
+const PREENCODE_STATIC_DIFF_THRESHOLD = 0.005;
+
+export type LiveGearKind =
+  | "fast"
+  | "slow"
+  | "slow_rescue"
+  | "prefill"
+  | "prefill_slow";
+
+export interface ContextOverflowRecoveryInfo {
+  readonly status: number;
+  readonly responseBody: string;
+  readonly messages: readonly ChatMessage[];
+  readonly gear: LiveGearKind;
+  readonly attempt: number;
+  readonly sessionId?: string;
+}
+
+export type ContextOverflowRecoveryHandler = (
+  info: ContextOverflowRecoveryInfo,
+) =>
+  | readonly ChatMessage[]
+  | undefined
+  | void
+  | Promise<readonly ChatMessage[] | undefined | void>;
+
+export interface PreencodeFrameOptions {
+  readonly signal?: AbortSignal;
+  readonly mimeType?: string;
+  /** True when post-action settle has completed and the loop is idle waiting on a turn. */
+  readonly idlePostSettle?: boolean;
+  /** Continuous speech duration in milliseconds (must be >= 450 ms alongside static diffRatio < 0.005). */
+  readonly continuousSpeechMs?: number;
+  /** Visual diff ratio between consecutive frames (must be < 0.005 during speech). */
+  readonly diffRatio?: number;
+  /** Optional `/v1/loads` idle probe verdict; `false` suppresses pre-encode. */
+  readonly serverIdle?: boolean;
+  /** Optional pre-formatted `data:image/...;base64,...` string. */
+  readonly dataUrl?: string;
+  /** Optional session scope override when sharing `LiveModelClient`. */
+  readonly sessionId?: string;
+  /** Optional priority override (`"background"` default for preencode). */
+  readonly priority?: SkydivePriority;
+  /** Optional native shared-memory frame descriptor (`SKYDIVE_VISION_SHM=1`). */
+  readonly visionShm?: VisionShmDescriptor;
+}
+
+export interface PreencodeFrameResult {
+  readonly ok: boolean;
+  readonly status:
+    | "ready"
+    | "skipped_hol_guard"
+    | "skipped_disabled"
+    | "skipped_busy"
+    | "skipped_too_large"
+    | "circuit_broken"
+    | "error";
+  readonly httpStatus?: number;
+  readonly imageId?: string;
+  readonly tokens?: number;
+  readonly cached?: boolean;
+  readonly usedVisionShm?: boolean;
+}
+
+/**
+ * HOL-blocking guard predicate for `POST /v1/vision/preencode`:
+ * triggers ONLY when `(a)` idle post-settle OR `(b)` continuous speech >= 450 ms
+ * with static screen (`diffRatio < 0.005`), AND server load is not busy (`serverIdle !== false`).
+ */
+export function shouldTriggerPreencode(
+  opts: PreencodeFrameOptions = {},
+): boolean {
+  if (opts.serverIdle === false) return false;
+  if (opts.idlePostSettle === true) return true;
+  const speechMs = opts.continuousSpeechMs;
+  const diffRatio = opts.diffRatio;
+  return (
+    typeof speechMs === "number" &&
+    Number.isFinite(speechMs) &&
+    speechMs >= PREENCODE_SPEECH_MS_THRESHOLD &&
+    typeof diffRatio === "number" &&
+    Number.isFinite(diffRatio) &&
+    diffRatio >= 0 &&
+    diffRatio < PREENCODE_STATIC_DIFF_THRESHOLD
+  );
+}
+
+const CONTEXT_OVERFLOW_RE =
+  /context[_\s-]*(?:length|window|size)[_\s-]*(?:exceeded|overflow)|maximum context length|exceeds (?:the )?(?:available )?context|prompt is too long|too many tokens|exceeds (?:the )?max(?:imum)? (?:number of )?tokens|longer than the model'?s context|max_model_len|context_length_exceeded/i;
+
+export function isContextOverflowErrorMessage(errText: string): boolean {
+  return CONTEXT_OVERFLOW_RE.test(errText);
+}
+
+export class ContextOverflowError extends SkydiveModelError {
+  readonly status: number;
+  readonly responseBody: string;
+
+  constructor(status: number, message: string, responseBody = "") {
+    super("MODEL_REQUEST_FAILED", message);
+    this.name = "ContextOverflowError";
+    this.status = status;
+    this.responseBody = responseBody;
+  }
+}
+
+export type SkydivePriority = "foreground" | "background";
+
+export interface LiveModelCallMetrics {
+  readonly ttftMs?: number;
+  readonly usage?: Usage;
+  readonly finishReason?: string;
+  readonly elapsedMs: number;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelCallOptions {
+  readonly priority?: SkydivePriority;
+  readonly sessionId?: string;
+  readonly onMetrics?: (metrics: LiveModelCallMetrics) => void;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
+}
+
+export interface LiveModelCallResult {
+  readonly content: string;
+  readonly ttftMs?: number;
+  readonly usage?: Usage;
+  readonly finishReason?: string;
+  readonly elapsedMs: number;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelSlowCallResult extends LiveSlowCompletion {
+  readonly ttftMs?: number;
+  readonly finishReason?: string;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+}
+
+export interface LiveModelStreamHandle extends AsyncIterable<string> {
+  readonly metrics: LiveModelCallMetrics;
+  readonly done: Promise<LiveModelCallMetrics>;
+}
 
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly params?: Partial<LiveParams>;
   readonly sessionId?: string;
+  /** Default `X-Skydive-Priority` header sent on interactive model calls (`"foreground"` | `"background"`). */
+  readonly priority?: SkydivePriority;
   readonly fallbacks?: readonly LiveModelEndpointInput[];
   readonly fallbackAdapters?: readonly ModelAdapter[];
   readonly shouldFailover?: (err: unknown) => boolean;
   readonly onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   readonly detectTimeoutMs?: number;
@@ -108,10 +266,27 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly requestTimeoutMs?: number;
   /**
    * When `true`, compresses already-confirmed session frames into `linger-blob://<sha24>`
-   * with HTTP 409 incremental resend. When `undefined` (default), auto-probes loopback
-   * gateway `GET /health` non-blockingly (`linger_frame_dedup === true` or `dedup-gateway`).
+   * with HTTP 409 incremental resend. When `undefined` (default), auto-probes non-cloud
+   * endpoint `GET /health` non-blockingly (`x-linger-frame-dedup: 1` or `linger_frame_dedup === true`).
    */
   readonly frameDedup?: boolean;
+  /**
+   * Explicit `chat_template_kwargs.preserve_thinking` override.
+   * Defaults to `false` on `openai-chat` Qwen4 endpoints so Reflex/Arbiter
+   * prefix history remains deterministic when Slow reasoning isn't persisted.
+   */
+  readonly preserveThinking?: boolean;
+  /**
+   * Optional OpenAI `image_url.detail` (`"auto" | "low" | "high"`) injected when
+   * the message part does not specify its own `detail`.
+   */
+  readonly imageDetail?: "auto" | "low" | "high";
+  /**
+   * When `true`, sends `vision_shm://` descriptors + `X-Skydive-Vision-Shm: 1`
+   * on loopback endpoints when a `VisionShmDescriptor` is provided.
+   * When `undefined` (default), auto-detects `"vision_shm": true` on loopback `/health`.
+   */
+  readonly visionShm?: boolean;
 }
 
 interface SseChatDelta {
@@ -150,6 +325,16 @@ interface SseChatChunk {
 interface ModelsListResponse {
   readonly data?: readonly Record<string, unknown>[];
   readonly models?: readonly Record<string, unknown>[];
+}
+
+interface CallMetricsState {
+  ttftMs?: number;
+  usage?: Usage;
+  finishReason?: string;
+  readonly priority: SkydivePriority;
+  readonly sessionId: string;
+  readonly onContextOverflow?: ContextOverflowRecoveryHandler;
+  startedAt: number;
 }
 
 class LiveHttpStatusError extends SkydiveModelError {
@@ -193,35 +378,104 @@ function normalizeBaseUrl(raw: string | undefined): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
-function isLoopbackBaseUrl(url: string): boolean {
-  if (!url) return false;
-  try {
-    const host = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return (
-      host === "127.0.0.1" ||
-      host === "localhost" ||
-      host === "::1" ||
-      host.endsWith(".localhost") ||
-      /^127(?:\.\d{1,3}){3}$/.test(host)
-    );
-  } catch {
-    return false;
-  }
-}
-
 function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean {
   for (const msg of messages) {
     if (typeof msg.content === "string") continue;
     for (const part of msg.content) {
+      if (part.type !== "image_url") continue;
+      const imgUrl = part.image_url as {
+        readonly url: string;
+        readonly vision_shm?: VisionShmDescriptor;
+      };
       if (
-        part.type === "image_url" &&
-        part.image_url.url.startsWith("data:image/")
+        imgUrl.url.startsWith("data:image/") ||
+        imgUrl.vision_shm !== undefined
       ) {
         return true;
       }
     }
   }
   return false;
+}
+
+export function isLoopbackBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  try {
+    const rawHost = new URL(baseUrl).hostname.toLowerCase();
+    const host =
+      rawHost.startsWith("[") && rawHost.endsWith("]")
+        ? rawHost.slice(1, -1)
+        : rawHost;
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+      return true;
+    }
+    if (host.startsWith("127.")) {
+      const octets = host.split(".");
+      return (
+        octets.length === 4 &&
+        octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only for loopback or private LAN / self-hosted local network origins
+ * (`localhost`, `127.0.0.0/8`, `::1`, RFC1918 `10/8`, `172.16/12`, `192.168/16`,
+ * CGNAT `100.64/10`, link-local `169.254/16`/`fe80:`, `.local`/`.lan`/`.internal`,
+ * or bare single-label hostnames). Prevents sending unsolicited Bearer-authenticated
+ * `/health` or `/v1/loads` probes to third-party public cloud APIs (DeepSeek,
+ * OpenRouter, Groq, Together, OpenAI, Anthropic, etc.).
+ */
+export function isLocalOrPrivateLanBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  if (isLoopbackBaseUrl(baseUrl)) return true;
+  try {
+    const rawHost = new URL(baseUrl).hostname.toLowerCase();
+    const host =
+      rawHost.startsWith("[") && rawHost.endsWith("]")
+        ? rawHost.slice(1, -1)
+        : rawHost;
+    if (!host) return false;
+    if (
+      host.endsWith(".local") ||
+      host.endsWith(".lan") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".localhost") ||
+      (!host.includes(".") && !host.includes(":"))
+    ) {
+      return true;
+    }
+    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+      return host.includes(":");
+    }
+    const ipv4 = host.split(".");
+    if (
+      ipv4.length === 4 &&
+      ipv4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)
+    ) {
+      const a = Number(ipv4[0]);
+      const b = Number(ipv4[1]);
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a === 169 && b === 254) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function buildVisionShmUrl(descriptor: VisionShmDescriptor): string {
+  if (!isValidVisionShmDescriptor(descriptor)) {
+    throw new Error("Invalid VisionShmDescriptor");
+  }
+  return `vision_shm://${descriptor.name}?w=${String(descriptor.width)}&h=${String(descriptor.height)}&fmt=jpeg&len=${String(descriptor.len)}`;
 }
 
 function supportsFastReasoningEffortNone(
@@ -567,6 +821,9 @@ export function resolveLiveModelConfig(
  * limits eligible for primary -> fallback failover before tokens are yielded.
  */
 export function isLiveFailoverError(err: unknown): boolean {
+  if (err instanceof ContextOverflowError) {
+    return false;
+  }
   if (err instanceof LiveHttpStatusError) {
     return (
       err.status === 408 ||
@@ -975,15 +1232,21 @@ export class LiveModelClient implements LiveModel {
   readonly #sessionId: string;
   readonly #shouldFailover: (err: unknown) => boolean;
   readonly #onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
+  readonly #onContextOverflow?: ContextOverflowRecoveryHandler;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
   readonly #detectTimeoutMs: number;
   readonly #requestTimeoutMs: number;
   readonly #frameDedupOption: boolean | undefined;
-  readonly #frameDedupClient = new FrameDedupClient();
+  readonly #visionShmOption: boolean | undefined;
+  readonly #preserveThinkingOption: boolean | undefined;
+  readonly #imageDetail: "auto" | "low" | "high" | undefined;
+  readonly #defaultPriority: SkydivePriority;
+  readonly #frameDedupClients = new Map<string, FrameDedupClient>();
 
   #endpoints: ResolvedLiveModelConfig[];
   #activeIndex = 0;
+  #activeCalls = 0;
   #lastTtftMs: number | undefined;
   #lastUsage: Usage | undefined;
   #lastFinishReason: string | undefined;
@@ -991,10 +1254,17 @@ export class LiveModelClient implements LiveModel {
   #detectedMaxModelLen: number | undefined;
   readonly #probedDedupOrigins = new Set<string>();
   readonly #autoDetectedDedupOrigins = new Set<string>();
+  readonly #probedWithoutDedupOrigins = new Set<string>();
+  readonly #disabledDedupOrigins = new Set<string>();
+  readonly #disabledPreencodeOrigins = new Set<string>();
+  readonly #autoDetectedVisionShmOrigins = new Set<string>();
+  readonly #disabledVisionShmOrigins = new Set<string>();
+  readonly #unsupportedLoadsOrigins = new Set<string>();
   readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
+  readonly #unsupportedPreserveThinkingEndpoints = new Set<string>();
   readonly #unitTemperatureThinkingEndpoints = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
@@ -1002,8 +1272,10 @@ export class LiveModelClient implements LiveModel {
     this.#sessionId =
       sanitizeLiveAsciiHeaderField(options.sessionId) ||
       `s_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    this.#defaultPriority = options.priority ?? "foreground";
     this.#shouldFailover = options.shouldFailover ?? isLiveFailoverError;
     this.#onFailover = options.onFailover;
+    this.#onContextOverflow = options.onContextOverflow;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
@@ -1014,11 +1286,18 @@ export class LiveModelClient implements LiveModel {
         ? Math.round(rawReqTimeout)
         : 0;
     this.#frameDedupOption = options.frameDedup;
+    this.#visionShmOption = options.visionShm;
+    this.#preserveThinkingOption = options.preserveThinking;
+    this.#imageDetail = options.imageDetail;
     this.#endpoints = this.#buildEndpoints(options);
   }
 
   get sessionId(): string {
     return this.#sessionId;
+  }
+
+  get defaultPriority(): SkydivePriority {
+    return this.#defaultPriority;
   }
 
   get resolvedConfig(): ResolvedLiveModelConfig {
@@ -1076,185 +1355,315 @@ export class LiveModelClient implements LiveModel {
       this.#unsupportedSlowReasoningEffortEndpoints.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
+      this.#unsupportedPreserveThinkingEndpoints.clear();
       this.#unitTemperatureThinkingEndpoints.clear();
       this.#probedDedupOrigins.clear();
       this.#autoDetectedDedupOrigins.clear();
-      this.#frameDedupClient.reset();
+      this.#probedWithoutDedupOrigins.clear();
+      this.#disabledDedupOrigins.clear();
+      this.#disabledPreencodeOrigins.clear();
+      this.#autoDetectedVisionShmOrigins.clear();
+      this.#disabledVisionShmOrigins.clear();
+      this.#unsupportedLoadsOrigins.clear();
+      this.#resetAllFrameDedupClients();
     }
     return nextPrimary;
   }
 
-  async *streamFast(
+  streamPlan(
     messages: ChatMessage[],
     signal: AbortSignal,
-  ): AsyncIterable<string> {
-    let index = this.#activeIndex;
-    while (index < this.#endpoints.length) {
-      const cfg = this.#endpoints[index]!;
-      const startedAt = this.#clock();
-      let recordedVisibleTtft = false;
-      this.#lastTtftMs = undefined;
-      const thinkStripper = new StreamingThinkStripper();
-      let yieldedAny = false;
+    options?: LiveModelCallOptions,
+  ): LiveModelStreamHandle {
+    return this.streamFast(messages, signal, options);
+  }
+
+  async collectFast(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<LiveModelCallResult> {
+    const handle = this.streamFast(messages, signal, options);
+    let content = "";
+    for await (const chunk of handle) {
+      content += chunk;
+    }
+    const metrics = await handle.done;
+    return {
+      content,
+      ...(metrics.ttftMs !== undefined ? { ttftMs: metrics.ttftMs } : {}),
+      ...(metrics.usage ? { usage: metrics.usage } : {}),
+      ...(metrics.finishReason !== undefined
+        ? { finishReason: metrics.finishReason }
+        : {}),
+      elapsedMs: metrics.elapsedMs,
+      priority: metrics.priority,
+      sessionId: metrics.sessionId,
+    };
+  }
+
+  streamFast(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): LiveModelStreamHandle {
+    const callState = this.#createCallMetricsState(
+      options,
+      this.#defaultPriority,
+    );
+    let resolveDone!: (metrics: LiveModelCallMetrics) => void;
+    const donePromise = new Promise<LiveModelCallMetrics>((resolve) => {
+      resolveDone = resolve;
+    });
+    let doneSettled = false;
+    const snapshotMetrics = (): LiveModelCallMetrics =>
+      this.#snapshotCallMetrics(callState);
+    const settleMetrics = (): LiveModelCallMetrics => {
+      const snap = snapshotMetrics();
+      if (!doneSettled) {
+        doneSettled = true;
+        options?.onMetrics?.(snap);
+        resolveDone(snap);
+      }
+      return snap;
+    };
+
+    const iterate = async function* (
+      client: LiveModelClient,
+    ): AsyncIterable<string> {
+      client.#activeCalls += 1;
+      if (client.#activeCalls === 1) {
+        client.#lastTtftMs = undefined;
+        client.#lastUsage = undefined;
+        client.#lastFinishReason = undefined;
+      }
+      let index = client.#activeIndex;
       try {
-        for await (const chunk of this.#streamEndpoint(
-          cfg,
-          messages,
-          "fast",
-          signal,
-        )) {
-          if (chunk.contentDelta.length > 0) {
-            const visible = thinkStripper.push(chunk.contentDelta);
-            if (visible.length > 0) {
-              if (!recordedVisibleTtft && visible.trim().length > 0) {
-                this.#lastTtftMs = Math.max(
-                  0,
-                  Math.round(this.#clock() - startedAt),
+        while (index < client.#endpoints.length) {
+          const cfg = client.#endpoints[index]!;
+          callState.startedAt = client.#clock();
+          let recordedVisibleTtft = false;
+          callState.ttftMs = undefined;
+          callState.usage = undefined;
+          callState.finishReason = undefined;
+          const thinkStripper = new StreamingThinkStripper();
+          let yieldedAny = false;
+          try {
+            for await (const chunk of client.#streamEndpoint(
+              cfg,
+              messages,
+              "fast",
+              signal,
+              undefined,
+              callState,
+            )) {
+              if (chunk.contentDelta.length > 0) {
+                const visible = thinkStripper.push(chunk.contentDelta);
+                if (visible.length > 0) {
+                  if (!recordedVisibleTtft && visible.trim().length > 0) {
+                    client.#recordCallTtft(
+                      callState,
+                      Math.max(0, Math.round(client.#clock() - callState.startedAt)),
+                    );
+                    recordedVisibleTtft = true;
+                  }
+                  yieldedAny = true;
+                  yield visible;
+                }
+              }
+            }
+            const tail = thinkStripper.flush();
+            if (tail.length > 0) {
+              if (!recordedVisibleTtft && tail.trim().length > 0) {
+                client.#recordCallTtft(
+                  callState,
+                  Math.max(0, Math.round(client.#clock() - callState.startedAt)),
                 );
                 recordedVisibleTtft = true;
               }
               yieldedAny = true;
-              yield visible;
+              yield tail;
             }
+            return;
+          } catch (err: unknown) {
+            if (
+              yieldedAny ||
+              signal.aborted ||
+              index + 1 >= client.#endpoints.length ||
+              !client.#shouldFailover(err)
+            ) {
+              throw err;
+            }
+            client.#activateFallback(index, index + 1, err);
+            index += 1;
           }
         }
-        const tail = thinkStripper.flush();
-        if (tail.length > 0) {
-          if (!recordedVisibleTtft && tail.trim().length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
-            );
-            recordedVisibleTtft = true;
-          }
-          yieldedAny = true;
-          yield tail;
-        }
-        return;
-      } catch (err: unknown) {
-        if (
-          yieldedAny ||
-          signal.aborted ||
-          index + 1 >= this.#endpoints.length ||
-          !this.#shouldFailover(err)
-        ) {
-          throw err;
-        }
-        this.#activateFallback(index, index + 1, err);
-        index += 1;
+      } finally {
+        client.#activeCalls = Math.max(0, client.#activeCalls - 1);
+        settleMetrics();
       }
-    }
+    };
+
+    return {
+      get metrics(): LiveModelCallMetrics {
+        return snapshotMetrics();
+      },
+      done: donePromise,
+      [Symbol.asyncIterator]: () => iterate(this)[Symbol.asyncIterator](),
+    };
   }
 
   async completeSlow(
     messages: ChatMessage[],
     signal: AbortSignal,
-  ): Promise<LiveSlowCompletion> {
-    const startedAt = this.#clock();
+    options?: LiveModelCallOptions,
+  ): Promise<LiveModelSlowCallResult> {
+    const callState = this.#createCallMetricsState(
+      options,
+      this.#defaultPriority,
+    );
+    this.#activeCalls += 1;
+    if (this.#activeCalls === 1) {
+      this.#lastTtftMs = undefined;
+      this.#lastUsage = undefined;
+      this.#lastFinishReason = undefined;
+    }
     let index = this.#activeIndex;
-    while (true) {
-      const cfg = this.#endpoints[index]!;
-      try {
-        let rawContent = "";
-        let rawReasoning = "";
-        for await (const chunk of this.#streamEndpoint(
-          cfg,
-          messages,
-          "slow",
-          signal,
-        )) {
-          rawContent += chunk.contentDelta;
-          rawReasoning += chunk.reasoningDelta;
-        }
-
-        const { visibleContent, extractedReasoning } =
-          extractThinkTags(rawContent);
-        const combinedReasoning = [rawReasoning.trim(), extractedReasoning]
-          .filter((s) => s.length > 0)
-          .join("\n");
-
-        let finalContent = visibleContent;
-        if (!hasJsonObject(finalContent) && combinedReasoning.length > 0) {
-          const rescuedFromReasoning =
-            extractDecisionJsonFromReasoning(combinedReasoning);
-          if (rescuedFromReasoning) {
-            finalContent = rescuedFromReasoning;
-          }
-        }
-
-        // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
-        // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
-        if (
-          finalContent.length === 0 &&
-          combinedReasoning.length > 0 &&
-          cfg.transport === "http" &&
-          !signal.aborted
-        ) {
-          const rescued = await this.#rescueSlowJsonWithoutThinking(
+    try {
+      while (true) {
+        const cfg = this.#endpoints[index]!;
+        callState.startedAt = this.#clock();
+        callState.ttftMs = undefined;
+        callState.usage = undefined;
+        callState.finishReason = undefined;
+        try {
+          let rawContent = "";
+          let rawReasoning = "";
+          for await (const chunk of this.#streamEndpoint(
             cfg,
             messages,
-            combinedReasoning,
+            "slow",
             signal,
-          );
-          if (rescued.length > 0) {
-            finalContent = rescued;
+            undefined,
+            callState,
+          )) {
+            rawContent += chunk.contentDelta;
+            rawReasoning += chunk.reasoningDelta;
           }
-        }
 
-        const elapsedMs = Math.max(0, Math.round(this.#clock() - startedAt));
-        return {
-          content: finalContent,
-          ...(combinedReasoning.length > 0
-            ? { reasoning: combinedReasoning }
-            : {}),
-          ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
-          elapsedMs,
-        };
-      } catch (err: unknown) {
-        if (
-          !signal.aborted &&
-          index + 1 >= this.#endpoints.length &&
-          cfg.transport === "http" &&
-          err instanceof LiveHttpStatusError &&
-          err.status === 502
-        ) {
-          const rescued502 = await this.#rescueSlowJsonWithoutThinking(
-            cfg,
-            messages,
-            "",
-            signal,
-          );
-          if (rescued502.length > 0) {
-            const elapsedMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+          const { visibleContent, extractedReasoning } =
+            extractThinkTags(rawContent);
+          const combinedReasoning = [rawReasoning.trim(), extractedReasoning]
+            .filter((s) => s.length > 0)
+            .join("\n");
+
+          let finalContent = visibleContent;
+          if (!hasJsonObject(finalContent) && combinedReasoning.length > 0) {
+            const rescuedFromReasoning =
+              extractDecisionJsonFromReasoning(combinedReasoning);
+            if (rescuedFromReasoning) {
+              finalContent = rescuedFromReasoning;
+            }
+          }
+
+          // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
+          // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
+          if (
+            finalContent.length === 0 &&
+            combinedReasoning.length > 0 &&
+            cfg.transport === "http" &&
+            !signal.aborted
+          ) {
+            const rescued = await this.#rescueSlowJsonWithoutThinking(
+              cfg,
+              messages,
+              combinedReasoning,
+              signal,
+              callState,
             );
-            return {
-              content: rescued502,
-              ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
-              elapsedMs,
-            };
+            if (rescued.length > 0) {
+              finalContent = rescued;
+            }
           }
+
+          const snap = this.#snapshotCallMetrics(callState);
+          options?.onMetrics?.(snap);
+          return {
+            content: finalContent,
+            ...(combinedReasoning.length > 0
+              ? { reasoning: combinedReasoning }
+              : {}),
+            ...(callState.usage ? { usage: callState.usage } : {}),
+            ...(callState.ttftMs !== undefined
+              ? { ttftMs: callState.ttftMs }
+              : {}),
+            ...(callState.finishReason !== undefined
+              ? { finishReason: callState.finishReason }
+              : {}),
+            elapsedMs: snap.elapsedMs,
+            priority: callState.priority,
+            sessionId: callState.sessionId,
+          };
+        } catch (err: unknown) {
+          if (
+            !signal.aborted &&
+            index + 1 >= this.#endpoints.length &&
+            cfg.transport === "http" &&
+            err instanceof LiveHttpStatusError &&
+            err.status === 502
+          ) {
+            const rescued502 = await this.#rescueSlowJsonWithoutThinking(
+              cfg,
+              messages,
+              "",
+              signal,
+              callState,
+            );
+            if (rescued502.length > 0) {
+              const snap = this.#snapshotCallMetrics(callState);
+              options?.onMetrics?.(snap);
+              return {
+                content: rescued502,
+                ...(callState.usage ? { usage: callState.usage } : {}),
+                ...(callState.ttftMs !== undefined
+                  ? { ttftMs: callState.ttftMs }
+                  : {}),
+                ...(callState.finishReason !== undefined
+                  ? { finishReason: callState.finishReason }
+                  : {}),
+                elapsedMs: snap.elapsedMs,
+                priority: callState.priority,
+                sessionId: callState.sessionId,
+              };
+            }
+          }
+          if (
+            signal.aborted ||
+            index + 1 >= this.#endpoints.length ||
+            !this.#shouldFailover(err)
+          ) {
+            throw err;
+          }
+          this.#activateFallback(index, index + 1, err);
+          index += 1;
         }
-        if (
-          signal.aborted ||
-          index + 1 >= this.#endpoints.length ||
-          !this.#shouldFailover(err)
-        ) {
-          throw err;
-        }
-        this.#activateFallback(index, index + 1, err);
-        index += 1;
       }
+    } finally {
+      this.#activeCalls = Math.max(0, this.#activeCalls - 1);
     }
   }
 
-  async prefill(messages: ChatMessage[], signal: AbortSignal): Promise<void> {
+  async prefill(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<void> {
     const normalized: ChatMessage[] =
       messages.length === 0 || messages[messages.length - 1]?.role !== "user"
         ? [...messages, { role: "user", content: "[PREFILL]" }]
         : messages;
 
+    const callState = this.#createCallMetricsState(options, "background");
     let index = this.#activeIndex;
     while (true) {
       const cfg = this.#endpoints[index]!;
@@ -1265,6 +1674,8 @@ export class LiveModelClient implements LiveModel {
             normalized,
             "prefill",
             signal,
+            undefined,
+            callState,
           )) {
             // Consume 1-token fast prefill response and discard output.
           }
@@ -1284,6 +1695,8 @@ export class LiveModelClient implements LiveModel {
               normalized,
               "prefill_slow",
               signal,
+              undefined,
+              callState,
             )) {
               // Consume 1-token thinking-template prefill response and discard output.
             }
@@ -1292,6 +1705,7 @@ export class LiveModelClient implements LiveModel {
         } else {
           await drainFast();
         }
+        options?.onMetrics?.(this.#snapshotCallMetrics(callState));
         return;
       } catch (err: unknown) {
         if (
@@ -1304,6 +1718,69 @@ export class LiveModelClient implements LiveModel {
         this.#activateFallback(index, index + 1, err);
         index += 1;
       }
+    }
+  }
+
+  /**
+   * Probes `GET {origin}/v1/loads` to check whether the local PolyStrata / vLLM
+   * gateway is idle (`idle === true && in_flight === 0 && queued === 0`).
+   * Returns `undefined` if unsupported (`404`/`405`/`501`) or unreachable.
+   */
+  async probeLoadsIdle(signal?: AbortSignal): Promise<boolean | undefined> {
+    const cfg = this.resolvedConfig;
+    if (
+      cfg.transport !== "http" ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
+    ) {
+      return undefined;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#unsupportedLoadsOrigins.has(origin)) {
+      return undefined;
+    }
+
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 200);
+    timer.unref?.();
+    const combined = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.apiKey.length > 0) {
+        headers.authorization = `Bearer ${cfg.apiKey}`;
+      }
+      const res = await fetchFn(`${origin}/v1/loads`, {
+        method: "GET",
+        headers,
+        signal: combined,
+      });
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        this.#unsupportedLoadsOrigins.add(origin);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      const json = (await res.json().catch(() => null)) as {
+        readonly idle?: unknown;
+        readonly busy?: unknown;
+        readonly in_flight?: unknown;
+        readonly queued?: unknown;
+      } | null;
+      if (!json || typeof json !== "object") return undefined;
+      if (json.idle === false || json.busy === true) return false;
+      if (
+        (typeof json.in_flight === "number" && json.in_flight > 0) ||
+        (typeof json.queued === "number" && json.queued > 0)
+      ) {
+        return false;
+      }
+      if (json.idle === true) return true;
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1378,6 +1855,218 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  /**
+   * Sends a single screenshot frame to `POST {baseUrl}/v1/vision/preencode`
+   * during idle post-settle or static-speech windows (HOL-blocking guard) so
+   * the vision encoder populates its session store ahead of the next turn.
+   */
+  async preencodeFrame(
+    jpegBytes: Uint8Array,
+    optsOrSignal?: PreencodeFrameOptions | AbortSignal,
+  ): Promise<PreencodeFrameResult> {
+    const isAbortSignal = (
+      val: PreencodeFrameOptions | AbortSignal,
+    ): val is AbortSignal =>
+      val instanceof AbortSignal ||
+      ("aborted" in val && typeof val.aborted === "boolean");
+    const opts: PreencodeFrameOptions =
+      optsOrSignal === undefined
+        ? {}
+        : isAbortSignal(optsOrSignal)
+          ? { signal: optsOrSignal }
+          : optsOrSignal;
+
+    const hasHolFields =
+      opts.idlePostSettle !== undefined ||
+      opts.continuousSpeechMs !== undefined ||
+      opts.diffRatio !== undefined ||
+      opts.serverIdle !== undefined;
+    if (hasHolFields && !shouldTriggerPreencode(opts)) {
+      return { ok: false, status: "skipped_hol_guard" };
+    }
+
+    const cfg = this.resolvedConfig;
+    if (
+      cfg.transport !== "http" ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
+    ) {
+      return { ok: false, status: "skipped_disabled" };
+    }
+
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin) {
+      return { ok: false, status: "skipped_disabled" };
+    }
+    const canUseShm =
+      this.#canUseVisionShm(cfg) && isValidVisionShmDescriptor(opts.visionShm);
+    const canUseDedup =
+      this.#frameDedupOption !== false &&
+      !this.#disabledPreencodeOrigins.has(origin) &&
+      !this.#disabledDedupOrigins.has(origin) &&
+      (this.#frameDedupOption === true ||
+        this.#autoDetectedDedupOrigins.has(origin));
+
+    if (!canUseShm) {
+      if (
+        this.#frameDedupOption === false ||
+        this.#disabledPreencodeOrigins.has(origin) ||
+        this.#disabledDedupOrigins.has(origin)
+      ) {
+        return {
+          ok: false,
+          status:
+            this.#disabledPreencodeOrigins.has(origin) ||
+            this.#disabledDedupOrigins.has(origin)
+              ? "circuit_broken"
+              : "skipped_disabled",
+        };
+      }
+      if (!canUseDedup) {
+        return { ok: false, status: "skipped_disabled" };
+      }
+    } else if (this.#disabledPreencodeOrigins.has(origin)) {
+      return { ok: false, status: "circuit_broken" };
+    }
+
+    const mimeType = opts.mimeType || "image/jpeg";
+    const inlineDataUrl =
+      opts.dataUrl ??
+      (jpegBytes.byteLength > 0
+        ? `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`
+        : undefined);
+    if (!canUseShm && (!inlineDataUrl || inlineDataUrl.length > MAX_PREENCODE_DATA_URL_BYTES)) {
+      return { ok: false, status: "skipped_too_large" };
+    }
+
+    const preencodeUrl = this.#buildPreencodeUrl(cfg.baseUrl);
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const timeoutController = new AbortController();
+    const timer = setTimeout(
+      () => timeoutController.abort(),
+      Math.max(500, this.#detectTimeoutMs),
+    );
+    timer.unref?.();
+    const combinedSignal = opts.signal
+      ? AbortSignal.any([opts.signal, timeoutController.signal])
+      : timeoutController.signal;
+
+    const effectiveSessionId =
+      sanitizeLiveAsciiHeaderField(opts.sessionId) || this.#sessionId;
+    const dedupClient = this.#getFrameDedupClient(effectiveSessionId);
+
+    const postPreencode = async (
+      imageUrl: string,
+      withShmHeader: boolean,
+    ): Promise<Response> => {
+      const hdrs = this.#buildHeaders(cfg, {
+        sessionId: effectiveSessionId,
+        priority: opts.priority ?? "background",
+      });
+      if (withShmHeader) {
+        hdrs["x-skydive-vision-shm"] = "1";
+      }
+      return fetchFn(preencodeUrl, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          model: cfg.model,
+          image_url: imageUrl,
+        }),
+        signal: combinedSignal,
+      });
+    };
+
+    try {
+      let usedShm = canUseShm;
+      let res = usedShm
+        ? await postPreencode(buildVisionShmUrl(opts.visionShm!), true)
+        : await postPreencode(inlineDataUrl!, false);
+
+      // Transparent fallback to inline Base64 data URL if SHM rejected/unavailable.
+      if (
+        usedShm &&
+        (res.status === 400 || res.status === 403 || res.status === 404)
+      ) {
+        if (res.status === 403 || res.status === 404) {
+          this.#disabledVisionShmOrigins.add(origin);
+          this.#autoDetectedVisionShmOrigins.delete(origin);
+        }
+        await res.body?.cancel?.().catch(() => undefined);
+        usedShm = false;
+        if (
+          this.#frameDedupOption !== false &&
+          inlineDataUrl &&
+          inlineDataUrl.length <= MAX_PREENCODE_DATA_URL_BYTES
+        ) {
+          res = await postPreencode(inlineDataUrl, false);
+        } else {
+          return { ok: false, status: "circuit_broken", httpStatus: res.status };
+        }
+      }
+
+      if (res.status === 404 || res.status === 403) {
+        this.#disabledPreencodeOrigins.add(origin);
+        this.#disabledDedupOrigins.add(origin);
+        this.#autoDetectedDedupOrigins.delete(origin);
+        return { ok: false, status: "circuit_broken", httpStatus: res.status };
+      }
+      if (res.status === 503) {
+        this.#disabledPreencodeOrigins.add(origin);
+        return { ok: false, status: "circuit_broken", httpStatus: res.status };
+      }
+      if (res.status === 429) {
+        return { ok: false, status: "skipped_busy", httpStatus: 429 };
+      }
+      if (!res.ok) {
+        return { ok: false, status: "error", httpStatus: res.status };
+      }
+
+      const json = (await res.json().catch(() => null)) as {
+        readonly status?: unknown;
+        readonly image_id?: unknown;
+        readonly tokens?: unknown;
+        readonly cached?: unknown;
+      } | null;
+
+      const localKey = inlineDataUrl
+        ? computeFrameBlobKey(inlineDataUrl)
+        : undefined;
+      const serverImageId =
+        typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
+          ? json.image_id
+          : undefined;
+      const trackedBytes =
+        inlineDataUrl?.length ??
+        Math.ceil(((opts.visionShm?.len ?? 0) * 4) / 3) + 23;
+      if (localKey) {
+        dedupClient.recordConfirmed(localKey, trackedBytes);
+      }
+      if (serverImageId && serverImageId !== localKey) {
+        dedupClient.recordConfirmed(serverImageId, trackedBytes);
+      }
+      if (this.#frameDedupOption === undefined) {
+        this.#autoDetectedDedupOrigins.add(origin);
+      }
+
+      const resolvedId = serverImageId ?? localKey;
+      return {
+        ok: true,
+        status: "ready",
+        httpStatus: res.status,
+        ...(resolvedId !== undefined ? { imageId: resolvedId } : {}),
+        ...(typeof json?.tokens === "number" ? { tokens: json.tokens } : {}),
+        ...(typeof json?.cached === "boolean" ? { cached: json.cached } : {}),
+        ...(usedShm ? { usedVisionShm: true } : {}),
+      };
+    } catch {
+      return { ok: false, status: "error" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // -------------------------------------------------------------------------
 
   #buildEndpoints(options: LiveModelClientOptions): ResolvedLiveModelConfig[] {
@@ -1407,9 +2096,68 @@ export class LiveModelClient implements LiveModel {
     return out;
   }
 
+  #getFrameDedupClient(sessionId: string): FrameDedupClient {
+    let client = this.#frameDedupClients.get(sessionId);
+    if (!client) {
+      client = new FrameDedupClient();
+      this.#frameDedupClients.set(sessionId, client);
+    }
+    return client;
+  }
+
+  #resetAllFrameDedupClients(): void {
+    for (const client of this.#frameDedupClients.values()) {
+      client.reset();
+    }
+    this.#frameDedupClients.clear();
+  }
+
+  #createCallMetricsState(
+    options?: LiveModelCallOptions,
+    fallbackPriority: SkydivePriority = this.#defaultPriority,
+  ): CallMetricsState {
+    return {
+      priority: options?.priority ?? fallbackPriority,
+      sessionId:
+        sanitizeLiveAsciiHeaderField(options?.sessionId) || this.#sessionId,
+      ...(options?.onContextOverflow
+        ? { onContextOverflow: options.onContextOverflow }
+        : {}),
+      startedAt: this.#clock(),
+    };
+  }
+
+  #snapshotCallMetrics(state: CallMetricsState): LiveModelCallMetrics {
+    return {
+      ...(state.ttftMs !== undefined ? { ttftMs: state.ttftMs } : {}),
+      ...(state.usage ? { usage: state.usage } : {}),
+      ...(state.finishReason !== undefined
+        ? { finishReason: state.finishReason }
+        : {}),
+      elapsedMs: Math.max(0, Math.round(this.#clock() - state.startedAt)),
+      priority: state.priority,
+      sessionId: state.sessionId,
+    };
+  }
+
+  #recordCallTtft(state: CallMetricsState, ttftMs: number): void {
+    state.ttftMs = ttftMs;
+    this.#lastTtftMs = ttftMs;
+  }
+
+  #recordCallUsage(state: CallMetricsState, usage: Usage): void {
+    state.usage = usage;
+    this.#lastUsage = usage;
+  }
+
+  #recordCallFinishReason(state: CallMetricsState, reason: string): void {
+    state.finishReason = reason;
+    this.#lastFinishReason = reason;
+  }
+
   #activateFallback(fromIndex: number, toIndex: number, err: unknown): void {
     this.#activeIndex = toIndex;
-    this.#frameDedupClient.reset();
+    this.#resetAllFrameDedupClients();
     const reason =
       err instanceof Error && err.message.length > 0
         ? err.message
@@ -1430,17 +2178,39 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  #isSelfHostedProbeTarget(baseUrl: string): boolean {
+    return isLocalOrPrivateLanBaseUrl(baseUrl);
+  }
+
+  #buildPreencodeUrl(baseUrl: string): string {
+    const clean = normalizeBaseUrl(baseUrl);
+    if (clean.endsWith("/v1")) {
+      return `${clean}/vision/preencode`;
+    }
+    return `${clean}/v1/vision/preencode`;
+  }
+
   #maybeProbeLoopbackFrameDedup(cfg: ResolvedLiveModelConfig): void {
+    const wantsDedupProbe = this.#frameDedupOption === undefined;
+    const wantsShmProbe =
+      this.#visionShmOption === undefined && isLoopbackBaseUrl(cfg.baseUrl);
     if (
-      this.#frameDedupOption !== undefined ||
+      (!wantsDedupProbe && !wantsShmProbe) ||
       cfg.transport !== "http" ||
       cfg.fetchFn !== undefined ||
-      !isLoopbackBaseUrl(cfg.baseUrl)
+      cfg.wireProtocol !== "openai-chat" ||
+      !cfg.baseUrl ||
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
       return;
     }
     const origin = this.#resolveOriginKey(cfg.baseUrl);
-    if (!origin || this.#probedDedupOrigins.has(origin)) {
+    if (
+      !origin ||
+      this.#probedDedupOrigins.has(origin) ||
+      (this.#disabledDedupOrigins.has(origin) &&
+        (!wantsShmProbe || this.#disabledVisionShmOrigins.has(origin)))
+    ) {
       return;
     }
     this.#probedDedupOrigins.add(origin);
@@ -1459,21 +2229,36 @@ export class LiveModelClient implements LiveModel {
           headers: this.#buildHeaders(cfg),
           signal: ac.signal,
         });
-        if (!res.ok) return;
-        const headerFlag = res.headers.get("x-linger-frame-dedup");
-        if (headerFlag === "1" || headerFlag?.toLowerCase() === "true") {
-          this.#autoDetectedDedupOrigins.add(origin);
+        if (!res.ok) {
+          this.#probedWithoutDedupOrigins.add(origin);
           return;
         }
+        const headerFlag = res.headers.get("x-linger-frame-dedup");
+        const shmHeaderFlag = res.headers.get("x-skydive-vision-shm");
         const json = (await res.json().catch(() => null)) as {
           readonly linger_frame_dedup?: unknown;
+          readonly vision_shm?: unknown;
           readonly service?: unknown;
         } | null;
+
         if (
+          headerFlag === "1" ||
+          headerFlag?.toLowerCase() === "true" ||
           json?.linger_frame_dedup === true ||
           json?.service === "linger-skydive-dedup-gateway"
         ) {
           this.#autoDetectedDedupOrigins.add(origin);
+        } else {
+          this.#probedWithoutDedupOrigins.add(origin);
+        }
+
+        if (
+          isLoopbackBaseUrl(cfg.baseUrl) &&
+          (shmHeaderFlag === "1" ||
+            shmHeaderFlag?.toLowerCase() === "true" ||
+            json?.vision_shm === true)
+        ) {
+          this.#autoDetectedVisionShmOrigins.add(origin);
         }
       } catch {
         // Non-blocking best-effort probe: silently ignore non-gateway servers.
@@ -1483,36 +2268,245 @@ export class LiveModelClient implements LiveModel {
     })();
   }
 
+  #canUseVisionShm(cfg: ResolvedLiveModelConfig): boolean {
+    if (
+      this.#visionShmOption === false ||
+      cfg.transport !== "http" ||
+      !cfg.baseUrl ||
+      cfg.wireProtocol !== "openai-chat" ||
+      !isLoopbackBaseUrl(cfg.baseUrl)
+    ) {
+      return false;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#disabledVisionShmOrigins.has(origin)) {
+      return false;
+    }
+    if (this.#visionShmOption === true) {
+      return true;
+    }
+    return this.#autoDetectedVisionShmOrigins.has(origin);
+  }
+
+  #stripVisionShmForWire(
+    messages: readonly ChatMessage[],
+  ): readonly ChatMessage[] {
+    let anyChanged = false;
+    const mapped = messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      let msgChanged = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+          readonly vision_shm?: VisionShmDescriptor;
+        };
+        if (imgUrl.vision_shm === undefined) return part;
+        msgChanged = true;
+        anyChanged = true;
+        return {
+          type: "image_url",
+          image_url: {
+            url: imgUrl.url,
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+            ...(imgUrl.blob_key !== undefined
+              ? { blob_key: imgUrl.blob_key }
+              : {}),
+          },
+        };
+      });
+      return msgChanged ? { ...msg, content: nextParts } : msg;
+    });
+    return anyChanged ? mapped : messages;
+  }
+
+  #applyVisionShmToMessages(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+  ): {
+    readonly wireMessages: readonly ChatMessage[];
+    readonly fallbackMessages: readonly ChatMessage[];
+    readonly active: boolean;
+    readonly replacedBlobKeys: ReadonlySet<string>;
+  } {
+    const fallbackMessages = this.#stripVisionShmForWire(messages);
+    const replacedBlobKeys = new Set<string>();
+    if (!this.#canUseVisionShm(cfg)) {
+      return {
+        wireMessages: fallbackMessages,
+        fallbackMessages,
+        active: false,
+        replacedBlobKeys,
+      };
+    }
+    let active = false;
+    const lastMessageIdx = messages.length - 1;
+    const wireMessages = messages.map((msg, msgIdx) => {
+      if (typeof msg.content === "string") return msg;
+      // Only rewrite the latest message's frames to `vision_shm://`: native staging rings
+      // hold 4 rotating slots, so older ledger turns may already be `shm_unlink()`ed and
+      // must keep their inline/dedup wire representation instead of triggering 404/400.
+      const allowShmOnThisMessage = msgIdx === lastMessageIdx;
+      let msgChanged = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+          readonly vision_shm?: VisionShmDescriptor;
+        };
+        if (imgUrl.url.startsWith("linger-blob://")) {
+          if (imgUrl.vision_shm === undefined) return part;
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+              ...(imgUrl.blob_key !== undefined
+                ? { blob_key: imgUrl.blob_key }
+                : {}),
+            },
+          };
+        }
+        if (imgUrl.url.startsWith("vision_shm://")) {
+          active = true;
+          if (imgUrl.vision_shm === undefined && imgUrl.blob_key === undefined) {
+            return part;
+          }
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+            },
+          };
+        }
+        if (
+          !allowShmOnThisMessage ||
+          !isValidVisionShmDescriptor(imgUrl.vision_shm)
+        ) {
+          if (imgUrl.vision_shm === undefined) return part;
+          msgChanged = true;
+          return {
+            type: "image_url",
+            image_url: {
+              url: imgUrl.url,
+              ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+              ...(imgUrl.blob_key !== undefined
+                ? { blob_key: imgUrl.blob_key }
+                : {}),
+            },
+          };
+        }
+        active = true;
+        msgChanged = true;
+        if (typeof imgUrl.blob_key === "string" && imgUrl.blob_key.length > 0) {
+          replacedBlobKeys.add(imgUrl.blob_key);
+        }
+        return {
+          type: "image_url",
+          image_url: {
+            url: buildVisionShmUrl(imgUrl.vision_shm),
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+          },
+        };
+      });
+      return msgChanged ? { ...msg, content: nextParts } : msg;
+    });
+    return {
+      wireMessages: active ? wireMessages : fallbackMessages,
+      fallbackMessages,
+      active,
+      replacedBlobKeys,
+    };
+  }
+
   #canUseFrameDedup(cfg: ResolvedLiveModelConfig): boolean {
     if (
       this.#frameDedupOption === false ||
       !cfg.baseUrl ||
-      cfg.wireProtocol !== "openai-chat"
+      cfg.wireProtocol !== "openai-chat" ||
+      !this.#isSelfHostedProbeTarget(cfg.baseUrl)
     ) {
+      return false;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#disabledDedupOrigins.has(origin)) {
       return false;
     }
     if (this.#frameDedupOption !== true) {
-      const origin = this.#resolveOriginKey(cfg.baseUrl);
-      if (!origin || !this.#autoDetectedDedupOrigins.has(origin)) {
+      if (!this.#autoDetectedDedupOrigins.has(origin)) {
         return false;
       }
     }
-    const lower = cfg.baseUrl.toLowerCase();
-    if (
-      lower.includes("api.openai.com") ||
-      lower.includes("generativelanguage.googleapis.com") ||
-      lower.includes("api.x.ai") ||
-      lower.includes("api.anthropic.com")
-    ) {
-      return false;
-    }
     return true;
+  }
+
+  #applyImageDetail(messages: readonly ChatMessage[]): readonly ChatMessage[] {
+    if (this.#imageDetail === undefined) {
+      return messages;
+    }
+    return messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      let changed = false;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const existingDetail = (
+          part.image_url as { readonly detail?: "auto" | "low" | "high" }
+        ).detail;
+        if (existingDetail !== undefined) return part;
+        changed = true;
+        return {
+          type: "image_url",
+          image_url: {
+            ...part.image_url,
+            detail: this.#imageDetail,
+          } as ChatContentPart extends { type: "image_url"; image_url: infer U }
+            ? U
+            : never,
+        };
+      });
+      return changed ? { ...msg, content: nextParts } : msg;
+    });
+  }
+
+  #stripBlobKeysForRawFallback(
+    messages: readonly ChatMessage[],
+  ): readonly ChatMessage[] {
+    return messages.map((msg) => {
+      if (typeof msg.content === "string") return msg;
+      const nextParts: ChatContentPart[] = msg.content.map((part) => {
+        if (part.type !== "image_url") return part;
+        const imgUrl = part.image_url as {
+          readonly url: string;
+          readonly detail?: "auto" | "low" | "high";
+          readonly blob_key?: string;
+        };
+        if (imgUrl.blob_key === undefined) {
+          return part;
+        }
+        return {
+          type: "image_url",
+          image_url: {
+            url: imgUrl.url,
+            ...(imgUrl.detail !== undefined ? { detail: imgUrl.detail } : {}),
+          },
+        };
+      });
+      return { ...msg, content: nextParts };
+    });
   }
 
   #compressImagesForDedup(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
     forceUploadKeys?: ReadonlySet<string>,
+    sessionId = this.#sessionId,
   ): {
     readonly messages: readonly ChatMessage[];
     readonly uploadedKeys: readonly string[];
@@ -1521,7 +2515,7 @@ export class LiveModelClient implements LiveModel {
     if (!this.#canUseFrameDedup(cfg)) {
       return { messages, uploadedKeys: [], enabled: false };
     }
-    const compressed = this.#frameDedupClient.compressMessages(
+    const compressed = this.#getFrameDedupClient(sessionId).compressMessages(
       messages,
       forceUploadKeys,
     );
@@ -1542,10 +2536,20 @@ export class LiveModelClient implements LiveModel {
     return `${cfg.baseUrl}${normalizedSuffix}`;
   }
 
-  #buildHeaders(cfg: ResolvedLiveModelConfig): Record<string, string> {
+  #buildHeaders(
+    cfg: ResolvedLiveModelConfig,
+    opts?: {
+      readonly sessionId?: string;
+      readonly priority?: SkydivePriority;
+    },
+  ): Record<string, string> {
+    const effectiveSessionId =
+      sanitizeLiveAsciiHeaderField(opts?.sessionId) || this.#sessionId;
+    const effectivePriority = opts?.priority ?? this.#defaultPriority;
     const headers: Record<string, string> = {
       "content-type": "application/json",
-      "x-linger-skydive-session-id": this.#sessionId,
+      "x-linger-skydive-session-id": effectiveSessionId,
+      "x-skydive-priority": effectivePriority,
       ...cfg.headers,
     };
     if (cfg.wireProtocol === "anthropic") {
@@ -1575,9 +2579,9 @@ export class LiveModelClient implements LiveModel {
         cfg.apiKey.startsWith("oc_sk_")) &&
       headers["x-opencode-session"] === undefined
     ) {
-      headers["x-opencode-session"] = this.#sessionId.startsWith("ses_")
-        ? this.#sessionId
-        : `ses_${this.#sessionId}`;
+      headers["x-opencode-session"] = effectiveSessionId.startsWith("ses_")
+        ? effectiveSessionId
+        : `ses_${effectiveSessionId}`;
     }
     return headers;
   }
@@ -1587,6 +2591,7 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     reasoning: string,
     signal: AbortSignal,
+    callState: CallMetricsState,
   ): Promise<string> {
     const excerpt = reasoning.trim().slice(-2000);
     const rescuePrompt = excerpt
@@ -1604,6 +2609,7 @@ export class LiveModelClient implements LiveModel {
         "slow_rescue",
         signal,
         512,
+        callState,
       )) {
         content += chunk.contentDelta;
       }
@@ -1627,6 +2633,7 @@ export class LiveModelClient implements LiveModel {
     omitChatTemplateKwargs = false,
     forceUnitTemperature = false,
     maxTokensOverride?: number,
+    omitPreserveThinking = false,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -1652,6 +2659,9 @@ export class LiveModelClient implements LiveModel {
     const skipChatTemplateKwargs =
       omitChatTemplateKwargs ||
       this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
+    const skipPreserveThinking =
+      omitPreserveThinking ||
+      this.#unsupportedPreserveThinkingEndpoints.has(endpointKey);
     const useChatTemplate =
       !skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg);
 
@@ -1688,12 +2698,20 @@ export class LiveModelClient implements LiveModel {
 
     if (useChatTemplate) {
       const isDeepSeek = /deepseek/i.test(cfg.model);
+      const isQwen4 = /\bqwen[-_]?4\b|qwen4/i.test(cfg.model);
       const templateKwargs: Record<string, unknown> = {
         enable_thinking: isSlowTemplate,
         ...(isDeepSeek
           ? { thinking_mode: isSlowTemplate ? "thinking" : "chat" }
           : {}),
       };
+      if (
+        !skipPreserveThinking &&
+        (this.#preserveThinkingOption !== undefined || isQwen4)
+      ) {
+        templateKwargs.preserve_thinking =
+          this.#preserveThinkingOption ?? false;
+      }
       if (isSlowTemplate && !skipReasoningEffort) {
         templateKwargs.reasoning_effort = this.#params.slowReasoningEffort;
         if (!isDeepSeek) {
@@ -1720,6 +2738,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
     maxTokensOverride?: number,
+    callState: CallMetricsState = this.#createCallMetricsState(),
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -1734,6 +2753,7 @@ export class LiveModelClient implements LiveModel {
             ? "fast"
             : gear,
         signal,
+        callState,
       );
       return;
     }
@@ -1744,6 +2764,7 @@ export class LiveModelClient implements LiveModel {
         gear,
         signal,
         maxTokensOverride,
+        callState,
       );
       return;
     }
@@ -1754,10 +2775,18 @@ export class LiveModelClient implements LiveModel {
         gear,
         signal,
         maxTokensOverride,
+        callState,
       );
       return;
     }
-    yield* this.#streamViaHttp(cfg, messages, gear, signal, maxTokensOverride);
+    yield* this.#streamViaHttp(
+      cfg,
+      messages,
+      gear,
+      signal,
+      maxTokensOverride,
+      callState,
+    );
   }
 
   async *#streamViaAdapter(
@@ -1765,14 +2794,13 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "prefill",
     signal: AbortSignal,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
   }> {
-    const startedAt = this.#clock();
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
 
     const turnInput = messagesToPlannerTurnInput(
       messages,
@@ -1780,20 +2808,23 @@ export class LiveModelClient implements LiveModel {
       this.#params,
       (usage: ModelTurnUsage) => {
         if (usage.ttftMs !== undefined && !recordedTtft) {
-          this.#lastTtftMs = Math.max(0, Math.round(usage.ttftMs));
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(usage.ttftMs)),
+          );
           recordedTtft = true;
         }
         if (
           usage.inputTokens !== undefined ||
           usage.outputTokens !== undefined
         ) {
-          this.#lastUsage = {
+          this.#recordCallUsage(callState, {
             promptTokens: usage.inputTokens ?? 0,
             completionTokens: usage.outputTokens ?? 0,
             ...(usage.cachedInputTokens !== undefined
               ? { cachedTokens: usage.cachedInputTokens }
               : {}),
-          };
+          });
         }
       },
       signal,
@@ -1804,7 +2835,10 @@ export class LiveModelClient implements LiveModel {
       for await (const delta of adapter.planStream(turnInput, signal)) {
         signal.throwIfAborted();
         if (delta.length > 0 && !recordedTtft) {
-          this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
+          );
           recordedTtft = true;
         }
         collected += delta;
@@ -1833,7 +2867,10 @@ export class LiveModelClient implements LiveModel {
     for await (const delta of adapter.planStream(turnInput, signal)) {
       signal.throwIfAborted();
       if (delta.length > 0 && !recordedTtft) {
-        this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
+        this.#recordCallTtft(
+          callState,
+          Math.max(0, Math.round(this.#clock() - startedAt)),
+        );
         recordedTtft = true;
       }
       if (delta.length > 0) {
@@ -1848,6 +2885,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     omitTemperature: boolean,
     maxTokensOverride?: number,
+    omitCacheControl = false,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -1930,13 +2968,39 @@ export class LiveModelClient implements LiveModel {
       });
     }
 
+    if (!omitCacheControl && converted.length >= 2) {
+      const stableTurn = converted[converted.length - 2];
+      if (stableTurn && stableTurn.content.length > 0) {
+        const lastIdx = stableTurn.content.length - 1;
+        const lastBlock = stableTurn.content[lastIdx];
+        if (lastBlock) {
+          stableTurn.content[lastIdx] = {
+            ...lastBlock,
+            cache_control: { type: "ephemeral" },
+          };
+        }
+      }
+    }
+
     const system = systemBlocks.join("\n\n");
     return {
       model: cfg.model,
       max_tokens: maxTokens,
       stream: true,
       ...(!omitTemperature ? { temperature } : {}),
-      ...(system ? { system } : {}),
+      ...(system
+        ? {
+            system: omitCacheControl
+              ? system
+              : [
+                  {
+                    type: "text",
+                    text: system,
+                    cache_control: { type: "ephemeral" },
+                  },
+                ],
+          }
+        : {}),
       messages: converted,
     };
   }
@@ -1946,7 +3010,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -1959,11 +3024,12 @@ export class LiveModelClient implements LiveModel {
     }
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
     signal.throwIfAborted();
 
     const timeoutController = new AbortController();
@@ -1993,12 +3059,17 @@ export class LiveModelClient implements LiveModel {
         : signal;
 
     try {
+      let activeMessages: readonly ChatMessage[] = messages;
+      let omitTemperature = false;
+      let omitCacheControl = false;
+      let didContextOverflowRetry = false;
       let body = this.#buildAnthropicMessagesBody(
         cfg,
-        messages,
+        activeMessages,
         gear,
-        false,
+        omitTemperature,
         maxTokensOverride,
+        omitCacheControl,
       );
       resetIdleTimer();
       let response = await fetchFn(url, {
@@ -2009,31 +3080,81 @@ export class LiveModelClient implements LiveModel {
       });
       resetIdleTimer();
 
-      if (!response.ok && response.status === 400 && "temperature" in body) {
+      for (
+        let attempt = 0;
+        attempt < 3 && !response.ok && response.status === 400;
+        attempt += 1
+      ) {
         const errText = await response.text().catch(() => "");
-        if (/temperature/i.test(errText)) {
-          body = this.#buildAnthropicMessagesBody(
-            cfg,
-            messages,
-            gear,
-            true,
-            maxTokensOverride,
+        if (isContextOverflowErrorMessage(errText)) {
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+              sessionId: callState.sessionId,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              body = this.#buildAnthropicMessagesBody(
+                cfg,
+                activeMessages,
+                gear,
+                omitTemperature,
+                maxTokensOverride,
+                omitCacheControl,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(body),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `Anthropic messages failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
           );
-          resetIdleTimer();
-          response = await fetchFn(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-            signal: requestSignal,
-          });
-          resetIdleTimer();
-        } else {
+        }
+
+        const rejectTemp = "temperature" in body && /temperature/i.test(errText);
+        const rejectCacheControl: boolean =
+          !omitCacheControl && /cache_control/i.test(errText);
+        if (!rejectTemp && !rejectCacheControl) {
           throw new LiveHttpStatusError(
             response.status,
             `Anthropic messages failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
             errText,
           );
         }
+        omitTemperature = omitTemperature || rejectTemp;
+        omitCacheControl = omitCacheControl || rejectCacheControl;
+        body = this.#buildAnthropicMessagesBody(
+          cfg,
+          activeMessages,
+          gear,
+          omitTemperature,
+          maxTokensOverride,
+          omitCacheControl,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
       }
 
       if (!response.ok) {
@@ -2099,11 +3220,11 @@ export class LiveModelClient implements LiveModel {
             const read = finiteTokenInt(usage.cache_read_input_tokens);
             promptTokens = fresh + created + (read ?? 0);
             if (read !== undefined) cachedTokens = read;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens,
               completionTokens,
               ...(cachedTokens !== undefined ? { cachedTokens } : {}),
-            };
+            });
           }
           continue;
         }
@@ -2117,7 +3238,7 @@ export class LiveModelClient implements LiveModel {
             typeof deltaObj?.stop_reason === "string" &&
             deltaObj.stop_reason.length > 0
           ) {
-            this.#lastFinishReason = deltaObj.stop_reason;
+            this.#recordCallFinishReason(callState, deltaObj.stop_reason);
           }
           const usage =
             typeof parsed.usage === "object" && parsed.usage !== null
@@ -2126,11 +3247,11 @@ export class LiveModelClient implements LiveModel {
           const out = finiteTokenInt(usage?.output_tokens);
           if (out !== undefined) {
             completionTokens = out;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens,
               completionTokens,
               ...(cachedTokens !== undefined ? { cachedTokens } : {}),
-            };
+            });
           }
           continue;
         }
@@ -2151,11 +3272,11 @@ export class LiveModelClient implements LiveModel {
               finiteTokenInt(usage.cache_creation_input_tokens) ?? 0;
             const read = finiteTokenInt(usage.cache_read_input_tokens);
             const out = finiteTokenInt(usage.output_tokens) ?? 0;
-            this.#lastUsage = {
+            this.#recordCallUsage(callState, {
               promptTokens: fresh + created + (read ?? 0),
               completionTokens: out,
               ...(read !== undefined ? { cachedTokens: read } : {}),
-            };
+            });
           }
           let fullText = "";
           let fullThinking = "";
@@ -2172,9 +3293,9 @@ export class LiveModelClient implements LiveModel {
             }
           }
           if (!recordedTtft && fullText.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -2219,9 +3340,9 @@ export class LiveModelClient implements LiveModel {
         }
 
         if (!recordedTtft && contentDelta.length > 0) {
-          this.#lastTtftMs = Math.max(
-            0,
-            Math.round(this.#clock() - startedAt),
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
           );
           recordedTtft = true;
         }
@@ -2297,9 +3418,16 @@ export class LiveModelClient implements LiveModel {
           if (part.type === "text") {
             parts.push({ type: "input_text", text: part.text });
           } else if (part.type === "image_url") {
+            const existingDetail = (
+              part.image_url as { readonly detail?: "auto" | "low" | "high" }
+            ).detail;
+            const effectiveDetail = existingDetail ?? this.#imageDetail;
             parts.push({
               type: "input_image",
               image_url: part.image_url.url,
+              ...(effectiveDetail !== undefined
+                ? { detail: effectiveDetail }
+                : {}),
             });
           }
         }
@@ -2345,7 +3473,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2358,11 +3487,12 @@ export class LiveModelClient implements LiveModel {
     }
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
     signal.throwIfAborted();
 
     const timeoutController = new AbortController();
@@ -2448,27 +3578,29 @@ export class LiveModelClient implements LiveModel {
         finiteTokenInt(details?.cached_tokens) ??
         finiteTokenInt(u.cached_tokens);
       if (prompt !== undefined || completion !== undefined) {
-        this.#lastUsage = {
+        this.#recordCallUsage(callState, {
           promptTokens: prompt ?? 0,
           completionTokens: completion ?? 0,
           ...(cached !== undefined ? { cachedTokens: cached } : {}),
-        };
+        });
       }
     };
 
     try {
+      let activeMessages: readonly ChatMessage[] = messages;
       let omitReasoning = false;
       let omitTextFormat = false;
       let omitTemperature = false;
       let omitStore = false;
       let rejectedReasoning = false;
       let rejectedTextFormat = false;
+      let didContextOverflowRetry = false;
       const endpointKey = this.#endpointKey(cfg);
       const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
 
       let currentBody = this.#buildOpenAiResponsesBody(
         cfg,
-        messages,
+        activeMessages,
         gear,
         omitReasoning,
         omitTextFormat,
@@ -2492,6 +3624,48 @@ export class LiveModelClient implements LiveModel {
         attempt += 1
       ) {
         const errText = await response.text().catch(() => "");
+        if (isContextOverflowErrorMessage(errText)) {
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+              sessionId: callState.sessionId,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              currentBody = this.#buildOpenAiResponsesBody(
+                cfg,
+                activeMessages,
+                gear,
+                omitReasoning,
+                omitTextFormat,
+                omitTemperature,
+                omitStore,
+                maxTokensOverride,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(currentBody),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `OpenAI Responses failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
         const rejectTemperature =
           "temperature" in currentBody && /temperature/i.test(errText);
         const rejectStore = "store" in currentBody && /\bstore\b/i.test(errText);
@@ -2539,7 +3713,7 @@ export class LiveModelClient implements LiveModel {
 
         currentBody = this.#buildOpenAiResponsesBody(
           cfg,
-          messages,
+          activeMessages,
           gear,
           omitReasoning,
           omitTextFormat,
@@ -2631,9 +3805,9 @@ export class LiveModelClient implements LiveModel {
         ) {
           const contentDelta = parsed.delta;
           if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -2664,7 +3838,7 @@ export class LiveModelClient implements LiveModel {
           if (respObj) {
             recordResponsesUsage(respObj.usage);
             if (typeof respObj.status === "string") {
-              this.#lastFinishReason = respObj.status;
+              this.#recordCallFinishReason(callState, respObj.status);
             }
             if (!emittedText || !emittedReasoning) {
               const extracted = extractOutputFromResponseObj(respObj);
@@ -2673,9 +3847,9 @@ export class LiveModelClient implements LiveModel {
                 ? extracted.reasoning
                 : "";
               if (!recordedTtft && contentDelta.length > 0) {
-                this.#lastTtftMs = Math.max(
-                  0,
-                  Math.round(this.#clock() - startedAt),
+                this.#recordCallTtft(
+                  callState,
+                  Math.max(0, Math.round(this.#clock() - startedAt)),
                 );
                 recordedTtft = true;
               }
@@ -2691,13 +3865,13 @@ export class LiveModelClient implements LiveModel {
         if (Array.isArray(parsed.output) || typeof parsed.output_text === "string") {
           recordResponsesUsage(parsed.usage);
           if (typeof parsed.status === "string") {
-            this.#lastFinishReason = parsed.status;
+            this.#recordCallFinishReason(callState, parsed.status);
           }
           const extracted = extractOutputFromResponseObj(parsed);
           if (!recordedTtft && extracted.text.length > 0) {
-            this.#lastTtftMs = Math.max(
-              0,
-              Math.round(this.#clock() - startedAt),
+            this.#recordCallTtft(
+              callState,
+              Math.max(0, Math.round(this.#clock() - startedAt)),
             );
             recordedTtft = true;
           }
@@ -2719,7 +3893,8 @@ export class LiveModelClient implements LiveModel {
     messages: readonly ChatMessage[],
     gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
-    maxTokensOverride?: number,
+    maxTokensOverride: number | undefined,
+    callState: CallMetricsState,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2733,11 +3908,13 @@ export class LiveModelClient implements LiveModel {
 
     const fetchFn = cfg.fetchFn ?? fetch;
     const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg);
-    const startedAt = this.#clock();
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: callState.sessionId,
+      priority: callState.priority,
+    });
+    const startedAt = callState.startedAt;
     let recordedTtft = false;
-    this.#lastUsage = undefined;
-    this.#lastFinishReason = undefined;
+    const dedupClient = this.#getFrameDedupClient(callState.sessionId);
 
     signal.throwIfAborted();
 
@@ -2773,17 +3950,56 @@ export class LiveModelClient implements LiveModel {
       let omitStreamOptions = false;
       let omitResponseFormat = false;
       let omitChatTemplateKwargs = false;
+      let omitPreserveThinking = false;
       let forceUnitTemperature = false;
       let rejectedChatTemplateKwargs = false;
+      let rejectedPreserveThinking = false;
       let rejectedEffort = false;
       let rejectedResponseFormat = false;
       let rejectedUnitTemp = false;
+      let didContextOverflowRetry = false;
       const endpointKey = this.#endpointKey(cfg);
+      const origin = this.#resolveOriginKey(cfg.baseUrl);
 
-      const initialDedup = this.#compressImagesForDedup(cfg, messages);
-      let wireMessages = initialDedup.messages;
-      let uploadedKeys = initialDedup.uploadedKeys;
-      const dedupActive = initialDedup.enabled;
+      let activeMessages: readonly ChatMessage[] = messages;
+      let preparedMessages = this.#applyImageDetail(activeMessages);
+      const initialDedup = this.#compressImagesForDedup(
+        cfg,
+        preparedMessages,
+        undefined,
+        callState.sessionId,
+      );
+      const initialShm = this.#applyVisionShmToMessages(
+        cfg,
+        initialDedup.messages,
+      );
+      let wireMessages = initialShm.wireMessages;
+      let fallbackShmWireMessages = initialShm.fallbackMessages;
+      let uploadedKeys = initialShm.active
+        ? initialDedup.uploadedKeys.filter(
+            (k) => !initialShm.replacedBlobKeys.has(k),
+          )
+        : initialDedup.uploadedKeys;
+      const fallbackUploadedKeys = initialDedup.uploadedKeys;
+      let dedupActive = initialDedup.enabled;
+      let shmActive = initialShm.active;
+
+      const buildAttemptHeaders = (): Record<string, string> => {
+        const nextHeaders: Record<string, string> = { ...headers };
+        if (dedupActive) {
+          nextHeaders["x-skydive-frames"] = "1";
+        } else {
+          delete nextHeaders["x-skydive-frames"];
+          delete nextHeaders["X-Skydive-Frames"];
+        }
+        if (shmActive) {
+          nextHeaders["x-skydive-vision-shm"] = "1";
+        } else {
+          delete nextHeaders["x-skydive-vision-shm"];
+          delete nextHeaders["X-Skydive-Vision-Shm"];
+        }
+        return nextHeaders;
+      };
 
       let currentBody = this.#buildRequestBody(
         cfg,
@@ -2795,19 +4011,71 @@ export class LiveModelClient implements LiveModel {
         omitChatTemplateKwargs,
         forceUnitTemperature,
         maxTokensOverride,
+        omitPreserveThinking,
       );
 
       resetIdleTimer();
       let response = await fetchFn(url, {
         method: "POST",
-        headers,
+        headers: buildAttemptHeaders(),
         body: JSON.stringify(currentBody),
         signal: requestSignal,
       });
       resetIdleTimer();
 
+      // Transparent fallback to inline Base64 / linger-blob:// if vision_shm fails with 400/403/404,
+      // UNLESS the 400 is already a context-length overflow (which must route directly to overflow compaction).
+      if (
+        !response.ok &&
+        shmActive &&
+        (response.status === 400 ||
+          response.status === 403 ||
+          response.status === 404)
+      ) {
+        let isOverflow400 = false;
+        if (response.status === 400 && typeof response.clone === "function") {
+          const errPeek = await response
+            .clone()
+            .text()
+            .catch(() => "");
+          isOverflow400 = isContextOverflowErrorMessage(errPeek);
+        }
+        if (!isOverflow400) {
+          if ((response.status === 403 || response.status === 404) && origin) {
+            this.#disabledVisionShmOrigins.add(origin);
+            this.#autoDetectedVisionShmOrigins.delete(origin);
+          }
+          await response.body?.cancel?.().catch(() => undefined);
+          shmActive = false;
+          wireMessages = fallbackShmWireMessages;
+          uploadedKeys = fallbackUploadedKeys;
+          currentBody = this.#buildRequestBody(
+            cfg,
+            wireMessages,
+            gear,
+            omitReasoningEffort,
+            omitStreamOptions,
+            omitResponseFormat,
+            omitChatTemplateKwargs,
+            forceUnitTemperature,
+            maxTokensOverride,
+            omitPreserveThinking,
+          );
+          resetIdleTimer();
+          response = await fetchFn(url, {
+            method: "POST",
+            headers: buildAttemptHeaders(),
+            body: JSON.stringify(currentBody),
+            signal: requestSignal,
+          });
+          resetIdleTimer();
+        }
+      }
+
       // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):
-      // invalidate ONLY the missing keys and re-hydrate those specific frames once.
+      // - non-empty missingKeys: invalidate ONLY those keys and re-hydrate once with X-Skydive-Frames: 1.
+      // - empty missingKeys: reset dedup client, strip X-Skydive-Frames + blob_key, send raw inline messages,
+      //   and trip origin dedup circuit-breaker so subsequent turns never loop on 409.
       if (!response.ok && response.status === 409 && dedupActive) {
         const bodyJson = (await response.json().catch(() => null)) as {
           readonly missingKeys?: readonly unknown[];
@@ -2820,15 +4088,34 @@ export class LiveModelClient implements LiveModel {
             )
           : [];
         if (parsedMissing.length > 0) {
-          this.#frameDedupClient.invalidateKeys(parsedMissing);
+          dedupClient.invalidateKeys(parsedMissing);
+          const retried = this.#compressImagesForDedup(
+            cfg,
+            preparedMessages,
+            new Set(parsedMissing),
+            callState.sessionId,
+          );
+          // 409 re-hydration always uses inline Base64 (never stale vision_shm:// descriptors).
+          const retriedWire = this.#stripVisionShmForWire(retried.messages);
+          wireMessages = retriedWire;
+          fallbackShmWireMessages = retriedWire;
+          uploadedKeys = retried.uploadedKeys;
+          shmActive = false;
         } else {
-          this.#frameDedupClient.reset();
+          dedupClient.reset();
+          if (origin) {
+            this.#disabledDedupOrigins.add(origin);
+            this.#autoDetectedDedupOrigins.delete(origin);
+          }
+          dedupActive = false;
+          uploadedKeys = [];
+          const rawFallback = this.#stripVisionShmForWire(
+            this.#stripBlobKeysForRawFallback(preparedMessages),
+          );
+          wireMessages = rawFallback;
+          fallbackShmWireMessages = rawFallback;
+          shmActive = false;
         }
-        const forceSet =
-          parsedMissing.length > 0 ? new Set(parsedMissing) : undefined;
-        const retried = this.#compressImagesForDedup(cfg, messages, forceSet);
-        wireMessages = retried.messages;
-        uploadedKeys = retried.uploadedKeys;
         currentBody = this.#buildRequestBody(
           cfg,
           wireMessages,
@@ -2839,11 +4126,12 @@ export class LiveModelClient implements LiveModel {
           omitChatTemplateKwargs,
           forceUnitTemperature,
           maxTokensOverride,
+          omitPreserveThinking,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",
-          headers,
+          headers: buildAttemptHeaders(),
           body: JSON.stringify(currentBody),
           signal: requestSignal,
         });
@@ -2851,23 +4139,98 @@ export class LiveModelClient implements LiveModel {
       }
 
       // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
-      // `chat_template_kwargs`, `response_format`, `reasoning_effort`, `temperature`, or `stream_options` with HTTP 400.
+      // `chat_template_kwargs`, `preserve_thinking`, `response_format`, `reasoning_effort`,
+      // `temperature`, or `stream_options` with HTTP 400 — or invoke `onContextOverflow` on
+      // context-overflow 400 before throwing `ContextOverflowError`.
       for (
         let attempt = 0;
         attempt < 3 && !response.ok && response.status === 400;
         attempt += 1
       ) {
         const errText = await response.text().catch(() => "");
+        if (isContextOverflowErrorMessage(errText)) {
+          const overflowHandler =
+            callState.onContextOverflow ?? this.#onContextOverflow;
+          if (!didContextOverflowRetry && overflowHandler) {
+            const compacted = await overflowHandler({
+              status: response.status,
+              responseBody: errText,
+              messages: activeMessages,
+              gear,
+              attempt: 0,
+              sessionId: callState.sessionId,
+            });
+            if (Array.isArray(compacted) && compacted.length > 0) {
+              didContextOverflowRetry = true;
+              activeMessages = compacted;
+              preparedMessages = this.#applyImageDetail(activeMessages);
+              const nextDedup = this.#compressImagesForDedup(
+                cfg,
+                preparedMessages,
+                undefined,
+                callState.sessionId,
+              );
+              const baseNextWire = this.#stripVisionShmForWire(
+                nextDedup.enabled
+                  ? nextDedup.messages
+                  : this.#stripBlobKeysForRawFallback(preparedMessages),
+              );
+              wireMessages = baseNextWire;
+              fallbackShmWireMessages = baseNextWire;
+              uploadedKeys = nextDedup.uploadedKeys;
+              dedupActive = nextDedup.enabled;
+              shmActive = false;
+              currentBody = this.#buildRequestBody(
+                cfg,
+                wireMessages,
+                gear,
+                omitReasoningEffort,
+                omitStreamOptions,
+                omitResponseFormat,
+                omitChatTemplateKwargs,
+                forceUnitTemperature,
+                maxTokensOverride,
+                omitPreserveThinking,
+              );
+              resetIdleTimer();
+              response = await fetchFn(url, {
+                method: "POST",
+                headers: buildAttemptHeaders(),
+                body: JSON.stringify(currentBody),
+                signal: requestSignal,
+              });
+              resetIdleTimer();
+              continue;
+            }
+          }
+          throw new ContextOverflowError(
+            response.status,
+            `Chat completion failed with context overflow HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
+
         const sentStreamOpts = "stream_options" in currentBody;
         const sentResponseFormat = "response_format" in currentBody;
         const sentReasoningEffort = "reasoning_effort" in currentBody;
         const sentChatTemplateKwargs = "chat_template_kwargs" in currentBody;
+        const sentPreserveThinking =
+          sentChatTemplateKwargs &&
+          typeof currentBody.chat_template_kwargs === "object" &&
+          currentBody.chat_template_kwargs !== null &&
+          "preserve_thinking" in
+            (currentBody.chat_template_kwargs as Record<string, unknown>);
         const sentSubUnitTemp =
           typeof currentBody.temperature === "number" &&
           currentBody.temperature < 1;
 
+        const rejectPreserveThinking: boolean =
+          sentPreserveThinking &&
+          !omitPreserveThinking &&
+          /preserve_thinking/i.test(errText);
         const rejectChatTemplateKwargs =
           sentChatTemplateKwargs &&
+          !rejectPreserveThinking &&
           (/chat_template_kwargs|enable_thinking/i.test(errText) ||
             (!/reasoning_effort|response_format|stream_options|temperature/i.test(
               errText,
@@ -2886,19 +4249,23 @@ export class LiveModelClient implements LiveModel {
         const rejectEffort =
           sentReasoningEffort &&
           (/reasoning_effort/i.test(errText) ||
-            (!rejectChatTemplateKwargs &&
+            (!rejectPreserveThinking &&
+              !rejectChatTemplateKwargs &&
               !rejectStreamOpts &&
               !rejectResponseFormat &&
               !rejectUnitTemp));
         const rejectGenericResponseFormat =
           gear === "slow" &&
           sentResponseFormat &&
+          !rejectPreserveThinking &&
           !rejectChatTemplateKwargs &&
           !rejectStreamOpts &&
           !rejectResponseFormat &&
           !rejectUnitTemp &&
           !rejectEffort;
 
+        const nextOmitPreserveThinking: boolean =
+          omitPreserveThinking || rejectPreserveThinking;
         const nextOmitChatTemplateKwargs: boolean =
           omitChatTemplateKwargs || rejectChatTemplateKwargs;
         const nextOmitStreamOpts: boolean =
@@ -2912,6 +4279,7 @@ export class LiveModelClient implements LiveModel {
           forceUnitTemperature || rejectUnitTemp;
 
         if (
+          nextOmitPreserveThinking === omitPreserveThinking &&
           nextOmitChatTemplateKwargs === omitChatTemplateKwargs &&
           nextOmitStreamOpts === omitStreamOptions &&
           nextOmitResponseFormat === omitResponseFormat &&
@@ -2925,6 +4293,8 @@ export class LiveModelClient implements LiveModel {
           );
         }
 
+        rejectedPreserveThinking =
+          rejectedPreserveThinking || rejectPreserveThinking;
         rejectedChatTemplateKwargs =
           rejectedChatTemplateKwargs || rejectChatTemplateKwargs;
         rejectedEffort = rejectedEffort || rejectEffort;
@@ -2934,6 +4304,7 @@ export class LiveModelClient implements LiveModel {
           rejectGenericResponseFormat;
         rejectedUnitTemp = rejectedUnitTemp || rejectUnitTemp;
 
+        omitPreserveThinking = nextOmitPreserveThinking;
         omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
         omitStreamOptions = nextOmitStreamOpts;
         omitResponseFormat = nextOmitResponseFormat;
@@ -2949,16 +4320,21 @@ export class LiveModelClient implements LiveModel {
           omitResponseFormat,
           omitChatTemplateKwargs,
           forceUnitTemperature,
+          maxTokensOverride,
+          omitPreserveThinking,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",
-          headers,
+          headers: buildAttemptHeaders(),
           body: JSON.stringify(currentBody),
           signal: requestSignal,
         });
         resetIdleTimer();
         if (response.ok) {
+          if (rejectedPreserveThinking) {
+            this.#unsupportedPreserveThinkingEndpoints.add(endpointKey);
+          }
           if (rejectedChatTemplateKwargs) {
             this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
           }
@@ -2988,7 +4364,7 @@ export class LiveModelClient implements LiveModel {
       }
 
       if (dedupActive && uploadedKeys.length > 0) {
-        this.#frameDedupClient.confirmUploaded(uploadedKeys);
+        dedupClient.confirmUploaded(uploadedKeys);
       }
 
       for await (const evt of iterateSseEvents(response, requestSignal)) {
@@ -3023,7 +4399,7 @@ export class LiveModelClient implements LiveModel {
 
         const usage = parseUsagePayload(parsed.usage);
         if (usage) {
-          this.#lastUsage = usage;
+          this.#recordCallUsage(callState, usage);
         }
 
         const choice = parsed.choices?.[0];
@@ -3031,7 +4407,7 @@ export class LiveModelClient implements LiveModel {
           typeof choice?.finish_reason === "string" &&
           choice.finish_reason.length > 0
         ) {
-          this.#lastFinishReason = choice.finish_reason;
+          this.#recordCallFinishReason(callState, choice.finish_reason);
         }
         const deltaObj = choice?.delta ?? choice?.message;
         const contentDelta =
@@ -3044,9 +4420,9 @@ export class LiveModelClient implements LiveModel {
               : "";
 
         if (gear !== "fast" && !recordedTtft && contentDelta.length > 0) {
-          this.#lastTtftMs = Math.max(
-            0,
-            Math.round(this.#clock() - startedAt),
+          this.#recordCallTtft(
+            callState,
+            Math.max(0, Math.round(this.#clock() - startedAt)),
           );
           recordedTtft = true;
         }

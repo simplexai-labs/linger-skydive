@@ -291,10 +291,10 @@ describe("LiveLedger", () => {
     expect(ledger.stats().attachedImages).toBe(7);
 
     // At end-of-task idle rollover, rolloverIfIdle() prunes older unpinned images down to keepTurns (3) + pinned (1) = 4
-    // without forcing a redundant full-context prefill.
+    // and marks needsPrefill=true so background prefill re-warms the KV cache for the compacted prefix.
     expect(ledger.rolloverIfIdle()).toBe(true);
     expect(ledger.prefixEpoch).toBe(1);
-    expect(ledger.needsPrefill).toBe(false);
+    expect(ledger.needsPrefill).toBe(true);
     expect(ledger.stats().attachedImages).toBe(4);
 
     // Pinned opening turn wire object remains byte-identical across idle image pruning.
@@ -414,5 +414,53 @@ describe("LiveLedger", () => {
     expect(summaryText).toContain("Follow Arbiter next_plan: milestone_2");
     expect(summaryText).not.toContain("[GEAR:");
     expect(summaryText).not.toContain("Emit EXACTLY ONE");
+  });
+
+  it("sets needsPrefill=true on pruneOldImages when stripped > 0 and performs emergency compactForContextOverflow()", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "System prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 131_072,
+        localImageStripThreshold: 2,
+        localImageKeepTurns: 1,
+      }),
+    });
+
+    ledger.appendUser("Pinned opening goal", [makeImage(1)], { pinned: true });
+    ledger.appendAssistant('open_app "Notes"');
+    for (let i = 2; i <= 4; i += 1) {
+      ledger.appendUser(`Step ${String(i)}`, [makeImage(i)]);
+      ledger.appendAssistant(`click ${String(i * 10)} 100`);
+    }
+
+    expect(ledger.needsPrefill).toBe(false);
+    const pruned = ledger.pruneOldImages(2, 1);
+    expect(pruned).toBe(2);
+    expect(ledger.needsPrefill).toBe(true);
+    ledger.markPrefilled();
+    expect(ledger.needsPrefill).toBe(false);
+
+    // Even when estimateTokens() is well below 131K, compactForContextOverflow()
+    // forcefully strips older images and folds earlier pairs before the active tail.
+    ledger.messagesWithEphemeralUser(
+      "Active ephemeral step",
+      [makeImage(10), makeImage(11)],
+      "task",
+    );
+    expect(ledger.compactForContextOverflow()).toBe(true);
+    expect(ledger.needsPrefill).toBe(true);
+    expect(ledger.evictions).toBe(1);
+    expect(ledger.stats().attachedImages).toBe(0);
+
+    const msgs = ledger.currentRequestMessages();
+    expect(msgs[0]?.role).toBe("system");
+    // Ephemeral multi-frame attachments trimmed down to just the latest frame (seq=11).
+    const lastMsg = msgs[msgs.length - 1];
+    expect(lastMsg?.role).toBe("user");
+    expect(Array.isArray(lastMsg?.content)).toBe(true);
+    const imgParts = (
+      lastMsg?.content as ReadonlyArray<{ type: string }>
+    ).filter((p) => p.type === "image_url");
+    expect(imgParts).toHaveLength(1);
   });
 });

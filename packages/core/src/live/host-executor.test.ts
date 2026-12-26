@@ -3296,4 +3296,170 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop();
   });
+
+  it("aborts prior streaming TTS before starting a new spoken say and prevents crosshair stamping on pre-action in-flight frames", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+
+    const pcmChunks: Array<{ readonly tag: number; readonly seq: number }> = [];
+    let releaseFirstTts!: () => void;
+    const firstTtsGate = new Promise<void>((resolve) => {
+      releaseFirstTts = resolve;
+    });
+    let firstTtsAborted = false;
+
+    const streamingTtsAdapter: TtsAdapter = {
+      id: "mock-tts",
+      async *synthesizeStream(text, options) {
+        const tag = text.includes("first") ? 1 : 2;
+        if (tag === 1) {
+          yield new Uint8Array(480).fill(1);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              firstTtsAborted = true;
+              releaseFirstTts();
+            },
+            { once: true },
+          );
+          await firstTtsGate;
+          if (options?.signal?.aborted) return;
+          yield new Uint8Array(480).fill(1);
+          return;
+        }
+        yield new Uint8Array(480).fill(2);
+      },
+    };
+
+    let fastStep = 0;
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      settings: {
+        spokenRepliesEnabled: true,
+        voiceMode: "local-live",
+      },
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 250,
+      },
+      ttsAdapter: streamingTtsAdapter,
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          fastStep += 1;
+          if (fastStep === 1) {
+            yield 'say "first utterance"\nclick 80 45\n';
+          } else {
+            yield 'say "second utterance"\ndone "ok"\n';
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill(): Promise<void> {},
+        async detectMaxModelLen(): Promise<number | undefined> {
+          return undefined;
+        },
+      },
+    });
+    await host.start();
+
+    const companion = createCompanionClient();
+    const rawPreActionJpeg = makeSolidJpeg(160, 90, 200, 200, 200);
+    const rawPostActionJpeg = makeSolidJpeg(160, 90, 220, 220, 220);
+
+    companion.on("binary", (frame: SkydiveBinaryFrame) => {
+      if (frame.kind === BINARY_KIND_TTS_PCM16) {
+        pcmChunks.push({ tag: frame.payload[0] ?? 0, seq: frame.seq });
+      }
+    });
+
+    const sendFrame = (
+      seq: number,
+      monoMs: number,
+      jpegBytes: Uint8Array,
+    ): void => {
+      companion.sendEnvelope("media.frame.meta", {
+        ...makeFrameMeta(seq, {
+          width: 160,
+          height: 90,
+          active_display_rect: [0, 0, 160, 90],
+          displays: [
+            {
+              display_id: 1,
+              rect: [0, 0, 160, 90],
+              x: 0,
+              y: 0,
+              width: 160,
+              height: 90,
+              scale: 1,
+              is_active: true,
+              is_primary: true,
+            },
+          ],
+          capture_monotonic_ms: monoMs,
+        }),
+      });
+      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, jpegBytes);
+    };
+
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+            landing: [80, 45],
+            completed_monotonic_ms: 5_300,
+            post_state: { settled_frame_seq: 3 },
+          });
+          // First deliver an older in-flight pre-action frame (seq=2, mono=5250 < 5300).
+          // It must NOT steal `#lastPointerLanding`!
+          sendFrame(2, 5_250, rawPreActionJpeg);
+          setTimeout(() => {
+            // Now deliver the true post-action settled frame (seq=3, mono=5320 >= 5300).
+            sendFrame(3, 5_320, rawPostActionJpeg);
+          }, 15);
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9495,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    sendFrame(1, 5_000, makeSolidJpeg(160, 90, 180, 180, 180));
+
+    const res = await host.runTurn("Speak twice and click", {
+      allowSpokenReply: true,
+    });
+    expect(res.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Prior TTS stream was aborted before second utterance started; zero chunks of tag=1 after tag=2!
+    expect(firstTtsAborted).toBe(true);
+    const firstTag2Idx = pcmChunks.findIndex((c) => c.tag === 2);
+    expect(firstTag2Idx).toBeGreaterThanOrEqual(0);
+    expect(pcmChunks.slice(firstTag2Idx).every((c) => c.tag === 2)).toBe(true);
+
+    // Post-action frame (seq=3) got the red crosshair, while pre-action frame (seq=2) did not.
+    const latest = host.frameStore.latest();
+    expect(latest?.companionSeq).toBe(3);
+    expect(latest?.pointerMarker).toEqual([80, 45]);
+    expect(
+      Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg)),
+    ).not.toBe(0);
+
+    await host.stop("shutdown");
+  });
 });

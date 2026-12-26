@@ -8,8 +8,20 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
-import type { SkydiveMode } from "../protocol/types.js";
+import {
+  TokenBudgetGuard,
+  type TokenBudgetGuardOptions,
+} from "../models/provider-matrix.js";
+import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
+import {
+  ContextOverflowError,
+  type LiveModelCallMetrics,
+  type LiveModelCallOptions,
+  type LiveModelStreamHandle,
+  type SkydivePriority,
+} from "./model-client.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -23,10 +35,19 @@ import {
   matchStandaloneInstantCommand,
   parseLiveCommand,
 } from "./grammar.js";
+import {
+  computeRoi512Plan,
+  cropJpegRegion,
+  resolveRoiConsistencyRefinement,
+  shouldTriggerConditional4KRoiZoom,
+} from "./frames.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
 import {
+  AOT_DEFAULT_SLICE_BUDGET_MS,
+  AOT_DEFAULT_WATERMARK_RATIO,
   LiveLedger,
   estimateLiveTextTokens,
+  type AotFrameCompactionResult,
   type LedgerAppendOptions,
   type LedgerImage,
 } from "./ledger.js";
@@ -48,6 +69,7 @@ import {
 } from "./prompts.js";
 import {
   SlowGear,
+  TokenBudgetExceededError,
   sanitizeSlowPlanForFastGear,
   type LiveRoiInspector,
   type LiveShellRunner,
@@ -68,6 +90,7 @@ import type {
   LiveLoopState,
   LiveMetricsSink,
   LiveModel,
+  LiveSlowCompletion,
   LiveTaskCompletedEvent,
   LiveTaskKind,
   LiveTaskSource,
@@ -79,6 +102,7 @@ export interface LivePushUpdate {
   readonly wakeWait?: boolean;
   readonly frame?: LiveFrame;
   readonly ratio?: number;
+  readonly continuousSpeechMs?: number;
 }
 
 /**
@@ -100,7 +124,7 @@ export type LiveDiffRatioFn = (
 export type LiveSampleMotionFn = (
   frames: readonly LiveFrame[],
   maxFrames?: number,
-) => LiveFrame[];
+) => LiveFrame[] | Promise<LiveFrame[]>;
 
 export interface LiveLoopOptions {
   readonly model: LiveModel;
@@ -122,6 +146,7 @@ export interface LiveLoopOptions {
   readonly metrics?: LiveMetricsSink;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
+  readonly monotonicClock?: LiveClock;
   readonly sleep?: LiveSleepFn;
   readonly isRemoteEndpoint?: boolean | (() => boolean);
   readonly diffRatio?: LiveDiffRatioFn;
@@ -137,6 +162,64 @@ export interface LiveLoopOptions {
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
   ) => boolean;
+  /** Optional high-confidence AX/UIA hit predicate used to gate 4K ROI zoom. */
+  readonly hasHighConfidenceAxHit?: (
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ) => boolean;
+  /** Optional shared per-task and UTC-daily token budget guard. */
+  readonly tokenBudgetGuard?: TokenBudgetGuard;
+  /** Optional token budget overrides used when `tokenBudgetGuard` is not supplied. */
+  readonly tokenBudget?: Partial<TokenBudgetGuardOptions>;
+  /** Optional `/v1/loads` idle probe callback used by the HOL-blocking preencode guard. */
+  readonly isServerIdle?: (
+    signal?: AbortSignal,
+  ) => boolean | undefined | Promise<boolean | undefined>;
+  /** Session identifier propagated to `LiveModelClient` (`X-Linger-Skydive-Session-Id`). */
+  readonly sessionId?: string;
+  /** Execution priority propagated to `LiveModelClient` (`X-Skydive-Priority`). */
+  readonly priority?: SkydivePriority;
+  /** Track role for multi-session dual-track scheduling. */
+  readonly trackKind?: "foreground_desktop" | "background_headless";
+  /** Enable Phase 2 AOT idle-slice `640×352` frame compaction (default `true`). */
+  readonly aotIdleCompaction?: boolean;
+  /** Watermark ratio of `inputBudget` / `TokenBudgetGuard` triggering AOT compaction (default `0.75`). */
+  readonly aotWatermarkRatio?: number;
+  /** Idle slice budget in ms per AOT frame batch before yielding (default `20`). */
+  readonly aotSliceBudgetMs?: number;
+  /** Callback invoked when AOT idle-slice compaction compacts one or more frames. */
+  readonly onAotCompaction?: (result: AotFrameCompactionResult) => void;
+}
+
+interface ExtendedLiveModel extends LiveModel {
+  streamFast(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): AsyncIterable<string> | LiveModelStreamHandle;
+  completeSlow(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<LiveSlowCompletion>;
+  prefill(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: LiveModelCallOptions,
+  ): Promise<void>;
+  probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+  preencodeFrame?(
+    jpegBytes: Uint8Array,
+    opts?: {
+      readonly signal?: AbortSignal;
+      readonly idlePostSettle?: boolean;
+      readonly continuousSpeechMs?: number;
+      readonly diffRatio?: number;
+      readonly serverIdle?: boolean;
+      readonly sessionId?: string;
+      readonly priority?: SkydivePriority;
+    },
+  ): Promise<unknown>;
 }
 
 interface ActiveRunHandle {
@@ -170,6 +253,7 @@ interface FastStepOutcome {
   readonly sawDone: boolean;
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
+  readonly budgetExceeded?: boolean;
   readonly lastPointerLanding?: readonly [number, number];
   readonly ttftMs?: number;
 }
@@ -253,7 +337,10 @@ function evenlySampleFrames(
   return out;
 }
 
-function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+function frameToLedgerImage(
+  frame: LiveFrame,
+  visionShm?: VisionShmDescriptor,
+): LedgerImage {
   const b64 = Buffer.from(
     frame.jpeg.buffer,
     frame.jpeg.byteOffset,
@@ -265,6 +352,7 @@ function frameToLedgerImage(frame: LiveFrame): LedgerImage {
     width: frame.width,
     height: frame.height,
     dataUrl: `data:image/jpeg;base64,${b64}`,
+    ...(visionShm !== undefined ? { visionShm } : {}),
   };
 }
 
@@ -373,6 +461,7 @@ export class LiveLoop {
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
+  readonly #monotonicClock: LiveClock;
   readonly #sleep: LiveSleepFn;
   readonly #diffRatio: LiveDiffRatioFn;
   readonly #customSampleMotion: LiveSampleMotionFn | undefined;
@@ -380,6 +469,7 @@ export class LiveLoop {
 
   #state: LiveLoopState = "idle";
   #lastActionFinishedAt = 0;
+  #lastActionFinishedMonoMs: number | undefined;
   #taskSeq = 0;
   #submissionTicket = 0;
   #activeRun: ActiveRunHandle | undefined;
@@ -414,10 +504,34 @@ export class LiveLoop {
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
     | undefined;
+  readonly #inspectRoi: LiveRoiInspector | undefined;
+  readonly #customHasHighConfidenceAxHit:
+    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | undefined;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
   #prefillAbort: AbortController | undefined;
+  #preencodeAbort: AbortController | undefined;
+  #aotCompactAbort: AbortController | undefined;
+  #aotCompacting = false;
+  #lastPreencodedFrameSeq: number | undefined;
+  #tokenBudgetGuard: TokenBudgetGuard;
+  readonly #isServerIdle:
+    | ((
+        signal?: AbortSignal,
+      ) => boolean | undefined | Promise<boolean | undefined>)
+    | undefined;
+  #sessionId: string;
+  readonly #priority: SkydivePriority;
+  readonly #trackKind: "foreground_desktop" | "background_headless";
+  readonly #aotIdleCompaction: boolean;
+  readonly #aotWatermarkRatio: number;
+  readonly #aotSliceBudgetMs: number;
+  readonly #onAotCompaction:
+    | ((result: AotFrameCompactionResult) => void)
+    | undefined;
+  #lastCallMetrics: LiveModelCallMetrics | undefined;
   #listeners = new Set<LiveLoopEventListener>();
   #closed = false;
 
@@ -427,6 +541,11 @@ export class LiveLoop {
     this.#frames = options.frames;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
+    this.#monotonicClock =
+      options.monotonicClock ??
+      (options.clock !== undefined && options.clock !== Date.now
+        ? options.clock
+        : () => performance.now());
     this.#sleep = options.sleep ?? defaultSleep;
     this.#metrics = options.metrics;
     this.#logger = options.logger;
@@ -436,7 +555,31 @@ export class LiveLoop {
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
+    this.#inspectRoi = options.inspectRoi;
+    this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
+    this.#isServerIdle = options.isServerIdle;
+    this.#sessionId =
+      options.sessionId?.trim() || `loop_${randomUUID().slice(0, 12)}`;
+    this.#priority = options.priority ?? "foreground";
+    this.#trackKind =
+      options.trackKind ??
+      (this.#priority === "background"
+        ? "background_headless"
+        : "foreground_desktop");
+    this.#aotIdleCompaction = options.aotIdleCompaction !== false;
+    this.#aotWatermarkRatio =
+      options.aotWatermarkRatio ?? AOT_DEFAULT_WATERMARK_RATIO;
+    this.#aotSliceBudgetMs =
+      options.aotSliceBudgetMs ?? AOT_DEFAULT_SLICE_BUDGET_MS;
+    this.#onAotCompaction = options.onAotCompaction;
+    this.#tokenBudgetGuard =
+      options.tokenBudgetGuard ??
+      new TokenBudgetGuard({
+        taskTokenBudget: options.tokenBudget?.taskTokenBudget ?? 2_000_000,
+        dailyTokenBudget: options.tokenBudget?.dailyTokenBudget ?? 20_000_000,
+        nowMs: options.tokenBudget?.nowMs ?? this.#clock,
+      });
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
 
@@ -478,7 +621,7 @@ export class LiveLoop {
     this.#slowGear =
       options.slowGear ??
       new SlowGear({
-        model: this.#model,
+        model: this.#createSessionBoundModel(this.#model),
         ledger: this.#ledger,
         history: this.#history,
         params: this.#params,
@@ -495,7 +638,116 @@ export class LiveLoop {
         clock: this.#clock,
         getCoordinateSpace: this.#getCoordinateSpace,
         getMode: this.#getMode,
+        tokenBudgetGuard: this.#tokenBudgetGuard,
       });
+    if (options.slowGear) {
+      this.#slowGear.setTokenBudgetGuard(this.#tokenBudgetGuard);
+    }
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+
+  setSessionId(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (trimmed) {
+      this.#sessionId = trimmed;
+    }
+  }
+
+  get priority(): SkydivePriority {
+    return this.#priority;
+  }
+
+  get trackKind(): "foreground_desktop" | "background_headless" {
+    return this.#trackKind;
+  }
+
+  get lastCallMetrics(): LiveModelCallMetrics | undefined {
+    return this.#lastCallMetrics;
+  }
+
+  #createSessionBoundModel(baseModel: LiveModel): LiveModel {
+    const ext = baseModel as ExtendedLiveModel;
+    const readTtft = (): number | undefined =>
+      this.#lastCallMetrics?.ttftMs ?? baseModel.lastTtftMs;
+    const readUsage = () => this.#lastCallMetrics?.usage ?? baseModel.lastUsage;
+    const readFinishReason = (): string | undefined =>
+      this.#lastCallMetrics?.finishReason ?? baseModel.lastFinishReason;
+    return {
+      get lastTtftMs(): number | undefined {
+        return readTtft();
+      },
+      get lastUsage() {
+        return readUsage();
+      },
+      get lastFinishReason(): string | undefined {
+        return readFinishReason();
+      },
+      get lastStepPreempted(): boolean | undefined {
+        return baseModel.lastStepPreempted;
+      },
+      streamFast: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
+        ext.streamFast(messages, signal, {
+          priority: options?.priority ?? this.#priority,
+          sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.onContextOverflow
+            ? { onContextOverflow: options.onContextOverflow }
+            : {}),
+          onMetrics: (metrics) => {
+            this.#lastCallMetrics = metrics;
+            options?.onMetrics?.(metrics);
+          },
+        }),
+      completeSlow: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
+        ext.completeSlow(messages, signal, {
+          priority: options?.priority ?? this.#priority,
+          sessionId: options?.sessionId ?? this.#sessionId,
+          onContextOverflow:
+            options?.onContextOverflow ??
+            ((info) => {
+              if (
+                info.sessionId !== undefined &&
+                info.sessionId !== this.#sessionId
+              ) {
+                return undefined;
+              }
+              if (!this.#ledger.compactForContextOverflow()) {
+                return undefined;
+              }
+              this.#metrics?.increment("evictions");
+              return this.#ledger.currentRequestMessages();
+            }),
+          onMetrics: (metrics) => {
+            this.#lastCallMetrics = metrics;
+            options?.onMetrics?.(metrics);
+          },
+        }),
+      prefill: (messages, signal) =>
+        ext.prefill(messages, signal, {
+          priority: "background",
+          sessionId: this.#sessionId,
+        }),
+      detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+    };
+  }
+
+  get tokenBudgetGuard(): TokenBudgetGuard {
+    return this.#tokenBudgetGuard;
+  }
+
+  setTokenBudgetGuard(guard: TokenBudgetGuard): void {
+    this.#tokenBudgetGuard = guard;
+    this.#slowGear.setTokenBudgetGuard(guard);
   }
 
   get state(): LiveLoopState {
@@ -504,6 +756,19 @@ export class LiveLoop {
 
   get lastActionFinishedAt(): number {
     return this.#lastActionFinishedAt;
+  }
+
+  get msSinceLastAction(): number | undefined {
+    if (this.#lastActionFinishedMonoMs === undefined) return undefined;
+    return Math.max(
+      0,
+      Math.round(this.#monotonicClock() - this.#lastActionFinishedMonoMs),
+    );
+  }
+
+  #recordActionFinished(finishedAt: number): void {
+    this.#lastActionFinishedAt = finishedAt;
+    this.#lastActionFinishedMonoMs = this.#monotonicClock();
   }
 
   get ledger(): LiveLedger {
@@ -536,7 +801,7 @@ export class LiveLoop {
 
   setModel(model: LiveModel): void {
     this.#model = model;
-    this.#slowGear.setModel(model);
+    this.#slowGear.setModel(this.#createSessionBoundModel(model));
     this.#maxModelLenChecked = false;
   }
 
@@ -716,6 +981,16 @@ export class LiveLoop {
       }
       this.#lastLiveFrameAt = this.#clock();
       this.#wakeWait("frame");
+      if (frame.secureInput !== true) {
+        if (update.continuousSpeechMs !== undefined) {
+          void this.maybePreencodeIdleFrame(frame, {
+            continuousSpeechMs: update.continuousSpeechMs,
+            diffRatio: update.ratio ?? 0,
+          });
+        } else if (this.#state === "idle" && this.#lastActionFinishedAt > 0) {
+          void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
+        }
+      }
     }
   }
 
@@ -778,7 +1053,7 @@ export class LiveLoop {
       this.#recentInstantCommands.delete(key);
       return;
     }
-    this.#lastActionFinishedAt = actionRes.finishedAt;
+    this.#recordActionFinished(actionRes.finishedAt);
     const userNote = [
       MODE_FAST,
       "Trigger: partial_speech (instant action)",
@@ -811,6 +1086,8 @@ export class LiveLoop {
     }
     const trimmed = text.trim();
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
     this.#dropQueuedPartial("superseded", "superseded_by_task");
     this.softPause(false);
@@ -874,6 +1151,8 @@ export class LiveLoop {
     }
     const trimmed = text.trim();
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
 
     if (trimmed.length < this.#params.speculativeMinChars) {
@@ -956,6 +1235,8 @@ export class LiveLoop {
     }
 
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     return this.#launchRun({
       kind: "watch",
       text: "",
@@ -966,6 +1247,8 @@ export class LiveLoop {
 
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
 
@@ -989,9 +1272,14 @@ export class LiveLoop {
 
   clearMemory(): void {
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#ledger.reset();
     this.#history.clear();
     this.#lastCommittedFrame = undefined;
+    this.#lastPreencodedFrameSeq = undefined;
+    this.#lastActionFinishedAt = 0;
+    this.#lastActionFinishedMonoMs = undefined;
     this.#hasUserRequests = false;
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
@@ -1005,6 +1293,8 @@ export class LiveLoop {
     if (this.#closed) return;
     this.#closed = true;
     this.#cancelPrefill();
+    this.#cancelPreencode();
+    this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
     if (this.#activeRun) {
@@ -1046,10 +1336,10 @@ export class LiveLoop {
       : this.#isRemoteEndpoint;
   }
 
-  #sampleMotionFrames(frames: readonly LiveFrame[]): LiveFrame[] {
+  async #sampleMotionFrames(frames: readonly LiveFrame[]): Promise<LiveFrame[]> {
     if (frames.length <= 1) return [...frames];
     if (this.#customSampleMotion) {
-      return this.#customSampleMotion(
+      return await this.#customSampleMotion(
         frames,
         this.#params.motionSampleMaxFrames,
       );
@@ -1128,10 +1418,35 @@ export class LiveLoop {
     clearCmd: LiveCommand,
   ): Promise<LiveTaskCompletedEvent> {
     const taskId = this.#nextTaskId();
-    const startedAt = this.#clock();
     const ac = new AbortController();
-
+    const handle: ActiveRunHandle = {
+      taskId,
+      kind: "task",
+      abortController: ac,
+      donePromise: Promise.resolve(this.#syntheticCompletion("task", "noop")),
+    };
+    this.#activeRun = handle;
     this.#setState("running");
+
+    handle.donePromise = this.#executeInstantClear(
+      handle,
+      text,
+      source,
+      clearCmd,
+    );
+    return handle.donePromise;
+  }
+
+  async #executeInstantClear(
+    handle: ActiveRunHandle,
+    text: string,
+    source: LiveTaskSource,
+    clearCmd: LiveCommand,
+  ): Promise<LiveTaskCompletedEvent> {
+    const { taskId } = handle;
+    const signal = handle.abortController.signal;
+    const startedAt = this.#clock();
+
     this.#emit({
       type: "task.started",
       taskId,
@@ -1153,24 +1468,39 @@ export class LiveLoop {
 
     this.#executor.beginTask();
     try {
-      firstActionMs = Math.max(0, this.#clock() - startedAt);
-      this.#emit({
-        type: "command.dispatched",
-        taskId,
-        command: clearCmd,
-        step: 1,
-      });
-      const res = await this.#executor.execute(clearCmd, undefined, ac.signal);
-      this.#lastActionFinishedAt = res.finishedAt;
-      this.#history.recordActionResult(1, res);
-      this.#emit({ type: "command.result", taskId, result: res });
-      if (!res.ok) {
-        status = "failed";
-        reason = res.error ?? "clear_failed";
+      if (signal.aborted) {
+        status = handle.interruptStatus ?? "cancelled";
+        reason = handle.interruptReason ?? "cancelled";
+      } else {
+        firstActionMs = Math.max(0, this.#clock() - startedAt);
+        this.#emit({
+          type: "command.dispatched",
+          taskId,
+          command: clearCmd,
+          step: 1,
+        });
+        const res = await this.#executor.execute(clearCmd, undefined, signal);
+        if (!res.preempted) {
+          this.#recordActionFinished(res.finishedAt);
+        }
+        this.#history.recordActionResult(1, res);
+        this.#emit({ type: "command.result", taskId, result: res });
+        if (signal.aborted || handle.interruptStatus) {
+          status = handle.interruptStatus ?? "cancelled";
+          reason = handle.interruptReason ?? "cancelled";
+        } else if (!res.ok) {
+          status = "failed";
+          reason = res.error ?? "clear_failed";
+        }
       }
     } catch (err) {
-      status = "failed";
-      reason = err instanceof Error ? err.message : "clear_failed";
+      if (signal.aborted || handle.interruptStatus) {
+        status = handle.interruptStatus ?? "cancelled";
+        reason = handle.interruptReason ?? "cancelled";
+      } else {
+        status = "failed";
+        reason = err instanceof Error ? err.message : "clear_failed";
+      }
     } finally {
       try {
         await this.#executor.releaseAll();
@@ -1186,6 +1516,9 @@ export class LiveLoop {
 
     const totalMs = Math.max(0, this.#clock() - startedAt);
     this.#metrics?.recordTaskTotal?.(totalMs);
+    if (this.#activeRun === handle) {
+      this.#activeRun = undefined;
+    }
     this.#setState("idle");
 
     const completed: LiveTaskCompletedEvent = {
@@ -1208,6 +1541,7 @@ export class LiveLoop {
       ...(firstActionMs !== undefined ? { firstActionMs } : {}),
       totalMs,
       cacheHitRatio: completed.cacheHitRatio,
+      ...(reason !== undefined ? { reason } : {}),
     });
     return completed;
   }
@@ -1356,9 +1690,16 @@ export class LiveLoop {
     try {
       await this.#ensureMaxModelLenDetected();
 
+      if (kind === "task") {
+        this.#tokenBudgetGuard.resetTask();
+      }
+
       if (signal.aborted) {
         status = handle.interruptStatus ?? "cancelled";
         finishReason = handle.interruptReason ?? "cancelled";
+      } else if (kind === "task" && !this.#tokenBudgetGuard.checkBudget().allowed) {
+        status = "failed";
+        finishReason = "budget_exceeded";
       } else {
         const initial = await this.#selectInitialFrame(
           kind,
@@ -1424,6 +1765,9 @@ export class LiveLoop {
       if (signal.aborted || handle.interruptStatus) {
         status = handle.interruptStatus ?? "cancelled";
         finishReason = handle.interruptReason ?? "cancelled";
+      } else if (err instanceof TokenBudgetExceededError) {
+        status = "failed";
+        finishReason = "budget_exceeded";
       } else {
         status = "failed";
         finishReason = err instanceof Error ? err.message : "loop_error";
@@ -1467,13 +1811,28 @@ export class LiveLoop {
       this.#queuedPartial !== undefined &&
       !this.#closed;
 
-    // Idle rollover + background prefill (§4 & §9.9) when returning to idle.
+    // Idle rollover + AOT idle-slice compaction + background prefill (§4 & §9.9) when returning to idle.
+    let startedPrefill = false;
+    let shouldScheduleAot = false;
     if (!willDrainPartial && status !== "superseded" && !this.#closed) {
-      if (this.#ledger.rolloverIfIdle()) {
-        this.#metrics?.increment("evictions");
-      }
-      if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
-        this.#startBackgroundPrefill();
+      const aotEligible =
+        this.#aotIdleCompaction &&
+        this.#hasReachedAotWatermark() &&
+        this.#ledger.hasCompactableFrames();
+      if (
+        aotEligible &&
+        this.#ledger.estimateTokens() <
+          this.#params.rolloverIdleRatio * this.#ledger.inputBudget
+      ) {
+        shouldScheduleAot = true;
+      } else {
+        if (this.#ledger.rolloverIfIdle()) {
+          this.#metrics?.increment("evictions");
+        }
+        if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
+          this.#startBackgroundPrefill();
+          startedPrefill = true;
+        }
       }
     }
 
@@ -1484,6 +1843,23 @@ export class LiveLoop {
       this.#activeRun = undefined;
     }
     this.#setState("idle");
+
+    if (shouldScheduleAot) {
+      void this.maybeRunAotIdleCompaction();
+    }
+
+    if (
+      !willDrainPartial &&
+      !startedPrefill &&
+      status !== "superseded" &&
+      !this.#closed &&
+      kind === "task"
+    ) {
+      const idleFrame = this.#frames.latest();
+      if (idleFrame && idleFrame.secureInput !== true) {
+        void this.maybePreencodeIdleFrame(idleFrame, { idlePostSettle: true });
+      }
+    }
 
     const completed: LiveTaskCompletedEvent = {
       type: "task.completed",
@@ -1865,6 +2241,7 @@ export class LiveLoop {
         : [];
 
     let justReflected = false;
+    let skipNext4KRoiZoom = false;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
@@ -1890,16 +2267,31 @@ export class LiveLoop {
             .join(" -> ")}`;
 
     while (step < maxSteps && !signal.aborted) {
+      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
 
-      const promptFrameDims =
+      const msSinceLastAction = this.msSinceLastAction;
+      const baseFrameDims =
         pendingFrames.length > 0
           ? toFrameDims(pendingFrames[pendingFrames.length - 1])
           : toFrameDims(currentFrame);
+      const promptFrameDims: FrameDims | undefined =
+        baseFrameDims && msSinceLastAction !== undefined
+          ? { ...baseFrameDims, msSinceLastAction }
+          : baseFrameDims;
 
       let userText: string;
       let appendOptions: LedgerAppendOptions;
@@ -1928,6 +2320,7 @@ export class LiveLoop {
             frame: promptFrameDims,
             step: 1,
             maxSteps,
+            ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
             coordinateSpace: coordSpace,
             surfaceMode,
           });
@@ -1940,6 +2333,7 @@ export class LiveLoop {
             frame: promptFrameDims,
             step: 1,
             maxSteps,
+            ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
             notes: drainedNotes,
             coordinateSpace: coordSpace,
             surfaceMode,
@@ -1957,6 +2351,7 @@ export class LiveLoop {
           step,
           maxSteps,
           plan: activePlan ?? "",
+          ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           thinkFrames: thinkDims,
           liveNotes: drainedNotes,
           ...(recalledSummary !== undefined
@@ -1981,6 +2376,7 @@ export class LiveLoop {
           burst,
           maxBurst,
           previous: prevExecutedInfos,
+          ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           ...(promptLanding !== undefined ? { landing: promptLanding } : {}),
           ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
           ...(prevStale ? { stale: true } : {}),
@@ -2001,6 +2397,8 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      const shouldSkip4KRoiZoom = skipNext4KRoiZoom;
+      skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
         handle,
         step,
@@ -2011,6 +2409,8 @@ export class LiveLoop {
         executionFrame,
         ephemeral: false,
         speculative: false,
+        targetGoal: effectiveGoal,
+        skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         onFirstAction,
       });
 
@@ -2049,6 +2449,15 @@ export class LiveLoop {
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: stepRes.fatalErrorReason,
+        };
+      }
+
+      if (stepRes.budgetExceeded) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "failed",
+          reason: "budget_exceeded",
         };
       }
 
@@ -2209,6 +2618,11 @@ export class LiveLoop {
         consecutiveWaitSteps = 0;
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
+        const freshAfterTs = lastGui.completedMonotonicMs ?? actionEnd;
+        const nativeSettled =
+          (lastGui.settledFrameSeq !== undefined &&
+            lastGui.settledFrameSeq > 0) ||
+          lastGui.completedMonotonicMs !== undefined;
         const latestBeforeWait = this.#frames.latest();
         const isOpenCommand =
           lastGui.command.verb === "open_app" ||
@@ -2249,7 +2663,7 @@ export class LiveLoop {
         } else if (succeededGuiResults.length === 0) {
           // All GUI actions failed: skip post-action UI settle sleep.
           const freshRes = await this.#frames.waitFresh(
-            actionEnd,
+            freshAfterTs,
             Math.min(80, this.#params.postActionFreshTimeoutMs),
           );
           if (freshRes.frame && freshRes.fresh) {
@@ -2259,22 +2673,24 @@ export class LiveLoop {
             consecutiveStaleContextSteps = 0;
           }
         } else {
-          await this.#sleep(this.#params.postActionSettleMs, signal);
-          if (signal.aborted) {
-            return {
-              steps: step,
-              ...(firstStepTtftMs !== undefined
-                ? { ttftMs: firstStepTtftMs }
-                : {}),
-              status: handle.interruptStatus ?? "cancelled",
-              ...(handle.interruptReason !== undefined
-                ? { reason: handle.interruptReason }
-                : {}),
-            };
+          if (!nativeSettled) {
+            await this.#sleep(this.#params.postActionSettleMs, signal);
+            if (signal.aborted) {
+              return {
+                steps: step,
+                ...(firstStepTtftMs !== undefined
+                  ? { ttftMs: firstStepTtftMs }
+                  : {}),
+                status: handle.interruptStatus ?? "cancelled",
+                ...(handle.interruptReason !== undefined
+                  ? { reason: handle.interruptReason }
+                  : {}),
+              };
+            }
           }
 
           const freshRes = await this.#frames.waitFresh(
-            actionEnd,
+            freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
           );
           if (freshRes.frame) {
@@ -2379,7 +2795,7 @@ export class LiveLoop {
       }
       const nextMotionFrames =
         candidateFrames.length > 1
-          ? this.#sampleMotionFrames(candidateFrames)
+          ? await this.#sampleMotionFrames(candidateFrames)
           : candidateFrames;
       if (nextMotionFrames.length > 0) {
         currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
@@ -2497,6 +2913,17 @@ export class LiveLoop {
         slowPostFrame.secureInput !== true &&
         slowPostFrame.seq !== this.#lastCommittedImageSeq();
 
+      // Check token budget BEFORE starting background thinkRecorderPromise / abort listener
+      // so a budget rejection never leaks a running recorder coroutine or listener.
+      if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "failed",
+          reason: "budget_exceeded",
+        };
+      }
+
       // Background 220 ms think-frame recorder (§9.8).
       const thinkFrames: LiveFrame[] = [];
       let lastKeptThinkFrame = slowPostFrame;
@@ -2544,12 +2971,19 @@ export class LiveLoop {
 
       let slowRes;
       try {
+        const slowPostVisionShm =
+          slowPostFrame !== undefined
+            ? this.#frames.getVisionShm?.(slowPostFrame)
+            : undefined;
         slowRes = await this.#slowGear.reflect({
           goal: resolveEffectiveGoal(),
           step,
           maxSteps,
           executed: burstExecutedAccumulator,
           ...(slowPostFrame !== undefined ? { postFrame: slowPostFrame } : {}),
+          ...(slowPostVisionShm !== undefined
+            ? { postFrameVisionShm: slowPostVisionShm }
+            : {}),
           attachPostFrame: attachPostToSlow,
           warnings: slowWarnings,
           signal,
@@ -2565,6 +2999,16 @@ export class LiveLoop {
             ...(handle.interruptReason !== undefined
               ? { reason: handle.interruptReason }
               : {}),
+          };
+        }
+        if (err instanceof TokenBudgetExceededError) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: "failed",
+            reason: "budget_exceeded",
           };
         }
         throw err;
@@ -2638,7 +3082,9 @@ export class LiveLoop {
             currentFrame,
             signal,
           );
-          this.#lastActionFinishedAt = sayRes.finishedAt;
+          if (!sayRes.preempted) {
+            this.#recordActionFinished(sayRes.finishedAt);
+          }
           this.#history.recordActionResult(step, sayRes);
           this.#emit({
             type: "command.result",
@@ -2670,7 +3116,9 @@ export class LiveLoop {
             currentFrame,
             signal,
           );
-          this.#lastActionFinishedAt = sayRes.finishedAt;
+          if (!sayRes.preempted) {
+            this.#recordActionFinished(sayRes.finishedAt);
+          }
           this.#history.recordActionResult(step, sayRes);
           this.#emit({
             type: "command.result",
@@ -2695,6 +3143,12 @@ export class LiveLoop {
 
       activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
+      const slowPlanHasExplicitCoords =
+        /\b(?:click|double_click|right_click|move|hover)\s+\d+\s+\d+\b/i.test(
+          activePlan,
+        );
+      skipNext4KRoiZoom =
+        slowRes.usedRoiZoom === true || slowPlanHasExplicitCoords;
       burst = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
@@ -2703,7 +3157,7 @@ export class LiveLoop {
       const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
       pendingFrames =
         attachableThink.length > 1
-          ? this.#sampleMotionFrames(attachableThink)
+          ? await this.#sampleMotionFrames(attachableThink)
           : attachableThink;
       if (thinkFrames.length > 0) {
         currentFrame = thinkFrames[thinkFrames.length - 1];
@@ -2738,13 +3192,17 @@ export class LiveLoop {
     readonly executionFrame: LiveFrame | undefined;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
+    readonly targetGoal?: string;
+    readonly skipAuto4KRoiZoom?: boolean;
     readonly onFirstAction: (atMs: number) => void;
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
-    const images = safeFrames.map(frameToLedgerImage);
+    const images = safeFrames.map((frame) =>
+      frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
+    );
 
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {
@@ -2781,10 +3239,13 @@ export class LiveLoop {
       requestMessages = this.#ledger.messages();
     }
 
-    const parser = this.#parserFactory();
+    let parser = this.#parserFactory();
     const queue: LiveCommand[] = [];
     let streamFinished = false;
     let wakeWorker: (() => void) | undefined;
+    const streamFinishedWaiters: Array<() => void> = [];
+    let abortStreamForTerminalCommand: (() => void) | undefined;
+    let scheduleTerminalStreamAbort: (() => void) | undefined;
 
     const rawChunks: string[] = [];
     const results: LiveActionResult[] = [];
@@ -2800,6 +3261,29 @@ export class LiveLoop {
     let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
+    let roiZoomUsedInStep = false;
+    let stage2BudgetExceeded = false;
+
+    const MOTION_OR_DRAG_VERBS = new Set([
+      "drag",
+      "stroke",
+      "circle",
+      "ellipse",
+      "mouse_down",
+      "mouse_up",
+      "hold_key",
+      "key_down",
+      "key_up",
+    ]);
+
+    const resolveStreamFinishedWaiters = (): void => {
+      for (const notify of streamFinishedWaiters.splice(
+        0,
+        streamFinishedWaiters.length,
+      )) {
+        notify();
+      }
+    };
 
     const drainParserErrors = (): void => {
       const errors = parser.drainErrors?.() ?? [];
@@ -2824,6 +3308,16 @@ export class LiveLoop {
         wakeWorker = undefined;
         w();
       }
+      if (
+        !input.speculative &&
+        cmds.some(
+          (c) =>
+            c.kind === "control" &&
+            (c.verb === "done" || c.verb === "escalate"),
+        )
+      ) {
+        scheduleTerminalStreamAbort?.();
+      }
     };
 
     const finishWorkerWait = (): void => {
@@ -2834,6 +3328,7 @@ export class LiveLoop {
       }
     };
     const onSignalAbort = (): void => {
+      resolveStreamFinishedWaiters();
       finishWorkerWait();
     };
     signal.addEventListener("abort", onSignalAbort, { once: true });
@@ -2881,7 +3376,9 @@ export class LiveLoop {
                   input.executionFrame,
                   signal,
                 );
-                this.#lastActionFinishedAt = hoverRes.finishedAt;
+                if (!hoverRes.preempted) {
+                  this.#recordActionFinished(hoverRes.finishedAt);
+                }
               }
             }
             deferredCount += 1;
@@ -2909,6 +3406,7 @@ export class LiveLoop {
             case "done":
               sawDone = true;
               stopStepCommands = true;
+              scheduleTerminalStreamAbort?.();
               this.#emit({
                 type: "command.dispatched",
                 taskId: handle.taskId,
@@ -2922,6 +3420,7 @@ export class LiveLoop {
                 escalateReason = cmd.args.reason;
               }
               stopStepCommands = true;
+              scheduleTerminalStreamAbort?.();
               break;
             case "wait": {
               const reqMs =
@@ -2978,25 +3477,83 @@ export class LiveLoop {
           continue;
         }
 
+        let effectiveCmd = cmd;
+        const executorHasHeldInput =
+          (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
+        const hasMotionContext =
+          input.attachFrames.length > 1 ||
+          this.#liveFrames.length > 0 ||
+          executorHasHeldInput ||
+          results.some(
+            (r) =>
+              isLiveGuiCommand(r.command) ||
+              MOTION_OR_DRAG_VERBS.has(r.command.verb),
+          ) ||
+          queue.some(
+            (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
+          );
+        const axHit = this.#hasHighConfidenceAxHit(cmd, input.executionFrame);
+        if (
+          !input.skipAuto4KRoiZoom &&
+          !roiZoomUsedInStep &&
+          shouldTriggerConditional4KRoiZoom({
+            command: cmd,
+            frame: input.executionFrame,
+            hasHighConfidenceAxHit: axHit,
+            isMotionTurn: hasMotionContext,
+            isTaskKind: handle.kind === "task",
+            isSpeculative: input.speculative,
+            hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+          })
+        ) {
+          if (!streamFinished && !signal.aborted) {
+            await new Promise<void>((resolve) => {
+              streamFinishedWaiters.push(resolve);
+            });
+          }
+          if (
+            !signal.aborted &&
+            !stopStepCommands &&
+            !queue.some((c) => c.kind === "gui") &&
+            results.length === 0 &&
+            this.#liveFrames.length === 0
+          ) {
+            roiZoomUsedInStep = true;
+            const roiRefinement = await this.#maybeRefine4KRoiCommand(
+              cmd,
+              input.executionFrame!,
+              input.targetGoal,
+              signal,
+            );
+            effectiveCmd = roiRefinement.command;
+            if (roiRefinement.budgetExceeded) {
+              stage2BudgetExceeded = true;
+            }
+          }
+        }
+        if (signal.aborted || stopStepCommands) break;
+
         const dispatchAt = this.#clock();
         input.onFirstAction(dispatchAt);
         this.#emit({
           type: "command.dispatched",
           taskId: handle.taskId,
-          command: cmd,
+          command: effectiveCmd,
           step,
         });
 
         const res = await this.#executor.execute(
-          cmd,
+          effectiveCmd,
           input.executionFrame,
           signal,
         );
-        this.#lastActionFinishedAt = res.finishedAt;
+        if (!res.preempted) {
+          this.#recordActionFinished(res.finishedAt);
+        }
 
         const rawInferred = res.landing
           ? undefined
-          : inferCommandTargetPoint(cmd);
+          : inferCommandTargetPoint(effectiveCmd);
         const targetPoint: readonly [number, number] | undefined =
           res.landing ??
           (rawInferred &&
@@ -3013,13 +3570,13 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (targetPoint && isLiveGuiCommand(cmd)) {
+        if (targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
         }
 
-        executedLinesForInterrupt.push(cmd.raw);
+        executedLinesForInterrupt.push(effectiveCmd.raw);
         executedInfos.push({
-          raw: cmd.raw,
+          raw: effectiveCmd.raw,
           ok: res.ok,
           ...(res.error !== undefined ? { error: res.error } : {}),
           at: res.finishedAt,
@@ -3051,38 +3608,183 @@ export class LiveLoop {
 
     let streamError: unknown;
     let abortedMidStream = false;
+    let stepCallMetrics: LiveModelCallMetrics | undefined;
+    let stepStreamHandle: LiveModelStreamHandle | undefined;
+    let firstVisibleDeltaTtftMs: number | undefined;
+    const stepCallStartedAt = this.#clock();
 
     this.#metrics?.increment("dualGearTurns");
 
-    try {
-      const iterable = this.#model.streamFast(requestMessages, signal);
-      const iterator = iterable[Symbol.asyncIterator]();
+    for (let overflowAttempt = 0; overflowAttempt < 2; overflowAttempt += 1) {
+      const stepStreamAc = new AbortController();
+      const onParentSignalAbort = (): void => {
+        stepStreamAc.abort(signal.reason);
+      };
+      if (signal.aborted) {
+        stepStreamAc.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onParentSignalAbort, { once: true });
+      }
+      let earlyStopStream = false;
+      let sawTerminalInStream = false;
+      let terminalAbortTimer: ReturnType<typeof setTimeout> | undefined;
+      let didInlineOverflowCompact = false;
+      let activeIterator: AsyncIterator<string> | undefined;
+      streamError = undefined;
+      abortedMidStream = false;
+      stepCallMetrics = undefined;
+      stepStreamHandle = undefined;
+      firstVisibleDeltaTtftMs = undefined;
+      const clearTerminalAbortTimer = (): void => {
+        if (terminalAbortTimer !== undefined) {
+          clearTimeout(terminalAbortTimer);
+          terminalAbortTimer = undefined;
+        }
+      };
+      abortStreamForTerminalCommand = (): void => {
+        clearTerminalAbortTimer();
+        if (earlyStopStream) return;
+        earlyStopStream = true;
+        if (!stepStreamAc.signal.aborted) {
+          stepStreamAc.abort(new Error("step_terminal_command"));
+        }
+        void activeIterator?.return?.().catch(() => {});
+      };
+      scheduleTerminalStreamAbort = (): void => {
+        if (earlyStopStream || sawTerminalInStream) return;
+        sawTerminalInStream = true;
+        // 200ms grace window so healthy WAN/cloud `[DONE]` + final `usage` + server KV commit
+        // complete cleanly, while runaway trailing non-whitespace tokens still cut immediately at 0ms.
+        terminalAbortTimer = setTimeout(() => {
+          terminalAbortTimer = undefined;
+          abortStreamForTerminalCommand?.();
+        }, 200);
+        terminalAbortTimer.unref?.();
+      };
+
       try {
-        while (true) {
-          const next = await nextChunkOrAbort(iterator, signal);
-          if (next === "aborted") {
-            abortedMidStream = true;
-            void iterator.return?.().catch(() => {});
-            break;
+        const iterable = (this.#model as ExtendedLiveModel).streamFast(
+          requestMessages,
+          stepStreamAc.signal,
+          {
+            priority: this.#priority,
+            sessionId: this.#sessionId,
+            onContextOverflow: (info) => {
+              if (
+                (info.sessionId !== undefined &&
+                  info.sessionId !== this.#sessionId) ||
+                overflowAttempt !== 0 ||
+                didInlineOverflowCompact ||
+                results.length > 0 ||
+                waitCount > 0 ||
+                !this.#ledger.compactForContextOverflow()
+              ) {
+                return undefined;
+              }
+              didInlineOverflowCompact = true;
+              this.#metrics?.increment("evictions");
+              return this.#ledger.currentRequestMessages();
+            },
+            onMetrics: (m) => {
+              stepCallMetrics = m;
+              this.#lastCallMetrics = m;
+            },
+          },
+        );
+        if (
+          typeof iterable === "object" &&
+          "metrics" in iterable &&
+          "done" in iterable
+        ) {
+          stepStreamHandle = iterable;
+        }
+        const iterator = iterable[Symbol.asyncIterator]();
+        activeIterator = iterator;
+        try {
+          while (true) {
+            const next = await nextChunkOrAbort(iterator, stepStreamAc.signal);
+            if (next === "aborted") {
+              if (!earlyStopStream) {
+                abortedMidStream = true;
+              }
+              break;
+            }
+            if (next.done) break;
+            const delta = next.value;
+            if (delta) {
+              if (sawTerminalInStream && delta.trim().length > 0) {
+                abortStreamForTerminalCommand?.();
+                break;
+              }
+              if (
+                firstVisibleDeltaTtftMs === undefined &&
+                delta.trim().length > 0
+              ) {
+                firstVisibleDeltaTtftMs = Math.max(
+                  0,
+                  Math.round(this.#clock() - stepCallStartedAt),
+                );
+              }
+              rawChunks.push(delta);
+              enqueue(parser.feed(delta));
+            }
           }
-          if (next.done) break;
-          const delta = next.value;
-          if (delta) {
-            rawChunks.push(delta);
-            enqueue(parser.feed(delta));
+        } finally {
+          clearTerminalAbortTimer();
+          if (signal.aborted || earlyStopStream || stepStreamAc.signal.aborted) {
+            const settlePromises: Array<Promise<unknown>> = [];
+            if (iterator.return) {
+              settlePromises.push(iterator.return().catch(() => undefined));
+            }
+            if (stepStreamHandle?.done) {
+              settlePromises.push(stepStreamHandle.done.catch(() => undefined));
+            }
+            if (settlePromises.length > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([
+                Promise.allSettled(settlePromises),
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(resolve, 25);
+                  timer.unref?.();
+                }),
+              ]);
+              if (timer !== undefined) clearTimeout(timer);
+            }
           }
+        }
+      } catch (err) {
+        if (earlyStopStream && !signal.aborted) {
+          // Expected early abort immediately after `done` / `escalate`.
+        } else if (signal.aborted) {
+          abortedMidStream = true;
+        } else if (
+          err instanceof ContextOverflowError &&
+          !didInlineOverflowCompact &&
+          overflowAttempt === 0 &&
+          results.length === 0 &&
+          waitCount === 0 &&
+          this.#ledger.compactForContextOverflow()
+        ) {
+          this.#metrics?.increment("evictions");
+          requestMessages = this.#ledger.currentRequestMessages();
+          parser = this.#parserFactory();
+          queue.length = 0;
+          rawChunks.length = 0;
+          noopCount = 0;
+          parseErrorCount = 0;
+          deferredCount = 0;
+          continue;
+        } else {
+          streamError = err;
         }
       } finally {
-        if (signal.aborted) {
-          void iterator.return?.().catch(() => {});
-        }
+        clearTerminalAbortTimer();
+        signal.removeEventListener("abort", onParentSignalAbort);
+        abortStreamForTerminalCommand = undefined;
+        scheduleTerminalStreamAbort = undefined;
+        activeIterator = undefined;
       }
-    } catch (err) {
-      if (signal.aborted) {
-        abortedMidStream = true;
-      } else {
-        streamError = err;
-      }
+      break;
     }
 
     if (!abortedMidStream && streamError === undefined && !signal.aborted) {
@@ -3091,7 +3793,44 @@ export class LiveLoop {
       drainParserErrors();
     }
 
+    const resolvedCallMetrics =
+      stepCallMetrics ?? stepStreamHandle?.metrics ?? undefined;
+    const effectiveTtftMs =
+      resolvedCallMetrics?.ttftMs ??
+      firstVisibleDeltaTtftMs ??
+      (stepStreamHandle === undefined ? this.#model.lastTtftMs : undefined);
+    const effectiveUsage =
+      resolvedCallMetrics?.usage ??
+      (stepStreamHandle === undefined ? this.#model.lastUsage : undefined);
+    const normalizedCallMetrics: LiveModelCallMetrics | undefined =
+      resolvedCallMetrics
+        ? {
+            ...resolvedCallMetrics,
+            ...(effectiveTtftMs !== undefined
+              ? { ttftMs: effectiveTtftMs }
+              : {}),
+          }
+        : firstVisibleDeltaTtftMs !== undefined || effectiveUsage !== undefined
+          ? {
+              ...(effectiveTtftMs !== undefined
+                ? { ttftMs: effectiveTtftMs }
+                : {}),
+              ...(effectiveUsage ? { usage: effectiveUsage } : {}),
+              elapsedMs: Math.max(
+                0,
+                Math.round(this.#clock() - stepCallStartedAt),
+              ),
+              priority: this.#priority,
+              sessionId: this.#sessionId,
+            }
+          : undefined;
+    if (normalizedCallMetrics) {
+      this.#lastCallMetrics = normalizedCallMetrics;
+    }
+    const ttftMs = effectiveTtftMs;
+    const usage = effectiveUsage;
     streamFinished = true;
+    resolveStreamFinishedWaiters();
     finishWorkerWait();
 
     try {
@@ -3104,14 +3843,23 @@ export class LiveLoop {
       signal.removeEventListener("abort", onSignalAbort);
     }
 
-    const ttftMs = this.#model.lastTtftMs;
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    const usage = this.#model.lastUsage;
     this.#ledger.recordUsage(usage);
+    let budgetExceeded = stage2BudgetExceeded;
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
+      const uncachedTokens =
+        Math.max(
+          0,
+          Math.floor(usage.promptTokens || 0) -
+            Math.floor(usage.cachedTokens ?? 0),
+        ) + Math.max(0, Math.floor(usage.completionTokens || 0));
+      const budgetStatus = this.#tokenBudgetGuard.recordTokens(uncachedTokens);
+      if (!budgetStatus.allowed) {
+        budgetExceeded = true;
+      }
     }
 
     const interrupted =
@@ -3199,6 +3947,7 @@ export class LiveLoop {
     return {
       interrupted: false,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
+      ...(budgetExceeded ? { budgetExceeded: true } : {}),
       results,
       executedInfos,
       deferredCount,
@@ -3210,6 +3959,295 @@ export class LiveLoop {
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
+    };
+  }
+
+  #hasHighConfidenceAxHit(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ): boolean {
+    if (this.#customHasHighConfidenceAxHit) {
+      return this.#customHasHighConfidenceAxHit(cmd, frame);
+    }
+    const candidate = this.#executor as {
+      hasHighConfidenceAxHit?: (
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+      ) => boolean;
+    };
+    if (typeof candidate.hasHighConfidenceAxHit === "function") {
+      return candidate.hasHighConfidenceAxHit(cmd, frame);
+    }
+    return false;
+  }
+
+  async #maybeRefine4KRoiCommand(
+    cmd: LiveCommand,
+    frame: LiveFrame,
+    targetGoal: string | undefined,
+    signal: AbortSignal,
+  ): Promise<{ readonly command: LiveCommand; readonly budgetExceeded: boolean }> {
+    const objective = (targetGoal ?? "").trim();
+    if (!objective) {
+      return { command: cmd, budgetExceeded: false };
+    }
+    const coarseX = Number(cmd.args.x);
+    const coarseY = Number(cmd.args.y);
+    if (!Number.isFinite(coarseX) || !Number.isFinite(coarseY)) {
+      return { command: cmd, budgetExceeded: false };
+    }
+    if (!this.#tokenBudgetGuard.checkBudget().allowed) {
+      return { command: cmd, budgetExceeded: true };
+    }
+
+    const coordSpace = this.#getCoordinateSpace();
+    const plan = computeRoi512Plan({
+      frame,
+      coarseX,
+      coarseY,
+      coordinateSpace: coordSpace,
+    });
+
+    let roiJpeg: Uint8Array | undefined;
+    let roiW = 0;
+    let roiH = 0;
+    if (this.#inspectRoi) {
+      try {
+        const res = await this.#inspectRoi({
+          rect: plan.coordRect,
+          coordinateSpace: coordSpace,
+          frame,
+          signal,
+        });
+        if (res && res.jpeg.byteLength > 0 && res.width > 0 && res.height > 0) {
+          roiJpeg = res.jpeg;
+          roiW = res.width;
+          roiH = res.height;
+        }
+      } catch {
+        roiJpeg = undefined;
+      }
+    }
+    if (!roiJpeg && frame.secureInput !== true) {
+      const cropped = cropJpegRegion(frame.jpeg, plan.coordRect, coordSpace, {
+        quality: 90,
+        maxEdge: 2048,
+        ...(frame.width > 0 && frame.height > 0
+          ? {
+              referenceDimensions: {
+                width: frame.width,
+                height: frame.height,
+              },
+            }
+          : {}),
+      });
+      if (cropped) {
+        roiJpeg = cropped.jpeg;
+        roiW = cropped.width;
+        roiH = cropped.height;
+      }
+    }
+    if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
+      return { command: cmd, budgetExceeded: false };
+    }
+
+    const [rx, ry, rw, rh] = plan.coordRect;
+    const uCoarse = Math.max(
+      0,
+      Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)),
+    );
+    const vCoarse = Math.max(
+      0,
+      Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)),
+    );
+    const coarseCropX =
+      coordSpace === "norm1000"
+        ? Math.round(uCoarse * 1000)
+        : Math.round(uCoarse * roiW);
+    const coarseCropY =
+      coordSpace === "norm1000"
+        ? Math.round(vCoarse * 1000)
+        : Math.round(vCoarse * roiH);
+
+    const b64 = Buffer.from(
+      roiJpeg.buffer,
+      roiJpeg.byteOffset,
+      roiJpeg.byteLength,
+    ).toString("base64");
+    const coordSpec =
+      coordSpace === "norm1000"
+        ? "normalized 0..1000 coordinates relative to this zoomed ROI crop"
+        : `pixel coordinates 0..${String(roiW)}, 0..${String(roiH)} relative to this zoomed ROI crop`;
+    const roiMessages: ChatMessage[] = [
+      {
+        role: "system",
+        content: `You are refining a desktop click target inside a 1:1 native ${String(roiW)}x${String(roiH)} zoomed crop of a 4K screen. Given the user's target objective and the initial coarse estimate inside this crop, output strictly ONE DSL line: \`${cmd.verb} X Y\` using ${coordSpec} pointing at the exact center of the requested target control, or \`noop\` if the requested target is not visible in this crop.`,
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `Target objective: ${objective}\nInitial coarse estimate inside this ${String(roiW)}x${String(roiH)} zoomed crop: (${String(coarseCropX)}, ${String(coarseCropY)}) in ${coordSpec}.\nOutput \`${cmd.verb} X Y\` at the exact center of the requested target, or \`noop\` if not visible.`,
+          },
+          {
+            type: "image_url",
+            image_url: { url: `data:image/jpeg;base64,${b64}` },
+          },
+        ],
+      },
+    ];
+
+    const stage2Ac = new AbortController();
+    const onAbort = (): void => stage2Ac.abort(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    let stage2Cmd: LiveCommand | undefined;
+    let stage2BudgetExceeded = false;
+    let stage2CallMetrics: LiveModelCallMetrics | undefined;
+    let stage2StreamHandle: LiveModelStreamHandle | undefined;
+    try {
+      const stage2Parser = this.#parserFactory();
+      const iterable = (this.#model as ExtendedLiveModel).streamFast(
+        roiMessages,
+        stage2Ac.signal,
+        {
+          priority: this.#priority,
+          sessionId: this.#sessionId,
+          onMetrics: (m) => {
+            stage2CallMetrics = m;
+            this.#lastCallMetrics = m;
+          },
+        },
+      );
+      if (
+        typeof iterable === "object" &&
+        "metrics" in iterable &&
+        "done" in iterable
+      ) {
+        stage2StreamHandle = iterable;
+      }
+      const iterator = iterable[Symbol.asyncIterator]();
+      try {
+        while (!stage2Ac.signal.aborted) {
+          const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
+          if (next === "aborted" || next.done) break;
+          if (next.value) {
+            const parsed = stage2Parser.feed(next.value);
+            if (parsed.length > 0) {
+              stage2Cmd = parsed[0];
+              stage2Ac.abort(new Error("roi_stage2_parsed"));
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+          }
+        }
+        if (!stage2Cmd && !stage2Ac.signal.aborted) {
+          const flushed = stage2Parser.flush();
+          if (flushed.length > 0) {
+            stage2Cmd = flushed[0];
+          }
+        }
+      } finally {
+        if (stage2Ac.signal.aborted) {
+          const settlePromises: Array<Promise<unknown>> = [];
+          if (iterator.return) {
+            settlePromises.push(iterator.return().catch(() => undefined));
+          }
+          if (stage2StreamHandle?.done) {
+            settlePromises.push(stage2StreamHandle.done.catch(() => undefined));
+          }
+          if (settlePromises.length > 0) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              Promise.allSettled(settlePromises),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, 25);
+                timer.unref?.();
+              }),
+            ]);
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        }
+      }
+    } catch {
+      if (!signal.aborted && stage2Cmd === undefined) {
+        stage2Cmd = undefined;
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+
+    const stage2Usage =
+      stage2CallMetrics?.usage ??
+      stage2StreamHandle?.metrics.usage ??
+      (stage2StreamHandle === undefined ? this.#model.lastUsage : undefined);
+    if (stage2Usage) {
+      this.#ledger.recordUsage(stage2Usage);
+      this.#metrics?.recordUsage?.(stage2Usage);
+      const uncachedTokens =
+        Math.max(
+          0,
+          Math.floor(stage2Usage.promptTokens || 0) -
+            Math.floor(stage2Usage.cachedTokens ?? 0),
+        ) + Math.max(0, Math.floor(stage2Usage.completionTokens || 0));
+      if (!this.#tokenBudgetGuard.recordTokens(uncachedTokens).allowed) {
+        stage2BudgetExceeded = true;
+      }
+    }
+
+    const isRefusableStage2 =
+      !stage2Cmd ||
+      stage2Cmd.kind !== "gui" ||
+      typeof stage2Cmd.args.x !== "number" ||
+      typeof stage2Cmd.args.y !== "number";
+
+    const consistency = resolveRoiConsistencyRefinement({
+      coarseX,
+      coarseY,
+      roiRectCoord: plan.coordRect,
+      roiImageWidth: roiW,
+      roiImageHeight: roiH,
+      stage2X: isRefusableStage2 ? undefined : Number(stage2Cmd!.args.x),
+      stage2Y: isRefusableStage2 ? undefined : Number(stage2Cmd!.args.y),
+      coordinateSpace: coordSpace,
+      ...(frame.width > 0 ? { frameWidth: frame.width } : {}),
+      ...(frame.height > 0 ? { frameHeight: frame.height } : {}),
+    });
+
+    this.#logger?.info("skydive.live.roi_refinement", {
+      coarse: [coarseX, coarseY],
+      refined: [consistency.x, consistency.y],
+      accepted: consistency.accepted,
+      reason: consistency.reason,
+      centerConsistencyNorm: Number.isFinite(consistency.centerConsistencyNorm)
+        ? Number(consistency.centerConsistencyNorm.toFixed(4))
+        : null,
+      centerConsistencyPx: Number.isFinite(consistency.centerConsistencyPx)
+        ? Number(consistency.centerConsistencyPx.toFixed(2))
+        : null,
+    });
+
+    if (!consistency.accepted) {
+      return { command: cmd, budgetExceeded: stage2BudgetExceeded };
+    }
+
+    const buttonSuffix =
+      cmd.verb === "click" && typeof cmd.args.button === "string"
+        ? ` ${cmd.args.button}`
+        : "";
+    const refinedRaw = `${cmd.verb} ${String(consistency.x)} ${String(consistency.y)}${buttonSuffix}`;
+    return {
+      command: {
+        ...cmd,
+        args: {
+          ...cmd.args,
+          x: consistency.x,
+          y: consistency.y,
+        },
+        raw: refinedRaw,
+      },
+      budgetExceeded: stage2BudgetExceeded,
     };
   }
 
@@ -3358,16 +4396,249 @@ export class LiveLoop {
     this.#prefillAbort = undefined;
   }
 
+  #cancelPreencode(): void {
+    if (!this.#preencodeAbort) return;
+    this.#preencodeAbort.abort();
+    this.#preencodeAbort = undefined;
+  }
+
+  #cancelAotCompaction(): void {
+    if (!this.#aotCompactAbort) return;
+    this.#aotCompactAbort.abort();
+    this.#aotCompactAbort = undefined;
+  }
+
+  #hasReachedAotWatermark(): boolean {
+    const ledgerRatio =
+      this.#ledger.estimateTokens() / Math.max(1, this.#ledger.inputBudget);
+    if (ledgerRatio >= this.#aotWatermarkRatio) {
+      return true;
+    }
+    const budget = this.#tokenBudgetGuard.checkBudget();
+    if (
+      budget.taskTokenBudget > 0 &&
+      budget.taskTokensUsed / budget.taskTokenBudget >= this.#aotWatermarkRatio
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Phase 2 AOT Idle-Slice Frame Compaction:
+   * Triggered when context reaches `>= 75%` of `inputBudget` / `TokenBudgetGuard`
+   * AND `GET /v1/loads` reports `idle === true` (or host idle hook does not
+   * report busy). Downscales older unpinned screenshots in `LiveLedger` to
+   * `640×352` in ~20 ms idle slices and schedules background prefill onto a
+   * spare branch/prefix without blocking foreground turns.
+   */
+  async maybeRunAotIdleCompaction(): Promise<boolean> {
+    if (
+      this.#closed ||
+      !this.#aotIdleCompaction ||
+      this.#state !== "idle" ||
+      this.#activeRun !== undefined ||
+      this.#aotCompacting
+    ) {
+      return false;
+    }
+    if (!this.#hasReachedAotWatermark() || !this.#ledger.hasCompactableFrames()) {
+      return false;
+    }
+
+    this.#cancelAotCompaction();
+    const ac = new AbortController();
+    this.#aotCompactAbort = ac;
+    this.#aotCompacting = true;
+
+    try {
+      const modelExt = this.#model as ExtendedLiveModel;
+      const probeCall = this.#isServerIdle
+        ? (s: AbortSignal) => this.#isServerIdle!(s)
+        : typeof modelExt.probeLoadsIdle === "function"
+          ? (s: AbortSignal) => modelExt.probeLoadsIdle!.call(this.#model, s)
+          : undefined;
+      if (probeCall) {
+        const serverIdle = await Promise.resolve(probeCall(ac.signal)).catch(
+          () => undefined,
+        );
+        if (
+          ac.signal.aborted ||
+          serverIdle === false ||
+          this.#closed ||
+          this.#state !== "idle" ||
+          this.#activeRun !== undefined
+        ) {
+          return false;
+        }
+      }
+
+      const ledgerWatermarkHit =
+        this.#ledger.estimateTokens() >=
+        this.#aotWatermarkRatio * this.#ledger.inputBudget;
+      const result = await this.#ledger.compactOlderFramesAot({
+        minWatermarkRatio: this.#aotWatermarkRatio,
+        force: !ledgerWatermarkHit,
+        sliceBudgetMs: this.#aotSliceBudgetMs,
+        signal: ac.signal,
+      });
+
+      if (result.compactedImages > 0) {
+        this.#logger?.info("skydive.live.aot_compaction", {
+          sessionId: this.#sessionId,
+          compactedImages: result.compactedImages,
+          compactedTurns: result.compactedTurns,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+          aborted: result.aborted,
+        });
+        this.#onAotCompaction?.(result);
+        if (
+          !result.aborted &&
+          !ac.signal.aborted &&
+          !this.#closed &&
+          this.#state === "idle" &&
+          this.#activeRun === undefined &&
+          this.#ledger.needsPrefill &&
+          this.#params.prefillOnRollover
+        ) {
+          this.#startBackgroundPrefill();
+        }
+      }
+      return result.compactedImages > 0;
+    } catch {
+      return false;
+    } finally {
+      this.#aotCompacting = false;
+      if (this.#aotCompactAbort === ac) {
+        this.#aotCompactAbort = undefined;
+      }
+    }
+  }
+
+  /**
+   * Triggers `M0A-1` `model.preencodeFrame` strictly under the HOL-blocking guard:
+   * only when `(a)` `idlePostSettle` while loop is `"idle"`, OR `(b)` continuous
+   * speech `>= 450 ms` with static screen (`diffRatio < 0.005`), AND server load
+   * probe (`/v1/loads` when available) does not report busy (`serverIdle !== false`).
+   */
+  async maybePreencodeIdleFrame(
+    frame: LiveFrame,
+    opts: {
+      readonly idlePostSettle?: boolean;
+      readonly continuousSpeechMs?: number;
+      readonly diffRatio?: number;
+    } = {},
+  ): Promise<boolean> {
+    if (this.#closed || frame.secureInput === true) return false;
+    if (this.#lastPreencodedFrameSeq === frame.seq) return false;
+
+    const preencodeFn = (
+      this.#model as LiveModel & {
+        preencodeFrame?: (
+          jpegBytes: Uint8Array,
+          opts?: {
+            readonly signal?: AbortSignal;
+            readonly idlePostSettle?: boolean;
+            readonly continuousSpeechMs?: number;
+            readonly diffRatio?: number;
+            readonly serverIdle?: boolean;
+          },
+        ) => Promise<unknown>;
+      }
+    ).preencodeFrame;
+    if (typeof preencodeFn !== "function") return false;
+
+    const isIdlePostSettle =
+      opts.idlePostSettle === true &&
+      this.#state === "idle" &&
+      this.#activeRun === undefined;
+    const isStaticSpeech =
+      typeof opts.continuousSpeechMs === "number" &&
+      Number.isFinite(opts.continuousSpeechMs) &&
+      opts.continuousSpeechMs >= 450 &&
+      typeof opts.diffRatio === "number" &&
+      Number.isFinite(opts.diffRatio) &&
+      opts.diffRatio >= 0 &&
+      opts.diffRatio < 0.005 &&
+      (this.#state === "idle" || this.#waitWaker !== undefined);
+
+    if (!isIdlePostSettle && !isStaticSpeech) {
+      return false;
+    }
+
+    this.#cancelPreencode();
+    const ac = new AbortController();
+    this.#preencodeAbort = ac;
+
+    try {
+      const modelExt = this.#model as LiveModel & {
+        probeLoadsIdle?: (
+          signal?: AbortSignal,
+        ) => Promise<boolean | undefined>;
+      };
+      const probeCall = this.#isServerIdle
+        ? (s: AbortSignal) => this.#isServerIdle!(s)
+        : typeof modelExt.probeLoadsIdle === "function"
+          ? (s: AbortSignal) => modelExt.probeLoadsIdle!.call(this.#model, s)
+          : undefined;
+      let serverIdle: boolean | undefined;
+      if (probeCall) {
+        serverIdle = await Promise.resolve(probeCall(ac.signal)).catch(
+          () => undefined,
+        );
+        if (ac.signal.aborted || serverIdle === false) {
+          return false;
+        }
+      }
+
+      if (this.#closed || ac.signal.aborted) return false;
+      const frameVisionShm = this.#frames.getVisionShm?.(frame);
+      const res = await preencodeFn.call(this.#model, frame.jpeg, {
+        signal: ac.signal,
+        sessionId: this.#sessionId,
+        priority: "background",
+        ...(frameVisionShm !== undefined ? { visionShm: frameVisionShm } : {}),
+        ...(isIdlePostSettle ? { idlePostSettle: true } : {}),
+        ...(opts.continuousSpeechMs !== undefined
+          ? { continuousSpeechMs: opts.continuousSpeechMs }
+          : {}),
+        ...(opts.diffRatio !== undefined ? { diffRatio: opts.diffRatio } : {}),
+        ...(serverIdle !== undefined ? { serverIdle } : {}),
+      });
+      if (
+        typeof res === "object" &&
+        res !== null &&
+        "ok" in res &&
+        (res as { readonly ok?: unknown }).ok === false
+      ) {
+        return false;
+      }
+      this.#lastPreencodedFrameSeq = frame.seq;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (this.#preencodeAbort === ac) {
+        this.#preencodeAbort = undefined;
+      }
+    }
+  }
+
   #startBackgroundPrefill(): void {
     this.#cancelPrefill();
     const ac = new AbortController();
     this.#prefillAbort = ac;
     const epoch = this.#ledger.prefixEpoch;
     const messages = this.#ledger.messages();
+    const sessionId = this.#sessionId;
 
     void (async (): Promise<void> => {
       try {
-        await this.#model.prefill(messages, ac.signal);
+        await (this.#model as ExtendedLiveModel).prefill(messages, ac.signal, {
+          priority: "background",
+          sessionId,
+        });
         if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
           this.#ledger.markPrefilled();
           this.#metrics?.increment("prefills");
