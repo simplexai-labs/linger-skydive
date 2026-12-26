@@ -586,6 +586,129 @@ export interface CoalescedButtonTarget {
   readonly windowId?: number;
 }
 
+export const K2_EDITABLE_AX_ROLES: ReadonlySet<string> = new Set([
+  "AXTextField",
+  "AXSearchField",
+  "AXTextArea",
+  "AXComboBox",
+]);
+
+export interface CoalescedFormTarget {
+  readonly gx: number;
+  readonly gy: number;
+  readonly upfrontBounds: readonly [number, number, number, number];
+  readonly windowId: number;
+  readonly role: string;
+  readonly axIdentifier?: string;
+  readonly name: string;
+}
+
+export type CoalescedFormStage =
+  | "init"
+  | "clicked"
+  | "selected_all"
+  | "typed"
+  | "submitted";
+
+function normalizeShortcutKeyString(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .trim()
+    .toLowerCase()
+    .split("+")
+    .map((part) => {
+      const p = part.trim();
+      if (p === "command" || p === "meta" || p === "super") return "cmd";
+      if (p === "control") return "ctrl";
+      if (p === "option") return "opt";
+      return p;
+    })
+    .filter(Boolean)
+    .join("+");
+}
+
+export function isSelectAllCommand(cmd: LiveCommand): boolean {
+  if (cmd.kind !== "gui") return false;
+  if (cmd.verb === "hotkey") {
+    const combo = normalizeShortcutKeyString(cmd.args.keys);
+    return combo === "cmd+a" || combo === "ctrl+a";
+  }
+  if (cmd.verb === "press") {
+    const combo = normalizeShortcutKeyString(cmd.args.key);
+    return combo === "cmd+a" || combo === "ctrl+a";
+  }
+  return false;
+}
+
+export function isFormSubmitOrAdvanceKey(cmd: LiveCommand): boolean {
+  if (cmd.kind !== "gui") return false;
+  const raw =
+    cmd.verb === "press"
+      ? cmd.args.key
+      : cmd.verb === "hotkey"
+        ? cmd.args.keys
+        : undefined;
+  const key = normalizeShortcutKeyString(raw);
+  return key === "enter" || key === "return" || key === "tab";
+}
+
+export function isPlainFormTypeCommand(cmd: LiveCommand): boolean {
+  if (cmd.kind !== "gui" || cmd.verb !== "type") return false;
+  const text = cmd.args.text;
+  if (typeof text !== "string") return false;
+  return !text.includes("\n") && !text.includes("\r");
+}
+
+/**
+ * Validates deterministic 2–4 step form sequence transitions (`K2` extended):
+ * `click -> [press/hotkey cmd+a|ctrl+a] -> [type] -> [press Enter|Return|Tab]`.
+ */
+export function classifyFormSequenceStep(
+  cmd: LiveCommand,
+  currentStage: CoalescedFormStage,
+): CoalescedFormStage | undefined {
+  if (cmd.kind !== "gui") return undefined;
+  switch (currentStage) {
+    case "init":
+      return cmd.verb === "click" &&
+        (cmd.args.button === undefined ||
+          String(cmd.args.button).toLowerCase() === "left")
+        ? "clicked"
+        : undefined;
+    case "clicked":
+      if (isSelectAllCommand(cmd)) return "selected_all";
+      if (isPlainFormTypeCommand(cmd)) return "typed";
+      if (isFormSubmitOrAdvanceKey(cmd)) return "submitted";
+      return undefined;
+    case "selected_all":
+      if (isPlainFormTypeCommand(cmd)) return "typed";
+      return undefined;
+    case "typed":
+      if (isFormSubmitOrAdvanceKey(cmd)) return "submitted";
+      return undefined;
+    case "submitted":
+      return undefined;
+  }
+}
+
+function isEditableFormControl(el: AxElementEntry): boolean {
+  if (el.enabled === false) return false;
+  if (el.in_dialog === true) return false;
+  if (el.is_default === true || el.is_cancel === true) return false;
+  if (isSecureTextRole(el.role)) return false;
+  return K2_EDITABLE_AX_ROLES.has(el.role) || el.is_focused_editable === true;
+}
+
+function boundsWithin2Pt(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): boolean {
+  for (let k = 0; k < 4; k += 1) {
+    if (Math.abs((a[k] ?? 0) - (b[k] ?? 0)) > 2) return false;
+  }
+  return true;
+}
+
 function hitTestAxControlsDirect(
   ax: AxElementsData,
   gx: number,
@@ -893,6 +1016,7 @@ export class CompanionExecutor implements LiveExecutor {
   #displayLocked = false;
   #lockedDisplayId: number | undefined;
   #switchingDisplayToId: number | undefined;
+  #suppressedDisplayMismatchSeq: number | undefined;
   #lastSecondaryPeekMeta: MediaFrameMetaData | undefined;
   #taskLease: DesktopActuatorLease | undefined;
   #lastLeaseRefreshClockMs = 0;
@@ -1104,9 +1228,12 @@ export class CompanionExecutor implements LiveExecutor {
       meta.display_id !== this.#lockedDisplayId &&
       this.#switchingDisplayToId !== meta.display_id
     ) {
-      // Suppress accidental mid-task cursor-triggered display switches while locked.
+      // Suppress accidental mid-task cursor-triggered display switches while locked,
+      // but record the seq so K2 coalesced batches still detect display changes.
+      this.#suppressedDisplayMismatchSeq = meta.seq;
       return;
     }
+    this.#suppressedDisplayMismatchSeq = undefined;
     if (this.#displayLocked && this.#lockedDisplayId === undefined) {
       this.#lockedDisplayId = meta.display_id;
     }
@@ -1200,7 +1327,14 @@ export class CompanionExecutor implements LiveExecutor {
     if (meta && ax.frame_seq !== meta.seq) {
       return undefined;
     }
-    if (ax.elements.some((e) => e.in_dialog === true)) {
+    if (
+      ax.elements.some(
+        (e) =>
+          e.in_dialog === true ||
+          e.role === "AXDialog" ||
+          e.role === "AXSheet",
+      )
+    ) {
       return undefined;
     }
     return {
@@ -1263,37 +1397,69 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   /**
-   * Verifies all 4 `K2` AX/UIA geometry invariants after the previous click
-   * (`<= 250 ms` observation budget) before dispatching Click #2..#6:
-   *   1. Live hit role is still `AXButton` (never comparing `name`/`title`/`value` so `AC->C` continues);
-   *   2. Same non-null `window_id` as Click #1 and zero active modal/sheet dialogs;
-   *   3. Button `bounds` delta `<= 2pt` vs upfront snapshot;
-   *   4. Frontmost app, PID, and display unchanged (and secure input inactive).
-   *
-   * Strictly fail-closed: always waits for a fresh post-click AX/UIA snapshot
-   * (`this.#latestAx !== params.prevAxRef`) up to `maxWaitMs` and aborts
-   * remaining clicks if no fresh snapshot arrives in time.
+   * Hit-tests a candidate `click` command against the upfront Fast-turn AX/UIA
+   * baseline for extended `K2` deterministic form chunking (2–4 steps).
+   * Only returns a target when `(x, y)` hits an enabled non-dialog,
+   * non-secure editable field with a valid numeric `window_id`.
    */
-  async verifyLiveCoalescedClickInvariants(params: {
+  resolveCoalescedFormTargetInBaseline(
+    baseline: CoalescedClickBaseline,
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ): CoalescedFormTarget | undefined {
+    if (
+      cmd.kind !== "gui" ||
+      cmd.verb !== "click" ||
+      (cmd.args.button !== undefined &&
+        String(cmd.args.button).toLowerCase() !== "left")
+    ) {
+      return undefined;
+    }
+    const pt = this.#projectPoint(
+      Number(cmd.args.x ?? 0),
+      Number(cmd.args.y ?? 0),
+      frame,
+    );
+    const hit = hitTestAxControlsDirect(baseline.ax, pt.gx, pt.gy);
+    if (
+      !hit ||
+      !isEditableFormControl(hit) ||
+      typeof hit.window_id !== "number"
+    ) {
+      return undefined;
+    }
+    return {
+      gx: pt.gx,
+      gy: pt.gy,
+      upfrontBounds: hit.bounds,
+      windowId: hit.window_id,
+      role: hit.role,
+      ...(hit.ax_identifier !== undefined
+        ? { axIdentifier: hit.ax_identifier }
+        : {}),
+      name: hit.name,
+    };
+  }
+
+  async #waitForFreshCoalescedAxAndCheckContext(params: {
     readonly baseline: CoalescedClickBaseline;
-    readonly firstWindowId: number | undefined;
-    readonly target: CoalescedButtonTarget;
     readonly prevAxRef: AxElementsData | undefined;
     readonly prevMetaSeq: number;
     readonly frame: LiveFrame | undefined;
     readonly maxWaitMs?: number;
     readonly signal: AbortSignal;
   }): Promise<
-    { readonly ok: true } | { readonly ok: false; readonly reason: string }
+    | { readonly ok: true; readonly liveAx: AxElementsData }
+    | { readonly ok: false; readonly reason: string }
   > {
     const budgetMs = Math.max(10, Math.min(250, params.maxWaitMs ?? 250));
     const deadlineMs = this.#clock() + budgetMs;
-    const isFreshPostClickAx = (): boolean =>
+    const isFreshPostActionAx = (): boolean =>
       this.#latestAx !== undefined &&
       this.#latestAx !== params.prevAxRef &&
       (params.prevMetaSeq < 0 || this.#latestAx.frame_seq > params.prevMetaSeq);
     await Promise.resolve();
-    while (!params.signal.aborted && !isFreshPostClickAx()) {
+    while (!params.signal.aborted && !isFreshPostActionAx()) {
       const remainingMs = deadlineMs - this.#clock();
       if (remainingMs <= 0) break;
       let timerFired = false;
@@ -1327,7 +1493,7 @@ export class CompanionExecutor implements LiveExecutor {
     if (!liveAx || liveAx.elements.length === 0) {
       return { ok: false, reason: "ax_unavailable" };
     }
-    if (!isFreshPostClickAx()) {
+    if (!isFreshPostActionAx()) {
       return { ok: false, reason: "stale_ax_timeout" };
     }
     if (
@@ -1360,17 +1526,57 @@ export class CompanionExecutor implements LiveExecutor {
       return { ok: false, reason: "capture_pid_changed" };
     }
     if (
-      params.baseline.displayId !== undefined &&
-      liveMeta?.display_id !== undefined &&
-      liveMeta.display_id !== params.baseline.displayId
+      (params.baseline.displayId !== undefined &&
+        liveMeta?.display_id !== undefined &&
+        liveMeta.display_id !== params.baseline.displayId) ||
+      (this.#suppressedDisplayMismatchSeq !== undefined &&
+        this.#suppressedDisplayMismatchSeq >= liveAx.frame_seq)
     ) {
       return { ok: false, reason: "display_changed" };
     }
 
     // Invariant 2a: No modal/sheet dialog appeared anywhere in the live tree.
-    if (liveAx.elements.some((e) => e.in_dialog === true)) {
+    if (
+      liveAx.elements.some(
+        (e) =>
+          e.in_dialog === true ||
+          e.role === "AXDialog" ||
+          e.role === "AXSheet",
+      )
+    ) {
       return { ok: false, reason: "modal_dialog_opened" };
     }
+
+    return { ok: true, liveAx };
+  }
+
+  /**
+   * Verifies all 4 `K2` AX/UIA geometry invariants after the previous click
+   * (`<= 250 ms` observation budget) before dispatching Click #2..#6:
+   *   1. Live hit role is still `AXButton` (never comparing `name`/`title`/`value` so `AC->C` continues);
+   *   2. Same non-null `window_id` as Click #1 and zero active modal/sheet dialogs;
+   *   3. Button `bounds` delta `<= 2pt` vs upfront snapshot;
+   *   4. Frontmost app, PID, and display unchanged (and secure input inactive).
+   *
+   * Strictly fail-closed: always waits for a fresh post-click AX/UIA snapshot
+   * (`this.#latestAx !== params.prevAxRef`) up to `maxWaitMs` and aborts
+   * remaining clicks if no fresh snapshot arrives in time.
+   */
+  async verifyLiveCoalescedClickInvariants(params: {
+    readonly baseline: CoalescedClickBaseline;
+    readonly firstWindowId: number | undefined;
+    readonly target: CoalescedButtonTarget;
+    readonly prevAxRef: AxElementsData | undefined;
+    readonly prevMetaSeq: number;
+    readonly frame: LiveFrame | undefined;
+    readonly maxWaitMs?: number;
+    readonly signal: AbortSignal;
+  }): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly reason: string }
+  > {
+    const pre = await this.#waitForFreshCoalescedAxAndCheckContext(params);
+    if (!pre.ok) return pre;
+    const liveAx = pre.liveAx;
 
     const liveHit = hitTestAxControlsDirect(
       liveAx,
@@ -1390,15 +1596,78 @@ export class CompanionExecutor implements LiveExecutor {
       return { ok: false, reason: "window_id_changed" };
     }
     // Invariant 3: Button bounds shifted by <= 2pt across [x, y, width, height].
-    for (let k = 0; k < 4; k += 1) {
-      if (
-        Math.abs(
-          (liveHit.bounds[k] ?? 0) - (params.target.upfrontBounds[k] ?? 0),
-        ) > 2
-      ) {
-        return { ok: false, reason: "button_bounds_shifted" };
-      }
+    if (!boundsWithin2Pt(liveHit.bounds, params.target.upfrontBounds)) {
+      return { ok: false, reason: "button_bounds_shifted" };
     }
+    return { ok: true };
+  }
+
+  /**
+   * Verifies extended `K2` deterministic form-sequence invariants before steps
+   * #2..#4 (`cmd+a/ctrl+a`, `type`, `Enter/Tab`). Aborts remaining queued steps
+   * immediately if `window_id`, focused element, dialog/sheet/modal presence,
+   * field bounds (>2pt), app bundle, PID, or display changes.
+   */
+  async verifyLiveFormSequenceInvariants(params: {
+    readonly baseline: CoalescedClickBaseline;
+    readonly target: CoalescedFormTarget;
+    readonly prevAxRef: AxElementsData | undefined;
+    readonly prevMetaSeq: number;
+    readonly frame: LiveFrame | undefined;
+    readonly maxWaitMs?: number;
+    readonly signal: AbortSignal;
+  }): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly reason: string }
+  > {
+    const pre = await this.#waitForFreshCoalescedAxAndCheckContext(params);
+    if (!pre.ok) return pre;
+    const liveAx = pre.liveAx;
+
+    const liveHit = hitTestAxControlsDirect(
+      liveAx,
+      params.target.gx,
+      params.target.gy,
+    );
+    if (!liveHit || !isEditableFormControl(liveHit)) {
+      return { ok: false, reason: "target_not_editable" };
+    }
+    if (liveHit.window_id !== params.target.windowId) {
+      return { ok: false, reason: "window_id_changed" };
+    }
+    if (
+      params.target.axIdentifier !== undefined &&
+      liveHit.ax_identifier !== params.target.axIdentifier
+    ) {
+      return { ok: false, reason: "focused_element_changed" };
+    }
+    if (!boundsWithin2Pt(liveHit.bounds, params.target.upfrontBounds)) {
+      return { ok: false, reason: "field_bounds_shifted" };
+    }
+    if (liveHit.is_focused_editable === false) {
+      return { ok: false, reason: "focused_element_changed" };
+    }
+
+    const focusedEditables = liveAx.elements.filter(
+      (e) => e.is_focused_editable === true,
+    );
+    if (focusedEditables.length > 0) {
+      const matchesTarget = focusedEditables.every(
+        (f) =>
+          f.window_id === params.target.windowId &&
+          (f.n === liveHit.n ||
+            ((params.target.axIdentifier === undefined ||
+              f.ax_identifier === params.target.axIdentifier) &&
+              boundsWithin2Pt(f.bounds, liveHit.bounds))),
+      );
+      if (!matchesTarget) {
+        return { ok: false, reason: "focused_element_changed" };
+      }
+    } else if (
+      params.prevAxRef?.elements.some((e) => e.is_focused_editable === true)
+    ) {
+      return { ok: false, reason: "focused_element_changed" };
+    }
+
     return { ok: true };
   }
 
@@ -1581,6 +1850,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#displayLocked = false;
     this.#lockedDisplayId = undefined;
     this.#switchingDisplayToId = undefined;
+    this.#suppressedDisplayMismatchSeq = undefined;
     this.#lastSecondaryPeekMeta = undefined;
     this.#batchSeq = 0;
     this.#mouseHeld = false;
@@ -1602,6 +1872,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#displayLocked = true;
     this.#lockedDisplayId = this.#latestMeta?.display_id;
     this.#switchingDisplayToId = undefined;
+    this.#suppressedDisplayMismatchSeq = undefined;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
@@ -1624,6 +1895,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#displayLocked = false;
       this.#lockedDisplayId = undefined;
       this.#switchingDisplayToId = undefined;
+      this.#suppressedDisplayMismatchSeq = undefined;
       this.#mouseHeld = false;
       this.#anyHeldDuringTask = false;
       this.#calculatorEvaluatedByTypeAtMs = undefined;

@@ -117,9 +117,12 @@ import {
   type VoiceTrackId,
 } from "../voice/index.js";
 import {
+  classifyFormSequenceStep,
   CompanionExecutor,
   type CoalescedButtonTarget,
   type CoalescedClickBaseline,
+  type CoalescedFormStage,
+  type CoalescedFormTarget,
 } from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
@@ -545,6 +548,10 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepCoalesceBaseline: CoalescedClickBaseline | undefined;
   #fastStepCoalesceArmed = false;
   #fastStepCoalesceWindowId: number | undefined;
+  #fastStepFormArmed = false;
+  #fastStepFormTarget: CoalescedFormTarget | undefined;
+  #fastStepFormStage: CoalescedFormStage = "init";
+  #fastStepLastActionOk = true;
   #fastStepPrevClickAx: AxElementsData | undefined;
   #fastStepPrevClickMetaSeq = -1;
   #fastStepStreamAbort: AbortController | undefined;
@@ -3233,6 +3240,10 @@ export class LiveSkydiveHost extends EventEmitter {
         : undefined;
     this.#fastStepCoalesceArmed = false;
     this.#fastStepCoalesceWindowId = undefined;
+    this.#fastStepFormArmed = false;
+    this.#fastStepFormTarget = undefined;
+    this.#fastStepFormStage = "init";
+    this.#fastStepLastActionOk = true;
     this.#fastStepPrevClickAx = undefined;
     this.#fastStepPrevClickMetaSeq = -1;
 
@@ -3252,6 +3263,7 @@ export class LiveSkydiveHost extends EventEmitter {
       maxActions,
       this.#params.fastMaxCoalescedClicks,
     );
+    const maxFormSteps = Math.max(maxActions, 4);
     const maxWaitActions = Math.max(maxActions, 2);
     const maxMoveActions = Math.max(maxActions, 2);
     const maxCanvasActions = Math.max(maxActions, 24);
@@ -3262,6 +3274,9 @@ export class LiveSkydiveHost extends EventEmitter {
     let streamCoalesceWindowAnchor:
       | { readonly anchored: boolean; readonly id?: number }
       | undefined;
+    let streamedFormSteps = 0;
+    let streamFormEligible = this.#fastStepCoalesceBaseline !== undefined;
+    let streamFormStage: CoalescedFormStage = "init";
     let streamedWait = 0;
     let streamedMove = 0;
     let streamedCanvas = 0;
@@ -3303,12 +3318,14 @@ export class LiveSkydiveHost extends EventEmitter {
               ? maxOverlayActions
               : maxWaitActions;
           let allowAsCoalescedClick = false;
+          let allowAsFormStep = false;
           if (
             !isOverlay &&
             !isWait &&
             !isMove &&
             !isCanvas &&
             streamedCanvas === 0 &&
+            streamedFormSteps === 0 &&
             streamCoalesceEligible &&
             this.#fastStepCoalesceBaseline !== undefined
           ) {
@@ -3320,6 +3337,7 @@ export class LiveSkydiveHost extends EventEmitter {
             );
             if (hitTarget) {
               allowAsCoalescedClick = true;
+              streamFormEligible = false;
               if (!streamCoalesceWindowAnchor) {
                 streamCoalesceWindowAnchor = {
                   anchored: true,
@@ -3332,10 +3350,48 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (!isOverlay && !isWait && !isMove) {
             streamCoalesceEligible = false;
           }
+          if (
+            !allowAsCoalescedClick &&
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamedCoalescedClicks === 0 &&
+            streamFormEligible &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            if (streamFormStage === "init") {
+              const formTarget =
+                this.#executor.resolveCoalescedFormTargetInBaseline(
+                  this.#fastStepCoalesceBaseline,
+                  cmd,
+                  this.#fastStepBaselineFrame,
+                );
+              if (formTarget) {
+                allowAsFormStep = true;
+                streamFormStage = "clicked";
+              } else {
+                streamFormEligible = false;
+              }
+            } else {
+              const nextStage = classifyFormSequenceStep(cmd, streamFormStage);
+              if (nextStage) {
+                allowAsFormStep = true;
+                streamFormStage = nextStage;
+              } else {
+                streamFormEligible = false;
+              }
+            }
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamFormEligible = false;
+          }
           const effectiveGuiCap =
             allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
               ? maxCoalescedClicks
-              : maxActions;
+              : allowAsFormStep && streamedGui === streamedFormSteps
+                ? maxFormSteps
+                : maxActions;
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
             : isWait
@@ -3372,6 +3428,9 @@ export class LiveSkydiveHost extends EventEmitter {
             streamedGui += 1;
             if (allowAsCoalescedClick) {
               streamedCoalescedClicks += 1;
+            }
+            if (allowAsFormStep) {
+              streamedFormSteps += 1;
             }
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
@@ -3656,16 +3715,20 @@ export class LiveSkydiveHost extends EventEmitter {
             maxCap,
             this.#params.fastMaxCoalescedClicks,
           );
+          const maxFormCap = Math.max(maxCap, 4);
           const maxMoveCap = Math.max(maxCap, 2);
           const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
           let coalescedTarget: CoalescedButtonTarget | undefined;
+          let formTarget: CoalescedFormTarget | undefined;
+          let nextFormStage: CoalescedFormStage | undefined;
           if (
             !isOverlay &&
             !isMove &&
             !isCanvas &&
             this.#fastStepCanvasCount === 0 &&
             this.#fastStepCoalesceBaseline !== undefined &&
+            !this.#fastStepFormArmed &&
             (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
           ) {
             coalescedTarget = this.#executor.resolveCoalescedButtonInBaseline(
@@ -3680,11 +3743,43 @@ export class LiveSkydiveHost extends EventEmitter {
               this.#fastStepCoalesceArmed = false;
             }
           }
+          if (
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            coalescedTarget === undefined &&
+            !this.#fastStepCoalesceArmed &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            if (this.#fastStepActionCount === 0) {
+              formTarget =
+                this.#executor.resolveCoalescedFormTargetInBaseline(
+                  this.#fastStepCoalesceBaseline,
+                  cmd,
+                  frame ?? this.#fastStepBaselineFrame,
+                );
+            } else if (
+              this.#fastStepFormArmed &&
+              this.#fastStepFormTarget !== undefined
+            ) {
+              nextFormStage = classifyFormSequenceStep(
+                cmd,
+                this.#fastStepFormStage,
+              );
+              if (!nextFormStage) {
+                this.#fastStepFormArmed = false;
+              }
+            }
+          }
           const effectiveActionCap =
             coalescedTarget !== undefined &&
             (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
               ? maxCoalescedCap
-              : maxCap;
+              : (formTarget !== undefined && this.#fastStepActionCount === 0) ||
+                  (this.#fastStepFormArmed && nextFormStage !== undefined)
+                ? maxFormCap
+                : maxCap;
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
             preemptReason = "step_preempted";
@@ -3705,11 +3800,18 @@ export class LiveSkydiveHost extends EventEmitter {
               !isCanvas &&
               this.#fastStepActionCount > 0 &&
               this.#fastStepCoalesceBaseline !== undefined &&
-              coalescedTarget === undefined
+              coalescedTarget === undefined &&
+              nextFormStage === undefined
                 ? "ax_geometry_changed"
                 : "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
             preemptReason = "live_speech_interrupt";
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            !this.#fastStepLastActionOk &&
+            (this.#fastStepCoalesceArmed || this.#fastStepFormArmed)
+          ) {
+            preemptReason = "prior_action_failed";
           } else if (
             this.#fastStepActionCount > 0 &&
             this.#fastStepCoalesceArmed &&
@@ -3734,6 +3836,31 @@ export class LiveSkydiveHost extends EventEmitter {
                 droppedCommand: cmd.raw,
               });
               preemptReason = "ax_geometry_changed";
+            }
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            this.#fastStepFormArmed &&
+            nextFormStage !== undefined &&
+            this.#fastStepFormTarget !== undefined &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            const check =
+              await this.#executor.verifyLiveFormSequenceInvariants({
+                baseline: this.#fastStepCoalesceBaseline,
+                target: this.#fastStepFormTarget,
+                prevAxRef: this.#fastStepPrevClickAx,
+                prevMetaSeq: this.#fastStepPrevClickMetaSeq,
+                frame: frame ?? this.#fastStepBaselineFrame,
+                maxWaitMs: 250,
+                signal,
+              });
+            if (!check.ok) {
+              this.#logger.warn("skydive.live.form_sequence_aborted", {
+                executedInStep: this.#fastStepActionCount,
+                failedInvariant: check.reason,
+                droppedCommand: cmd.raw,
+              });
+              preemptReason = check.reason;
             }
           } else if (
             this.#fastStepActionCount > 0 &&
@@ -3811,8 +3938,23 @@ export class LiveSkydiveHost extends EventEmitter {
             ) {
               this.#fastStepCoalesceArmed = true;
               this.#fastStepCoalesceWindowId = coalescedTarget.windowId;
+              this.#fastStepFormArmed = false;
             } else if (coalescedTarget === undefined) {
               this.#fastStepCoalesceArmed = false;
+            }
+            if (
+              this.#fastStepActionCount === 0 &&
+              formTarget !== undefined &&
+              coalescedTarget === undefined
+            ) {
+              this.#fastStepFormArmed = true;
+              this.#fastStepFormTarget = formTarget;
+              this.#fastStepFormStage = "clicked";
+            } else if (this.#fastStepFormArmed && nextFormStage !== undefined) {
+              this.#fastStepFormStage = nextFormStage;
+            } else {
+              this.#fastStepFormArmed = false;
+              this.#fastStepFormTarget = undefined;
             }
             this.#fastStepPrevClickAx = this.#executor.latestAxElements;
             this.#fastStepPrevClickMetaSeq =
@@ -3821,7 +3963,11 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           this.#fastStepInFlightActions += 1;
           try {
-            return await baseExecutor.execute(cmd, frame, signal);
+            const actionResult = await baseExecutor.execute(cmd, frame, signal);
+            if (!isOverlay && !isMove && !isCanvas) {
+              this.#fastStepLastActionOk = actionResult.ok;
+            }
+            return actionResult;
           } finally {
             this.#fastStepInFlightActions = Math.max(
               0,

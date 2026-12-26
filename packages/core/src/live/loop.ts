@@ -135,6 +135,7 @@ export interface LiveLoopOptions {
   readonly metrics?: LiveMetricsSink;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
+  readonly monotonicClock?: LiveClock;
   readonly sleep?: LiveSleepFn;
   readonly isRemoteEndpoint?: boolean | (() => boolean);
   readonly diffRatio?: LiveDiffRatioFn;
@@ -400,6 +401,7 @@ export class LiveLoop {
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
+  readonly #monotonicClock: LiveClock;
   readonly #sleep: LiveSleepFn;
   readonly #diffRatio: LiveDiffRatioFn;
   readonly #customSampleMotion: LiveSampleMotionFn | undefined;
@@ -407,6 +409,7 @@ export class LiveLoop {
 
   #state: LiveLoopState = "idle";
   #lastActionFinishedAt = 0;
+  #lastActionFinishedMonoMs: number | undefined;
   #taskSeq = 0;
   #submissionTicket = 0;
   #activeRun: ActiveRunHandle | undefined;
@@ -466,6 +469,11 @@ export class LiveLoop {
     this.#frames = options.frames;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
+    this.#monotonicClock =
+      options.monotonicClock ??
+      (options.clock !== undefined && options.clock !== Date.now
+        ? options.clock
+        : () => performance.now());
     this.#sleep = options.sleep ?? defaultSleep;
     this.#metrics = options.metrics;
     this.#logger = options.logger;
@@ -566,6 +574,19 @@ export class LiveLoop {
 
   get lastActionFinishedAt(): number {
     return this.#lastActionFinishedAt;
+  }
+
+  get msSinceLastAction(): number | undefined {
+    if (this.#lastActionFinishedMonoMs === undefined) return undefined;
+    return Math.max(
+      0,
+      Math.round(this.#monotonicClock() - this.#lastActionFinishedMonoMs),
+    );
+  }
+
+  #recordActionFinished(finishedAt: number): void {
+    this.#lastActionFinishedAt = finishedAt;
+    this.#lastActionFinishedMonoMs = this.#monotonicClock();
   }
 
   get ledger(): LiveLedger {
@@ -850,7 +871,7 @@ export class LiveLoop {
       this.#recentInstantCommands.delete(key);
       return;
     }
-    this.#lastActionFinishedAt = actionRes.finishedAt;
+    this.#recordActionFinished(actionRes.finishedAt);
     const userNote = [
       MODE_FAST,
       "Trigger: partial_speech (instant action)",
@@ -1070,6 +1091,8 @@ export class LiveLoop {
     this.#history.clear();
     this.#lastCommittedFrame = undefined;
     this.#lastPreencodedFrameSeq = undefined;
+    this.#lastActionFinishedAt = 0;
+    this.#lastActionFinishedMonoMs = undefined;
     this.#hasUserRequests = false;
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
@@ -1269,7 +1292,9 @@ export class LiveLoop {
           step: 1,
         });
         const res = await this.#executor.execute(clearCmd, undefined, signal);
-        this.#lastActionFinishedAt = res.finishedAt;
+        if (!res.preempted) {
+          this.#recordActionFinished(res.finishedAt);
+        }
         this.#history.recordActionResult(1, res);
         this.#emit({ type: "command.result", taskId, result: res });
         if (signal.aborted || handle.interruptStatus) {
@@ -2052,10 +2077,15 @@ export class LiveLoop {
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
 
-      const promptFrameDims =
+      const msSinceLastAction = this.msSinceLastAction;
+      const baseFrameDims =
         pendingFrames.length > 0
           ? toFrameDims(pendingFrames[pendingFrames.length - 1])
           : toFrameDims(currentFrame);
+      const promptFrameDims: FrameDims | undefined =
+        baseFrameDims && msSinceLastAction !== undefined
+          ? { ...baseFrameDims, msSinceLastAction }
+          : baseFrameDims;
 
       let userText: string;
       let appendOptions: LedgerAppendOptions;
@@ -2084,6 +2114,7 @@ export class LiveLoop {
             frame: promptFrameDims,
             step: 1,
             maxSteps,
+            ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
             coordinateSpace: coordSpace,
             surfaceMode,
           });
@@ -2096,6 +2127,7 @@ export class LiveLoop {
             frame: promptFrameDims,
             step: 1,
             maxSteps,
+            ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
             notes: drainedNotes,
             coordinateSpace: coordSpace,
             surfaceMode,
@@ -2113,6 +2145,7 @@ export class LiveLoop {
           step,
           maxSteps,
           plan: activePlan ?? "",
+          ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           thinkFrames: thinkDims,
           liveNotes: drainedNotes,
           ...(recalledSummary !== undefined
@@ -2137,6 +2170,7 @@ export class LiveLoop {
           burst,
           maxBurst,
           previous: prevExecutedInfos,
+          ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           ...(promptLanding !== undefined ? { landing: promptLanding } : {}),
           ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
           ...(prevStale ? { stale: true } : {}),
@@ -2829,7 +2863,9 @@ export class LiveLoop {
             currentFrame,
             signal,
           );
-          this.#lastActionFinishedAt = sayRes.finishedAt;
+          if (!sayRes.preempted) {
+            this.#recordActionFinished(sayRes.finishedAt);
+          }
           this.#history.recordActionResult(step, sayRes);
           this.#emit({
             type: "command.result",
@@ -2861,7 +2897,9 @@ export class LiveLoop {
             currentFrame,
             signal,
           );
-          this.#lastActionFinishedAt = sayRes.finishedAt;
+          if (!sayRes.preempted) {
+            this.#recordActionFinished(sayRes.finishedAt);
+          }
           this.#history.recordActionResult(step, sayRes);
           this.#emit({
             type: "command.result",
@@ -3108,7 +3146,9 @@ export class LiveLoop {
                   input.executionFrame,
                   signal,
                 );
-                this.#lastActionFinishedAt = hoverRes.finishedAt;
+                if (!hoverRes.preempted) {
+                  this.#recordActionFinished(hoverRes.finishedAt);
+                }
               }
             }
             deferredCount += 1;
@@ -3275,7 +3315,9 @@ export class LiveLoop {
           input.executionFrame,
           signal,
         );
-        this.#lastActionFinishedAt = res.finishedAt;
+        if (!res.preempted) {
+          this.#recordActionFinished(res.finishedAt);
+        }
 
         const rawInferred = res.landing
           ? undefined
