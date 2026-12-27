@@ -417,6 +417,17 @@ enum AXWindowGeometryHelper {
         let visible: CGRect?
     }
 
+    struct MutationOps {
+        let readRect: () -> CGRect?
+        let setPosition: (CGPoint) -> AXError
+        let setSize: (CGSize) -> AXError
+        let readEnhancedUI: () -> Bool
+        let setEnhancedUI: (Bool) -> Void
+        let waitForSettle: (CGRect) -> Void
+    }
+
+    private static let enhancedUIAttribute = "AXEnhancedUserInterface" as CFString
+
     static func resolveTargetWindow(pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
 
@@ -515,6 +526,95 @@ enum AXWindowGeometryHelper {
         }
     }
 
+    private static func readEnhancedUI(_ app: AXUIElement) -> Bool {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, enhancedUIAttribute, &ref) == .success,
+              let num = ref as? NSNumber else {
+            return false
+        }
+        return num.boolValue
+    }
+
+    private static func setEnhancedUI(_ app: AXUIElement, _ enabled: Bool) {
+        // Chromium/Electron apps return AXError.notImplemented (-25208) on this
+        // call even while actually updating AXEnhancedUserInterface to disable
+        // animated AX frame transitions, so intentionally ignore the return code.
+        _ = AXUIElementSetAttributeValue(
+            app,
+            enhancedUIAttribute,
+            enabled ? kCFBooleanTrue : kCFBooleanFalse
+        )
+    }
+
+    private static func readCompositorRect(pid: pid_t, near expected: CGRect) -> CGRect? {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var bestRect: CGRect?
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for item in list {
+            guard (item[kCGWindowOwnerPID as String] as? Int32) == pid,
+                  (item[kCGWindowLayer as String] as? Int) == 0,
+                  let dict = item[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  rect.width >= 40, rect.height >= 40 else {
+                continue
+            }
+            let score = abs(rect.minX - expected.minX) + abs(rect.minY - expected.minY) +
+                abs(rect.width - expected.width) + abs(rect.height - expected.height)
+            if score < bestScore {
+                bestScore = score
+                bestRect = rect
+            }
+        }
+        return bestRect
+    }
+
+    private static func rectsClose(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        abs(a.minX - b.minX) <= tolerance &&
+            abs(a.minY - b.minY) <= tolerance &&
+            abs(a.width - b.width) <= tolerance &&
+            abs(a.height - b.height) <= tolerance
+    }
+
+    private static func originsDiffer(_ a: CGPoint, _ b: CGPoint) -> Bool {
+        abs(a.x - b.x) >= 1.0 || abs(a.y - b.y) >= 1.0
+    }
+
+    private static func waitForCompositorSettle(
+        pid: pid_t,
+        win: AXUIElement,
+        fallbackExpected: CGRect,
+        maxWaitSeconds: TimeInterval = 0.38
+    ) {
+        let deadline = CFAbsoluteTimeGetCurrent() + maxWaitSeconds
+        var lastCG: CGRect?
+        var stablePolls = 0
+        while true {
+            let ax = readRect(win) ?? fallbackExpected
+            guard let cg = readCompositorRect(pid: pid, near: ax) else {
+                return
+            }
+            if rectsClose(cg, ax, tolerance: 2.0) {
+                return
+            }
+            if let prev = lastCG, rectsClose(cg, prev, tolerance: 0.5) {
+                stablePolls += 1
+                if stablePolls >= 3 {
+                    return
+                }
+            } else {
+                stablePolls = 0
+            }
+            lastCG = cg
+            if CFAbsoluteTimeGetCurrent() >= deadline {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
     static func apply(
         pid: pid_t,
         op: WindowGeometryOp,
@@ -530,10 +630,36 @@ enum AXWindowGeometryHelper {
         }
         unminimizeIfNeeded(win)
         exitFullscreenIfNeeded(win)
-        guard let before = readRect(win) else {
+        let app = AXUIElementCreateApplication(pid)
+        let ops = MutationOps(
+            readRect: { readRect(win) },
+            setPosition: { setPosition(win, $0) },
+            setSize: { setSize(win, $0) },
+            readEnhancedUI: { readEnhancedUI(app) },
+            setEnhancedUI: { setEnhancedUI(app, $0) },
+            waitForSettle: { expected in
+                waitForCompositorSettle(pid: pid, win: win, fallbackExpected: expected)
+            }
+        )
+        return applyWithOps(
+            op: op,
+            activeDisplayID: activeDisplayID,
+            displays: displaysOverride ?? WindowGeometryClamp.liveDisplays(),
+            ops: ops,
+            canAct: canAct
+        )
+    }
+
+    static func applyWithOps(
+        op: WindowGeometryOp,
+        activeDisplayID: UInt32,
+        displays: [DisplayVisibleBounds],
+        ops: MutationOps,
+        canAct: () -> Bool
+    ) -> ApplyResult {
+        guard let before = ops.readRect() else {
             return ApplyResult(ok: false, error: "window_rect_unavailable", before: nil, after: nil, visible: nil)
         }
-        let displays = displaysOverride ?? WindowGeometryClamp.liveDisplays()
         guard let visible = WindowGeometryClamp.selectTargetDisplayVisibleRect(
             windowRect: before,
             activeDisplayID: activeDisplayID,
@@ -547,27 +673,71 @@ enum AXWindowGeometryHelper {
             return ApplyResult(ok: false, error: "cancelled", before: before, after: nil, visible: visible)
         }
 
+        // Temporarily disable AXEnhancedUserInterface (e.g. Chromium/Electron) so
+        // AppKit does not animate AXSize/AXPosition asynchronously and cause a
+        // subsequent AXPosition/AXSize call to read the in-flight frame and revert
+        // the previous mutation.
+        let wasEnhancedUI = ops.readEnhancedUI()
+        if wasEnhancedUI {
+            ops.setEnhancedUI(false)
+        }
+        defer {
+            if wasEnhancedUI {
+                ops.setEnhancedUI(true)
+            }
+        }
+
         var posErr: AXError = .success
         var sizeErr: AXError = .success
 
         if target.shrinks {
             if target.changesSize {
-                sizeErr = setSize(win, target.rect.size)
+                sizeErr = ops.setSize(target.rect.size)
             }
-            let actualSize = readRect(win)?.size ?? target.rect.size
+            let liveAfterSize = ops.readRect()
+            let actualSize = liveAfterSize?.size ?? target.rect.size
+            let currentOrigin = liveAfterSize?.origin ?? before.origin
             let finalOrigin = WindowGeometryClamp.reclampOrigin(
                 desiredOrigin: target.rect.origin,
                 actualSize: actualSize,
                 visible: visible,
                 op: op
             )
-            posErr = setPosition(win, finalOrigin)
-        } else {
-            posErr = setPosition(win, target.rect.origin)
-            if target.changesSize {
-                sizeErr = setSize(win, target.rect.size)
+            if originsDiffer(currentOrigin, finalOrigin) {
+                if target.changesSize {
+                    ops.waitForSettle(CGRect(origin: currentOrigin, size: actualSize))
+                }
+                posErr = ops.setPosition(finalOrigin)
+                if target.changesSize,
+                   (actualSize.width < target.rect.width - 1.0 || actualSize.height < target.rect.height - 1.0) {
+                    ops.waitForSettle(CGRect(origin: finalOrigin, size: actualSize))
+                    sizeErr = ops.setSize(target.rect.size)
+                    let resized = ops.readRect()
+                    let postSize = resized?.size ?? target.rect.size
+                    let postOrigin = WindowGeometryClamp.reclampOrigin(
+                        desiredOrigin: target.rect.origin,
+                        actualSize: postSize,
+                        visible: visible,
+                        op: op
+                    )
+                    if resized == nil || originsDiffer(resized!.origin, postOrigin) {
+                        ops.waitForSettle(CGRect(origin: resized?.origin ?? finalOrigin, size: postSize))
+                        posErr = ops.setPosition(postOrigin)
+                    }
+                }
             }
-            let liveAfter = readRect(win)
+        } else {
+            let needsInitialMove = originsDiffer(before.origin, target.rect.origin)
+            if needsInitialMove {
+                posErr = ops.setPosition(target.rect.origin)
+                if target.changesSize {
+                    ops.waitForSettle(CGRect(origin: target.rect.origin, size: before.size))
+                }
+            }
+            if target.changesSize {
+                sizeErr = ops.setSize(target.rect.size)
+            }
+            let liveAfter = ops.readRect()
             let actualSize = liveAfter?.size ?? target.rect.size
             let finalOrigin = WindowGeometryClamp.reclampOrigin(
                 desiredOrigin: target.rect.origin,
@@ -575,14 +745,15 @@ enum AXWindowGeometryHelper {
                 visible: visible,
                 op: op
             )
-            if liveAfter == nil ||
-                abs((liveAfter?.minX ?? finalOrigin.x) - finalOrigin.x) >= 1.0 ||
-                abs((liveAfter?.minY ?? finalOrigin.y) - finalOrigin.y) >= 1.0 {
-                posErr = setPosition(win, finalOrigin)
+            if liveAfter == nil || originsDiffer(liveAfter!.origin, finalOrigin) {
+                if target.changesSize {
+                    ops.waitForSettle(CGRect(origin: liveAfter?.origin ?? target.rect.origin, size: actualSize))
+                }
+                posErr = ops.setPosition(finalOrigin)
             }
         }
 
-        let after = readRect(win) ?? target.rect
+        let after = ops.readRect() ?? target.rect
         if posErr != .success && (!target.changesSize || sizeErr != .success) {
             return ApplyResult(
                 ok: false,

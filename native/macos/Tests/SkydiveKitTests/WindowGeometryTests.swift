@@ -144,4 +144,113 @@ final class WindowGeometryTests: XCTestCase {
         XCTAssertFalse(outcome.ok)
         XCTAssertEqual(outcome.error, "protected_app")
     }
+
+    func testApplyWithOpsDisablesAXEnhancedUIAndSkipsRedundantPositionOnShrink() {
+        // Reproduces real-hardware macOS Chrome bug: when AXEnhancedUserInterface is true,
+        // an immediate setPosition right after setSize reverts the window size back to its
+        // pre-animation dimensions.
+        let displays = [
+            DisplayVisibleBounds(displayID: 1, frame: screen0Frame, visible: screen0Visible),
+            DisplayVisibleBounds(displayID: 2, frame: screen1Frame, visible: screen1Visible),
+        ]
+        var rect = CGRect(x: 60, y: 50, width: 1200, height: 730)
+        var enhancedUI = true
+        var enhancedTransitions: [Bool] = []
+        var positionCalls = 0
+        var sizeCalls = 0
+
+        let ops = AXWindowGeometryHelper.MutationOps(
+            readRect: { rect },
+            setPosition: { pt in
+                positionCalls += 1
+                if enhancedUI {
+                    // Simulate Chromium reverting size back to pre-animation dimensions
+                    rect = CGRect(origin: pt, size: CGSize(width: 1200, height: 730))
+                } else {
+                    rect.origin = pt
+                }
+                return .success
+            },
+            setSize: { sz in
+                sizeCalls += 1
+                rect.size = sz
+                return .success
+            },
+            readEnhancedUI: { enhancedUI },
+            setEnhancedUI: { enabled in
+                enhancedUI = enabled
+                enhancedTransitions.append(enabled)
+            },
+            waitForSettle: { _ in }
+        )
+
+        let res = AXWindowGeometryHelper.applyWithOps(
+            op: .scale(sx: 0.5, sy: 0.5),
+            activeDisplayID: 1,
+            displays: displays,
+            ops: ops,
+            canAct: { true }
+        )
+
+        XCTAssertTrue(res.ok)
+        XCTAssertEqual(sizeCalls, 1)
+        XCTAssertEqual(positionCalls, 0, "scale at unchanged valid origin must not emit redundant setPosition")
+        XCTAssertEqual(enhancedTransitions, [false, true], "must temporarily disable and restore AXEnhancedUserInterface")
+        XCTAssertTrue(enhancedUI, "AXEnhancedUserInterface must be restored after apply")
+        XCTAssertEqual(rect, CGRect(x: 60, y: 50, width: 600, height: 365))
+    }
+
+    func testApplyWithOpsRightHalfWaitsAndTogglesEnhancedUIWithoutSpillingToSecondDisplay() {
+        // Reproduces Test 2 real-hardware Chrome right_half spill bug (right=1735 > 1470).
+        let displays = [
+            DisplayVisibleBounds(displayID: 1, frame: screen0Frame, visible: screen0Visible),
+            DisplayVisibleBounds(displayID: 2, frame: screen1Frame, visible: screen1Visible),
+        ]
+        var rect = CGRect(x: 60, y: 50, width: 1000, height: 700)
+        var enhancedUI = true
+        var settleWaits = 0
+        var animatingResize = false
+
+        let ops = AXWindowGeometryHelper.MutationOps(
+            readRect: { rect },
+            setPosition: { pt in
+                if enhancedUI || animatingResize {
+                    // Simulate Chromium canceling resize animation and keeping old width=1000
+                    rect = CGRect(origin: pt, size: CGSize(width: 1000, height: 700))
+                } else {
+                    rect.origin = pt
+                }
+                return .success
+            },
+            setSize: { sz in
+                if enhancedUI {
+                    animatingResize = true
+                }
+                rect.size = sz
+                return .success
+            },
+            readEnhancedUI: { enhancedUI },
+            setEnhancedUI: { enabled in
+                enhancedUI = enabled
+            },
+            waitForSettle: { _ in
+                settleWaits += 1
+                animatingResize = false
+            }
+        )
+
+        let res = AXWindowGeometryHelper.applyWithOps(
+            op: .snap(.rightHalf),
+            activeDisplayID: 1,
+            displays: displays,
+            ops: ops,
+            canAct: { true }
+        )
+
+        XCTAssertTrue(res.ok)
+        XCTAssertTrue(enhancedUI)
+        XCTAssertGreaterThanOrEqual(settleWaits, 1)
+        XCTAssertEqual(rect, CGRect(x: 735, y: 33, width: 735, height: 838))
+        XCTAssertLessThanOrEqual(rect.maxX, screen0Visible.maxX)
+    }
 }
