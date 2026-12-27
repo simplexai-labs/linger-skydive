@@ -203,8 +203,8 @@ describe("WHI-1993: native window geometry, active display bounds, and display-s
     executor.dispose();
   });
 
-  it("includes active display logical bounds in resolutionNote and documents native window command in prompts", () => {
-    const note = resolutionNote(
+  it("includes active display logical bounds in pixel-mode resolutionNote, omits them in norm1000 to prevent Y-drift, and documents native window command in prompts", () => {
+    const normNote = resolutionNote(
       {
         seq: 12,
         width: 1084,
@@ -214,7 +214,19 @@ describe("WHI-1993: native window geometry, active display bounds, and display-s
       },
       "norm1000",
     );
-    expect(note).toContain("1470×956");
+    expect(normNote).not.toContain("1470×956");
+
+    const pixelNote = resolutionNote(
+      {
+        seq: 12,
+        width: 1084,
+        height: 704,
+        activeDisplayId: 1,
+        activeDisplayRect: [0, 0, 1470, 956],
+      },
+      "pixels",
+    );
+    expect(pixelNote).toContain("1470×956");
 
     const macPrompt = buildLiveSystemPrompt({
       os: "macos",
