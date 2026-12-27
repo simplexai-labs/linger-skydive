@@ -38,6 +38,7 @@ import {
 import {
   computeRoi512Plan,
   cropJpegRegion,
+  detectTargetPatchSwap,
   resolveRoiConsistencyRefinement,
   shouldTriggerConditional4KRoiZoom,
 } from "./frames.js";
@@ -251,6 +252,9 @@ interface FastStepOutcome {
   readonly noopCount: number;
   readonly parseErrorCount: number;
   readonly sawDone: boolean;
+  readonly doneSummary?: string;
+  readonly targetChangedAborted?: boolean;
+  readonly targetChangedFrame?: LiveFrame;
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
   readonly budgetExceeded?: boolean;
@@ -268,6 +272,20 @@ const FATAL_PERMISSION_ERROR_RE =
 
 const STALE_CONTEXT_ERROR_RE =
   /\b(?:stale_context|stale_display_frame|no_frame_mapping)\b/i;
+
+const PREMATURE_PROGRESS_DONE_RE =
+  /(?:^|[.;:!?\n]\s*|\b(?:but|and|while|though|although|however)\s+)(?:the\s+)?(?:game|task|stage|level|round|process|work|it)\s+is\s+(?:still\s+)?(?:in\s+progress|not\s+(?:yet\s+)?(?:finished|completed|done))\b|\bstarted\s+the\s+game\b|\binitial\s+\w+\s+actions?\b|\bstill\s+not\s+(?:finished|completed|done)\b|仍在(?:进行|运行)中|尚未完成|刚开始/i;
+
+/**
+ * Returns `true` when a `done` summary explicitly admits the task is still in
+ * progress or only started, so Slow-gear verification must reject premature exit.
+ */
+export function isPrematureProgressDoneSummary(
+  summary: string | undefined,
+): boolean {
+  if (!summary) return false;
+  return PREMATURE_PROGRESS_DONE_RE.test(summary);
+}
 
 function classifyFatalPermissionError(
   error: string | undefined,
@@ -1336,7 +1354,9 @@ export class LiveLoop {
       : this.#isRemoteEndpoint;
   }
 
-  async #sampleMotionFrames(frames: readonly LiveFrame[]): Promise<LiveFrame[]> {
+  async #sampleMotionFrames(
+    frames: readonly LiveFrame[],
+  ): Promise<LiveFrame[]> {
     if (frames.length <= 1) return [...frames];
     if (this.#customSampleMotion) {
       return await this.#customSampleMotion(
@@ -1697,7 +1717,10 @@ export class LiveLoop {
       if (signal.aborted) {
         status = handle.interruptStatus ?? "cancelled";
         finishReason = handle.interruptReason ?? "cancelled";
-      } else if (kind === "task" && !this.#tokenBudgetGuard.checkBudget().allowed) {
+      } else if (
+        kind === "task" &&
+        !this.#tokenBudgetGuard.checkBudget().allowed
+      ) {
         status = "failed";
         finishReason = "budget_exceeded";
       } else {
@@ -2256,6 +2279,8 @@ export class LiveLoop {
     let taskHadAnyOverlayAction = false;
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
+    const abortedTargetSeqs = new Set<number>();
+    const targetAbortState = { count: 0 };
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
     this.#goalAmendments = [];
 
@@ -2270,9 +2295,7 @@ export class LiveLoop {
       if (!this.#tokenBudgetGuard.checkBudget().allowed) {
         return {
           steps: step,
-          ...(firstStepTtftMs !== undefined
-            ? { ttftMs: firstStepTtftMs }
-            : {}),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: "budget_exceeded",
         };
@@ -2411,6 +2434,8 @@ export class LiveLoop {
         speculative: false,
         targetGoal: effectiveGoal,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
+        abortedTargetSeqs,
+        targetAbortState,
         onFirstAction,
       });
 
@@ -2483,6 +2508,26 @@ export class LiveLoop {
       }
       if (stepRes.results.length > 0) taskHadAnyNonWaitAction = true;
       if (stepHadError) taskHadAnyError = true;
+
+      let preflightSwapWarning: string | undefined;
+      if (stepRes.targetChangedAborted && stepRes.targetChangedFrame) {
+        const freshAfterSwap = stepRes.targetChangedFrame;
+        // Prune queued live frames older than or equal to the preflight frame
+        // so subsequent steps cannot rewind `currentFrame` or disable 4K ROI zoom.
+        this.#liveFrames = this.#liveFrames.filter(
+          (f) => f.seq > freshAfterSwap.seq,
+        );
+        currentFrame = freshAfterSwap;
+        this.#history.recordFrame(freshAfterSwap, "preflight_abort");
+        preflightSwapWarning =
+          "Preflight aborted your stale click because the target control changed appearance in-place after the frame you observed. Inspect this newer screenshot; if the requested target disappeared or expired, do NOT click the replacement and emit done.";
+        if (step < maxSteps) {
+          nextTurnWarnings.push(preflightSwapWarning);
+          pendingFrames =
+            freshAfterSwap.secureInput === true ? [] : [freshAfterSwap];
+          continue;
+        }
+      }
 
       // Fail-fast circuit breaker on blind `0`-frame `stale_context` loops:
       // never spin through 16 Fast + Slow steps or shell workarounds when
@@ -2597,6 +2642,7 @@ export class LiveLoop {
         !stepRes.sawDone &&
         !stepRes.sawEscalate;
       const noCommands =
+        !stepRes.targetChangedAborted &&
         stepRes.results.length === 0 &&
         stepRes.waitCount === 0 &&
         stepRes.noopCount === 0 &&
@@ -2612,6 +2658,9 @@ export class LiveLoop {
       let postFrame: LiveFrame | undefined;
       let cyclePeriod = 0;
       const slowWarnings: string[] = [];
+      if (preflightSwapWarning !== undefined) {
+        slowWarnings.push(preflightSwapWarning);
+      }
 
       // Post-action settle + fresh-frame wait (§9.5).
       if (hasGuiAction) {
@@ -2765,11 +2814,13 @@ export class LiveLoop {
         consecutiveWaitSteps = 0;
       }
 
-      // Combine chronological live frames + post-action frame.
+      // Combine chronological live frames + post-action frame (never rewind `currentFrame`).
       const candidateFrames: LiveFrame[] = [];
       const seenSeq = new Set<number>();
       for (const f of drainedFrames) {
-        if (f.secureInput === true || seenSeq.has(f.seq)) continue;
+        if (f.secureInput === true || seenSeq.has(f.seq)) {
+          continue;
+        }
         seenSeq.add(f.seq);
         candidateFrames.push(f);
       }
@@ -2786,6 +2837,7 @@ export class LiveLoop {
         if (
           latest &&
           latest.secureInput !== true &&
+          latest.seq >= (currentFrame?.seq ?? 0) &&
           latest.seq !== this.#lastCommittedImageSeq()
         ) {
           this.#history.recordFrame(latest, "post_wait");
@@ -2798,7 +2850,10 @@ export class LiveLoop {
           ? await this.#sampleMotionFrames(candidateFrames)
           : candidateFrames;
       if (nextMotionFrames.length > 0) {
-        currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
+        const newestMotion = nextMotionFrames[nextMotionFrames.length - 1]!;
+        if (!currentFrame || newestMotion.seq >= currentFrame.seq) {
+          currentFrame = newestMotion;
+        }
       }
 
       // Fast stop conditions (§9.6).
@@ -2831,18 +2886,22 @@ export class LiveLoop {
         !stepRes.sawEscalate &&
         currentFrame !== undefined &&
         currentFrame.secureInput !== true;
+      const prematureProgressDone =
+        stepRes.sawDone && isPrematureProgressDoneSummary(stepRes.doneSummary);
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
         !taskHadAnyError &&
         !stepHadPreempted &&
         !stepRes.sawEscalate &&
+        !prematureProgressDone &&
         stepRes.sawDone;
       const incompleteOverlayWithoutDone =
         taskHadAnyOverlayAction && !taskHadAnyGuiAction && !stepRes.sawDone;
       const shouldCallSlow =
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         incompleteOverlayWithoutDone ||
+        prematureProgressDone ||
         taskHadAnyGuiAction ||
         stepHadPreempted ||
         stepRes.sawEscalate ||
@@ -2888,6 +2947,11 @@ export class LiveLoop {
       if (bareDoneWithoutAction) {
         slowWarnings.push(
           "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+        );
+      }
+      if (prematureProgressDone) {
+        slowWarnings.push(
+          `Fast gear emitted done with an in-progress summary ("${(stepRes.doneSummary ?? "").slice(0, 120)}") — the task is NOT finished yet. Set goal_met=false, keep_running=true, and plan the next concrete action unless the newest screenshot explicitly shows that the user's requested objective is already fully satisfied.`,
         );
       }
       if (noCommands) {
@@ -3194,6 +3258,8 @@ export class LiveLoop {
     readonly speculative: boolean;
     readonly targetGoal?: string;
     readonly skipAuto4KRoiZoom?: boolean;
+    readonly abortedTargetSeqs?: Set<number>;
+    readonly targetAbortState?: { count: number };
     readonly onFirstAction: (atMs: number) => void;
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
@@ -3256,6 +3322,9 @@ export class LiveLoop {
     let noopCount = 0;
     let parseErrorCount = 0;
     let sawDone = false;
+    let doneSummary: string | undefined;
+    let targetChangedAborted = false;
+    let targetChangedFrame: LiveFrame | undefined;
     let sawEscalate = false;
     let escalateReason: string | undefined;
     let fatalErrorReason: string | undefined;
@@ -3405,6 +3474,9 @@ export class LiveLoop {
               break;
             case "done":
               sawDone = true;
+              if (typeof cmd.args.summary === "string") {
+                doneSummary = cmd.args.summary;
+              }
               stopStepCommands = true;
               scheduleTerminalStreamAbort?.();
               this.#emit({
@@ -3532,6 +3604,93 @@ export class LiveLoop {
           }
         }
         if (signal.aborted || stopStepCommands) break;
+
+        if (
+          handle.kind === "task" &&
+          !input.speculative &&
+          (effectiveCmd.verb === "click" ||
+            effectiveCmd.verb === "double_click") &&
+          input.executionFrame !== undefined &&
+          typeof effectiveCmd.args.x === "number" &&
+          typeof effectiveCmd.args.y === "number" &&
+          (input.targetAbortState?.count ?? 0) < 2
+        ) {
+          let latestLive = this.#frames.latest();
+          if (
+            (!latestLive || latestLive.seq <= input.executionFrame.seq) &&
+            this.#clock() - input.executionFrame.ts >= 150 &&
+            this.#frames.captureForPreflight &&
+            !signal.aborted
+          ) {
+            try {
+              const refreshed = await this.#frames.captureForPreflight({
+                signal,
+                timeoutMs: 120,
+              });
+              if (refreshed && refreshed.seq > input.executionFrame.seq) {
+                latestLive = refreshed;
+              }
+            } catch {
+              // Ignore preflight capture error and proceed with latest cached frame.
+            }
+          }
+          if (
+            !signal.aborted &&
+            latestLive &&
+            latestLive.seq > input.executionFrame.seq &&
+            !input.abortedTargetSeqs?.has(latestLive.seq)
+          ) {
+            const swap = detectTargetPatchSwap(
+              input.executionFrame,
+              latestLive,
+              {
+                x: effectiveCmd.args.x,
+                y: effectiveCmd.args.y,
+              },
+              this.#getCoordinateSpace(),
+            );
+            if (swap.swapped) {
+              input.abortedTargetSeqs?.add(latestLive.seq);
+              if (input.targetAbortState) {
+                input.targetAbortState.count += 1;
+              }
+              targetChangedAborted = true;
+              targetChangedFrame = latestLive;
+              stopStepCommands = true;
+              const abortAt = this.#clock();
+              const abortResult: LiveActionResult = {
+                command: effectiveCmd,
+                ok: false,
+                error: "target_changed_since_observation",
+                startedAt: abortAt,
+                finishedAt: abortAt,
+              };
+              executedInfos.push({
+                raw: effectiveCmd.raw,
+                ok: false,
+                error: "target_changed_since_observation",
+                at: abortAt,
+              });
+              this.#history.recordActionResult(step, abortResult);
+              this.#emit({
+                type: "command.result",
+                taskId: handle.taskId,
+                result: abortResult,
+              });
+              this.#logger?.warn?.("skydive.live.preflight_target_swap", {
+                taskId: handle.taskId,
+                step,
+                raw: effectiveCmd.raw,
+                observedSeq: input.executionFrame.seq,
+                liveSeq: latestLive.seq,
+                rgbDist: Math.round(swap.rgbDist),
+                chromaL1Delta: Math.round(swap.chromaL1Delta),
+                changedRatio: Number(swap.changedRatio.toFixed(3)),
+              });
+              break;
+            }
+          }
+        }
 
         const dispatchAt = this.#clock();
         input.onFirstAction(dispatchAt);
@@ -3731,7 +3890,11 @@ export class LiveLoop {
           }
         } finally {
           clearTerminalAbortTimer();
-          if (signal.aborted || earlyStopStream || stepStreamAc.signal.aborted) {
+          if (
+            signal.aborted ||
+            earlyStopStream ||
+            stepStreamAc.signal.aborted
+          ) {
             const settlePromises: Array<Promise<unknown>> = [];
             if (iterator.return) {
               settlePromises.push(iterator.return().catch(() => undefined));
@@ -3902,6 +4065,9 @@ export class LiveLoop {
         noopCount,
         parseErrorCount,
         sawDone,
+        ...(doneSummary !== undefined ? { doneSummary } : {}),
+        ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
+        ...(targetChangedFrame !== undefined ? { targetChangedFrame } : {}),
         sawEscalate,
         ...(escalateReason !== undefined ? { escalateReason } : {}),
         ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
@@ -3955,6 +4121,9 @@ export class LiveLoop {
       noopCount,
       parseErrorCount,
       sawDone,
+      ...(doneSummary !== undefined ? { doneSummary } : {}),
+      ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
+      ...(targetChangedFrame !== undefined ? { targetChangedFrame } : {}),
       sawEscalate,
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
@@ -3986,7 +4155,10 @@ export class LiveLoop {
     frame: LiveFrame,
     targetGoal: string | undefined,
     signal: AbortSignal,
-  ): Promise<{ readonly command: LiveCommand; readonly budgetExceeded: boolean }> {
+  ): Promise<{
+    readonly command: LiveCommand;
+    readonly budgetExceeded: boolean;
+  }> {
     const objective = (targetGoal ?? "").trim();
     if (!objective) {
       return { command: cmd, budgetExceeded: false };
@@ -4442,7 +4614,10 @@ export class LiveLoop {
     ) {
       return false;
     }
-    if (!this.#hasReachedAotWatermark() || !this.#ledger.hasCompactableFrames()) {
+    if (
+      !this.#hasReachedAotWatermark() ||
+      !this.#ledger.hasCompactableFrames()
+    ) {
       return false;
     }
 
@@ -4573,9 +4748,7 @@ export class LiveLoop {
 
     try {
       const modelExt = this.#model as LiveModel & {
-        probeLoadsIdle?: (
-          signal?: AbortSignal,
-        ) => Promise<boolean | undefined>;
+        probeLoadsIdle?: (signal?: AbortSignal) => Promise<boolean | undefined>;
       };
       const probeCall = this.#isServerIdle
         ? (s: AbortSignal) => this.#isServerIdle!(s)

@@ -135,9 +135,7 @@ function createPooledWorkerSlot(url: URL): PooledWorkerSlot {
   });
 
   worker.on("error", (err) => {
-    failAllPending(
-      err instanceof Error ? err.message : "frames_worker_error",
-    );
+    failAllPending(err instanceof Error ? err.message : "frames_worker_error");
   });
 
   worker.on("exit", (code) => {
@@ -285,6 +283,15 @@ export interface LiveFrameStoreOptions {
    * on `capture()`. Returning `false` skips waiting and returns `latest()` immediately.
    */
   readonly requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  /**
+   * Optional immediate on-demand frame request hook used by `captureForPreflight`.
+   * Unlike `requestCompanionCapture`, callers should emit `computer.inspect.request`
+   * immediately without a 1.5s staleness threshold.
+   */
+  readonly requestPreflightCapture?: () =>
     | boolean
     | void
     | Promise<boolean | void>;
@@ -498,11 +505,7 @@ export interface Conditional4KRoiGateInput {
   readonly minSourceEdge?: number;
 }
 
-const ROI_POINT_CLICK_VERBS = new Set([
-  "click",
-  "double_click",
-  "right_click",
-]);
+const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 
 /**
  * Strictly gated 4K ROI zoom trigger: returns `true` ONLY when ALL 3 conditions hold:
@@ -580,10 +583,8 @@ export function computeRoi512Plan(input: {
     coarseSrcX = (Math.max(0, Math.min(1000, input.coarseX)) / 1000) * srcW;
     coarseSrcY = (Math.max(0, Math.min(1000, input.coarseY)) / 1000) * srcH;
   } else {
-    coarseSrcX =
-      (Math.max(0, Math.min(frameW, input.coarseX)) / frameW) * srcW;
-    coarseSrcY =
-      (Math.max(0, Math.min(frameH, input.coarseY)) / frameH) * srcH;
+    coarseSrcX = (Math.max(0, Math.min(frameW, input.coarseX)) / frameW) * srcW;
+    coarseSrcY = (Math.max(0, Math.min(frameH, input.coarseY)) / frameH) * srcH;
   }
 
   const roiSrcW = Math.min(targetSize, srcW);
@@ -1425,6 +1426,261 @@ export function computeVisualDiffRatio(
   return computeGridDiffRatio(prevGrid, currGrid, options);
 }
 
+export interface TargetPatchSwapResult {
+  readonly swapped: boolean;
+  readonly reason?: "chromatic_control_swap";
+  readonly rgbDist: number;
+  readonly chromaL1Delta: number;
+  readonly chromaBefore: number;
+  readonly chromaAfter: number;
+  readonly changedRatio: number;
+}
+
+interface DominantPatchColor {
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+  readonly chroma: number;
+}
+
+function isInsidePointerCrosshairMask(
+  px: number,
+  py: number,
+  marker: readonly [number, number] | undefined,
+  minDim: number,
+): boolean {
+  if (!marker) return false;
+  const ringR =
+    minDim >= 64 ? 14 : Math.max(4, Math.min(14, Math.floor(minDim * 0.24)));
+  const armR = minDim >= 64 ? ringR + 7 : Math.max(6, Math.round(ringR * 1.45));
+  const dotR = minDim >= 64 ? 3 : Math.max(2, Math.round(ringR * 0.2));
+  const dx = px - marker[0];
+  const dy = py - marker[1];
+  const dist = Math.hypot(dx, dy);
+  return (
+    dist <= dotR + 2 ||
+    (dist >= ringR - 3.5 && dist <= ringR + 4) ||
+    (Math.abs(dx) <= armR + 2.5 && Math.abs(dy) <= 3.5) ||
+    (Math.abs(dy) <= armR + 2.5 && Math.abs(dx) <= 3.5)
+  );
+}
+
+function computeDominantPatchColor(
+  samples: readonly (readonly [number, number, number])[],
+): DominantPatchColor {
+  const withChroma = samples.map(([r, g, b]) => ({
+    r,
+    g,
+    b,
+    chroma: Math.max(r, g, b) - Math.min(r, g, b),
+  }));
+  const sorted = [...withChroma].sort((a, b) => b.chroma - a.chroma);
+  const topCount = Math.max(1, Math.ceil(sorted.length / 2));
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let sc = 0;
+  for (let i = 0; i < topCount; i += 1) {
+    const s = sorted[i]!;
+    sr += s.r;
+    sg += s.g;
+    sb += s.b;
+    sc += s.chroma;
+  }
+  return {
+    r: sr / topCount,
+    g: sg / topCount,
+    b: sb / topCount,
+    chroma: sc / topCount,
+  };
+}
+
+/**
+ * NOCA pre-click visual preflight: compares a local patch centered at the
+ * planned click coordinate between the observed frame and the newest live frame.
+ * Flags in-place chromatic control replacements (e.g. a green claim button
+ * flipping into a red cancel button while the model was thinking) without
+ * falsely aborting moving buttons over neutral backgrounds, subtle hovers,
+ * or red pointer-landing crosshairs.
+ */
+export function detectTargetPatchSwap(
+  observed: LiveFrame | undefined,
+  latest: LiveFrame | undefined,
+  targetPoint: { readonly x: number; readonly y: number },
+  coordinateSpace: ResolvedCoordinateSpace = "pixels",
+): TargetPatchSwapResult {
+  const noSwap: TargetPatchSwapResult = {
+    swapped: false,
+    rgbDist: 0,
+    chromaL1Delta: 0,
+    chromaBefore: 0,
+    chromaAfter: 0,
+    changedRatio: 0,
+  };
+  if (
+    !observed ||
+    !latest ||
+    latest.seq <= observed.seq ||
+    observed.secureInput === true ||
+    latest.secureInput === true ||
+    (observed.activeDisplayId !== undefined &&
+      latest.activeDisplayId !== undefined &&
+      observed.activeDisplayId !== latest.activeDisplayId) ||
+    !Number.isFinite(targetPoint.x) ||
+    !Number.isFinite(targetPoint.y) ||
+    byteEquals(observed.jpeg, latest.jpeg)
+  ) {
+    return noSwap;
+  }
+
+  const prevDecoded = decodeJpegSafe(observed.jpeg);
+  const currDecoded = decodeJpegSafe(latest.jpeg);
+  if (!prevDecoded || !currDecoded) {
+    return noSwap;
+  }
+
+  const project = (
+    decoded: DecodedRgbaImage,
+    refW: number,
+    refH: number,
+  ): { x: number; y: number } => {
+    if (coordinateSpace === "norm1000") {
+      return {
+        x: (targetPoint.x / 1000) * decoded.width,
+        y: (targetPoint.y / 1000) * decoded.height,
+      };
+    }
+    const sx = refW > 0 ? decoded.width / refW : 1;
+    const sy = refH > 0 ? decoded.height / refH : 1;
+    return {
+      x: targetPoint.x * sx,
+      y: targetPoint.y * sy,
+    };
+  };
+
+  const scaleMarker = (
+    marker: readonly [number, number] | undefined,
+    decoded: DecodedRgbaImage,
+    refW: number,
+    refH: number,
+  ): readonly [number, number] | undefined => {
+    if (!marker) return undefined;
+    const sx = refW > 0 ? decoded.width / refW : 1;
+    const sy = refH > 0 ? decoded.height / refH : 1;
+    return [marker[0] * sx, marker[1] * sy];
+  };
+
+  const pPrev = project(prevDecoded, observed.width, observed.height);
+  const pCurr = project(currDecoded, observed.width, observed.height);
+  const prevMarker = scaleMarker(
+    observed.pointerMarker,
+    prevDecoded,
+    observed.width,
+    observed.height,
+  );
+  const currMarker = scaleMarker(
+    latest.pointerMarker,
+    currDecoded,
+    latest.width,
+    latest.height,
+  );
+  const prevMinDim = Math.min(prevDecoded.width, prevDecoded.height);
+  const currMinDim = Math.min(currDecoded.width, currDecoded.height);
+  const halfPrev = Math.max(12, Math.round(prevMinDim * 0.025));
+  const halfCurr = Math.max(12, Math.round(currMinDim * 0.025));
+
+  const grid = 9;
+  const maxPrevX = prevDecoded.width - 1;
+  const maxPrevY = prevDecoded.height - 1;
+  const maxCurrX = currDecoded.width - 1;
+  const maxCurrY = currDecoded.height - 1;
+  const beforeSamples: Array<[number, number, number]> = [];
+  const afterSamples: Array<[number, number, number]> = [];
+  for (let iy = 0; iy < grid; iy += 1) {
+    const ny = (iy / (grid - 1)) * 2 - 1;
+    const py1 = Math.min(
+      maxPrevY,
+      Math.max(0, Math.round(pPrev.y + ny * halfPrev)),
+    );
+    const py2 = Math.min(
+      maxCurrY,
+      Math.max(0, Math.round(pCurr.y + ny * halfCurr)),
+    );
+    for (let ix = 0; ix < grid; ix += 1) {
+      const nx = (ix / (grid - 1)) * 2 - 1;
+      const px1 = Math.min(
+        maxPrevX,
+        Math.max(0, Math.round(pPrev.x + nx * halfPrev)),
+      );
+      const px2 = Math.min(
+        maxCurrX,
+        Math.max(0, Math.round(pCurr.x + nx * halfCurr)),
+      );
+      if (
+        isInsidePointerCrosshairMask(px1, py1, prevMarker, prevMinDim) ||
+        isInsidePointerCrosshairMask(px2, py2, currMarker, currMinDim)
+      ) {
+        continue;
+      }
+      const idx1 = (py1 * prevDecoded.width + px1) * 4;
+      const idx2 = (py2 * currDecoded.width + px2) * 4;
+      beforeSamples.push([
+        prevDecoded.data[idx1]!,
+        prevDecoded.data[idx1 + 1]!,
+        prevDecoded.data[idx1 + 2]!,
+      ]);
+      afterSamples.push([
+        currDecoded.data[idx2]!,
+        currDecoded.data[idx2 + 1]!,
+        currDecoded.data[idx2 + 2]!,
+      ]);
+    }
+  }
+
+  if (beforeSamples.length < 16) {
+    return noSwap;
+  }
+
+  let changed = 0;
+  const total = beforeSamples.length;
+  for (let i = 0; i < total; i += 1) {
+    const a = beforeSamples[i]!;
+    const b = afterSamples[i]!;
+    const maxChDiff = Math.max(
+      Math.abs(a[0] - b[0]),
+      Math.abs(a[1] - b[1]),
+      Math.abs(a[2] - b[2]),
+    );
+    if (maxChDiff >= 32) changed += 1;
+  }
+  const changedRatio = changed / total;
+  const db = computeDominantPatchColor(beforeSamples);
+  const da = computeDominantPatchColor(afterSamples);
+  const rgbDist =
+    (Math.abs(da.r - db.r) + Math.abs(da.g - db.g) + Math.abs(da.b - db.b)) / 3;
+  const chromaL1Delta =
+    Math.abs(da.r - da.g - (db.r - db.g)) +
+    Math.abs(da.r - da.b - (db.r - db.b)) +
+    Math.abs(da.g - da.b - (db.g - db.b));
+
+  const swapped =
+    db.chroma >= 35 &&
+    da.chroma >= 35 &&
+    rgbDist >= 40 &&
+    chromaL1Delta >= 120 &&
+    changedRatio >= 0.35;
+
+  return {
+    swapped,
+    ...(swapped ? { reason: "chromatic_control_swap" as const } : {}),
+    rgbDist,
+    chromaL1Delta,
+    chromaBefore: db.chroma,
+    chromaAfter: da.chroma,
+    changedRatio,
+  };
+}
+
 function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
   if (frame.captureMonotonicMs !== undefined) {
     const afterIsWallClock =
@@ -1527,7 +1783,12 @@ export class LiveFrameStore implements LiveFrameSource {
     | boolean
     | void
     | Promise<boolean | void>;
+  readonly #requestPreflightCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
   readonly #captureTimeoutMs: number;
+  #preflightDisabled = false;
   readonly #persistentMotionMinMs: number;
   readonly #enablePersistentMotionFilter: boolean;
   #nativeSelfExcludedExplicit: boolean | undefined;
@@ -1554,6 +1815,7 @@ export class LiveFrameStore implements LiveFrameSource {
     this.#captureFrame = options.captureFrame;
     this.#fallbackCaptureFrame = options.fallbackCaptureFrame;
     this.#requestCompanionCapture = options.requestCompanionCapture;
+    this.#requestPreflightCapture = options.requestPreflightCapture;
     this.#captureTimeoutMs = Math.max(
       1,
       Math.round(
@@ -1709,6 +1971,53 @@ export class LiveFrameStore implements LiveFrameSource {
       }
     }
     return this.#latestFrame;
+  }
+
+  resetPreflightProbe(): void {
+    this.#preflightDisabled = false;
+  }
+
+  async captureForPreflight(options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs?: number;
+  }): Promise<LiveFrame | undefined> {
+    if (options.signal.aborted || this.#preflightDisabled) {
+      return this.#latestFrame;
+    }
+    const requester =
+      this.#requestPreflightCapture ?? this.#requestCompanionCapture;
+    if (!requester) {
+      return this.#latestFrame;
+    }
+    const timeoutMs = Math.max(
+      1,
+      Math.min(200, Math.round(options.timeoutMs ?? 120)),
+    );
+    const { promise, cancel } = this.#waitNextArrival(timeoutMs);
+    let resolveAbort!: (res: LiveFreshFrameResult) => void;
+    const abortPromise = new Promise<LiveFreshFrameResult>((resolve) => {
+      resolveAbort = resolve;
+    });
+    const onAbort = (): void => {
+      cancel();
+      resolveAbort({ frame: this.#latestFrame, fresh: false });
+    };
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const requested = await requester();
+      if (requested === false || options.signal.aborted) {
+        cancel();
+        return this.#latestFrame;
+      }
+      const result = await Promise.race([promise, abortPromise]);
+      if (!result.fresh && !options.signal.aborted) {
+        this.#preflightDisabled = true;
+      }
+      return result.frame ?? this.#latestFrame;
+    } finally {
+      cancel();
+      options.signal.removeEventListener("abort", onAbort);
+    }
   }
 
   #waitNextArrival(timeoutMs: number): {
@@ -2183,9 +2492,7 @@ export class LiveFrameStore implements LiveFrameSource {
         const idx = workerIndices[j]!;
         const frame = picked[idx]!;
         const scaled: DownscaleWorkerResult | undefined =
-          workerRes &&
-          "op" in workerRes &&
-          workerRes.op === "downscaleBatch"
+          workerRes && "op" in workerRes && workerRes.op === "downscaleBatch"
             ? workerRes.results[j]
             : undefined;
         if (scaled) {

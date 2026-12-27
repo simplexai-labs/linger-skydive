@@ -169,7 +169,11 @@ import {
 } from "./model-client.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
-import { LiveTriggerRouter } from "./triggers.js";
+import {
+  isBackgroundMusicHallucinationPartial,
+  LiveTriggerRouter,
+  stripVoiceFillers,
+} from "./triggers.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -954,6 +958,17 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#requestImmediateCompanionFrame("frame_capture_requested");
         return true;
       },
+      requestPreflightCapture: () => {
+        if (
+          !this.#companionConnected ||
+          !this.#server.isClientConnected ||
+          this.#capturePowerState !== "active"
+        ) {
+          return false;
+        }
+        this.#requestImmediateCompanionFrame("preflight_target_check");
+        return true;
+      },
     });
 
     const unwrappedModel: LiveModel =
@@ -964,7 +979,8 @@ export class LiveSkydiveHost extends EventEmitter {
             settings: this.#settings,
           })
         : this.#modelClient);
-    const activeModel: LiveModel = this.#wrapModelForFastStepGuard(unwrappedModel);
+    const activeModel: LiveModel =
+      this.#wrapModelForFastStepGuard(unwrappedModel);
 
     const liveHistory = new LiveHistory({
       ...(options.episodicVaultPath
@@ -3237,6 +3253,24 @@ export class LiveSkydiveHost extends EventEmitter {
   pushLiveSpeech(text: string, options?: { readonly preempt?: boolean }): void {
     const trimmed = text.trim();
     if (!trimmed) return;
+    // Strip optional "[Arena spoken audio cue ...]: " envelope so ambient SFX
+    // filler hallucinations ("嗯。", "啊。", etc.) never bump `#liveSpeechEpoch`
+    // or abort active `wait` / GUI turns into a Slow-gear storm. Scope the
+    // non-CJK/non-Latin music-hallucination filter strictly to audio-cue
+    // envelopes so short Kana/Hangul programmatic pushLiveSpeech calls survive.
+    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
+      trimmed,
+    );
+    const payload = isAudioCueEnvelope
+      ? trimmed.replace(/^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i, "").trim()
+      : trimmed;
+    const cleaned = stripVoiceFillers(payload);
+    if (
+      !cleaned ||
+      (isAudioCueEnvelope && isBackgroundMusicHallucinationPartial(cleaned))
+    ) {
+      return;
+    }
     if (options?.preempt !== false) {
       this.#liveSpeechEpoch += 1;
     }
@@ -3351,7 +3385,10 @@ export class LiveSkydiveHost extends EventEmitter {
           cmd.kind === "overlay" ||
           cmd.verb === "wait"
         ) {
-          if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
+          if (
+            !(cmd.verb === "wait" && streamedGuiOrOverlay === 0) &&
+            this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch
+          ) {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
             stepAbort.abort();
@@ -3492,7 +3529,12 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (cmd.verb === "done" && streamedGuiOrOverlay > 0) {
           await this.#waitForFastStepIdle(signal);
-          if (this.#fastStepActionPreempted) {
+          if (
+            this.#fastStepActionPreempted ||
+            (streamedGui === 0 &&
+              streamedCanvas === 0 &&
+              this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch)
+          ) {
             this.#fastStepPreempted = true;
             stepAbort.abort();
             return { stop: true };
@@ -3605,10 +3647,7 @@ export class LiveSkydiveHost extends EventEmitter {
         opts?: LiveModelCallOptions,
       ): Promise<void>;
       probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
-      preencodeFrame?(
-        jpegBytes: Uint8Array,
-        opts?: unknown,
-      ): Promise<unknown>;
+      preencodeFrame?(jpegBytes: Uint8Array, opts?: unknown): Promise<unknown>;
     };
     return {
       get lastTtftMs(): number | undefined {
@@ -3999,12 +4038,11 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#fastStepCoalesceBaseline !== undefined
           ) {
             if (this.#fastStepActionCount === 0) {
-              formTarget =
-                this.#executor.resolveCoalescedFormTargetInBaseline(
-                  this.#fastStepCoalesceBaseline,
-                  cmd,
-                  frame ?? this.#fastStepBaselineFrame,
-                );
+              formTarget = this.#executor.resolveCoalescedFormTargetInBaseline(
+                this.#fastStepCoalesceBaseline,
+                cmd,
+                frame ?? this.#fastStepBaselineFrame,
+              );
             } else if (
               this.#fastStepFormArmed &&
               this.#fastStepFormTarget !== undefined
@@ -4090,8 +4128,8 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#fastStepFormTarget !== undefined &&
             this.#fastStepCoalesceBaseline !== undefined
           ) {
-            const check =
-              await this.#executor.verifyLiveFormSequenceInvariants({
+            const check = await this.#executor.verifyLiveFormSequenceInvariants(
+              {
                 baseline: this.#fastStepCoalesceBaseline,
                 target: this.#fastStepFormTarget,
                 prevAxRef: this.#fastStepPrevClickAx,
@@ -4099,7 +4137,8 @@ export class LiveSkydiveHost extends EventEmitter {
                 frame: frame ?? this.#fastStepBaselineFrame,
                 maxWaitMs: 250,
                 signal,
-              });
+              },
+            );
             if (!check.ok) {
               this.#logger.warn("skydive.live.form_sequence_aborted", {
                 executedInStep: this.#fastStepActionCount,
@@ -4858,6 +4897,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#captureFramesClosed = false;
       this.#lastIngestedCompanionSeq = -1;
       this.#lastPointerLanding = undefined;
+      this.#frameStore.resetPreflightProbe();
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         DEFAULT_HOST_CAPABILITIES,
@@ -5356,9 +5396,9 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (this.#micSuppressed()) break;
         if (!this.#voice.isVadActive) {
-      this.#speechActiveStartedAtMs = undefined;
-    }
-    this.#triggerRouter.setUserSpeaking(false);
+          this.#speechActiveStartedAtMs = undefined;
+        }
+        this.#triggerRouter.setUserSpeaking(false);
         this.#triggerRouter.setAsrInFlight(true);
         void this.#voice.handleAudioEnd(msg.data.commit).finally(() => {
           this.#triggerRouter.setAsrInFlight(false);
@@ -5757,7 +5797,10 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#voice.sendVideoFrame(ingested.frame.jpeg, {
         lumaDiffRatio: ingested.diffRatio,
       });
-      if (this.#speechActiveStartedAtMs !== undefined && this.#voice.isVadActive) {
+      if (
+        this.#speechActiveStartedAtMs !== undefined &&
+        this.#voice.isVadActive
+      ) {
         const continuousSpeechMs = Math.max(
           0,
           this.#clock() - this.#speechActiveStartedAtMs,

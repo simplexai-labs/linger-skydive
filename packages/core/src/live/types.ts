@@ -57,6 +57,15 @@ export interface LiveFrameSource {
   latest(): LiveFrame | undefined;
   waitFresh(afterTs: number, timeoutMs: number): Promise<LiveFreshFrameResult>;
   capture(): Promise<LiveFrame | undefined>;
+  /**
+   * Optional signal-aware, low-timeout live frame probe for `t_exec` NOCA
+   * pre-click verification. Disables itself automatically after an unanswered
+   * timeout on harnesses/companions that do not serve on-demand inspect frames.
+   */
+  captureForPreflight?(options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs?: number;
+  }): Promise<LiveFrame | undefined>;
   /** Optional zero-copy loopback SHM descriptor lookup for `frame` (`SKYDIVE_VISION_SHM=1`). */
   getVisionShm?(frame: LiveFrame | undefined): VisionShmDescriptor | undefined;
 }

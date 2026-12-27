@@ -316,12 +316,9 @@ const LEADING_CJK_RE =
 const FUNC_CALL_VERB_RE = /^([A-Za-z_][A-Za-z0-9_-]*)\((.*)\)$/;
 const TOOL_CALL_JSON_RE = /^\{.*\}$/;
 
-const STRING_ARG_VERBS: ReadonlySet<LiveGrammarVerb> = new Set<LiveGrammarVerb>([
-  "type",
-  "say",
-  "done",
-  "escalate",
-]);
+const STRING_ARG_VERBS: ReadonlySet<LiveGrammarVerb> = new Set<LiveGrammarVerb>(
+  ["type", "say", "done", "escalate"],
+);
 
 function isContractionWordChar(ch: string | undefined): boolean {
   return ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
@@ -508,10 +505,7 @@ function readQuoted(
       i += 2;
       continue;
     }
-    if (
-      ch === quote &&
-      (quote !== "'" || !isContractionWordChar(src[i + 1]))
-    ) {
+    if (ch === quote && (quote !== "'" || !isContractionWordChar(src[i + 1]))) {
       return { value, end: i + 1, terminated: true };
     }
     value += ch;
@@ -608,7 +602,10 @@ function tokenize(input: string): TokenizeResult {
 class ArgError extends Error {}
 
 function parseNumberToken(text: string): number | undefined {
-  const cleaned = text.replace(/^[([{]+|[)\]},;]+$/g, "").trim();
+  let cleaned = text.replace(/^[([{]+|[)\]},;]+$/g, "").trim();
+  if (/^[-+]?\d+(?:\.\d+)?\.$/.test(cleaned)) {
+    cleaned = cleaned.slice(0, -1);
+  }
   if (!/^[-+]?\d+(?:\.\d+)?$/.test(cleaned)) return undefined;
   const value = Number(cleaned);
   return Number.isFinite(value) ? value : undefined;
@@ -1009,7 +1006,22 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "drag": {
-      const coords = positionalOrNamedCoords(numeric, optMap, [
+      const splitArrowTokens: Token[] = [];
+      for (const tok of positionalRaw) {
+        if (tok.quoted) {
+          splitArrowTokens.push(tok);
+          continue;
+        }
+        for (const part of tok.text.split(/->|→/)) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          const lower = trimmed.toLowerCase();
+          if (lower === "to" || lower === "from") continue;
+          splitArrowTokens.push({ text: trimmed, quoted: false });
+        }
+      }
+      const dragNumeric = expandNumericTokens(splitArrowTokens);
+      const coords = positionalOrNamedCoords(dragNumeric, optMap, [
         "x1",
         "y1",
         "x2",
@@ -1310,12 +1322,7 @@ function parseVerbArgs(
       let arrowTokens =
         numeric.length >= 4
           ? numeric
-          : positionalOrNamedCoords(numeric, optMap, [
-              "x1",
-              "y1",
-              "x2",
-              "y2",
-            ]);
+          : positionalOrNamedCoords(numeric, optMap, ["x1", "y1", "x2", "y2"]);
       let trailingColor: string | undefined;
       let labelText: string | undefined;
       if (arrowTokens.length >= 5) {

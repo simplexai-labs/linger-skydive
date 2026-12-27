@@ -34,8 +34,10 @@ import {
   VoiceSessionController,
   buildLiveSystemPrompt,
   computeVisualDiffRatio,
+  isBackgroundMusicHallucinationPartial,
   parseLiveCommand,
   resolveEffectiveCoordinateSpace,
+  stripVoiceFillers,
   type ComputerCommandItem,
   type ComputerCommandsData,
   type FullDuplexRuntimeSnapshot,
@@ -3411,6 +3413,15 @@ export async function runArenaLiveEval(
               }
 
               if (resolvedCue.length > 0) {
+                if (!isPitchCue) {
+                  const cleanedCue = stripVoiceFillers(resolvedCue);
+                  if (
+                    !cleanedCue ||
+                    isBackgroundMusicHallucinationPartial(cleanedCue)
+                  ) {
+                    continue;
+                  }
+                }
                 const formatted = isPitchCue
                   ? resolvedCue
                   : `[Arena spoken audio cue${onsetAnchorTag}]: ${resolvedCue}`;
@@ -3750,7 +3761,6 @@ export async function runArenaLiveEval(
           if (
             arenaMode === "ladder" &&
             !finalCompletion.finished &&
-            finalCompletion.score === null &&
             typeof page.settleInterruptedLadder === "function"
           ) {
             const settled = await page
