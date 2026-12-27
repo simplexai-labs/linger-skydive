@@ -728,6 +728,23 @@ export class SafetyGate {
     }
 
     if (
+      command.verb === "window" &&
+      command.text !== undefined &&
+      isProtectedOpenTarget(command.text)
+    ) {
+      return {
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "protected_app",
+          rule: "rule2_protected_app",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
+      };
+    }
+
+    if (
       !isVerbalReplyOnly &&
       (ctx.secureInput === true ||
         ctx.targetIsSecureElement === true ||

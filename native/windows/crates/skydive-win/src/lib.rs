@@ -2,6 +2,7 @@ pub mod aec;
 pub mod app_match;
 pub mod capsule_state;
 pub mod takeover;
+pub mod window_geometry;
 use skydive_proto as _;
 
 #[cfg(windows)]

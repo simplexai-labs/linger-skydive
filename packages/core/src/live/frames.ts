@@ -2393,10 +2393,16 @@ export class LiveFrameStore implements LiveFrameSource {
         ]
       : undefined;
 
+    const displaySwitched =
+      prevFrame !== undefined &&
+      (prevFrame.frameGen !== meta.frame_gen ||
+        (prevFrame.activeDisplayId !== undefined &&
+          prevFrame.activeDisplayId !== meta.display_id));
     if (
-      prevFrame?.frontmostApp &&
-      meta.frontmost_app &&
-      prevFrame.frontmostApp !== meta.frontmost_app
+      displaySwitched ||
+      (prevFrame?.frontmostApp &&
+        meta.frontmost_app &&
+        prevFrame.frontmostApp !== meta.frontmost_app)
     ) {
       this.resetPersistentMotionFilter();
     }

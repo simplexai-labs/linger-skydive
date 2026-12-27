@@ -478,6 +478,14 @@ export class LiveTriggerRouter {
     if (!ingest.prevFrame) {
       return { action: "ignored" };
     }
+    const displaySwitched =
+      ingest.prevFrame.frameGen !== ingest.frame.frameGen ||
+      (ingest.prevFrame.activeDisplayId !== undefined &&
+        ingest.frame.activeDisplayId !== undefined &&
+        ingest.prevFrame.activeDisplayId !== ingest.frame.activeDisplayId);
+    if (displaySwitched && this.#loop?.state === "idle") {
+      return { action: "skipped_threshold" };
+    }
     return this.onFrame(ingest.frame, ingest.diffRatio);
   }
 

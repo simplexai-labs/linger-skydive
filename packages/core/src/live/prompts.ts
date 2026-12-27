@@ -69,6 +69,7 @@ export interface FrameDims {
   readonly ts?: number;
   readonly msSinceLastAction?: number;
   readonly activeDisplayId?: number;
+  readonly activeDisplayRect?: readonly [number, number, number, number];
   readonly displays?: readonly DisplayInfo[];
   readonly otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
 }
@@ -86,9 +87,18 @@ export function resolutionNote(
   const isNorm = coordinateSpace === "norm1000";
   const msTag = formatMsSinceLastAction(frame.msSinceLastAction);
   const msSuffix = msTag ? `, ${msTag}` : "";
+  const rect = frame.activeDisplayRect;
+  const logicalDisplayNote =
+    rect &&
+    rect.length === 4 &&
+    rect.every((n) => Number.isFinite(n)) &&
+    rect[2] > 0 &&
+    rect[3] > 0
+      ? ` Active display logical bounds: origin=(${String(Math.round(rect[0]))},${String(Math.round(rect[1]))}), size=${String(Math.round(rect[2]))}×${String(Math.round(rect[3]))} pt.`
+      : "";
   const base = isNorm
-    ? `Screen: frame seq=${String(frame.seq)}${msSuffix}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
-    : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}${msSuffix} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
+    ? `Screen: frame seq=${String(frame.seq)}${msSuffix}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).${logicalDisplayNote}`
+    : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}${msSuffix} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.${logicalDisplayNote}`;
   const otherDisplays = (frame.displays ?? []).filter(
     (d) =>
       frame.activeDisplayId === undefined ||
@@ -133,7 +143,7 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
     canvasDragNote:
       "real pointer-drag brush path inside an active canvas editor such as Freeform",
     environmentRules:
-      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator — never press `=` or `Return` again once the evaluated result appears below the expression, as Calculator repeats the last operation); resize or reposition windows strictly along a visible foreground border/titlebar, or `escalate` to adjust window geometry via `osascript`. Use brief `wait` intervals (300–1500 ms).',
+      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator — never press `=` or `Return` again once the evaluated result appears below the expression, as Calculator repeats the last operation); resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right`, `window nudge right 15 "Calculator"`, `window snap left_half`) — it reads live window size and clamps strictly inside the current display\'s usable area without needing `osascript` or fragile border drags. Use brief `wait` intervals (300–1500 ms).',
     hudInkBoundary:
       "on the click-through Metal HUD layer without launching `Preview`, `Freeform`, or `Notes`,",
     requestedCanvasHint: '(such as `open_app "Freeform"`, never `Preview`)',
@@ -144,7 +154,7 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
     canvasDragNote:
       "real pointer-drag brush path inside an active canvas editor such as Paint",
     environmentRules:
-      '- Windows navigation: launch programs via `open_app "App Name"` rather than opening Start search; trigger shortcuts with `ctrl+...` (use `win` for the Windows key, never `cmd+...`); open web addresses directly via `open_url "https://..."`. Use brief `wait` intervals (300–1500 ms).',
+      '- Windows navigation: launch programs via `open_app "App Name"` rather than opening Start search; trigger shortcuts with `ctrl+...` (use `win` for the Windows key, never `cmd+...`); open web addresses directly via `open_url "https://..."`; resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right`, `window nudge right 15 "Calculator"`, `window snap left_half`), which automatically clamps inside the current monitor\'s work area. Use brief `wait` intervals (300–1500 ms).',
     hudInkBoundary:
       "on the click-through screen HUD layer without launching `Paint`, `Notepad`, or external whiteboards,",
     requestedCanvasHint: '(such as `open_app "Paint"`)',
@@ -218,6 +228,7 @@ export function buildLiveSystemPrompt(options: {
     `Emit strictly raw DSL lines — one command per line, zero prose, zero Markdown code fences, zero XML/tool wrappers. Lines starting with \`#\` record scratch notes (emit \`# state: ...\` before \`wait\` to track moving objects or multi-stage progress). ${reflexCoordSummary}`,
     "DSL Reference:",
     '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
+    '- window snap <left|right|top|bottom|center|top_left|top_right|bottom_left|bottom_right|left_half|right_half|top_half|bottom_half|maximize> ["App"] | window scale <factor> [factorY] ["App"] | window nudge <left|right|up|down> [percent] ["App"] | window rect X Y W H ["App"]',
     pointerDsl,
     dragDsl,
     scrollDsl,
@@ -570,11 +581,20 @@ export function slowReflectTurn(input: {
   }
   const postMsTag = formatMsSinceLastAction(input.postFrame?.msSinceLastAction);
   const postMsSuffix = postMsTag ? `, ${postMsTag}` : "";
+  const postRect = input.postFrame?.activeDisplayRect;
+  const postLogicalNote =
+    postRect &&
+    postRect.length === 4 &&
+    postRect.every((n) => Number.isFinite(n)) &&
+    postRect[2] > 0 &&
+    postRect[3] > 0
+      ? ` Active display logical bounds: origin=(${String(Math.round(postRect[0]))},${String(Math.round(postRect[1]))}), size=${String(Math.round(postRect[2]))}×${String(Math.round(postRect[3]))} pt.`
+      : "";
   lines.push(
     input.postFrame
       ? isNorm
-        ? `Post-action frame seq=${String(input.postFrame.seq)}${postMsSuffix} (latest image above; coordinates are normalized 0..1000).`
-        : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).`
+        ? `Post-action frame seq=${String(input.postFrame.seq)}${postMsSuffix} (latest image above; coordinates are normalized 0..1000).${postLogicalNote}`
+        : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).${postLogicalNote}`
       : "Post-action frame: none.",
   );
   for (const w of input.warnings) lines.push(`Warning: ${w}`);

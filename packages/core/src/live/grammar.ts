@@ -95,6 +95,7 @@ export const LIVE_GRAMMAR_VERBS = [
   "open_app",
   "open_url",
   "switch_display",
+  "window",
   "move",
   "click",
   "double_click",
@@ -148,6 +149,7 @@ export const LIVE_SPECULATIVE_SAFE_VERBS: ReadonlySet<string> = new Set([
   "open_app",
   "open_url",
   "switch_display",
+  "window",
   "move",
   "scroll",
   "wait",
@@ -969,6 +971,215 @@ function parseVerbArgs(
           ? asNum
           : "next";
       return { kind: "gui", args };
+    }
+    case "window": {
+      const SNAP_POSITION_ALIASES: Readonly<Record<string, string>> = {
+        left: "left",
+        far_left: "left",
+        left_edge: "left",
+        leftmost: "left",
+        right: "right",
+        far_right: "right",
+        right_edge: "right",
+        rightmost: "right",
+        top: "top",
+        top_edge: "top",
+        bottom: "bottom",
+        bottom_edge: "bottom",
+        center: "center",
+        centre: "center",
+        middle: "center",
+        top_left: "top_left",
+        topleft: "top_left",
+        upper_left: "top_left",
+        top_right: "top_right",
+        topright: "top_right",
+        upper_right: "top_right",
+        bottom_left: "bottom_left",
+        bottomleft: "bottom_left",
+        lower_left: "bottom_left",
+        bottom_right: "bottom_right",
+        bottomright: "bottom_right",
+        lower_right: "bottom_right",
+        left_half: "left_half",
+        lefthalf: "left_half",
+        half_left: "left_half",
+        right_half: "right_half",
+        righthalf: "right_half",
+        half_right: "right_half",
+        top_half: "top_half",
+        tophalf: "top_half",
+        half_top: "top_half",
+        bottom_half: "bottom_half",
+        bottomhalf: "bottom_half",
+        half_bottom: "bottom_half",
+        maximize: "maximize",
+        maximise: "maximize",
+        max: "maximize",
+        full: "maximize",
+        fill: "maximize",
+      };
+      const normalizeSnap = (raw: string | undefined): string | undefined => {
+        if (!raw) return undefined;
+        const key = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        return SNAP_POSITION_ALIASES[key];
+      };
+      const normalizeDir = (raw: string | undefined): string | undefined => {
+        if (!raw) return undefined;
+        const key = raw.trim().toLowerCase();
+        if (key === "left" || key === "right" || key === "up" || key === "down") {
+          return key;
+        }
+        return undefined;
+      };
+      const joinTrailingApp = (tokens: readonly Token[]): string | undefined => {
+        const joined = tokens
+          .map((t) => t.text.trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        return joined.length > 0 ? joined : undefined;
+      };
+      const rawFirst = positionalRaw[0]?.text.trim().toLowerCase() ?? "";
+      const explicitAppOpt = optMap.get("app")?.text.trim();
+      const bareSnap = normalizeSnap(rawFirst);
+
+      if (rawFirst === "snap" || bareSnap !== undefined) {
+        const posToken =
+          rawFirst === "snap"
+            ? positionalRaw[1]?.text ?? optMap.get("position")?.text
+            : rawFirst;
+        const position = normalizeSnap(posToken);
+        if (!position) throw new ArgError("invalid_window_position");
+        args.op = "snap";
+        args.position = position;
+        const app =
+          explicitAppOpt ||
+          joinTrailingApp(positionalRaw.slice(rawFirst === "snap" ? 2 : 1));
+        if (app) args.app = app;
+        return { kind: "gui", args };
+      }
+
+      if (rawFirst === "scale" || rawFirst === "shrink" || rawFirst === "grow") {
+        const rest = positionalRaw.slice(1);
+        let idx = 0;
+        const parseScaleNum = (tok: Token | undefined): number | undefined => {
+          if (!tok || tok.quoted) return undefined;
+          const cleaned = tok.text.trim().replace(/%$/, "");
+          const val = parseNumberToken(cleaned);
+          if (val === undefined || !(val > 0)) return undefined;
+          return tok.text.trim().endsWith("%") ? val / 100 : val;
+        };
+        let sx = parseScaleNum(rest[idx]);
+        if (sx !== undefined) {
+          idx += 1;
+        } else if (rawFirst === "shrink") {
+          sx = 0.5;
+        } else if (rawFirst === "grow") {
+          sx = 1.25;
+        } else {
+          const optFactor = parseNumberToken(
+            optMap.get("factor")?.text ?? optMap.get("scale")?.text ?? "",
+          );
+          if (optFactor === undefined || !(optFactor > 0)) {
+            throw new ArgError("invalid_window_scale");
+          }
+          sx = optFactor;
+        }
+        let sy = parseScaleNum(rest[idx]);
+        if (sy !== undefined) {
+          idx += 1;
+        } else {
+          sy = sx;
+        }
+        if (rawFirst === "shrink") {
+          sx = Math.min(0.99, Math.max(0.15, sx));
+          sy = Math.min(0.99, Math.max(0.15, sy));
+        } else if (rawFirst === "grow") {
+          sx = Math.min(4.0, Math.max(1.01, sx));
+          sy = Math.min(4.0, Math.max(1.01, sy));
+        } else {
+          sx = Math.min(4.0, Math.max(0.15, sx));
+          sy = Math.min(4.0, Math.max(0.15, sy));
+        }
+        args.op = "scale";
+        args.sx = Number(sx.toFixed(4));
+        args.sy = Number(sy.toFixed(4));
+        const app = explicitAppOpt || joinTrailingApp(rest.slice(idx));
+        if (app) args.app = app;
+        return { kind: "gui", args };
+      }
+
+      if (rawFirst === "nudge" || rawFirst === "move") {
+        const rest = positionalRaw.slice(1);
+        const dir = normalizeDir(
+          rest[0]?.text ?? optMap.get("direction")?.text ?? optMap.get("dir")?.text,
+        );
+        if (!dir) throw new ArgError("invalid_window_direction");
+        let idx = rest[0] ? 1 : 0;
+        let percent = 15;
+        if (rest[idx] && !rest[idx]!.quoted) {
+          const cleaned = rest[idx]!.text.trim().replace(/%$/, "");
+          const parsedPct = parseNumberToken(cleaned);
+          if (parsedPct !== undefined && parsedPct > 0) {
+            percent = Math.min(100, Math.max(1, Math.round(parsedPct)));
+            idx += 1;
+          }
+        } else if (optMap.get("percent")) {
+          const parsedPct = parseNumberToken(
+            optMap.get("percent")!.text.trim().replace(/%$/, ""),
+          );
+          if (parsedPct !== undefined && parsedPct > 0) {
+            percent = Math.min(100, Math.max(1, Math.round(parsedPct)));
+          }
+        }
+        args.op = "nudge";
+        args.direction = dir;
+        args.percent = percent;
+        const app = explicitAppOpt || joinTrailingApp(rest.slice(idx));
+        if (app) args.app = app;
+        return { kind: "gui", args };
+      }
+
+      if (rawFirst === "rect" || rawFirst === "bounds" || rawFirst === "resize") {
+        const rest = positionalRaw.slice(1);
+        const numTokens: Token[] = [];
+        let appStartIdx = rest.length;
+        for (let i = 0; i < rest.length; i += 1) {
+          const tok = rest[i]!;
+          if (numTokens.length < 4 && !tok.quoted) {
+            const expanded = expandNumericTokens([tok]);
+            if (
+              expanded.length > 0 &&
+              expanded.every((t) => parseNumberToken(t.text) !== undefined)
+            ) {
+              numTokens.push(...expanded);
+              continue;
+            }
+          }
+          appStartIdx = i;
+          break;
+        }
+        const coords = positionalOrNamedCoords(numTokens, optMap, [
+          "x",
+          "y",
+          "w",
+          "h",
+        ]);
+        const [x, y] = coordPairAt(coords, 0, 1, "x", "y");
+        const [w, h] = coordPairAt(coords, 2, 3, "w", "h");
+        if (!(w > 0) || !(h > 0)) throw new ArgError("invalid_window_rect");
+        args.op = "rect";
+        args.x = x;
+        args.y = y;
+        args.width = w;
+        args.height = h;
+        const app = explicitAppOpt || joinTrailingApp(rest.slice(appStartIdx));
+        if (app) args.app = app;
+        return { kind: "gui", args };
+      }
+
+      throw new ArgError("invalid_window_op");
     }
     case "type":
       args.text =

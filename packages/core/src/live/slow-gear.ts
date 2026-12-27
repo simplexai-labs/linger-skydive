@@ -785,6 +785,9 @@ export class SlowGear {
           ...(attachableFrame.activeDisplayId !== undefined
             ? { activeDisplayId: attachableFrame.activeDisplayId }
             : {}),
+          ...(attachableFrame.activeDisplayRect !== undefined
+            ? { activeDisplayRect: attachableFrame.activeDisplayRect }
+            : {}),
         }
       : undefined;
     const images: LedgerImage[] =

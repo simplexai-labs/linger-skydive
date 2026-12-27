@@ -768,7 +768,7 @@ public enum ModePolicy {
 
     public static let actingVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "sleep", "open", "focus", "inspect",
-        "menu", "set_value", "select", "scroll_to", "confirm",
+        "menu", "set_value", "select", "scroll_to", "confirm", "window",
     ]
 
     private static let backgroundBlockedCombos: Set<String> = [
@@ -3088,6 +3088,76 @@ public final class CommandExecutor: @unchecked Sendable {
             let activate = (mode == .drive)
             return openTargetSynchronously(targetKind, activate: activate, canDeliver: canDeliver)
 
+        case "window":
+            guard let parsed = WindowGeometryClamp.parse(args: cmd.args) else {
+                return CommandExecutionOutcome(ok: false, error: "invalid_window_args")
+            }
+            if let appName = parsed.appName {
+                if privacyPolicy.isProtectedAppName(appName) || privacyPolicy.isProtectedBundleID(appName) {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+            }
+            if mode == .dryRun {
+                return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            guard isAXTrusted() else {
+                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
+            }
+            let targetPID: pid_t?
+            if let appName = parsed.appName {
+                let resolved = resolveOpenTarget(appName)
+                if resolved.isProtected {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+                targetPID = runningPIDForNameOrBundle(appName)
+                    ?? resolved.bundleID.flatMap { runningPIDForNameOrBundle($0) }
+            } else if mode == .background {
+                targetPID = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID)
+            } else {
+                let candidate = frontmostPIDProvider()
+                if let candidate, candidate > 0, candidate != ownPID {
+                    targetPID = candidate
+                } else {
+                    targetPID = SharedPointer.windows().first(where: {
+                        $0.layer == 0 && $0.owner != ownPID && !isPIDProtected($0.owner) &&
+                            $0.bounds.width >= 80 && $0.bounds.height >= 60
+                    })?.owner
+                }
+            }
+            guard let pid = targetPID, pid > 0, pid != ownPID else {
+                return CommandExecutionOutcome(ok: false, error: "window_target_not_found")
+            }
+            if isPIDProtected(pid) {
+                return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+            }
+            if mode == .drive, parsed.appName != nil,
+               let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
+               frontmostPIDProvider() != pid {
+                _ = running.activate(options: [])
+            }
+            let result = AXWindowGeometryHelper.apply(
+                pid: pid,
+                op: parsed.op,
+                activeDisplayID: snapshot.displayID,
+                canAct: canDeliver
+            )
+            guard result.ok else {
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: result.error ?? "window_adjust_failed",
+                    status: result.error == "cancelled" ? .skipped : .error,
+                    code: result.error == "cancelled" ? .cancelled : .executionFailed
+                )
+            }
+            var observed: [String: String] = ["via": "ax-window", "pid": String(pid)]
+            if let after = result.after {
+                observed["window_rect"] = AXWindowGeometryHelper.formatRect(after)
+            }
+            if let visible = result.visible {
+                observed["visible_rect"] = AXWindowGeometryHelper.formatRect(visible)
+            }
+            return CommandExecutionOutcome(ok: true, observed: observed)
+
         case "menu":
             guard let menuPath = cmd.args.first?.stringValue, !menuPath.isEmpty else {
                 return CommandExecutionOutcome(ok: false, error: "missing_menu_path")
@@ -3451,16 +3521,36 @@ public final class CommandExecutor: @unchecked Sendable {
                 resolvedWaypoints = nil
             }
             guard let start = resolvedWaypoints?.first ?? resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
-                  let end = resolvedWaypoints?.last ?? resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
+                  let rawEnd = resolvedWaypoints?.last ?? resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_drag_points")
             }
+            var end = rawEnd
+            var effectiveWaypoints = resolvedWaypoints
+            let activeDragDisplayID: UInt32? = snapshot.displayID != 0 ? snapshot.displayID : nil
             if mode == .drive {
                 if let wps = resolvedWaypoints {
-                    if !wps.allSatisfy({ resolvePointerBoundary($0) != nil }) {
+                    var clampedWaypoints: [CGPoint] = []
+                    clampedWaypoints.reserveCapacity(wps.count)
+                    for (idx, pt) in wps.enumerated() {
+                        let freeClamp = (idx > 0 && permit == nil)
+                        guard let safe = resolvePointerBoundary(pt, freeMove: freeClamp, displayID: activeDragDisplayID) else {
+                            return blockedScreenEdge()
+                        }
+                        clampedWaypoints.append(safe)
+                    }
+                    effectiveWaypoints = clampedWaypoints
+                    if let lastClamped = clampedWaypoints.last {
+                        end = lastClamped
+                    }
+                } else {
+                    guard resolvePointerBoundary(start, freeMove: false, displayID: activeDragDisplayID) != nil else {
                         return blockedScreenEdge()
                     }
-                } else if resolvePointerBoundary(start) == nil || resolvePointerBoundary(end) == nil {
-                    return blockedScreenEdge()
+                    let freeEndClamp = (permit == nil)
+                    guard let safeEnd = resolvePointerBoundary(rawEnd, freeMove: freeEndClamp, displayID: activeDragDisplayID) else {
+                        return blockedScreenEdge()
+                    }
+                    end = safeEnd
                 }
             }
             let speedMode = currentPointerSpeedMode()
@@ -3469,7 +3559,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 mode: speedMode
             )
             let dragDur: TimeInterval
-            if let wps = resolvedWaypoints {
+            if let wps = effectiveWaypoints {
                 dragDur = max(0.035, 0.0035 * Double(max(1, wps.count - 1)))
             } else {
                 dragDur = PointerKinematics.durationSeconds(
@@ -3543,15 +3633,15 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let startWindow = directStartWindow ?? resizeHaloWindow
             let endWindow = destination ?? pinForeground(at: end, captured: inputPID)
-            // Dragging or resizing a window in drive mode legitimately ends over
-            // desktop space or behind another window. Require startWindow to be
-            // pinned to the captured foreground app, and forbid protected drop targets.
+            // Dragging or resizing a window in drive mode legitimately moves/resizes
+            // the window under the pointer and may cross desktop space or adjacent
+            // non-protected windows. Require startWindow to be pinned to the
+            // captured foreground app, and forbid protected drop/intermediate targets.
             let allowWindowMoveDrag =
                 mode == .drive &&
                 permit == nil &&
                 targetPID == nil &&
-                destination == nil &&
-                (endWindow == nil || resizeHaloWindow != nil)
+                destination == nil
             if allowWindowMoveDrag, let endOwner = windowOwnerPID(at: end), isPIDProtected(endOwner) {
                 return staleInput()
             }
@@ -3594,7 +3684,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let drag = SharedPointer.Hold(button: .left, origin: start, mode: mode, owner: startWindow.pid,
                                           destination: startWindow, displayID: snapshot.displayID,
                                           frameGen: snapshot.frameGen, generation: generation)
-            let delivery = postMouseDrag(drag, to: end, waypoints: resolvedWaypoints, duration: dragDur, review: permit,
+            let delivery = postMouseDrag(drag, to: end, waypoints: effectiveWaypoints, duration: dragDur, review: permit,
                                          validate: {
                                              // A permit re-reads and compares both endpoints together.
                                              pinned(start) && pinned(end) && mayDeliver(at: start) &&

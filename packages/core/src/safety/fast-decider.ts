@@ -477,7 +477,8 @@ export class HeuristicFastDecider implements FastDecider {
         : "benign_navigation_or_timing_fast_path";
     } else if (
       riskClass === "PRIVILEGED_OR_DESTRUCTIVE" &&
-      command.verb !== "open"
+      command.verb !== "open" &&
+      command.verb !== "window"
     ) {
       score = 3;
       reason = "privileged_app_mutation";
@@ -527,6 +528,10 @@ export class HeuristicFastDecider implements FastDecider {
         case "scroll_to":
           score = 1;
           reason = "low_impact_navigation";
+          break;
+        case "window":
+          score = 1;
+          reason = "window_geometry_adjustment";
           break;
         case "drag":
         case "circle":

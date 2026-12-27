@@ -476,4 +476,153 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     await executor.endTask();
     executor.dispose();
   });
+
+  it("omits capture timestamps on releaseAll() so macOS isHeldInputCleanup recovers after effect_unknown without stale_lease_epoch or lease_preempted (WHI-1993)", async () => {
+    let clockMs = 20_000;
+    const leaseManager = new DesktopActuatorLeaseManager({
+      defaultTtlMs: 30_000,
+      now: () => clockMs,
+      wallClockNow: () => clockMs,
+      enableExpiryTimer: false,
+    });
+
+    const dispatched: ComputerCommandsData[] = [];
+    const executorRef: { current?: CompanionExecutor } = {};
+    let activeCompanionLeaseEpoch: number | undefined;
+    let activeCompanionLeaseExpiresMs = 0;
+
+    // Mirror macOS `PrivacyAndFence.swift:isHeldInputCleanup` + `SkydiveCoordinator.swift:actuatorLease.failure`
+    const isMacHeldInputCleanup = (p: ComputerCommandsData): boolean =>
+      (p.mode === "drive" || p.mode === "background") &&
+      p.cmd_id.length > 0 &&
+      p.check_id === undefined &&
+      p.input_capture_pid === undefined &&
+      p.input_capture_monotonic_ms === undefined &&
+      p.input_capture_ntp_ms === undefined &&
+      p.sleep_mode === undefined &&
+      (p.stream_updates === undefined || p.stream_updates.length === 0) &&
+      p.cmds.length === 1 &&
+      p.cmds[0]?.line === "release all" &&
+      p.cmds[0]?.verb === "release" &&
+      p.cmds[0]?.args.length === 1 &&
+      p.cmds[0]?.args[0] === "all";
+
+    const transport = {
+      isClientConnected: true,
+      sendJson<TData extends object>(type: string, data: TData): boolean {
+        if (type === "session.lease") {
+          const lease = data as unknown as {
+            epoch: number;
+            expires_at_ms: number;
+          };
+          activeCompanionLeaseEpoch = lease.epoch;
+          activeCompanionLeaseExpiresMs = lease.expires_at_ms;
+          return true;
+        }
+        if (type === "computer.commands") {
+          const payload = data as unknown as ComputerCommandsData;
+          dispatched.push(payload);
+          const isFirstDrag = dispatched.length === 1;
+          queueMicrotask(() => {
+            if (isFirstDrag) {
+              // Simulate Canary live-63: drag returns `effect_unknown` leaving input unsettled.
+              executorRef.current!.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: false,
+                status: "error",
+                code: "effect_unknown",
+                error: "effect_unknown",
+              });
+              return;
+            }
+            if (isMacHeldInputCleanup(payload)) {
+              // Matches macOS `isHeldInputCleanup`: succeeds without requiring an active lease!
+              executorRef.current!.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+              return;
+            }
+            const leaseValid =
+              activeCompanionLeaseEpoch !== undefined &&
+              activeCompanionLeaseExpiresMs > clockMs &&
+              payload.lease_epoch === activeCompanionLeaseEpoch;
+            if (!leaseValid) {
+              executorRef.current!.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: false,
+                status: "skipped",
+                code: "stale_lease_epoch",
+                error: "stale_lease_epoch",
+              });
+              return;
+            }
+            executorRef.current!.onCommandResult({
+              cmd_id: payload.cmd_id,
+              ok: true,
+              status: "succeeded",
+              code: "ok",
+              lease_epoch: payload.lease_epoch,
+            });
+          });
+        }
+        return true;
+      },
+    };
+
+    const executor = new CompanionExecutor({
+      transport,
+      getMode: () => "drive",
+      getSessionId: () => "sess-whi-1993",
+      leaseManager,
+      clock: () => clockMs,
+    });
+    executorRef.current = executor;
+    executor.onFrameMeta(makeFrameMeta(1, clockMs));
+
+    const dragCmd = parseLiveCommand("drag 500 50 0 50")!;
+    const frame = makeFrame(1, clockMs);
+
+    // Task 1: drag returns `effect_unknown`, then companion lease expires before `releaseAll()`.
+    executor.beginTask();
+    const r1 = await executor.execute(
+      dragCmd,
+      frame,
+      new AbortController().signal,
+    );
+    expect(r1.ok).toBe(false);
+    expect(r1.error).toBe("effect_unknown");
+    expect(executor.hasUnsettledInput("sess-whi-1993")).toBe(true);
+
+    // Simulate lease expiry / revocation (e.g. user_takeover or task boundary) before `releaseAll()`.
+    activeCompanionLeaseEpoch = undefined;
+    activeCompanionLeaseExpiresMs = 0;
+
+    await executor.releaseAll();
+    await executor.endTask();
+
+    const releasePayloads = dispatched.filter(
+      (p) => p.cmds.length === 1 && p.cmds[0]?.line === "release all",
+    );
+    expect(releasePayloads).toHaveLength(1);
+    expect(releasePayloads[0]?.input_capture_monotonic_ms).toBeUndefined();
+    expect(releasePayloads[0]?.input_capture_ntp_ms).toBeUndefined();
+    expect(executor.hasUnsettledInput("sess-whi-1993")).toBe(false);
+
+    // Task 2: MUST acquire a fresh lease cleanly without permanent `lease_preempted`!
+    clockMs += 50;
+    executor.beginTask();
+    const r2 = await executor.execute(
+      parseLiveCommand("click 400 300")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(r2.ok).toBe(true);
+    expect(r2.error).toBeUndefined();
+
+    await executor.endTask();
+    executor.dispose();
+  });
 });

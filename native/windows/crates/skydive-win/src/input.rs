@@ -71,6 +71,10 @@ pub fn key(name: &str) -> Result<VIRTUAL_KEY> {
 pub fn allowed_in_window(item: &Value) -> bool {
     match item["verb"].as_str() {
         Some("open" | "hold" | "steer") => false,
+        Some("window") => item["args"]
+            .as_array()
+            .and_then(|args| crate::window_geometry::parse_window_command(args).ok())
+            .is_some_and(|parsed| parsed.app_name.is_none()),
         Some("press") if item["element"].is_null() => {
             let Some(chord) = item["args"][0].as_str() else {
                 return false;
@@ -952,6 +956,13 @@ pub fn execute(
             let destination = crate::open::Destination::resolve(arg(0)?)?;
             guard.verify(None, None)?;
             destination.launch(cancel, hooks)
+        }
+        "window" => {
+            if !original.is_empty() {
+                return Err("overlapping_input");
+            }
+            guard.verify(None, None)?;
+            crate::window_geometry::execute_window(args, unrestricted)
         }
         "click" | "double" | "right_click" | "press" | "focus" | "select"
             if verb != "press" || element.is_some() =>

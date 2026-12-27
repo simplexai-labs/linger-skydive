@@ -391,6 +391,9 @@ function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
     ...(frame.activeDisplayId !== undefined
       ? { activeDisplayId: frame.activeDisplayId }
       : {}),
+    ...(frame.activeDisplayRect !== undefined
+      ? { activeDisplayRect: frame.activeDisplayRect }
+      : {}),
     ...(frame.displays && frame.displays.length > 0
       ? { displays: frame.displays }
       : {}),

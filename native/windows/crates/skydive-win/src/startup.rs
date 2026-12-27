@@ -352,7 +352,7 @@ pub fn protected(name: &str) -> bool {
     )
 }
 
-unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
+pub(crate) unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let owned = Owned(process);
     let mut path = [0u16; 2048];
@@ -397,7 +397,7 @@ unsafe fn window_is_visible_uncloaked(hwnd: HWND) -> bool {
     true
 }
 
-unsafe fn frame_host_contains_protected_child(parent: HWND) -> bool {
+pub(crate) unsafe fn frame_host_contains_protected_child(parent: HWND) -> bool {
     let mut prev: Option<HWND> = None;
     for _ in 0..256 {
         let Ok(child) = FindWindowExW(Some(parent), prev, PCWSTR::null(), PCWSTR::null()) else {

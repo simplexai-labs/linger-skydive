@@ -26,7 +26,8 @@ export type ActingVerb =
   | "set_value"
   | "select"
   | "scroll_to"
-  | "inspect";
+  | "inspect"
+  | "window";
 
 export type GuideVerb =
   | "point"

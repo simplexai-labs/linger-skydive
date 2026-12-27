@@ -2205,21 +2205,15 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     }
     const cmdId = this.#randomId();
-    const captureMonotonicMs = this.#latestMeta?.capture_monotonic_ms;
-    const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
+    // Omit observation capture timestamps (`input_capture_monotonic_ms` /
+    // `input_capture_ntp_ms`) so macOS `isHeldInputCleanup` accepts this
+    // turn-final cleanup without requiring an active actuator lease epoch.
     const payload: ComputerCommandsData = {
       cmd_id: cmdId,
       mode,
       frame_seq: this.#latestMeta?.seq ?? 0,
       frame_gen: this.#latestMeta?.frame_gen ?? 0,
       batch_seq: ++this.#batchSeq,
-      ...(captureMonotonicMs !== undefined &&
-      Number.isFinite(captureMonotonicMs)
-        ? { input_capture_monotonic_ms: captureMonotonicMs }
-        : {}),
-      ...(captureNtpMs !== undefined && Number.isFinite(captureNtpMs)
-        ? { input_capture_ntp_ms: captureNtpMs }
-        : {}),
       ...(this.#taskLease ? { lease_epoch: this.#taskLease.epoch } : {}),
       cmds: [{ line: "release all", verb: "release", args: ["all"] }],
     };
@@ -3838,6 +3832,109 @@ export class CompanionExecutor implements LiveExecutor {
         };
       }
 
+      case "window": {
+        const op = String(cmd.args.op ?? "").trim().toLowerCase();
+        const rawApp =
+          typeof cmd.args.app === "string" ? cmd.args.app.trim() : "";
+        const app = rawApp
+          ? this.#targetOs === "windows"
+            ? resolveWindowsAppName(rawApp)
+            : resolveMacAppName(rawApp)
+          : "";
+        const appSuffix = app ? [app] : [];
+        if (op === "snap") {
+          const position = String(cmd.args.position ?? "center").trim();
+          const wireArgs: (string | number)[] = ["snap", position, ...appSuffix];
+          return {
+            cmds: [
+              {
+                line: app
+                  ? `window snap ${position} ${JSON.stringify(app)}`
+                  : `window snap ${position}`,
+                verb: "window",
+                args: wireArgs,
+              },
+            ],
+            holdsInput: false,
+            releasesMouse: false,
+          };
+        }
+        if (op === "scale") {
+          const sx = Number(cmd.args.sx ?? 1);
+          const sy = Number(cmd.args.sy ?? sx);
+          const wireArgs: (string | number)[] = ["scale", sx, sy, ...appSuffix];
+          return {
+            cmds: [
+              {
+                line: app
+                  ? `window scale ${String(sx)} ${String(sy)} ${JSON.stringify(app)}`
+                  : `window scale ${String(sx)} ${String(sy)}`,
+                verb: "window",
+                args: wireArgs,
+              },
+            ],
+            holdsInput: false,
+            releasesMouse: false,
+          };
+        }
+        if (op === "nudge") {
+          const direction = String(cmd.args.direction ?? "right").trim();
+          const percent = Number(cmd.args.percent ?? 15);
+          const wireArgs: (string | number)[] = [
+            "nudge",
+            direction,
+            percent,
+            ...appSuffix,
+          ];
+          return {
+            cmds: [
+              {
+                line: app
+                  ? `window nudge ${direction} ${String(percent)} ${JSON.stringify(app)}`
+                  : `window nudge ${direction} ${String(percent)}`,
+                verb: "window",
+                args: wireArgs,
+              },
+            ],
+            holdsInput: false,
+            releasesMouse: false,
+          };
+        }
+        if (op === "rect") {
+          const x = Number(cmd.args.x ?? 0);
+          const y = Number(cmd.args.y ?? 0);
+          const w = Number(cmd.args.width ?? 0);
+          const h = Number(cmd.args.height ?? 0);
+          const topLeft = this.#projectPoint(x, y, frame);
+          const bottomRight = this.#projectPoint(x + w, y + h, frame);
+          const gw = Math.max(1, round2(bottomRight.gx - topLeft.gx));
+          const gh = Math.max(1, round2(bottomRight.gy - topLeft.gy));
+          const wireArgs: (string | number)[] = [
+            "rect",
+            topLeft.gx,
+            topLeft.gy,
+            gw,
+            gh,
+            ...appSuffix,
+          ];
+          return {
+            cmds: [
+              {
+                line: app
+                  ? `window rect ${String(topLeft.gx)} ${String(topLeft.gy)} ${String(gw)} ${String(gh)} ${JSON.stringify(app)}`
+                  : `window rect ${String(topLeft.gx)} ${String(topLeft.gy)} ${String(gw)} ${String(gh)}`,
+                verb: "window",
+                args: wireArgs,
+                target: makeTarget(topLeft.gx, topLeft.gy, topLeft.displayId),
+              },
+            ],
+            holdsInput: false,
+            releasesMouse: false,
+          };
+        }
+        return undefined;
+      }
+
       case "move": {
         const pt = this.#projectPoint(
           Number(cmd.args.x ?? 0),
@@ -4964,6 +5061,8 @@ export class CompanionExecutor implements LiveExecutor {
         return `Opening ${String(cmd.args.app ?? "app")}...`;
       case "open_url":
         return "Opening link...";
+      case "window":
+        return "Adjusting window...";
       case "click":
       case "right_click":
       case "double_click":
@@ -5078,6 +5177,23 @@ export class CompanionExecutor implements LiveExecutor {
           category: "acting",
           args: [text],
           text,
+        };
+        break;
+      }
+      case "window": {
+        const rawApp =
+          typeof cmd.args.app === "string" ? cmd.args.app.trim() : "";
+        const resolvedApp = rawApp
+          ? this.#targetOs === "windows"
+            ? resolveWindowsAppName(rawApp)
+            : resolveMacAppName(rawApp)
+          : undefined;
+        parsed = {
+          line: cmd.raw,
+          verb: "window",
+          category: "acting",
+          args: primary?.args ?? [],
+          ...(resolvedApp ? { text: resolvedApp } : {}),
         };
         break;
       }
