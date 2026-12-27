@@ -1239,6 +1239,10 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#mouseHeld || this.#anyHeldDuringTask;
   }
 
+  get isMouseHeld(): boolean {
+    return this.#mouseHeld;
+  }
+
   get inFlightReceiptCount(): number {
     return this.#pendingReceipts.size;
   }
@@ -2060,9 +2064,11 @@ export class CompanionExecutor implements LiveExecutor {
   onInputNack(nack: ComputerInputNackData): void {
     if (nack.held_released.length > 0) {
       this.#heldModifiers.clear();
+      this.#mouseHeld = false;
     }
     if (nack.reason === "secure_input") {
       this.#secureInputFlag = true;
+      this.#mouseHeld = false;
       this.#cancelPendingConfirm("secure_input");
     } else if (
       nack.reason === "escape_killswitch" ||
@@ -2070,6 +2076,7 @@ export class CompanionExecutor implements LiveExecutor {
       nack.reason === "user_stop" ||
       nack.reason === "protected_app"
     ) {
+      this.#mouseHeld = false;
       this.#cancelPendingConfirm(`nack:${nack.reason}`);
     }
     if (nack.cmd_id) {
@@ -2792,9 +2799,6 @@ export class CompanionExecutor implements LiveExecutor {
 
     if (built.holdsInput) {
       this.#anyHeldDuringTask = true;
-      if (cmd.verb === "mouse_down") {
-        this.#mouseHeld = true;
-      }
     }
 
     let retriedLease = false;
@@ -3029,9 +3033,25 @@ export class CompanionExecutor implements LiveExecutor {
 
       if (receipt.ok) {
         this.#updateHeldModifiersAfterSuccess(cmd);
+        if (cmd.verb === "mouse_down") {
+          this.#mouseHeld = true;
+        }
         if (built.releasesMouse) {
           this.#mouseHeld = false;
         }
+      } else if (
+        cmd.verb === "move" ||
+        this.#targetOs === "windows" ||
+        code === "user_takeover" ||
+        code === "escape_killswitch" ||
+        code === "user_stop" ||
+        code === "secure_input" ||
+        code === "protected_app"
+      ) {
+        // Native macOS `move` defer-releases held mouse on failure, Windows
+        // helper calls `release_checked()` on any error, and takeover/stop
+        // paths release all held buttons.
+        this.#mouseHeld = false;
       }
 
       if (
@@ -4039,7 +4059,7 @@ export class CompanionExecutor implements LiveExecutor {
                 : undefined,
             landing: snappedLanding,
             holdsInput: false,
-            releasesMouse: false,
+            releasesMouse: button === "left",
           };
         }
 
@@ -4056,7 +4076,7 @@ export class CompanionExecutor implements LiveExecutor {
             ],
             landing: [pt.frameX, pt.frameY],
             holdsInput: false,
-            releasesMouse: false,
+            releasesMouse: true,
           };
         }
 
@@ -4075,7 +4095,7 @@ export class CompanionExecutor implements LiveExecutor {
           ],
           landing: [pt.frameX, pt.frameY],
           holdsInput: false,
-          releasesMouse: false,
+          releasesMouse: button === "left",
         };
       }
 
@@ -4102,7 +4122,7 @@ export class CompanionExecutor implements LiveExecutor {
           ],
           landing: [end.frameX, end.frameY],
           holdsInput: true,
-          releasesMouse: false,
+          releasesMouse: true,
           preDownTarget: { gx: start.gx, gy: start.gy },
         };
       }
@@ -4385,7 +4405,7 @@ export class CompanionExecutor implements LiveExecutor {
       cmds: [singleDrag],
       landing: [last.frameX, last.frameY],
       holdsInput: false,
-      releasesMouse: false,
+      releasesMouse: true,
       preDownTarget: { gx: first.gx, gy: first.gy },
     };
   }

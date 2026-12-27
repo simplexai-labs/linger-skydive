@@ -1549,6 +1549,458 @@ function fallbackSyntheticDiffRatio(a: Uint8Array, b: Uint8Array): number {
   return Math.min(1, diff / len);
 }
 
+export function getCachedLumaGrid(
+  jpeg: Uint8Array | undefined,
+): Float32Array | undefined {
+  if (!jpeg) return undefined;
+  return lumaGridCache.get(jpeg);
+}
+
+export interface MotionBlobSummary {
+  readonly cx: number;
+  readonly cy: number;
+  readonly bbox: readonly [number, number, number, number];
+  readonly cells: number;
+  readonly energy: number;
+}
+
+export interface MotionTransitionSummary {
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly dtMs: number;
+  readonly blobs: readonly MotionBlobSummary[];
+}
+
+export interface MotionTrackedObject {
+  readonly cx: number;
+  readonly cy: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly leadX: number;
+  readonly leadY: number;
+  readonly bbox: readonly [number, number, number, number];
+}
+
+export interface MotionKinematicsSummary {
+  readonly coordinateSpace: "norm1000" | "pixels";
+  readonly leadTimeMs: number;
+  readonly isActiveAtLatest: boolean;
+  readonly transitions: readonly MotionTransitionSummary[];
+  readonly tracked: readonly MotionTrackedObject[];
+}
+
+export interface MotionKinematicsOptions {
+  readonly coordinateSpace?: "norm1000" | "pixels";
+  readonly leadTimeMs?: number;
+  readonly cellDeltaThreshold?: number;
+  readonly nativeSelfExcluded?: boolean;
+  readonly maxBlobsPerTransition?: number;
+  readonly maxTransitions?: number;
+}
+
+function clampCoord(val: number, maxVal: number): number {
+  return Math.max(0, Math.min(maxVal, Math.round(val)));
+}
+
+function extractChangedBlobs(
+  prevGrid: Float32Array,
+  currGrid: Float32Array,
+  scaleX: number,
+  scaleY: number,
+  threshold: number,
+  nativeSelfExcluded: boolean,
+  maxBlobs: number,
+): MotionBlobSummary[] {
+  const active = new Uint8Array(DIFF_GRID_CELLS);
+  const deltas = new Float32Array(DIFF_GRID_CELLS);
+  const signedDeltas = new Float32Array(DIFF_GRID_CELLS);
+  for (let row = 0; row < DIFF_GRID_ROWS; row += 1) {
+    for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
+      if (isStaticMaskedCell(row, col, nativeSelfExcluded)) continue;
+      const idx = row * DIFF_GRID_COLS + col;
+      const sd = (currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0);
+      const d = Math.abs(sd);
+      if (d >= threshold) {
+        active[idx] = 1;
+        deltas[idx] = d;
+        signedDeltas[idx] = sd;
+      }
+    }
+  }
+
+  const visited = new Uint8Array(DIFF_GRID_CELLS);
+  const queue = new Int32Array(DIFF_GRID_CELLS);
+  interface RawBlob {
+    cx: number;
+    cy: number;
+    minCol: number;
+    maxCol: number;
+    minRow: number;
+    maxRow: number;
+    cells: number;
+    energy: number;
+    signedEnergy: number;
+  }
+  const rawBlobs: RawBlob[] = [];
+
+  for (let start = 0; start < DIFF_GRID_CELLS; start += 1) {
+    if (active[start] === 0 || visited[start] === 1) continue;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = start;
+    visited[start] = 1;
+
+    let cells = 0;
+    let energy = 0;
+    let signedEnergy = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let minCol = DIFF_GRID_COLS;
+    let maxCol = 0;
+    let minRow = DIFF_GRID_ROWS;
+    let maxRow = 0;
+
+    while (qHead < qTail) {
+      const idx = queue[qHead++]!;
+      const row = Math.floor(idx / DIFF_GRID_COLS);
+      const col = idx - row * DIFF_GRID_COLS;
+      const w = deltas[idx] ?? 0;
+      const sw = signedDeltas[idx] ?? 0;
+      cells += 1;
+      energy += w;
+      signedEnergy += sw;
+      sumX += (col + 0.5) * w;
+      sumY += (row + 0.5) * w;
+      if (col < minCol) minCol = col;
+      if (col > maxCol) maxCol = col;
+      if (row < minRow) minRow = row;
+      if (row > maxRow) maxRow = row;
+
+      if (row > 0) {
+        const up = idx - DIFF_GRID_COLS;
+        if (active[up] === 1 && visited[up] === 0) {
+          visited[up] = 1;
+          queue[qTail++] = up;
+        }
+      }
+      if (row + 1 < DIFF_GRID_ROWS) {
+        const dn = idx + DIFF_GRID_COLS;
+        if (active[dn] === 1 && visited[dn] === 0) {
+          visited[dn] = 1;
+          queue[qTail++] = dn;
+        }
+      }
+      if (col > 0) {
+        const lf = idx - 1;
+        if (active[lf] === 1 && visited[lf] === 0) {
+          visited[lf] = 1;
+          queue[qTail++] = lf;
+        }
+      }
+      if (col + 1 < DIFF_GRID_COLS) {
+        const rt = idx + 1;
+        if (active[rt] === 1 && visited[rt] === 0) {
+          visited[rt] = 1;
+          queue[qTail++] = rt;
+        }
+      }
+    }
+
+    // Ignore tiny cursor blinks / spinners / JPEG jitter; keep real moving objects >= 4 cells.
+    if (cells < 4 || energy <= 0) continue;
+    rawBlobs.push({
+      cx: sumX / energy,
+      cy: sumY / energy,
+      minCol,
+      maxCol,
+      minRow,
+      maxRow,
+      cells,
+      energy,
+      signedEnergy,
+    });
+  }
+
+  // Pair opposite-sign leading/trailing edge blobs belonging to the same
+  // horizontally translating solid object (e.g., card/slider/sprite) so one
+  // object is reported as a single midpoint centroid instead of two split edges.
+  rawBlobs.sort((a, b) => b.energy - a.energy);
+  const used = new Uint8Array(rawBlobs.length);
+  const blobs: MotionBlobSummary[] = [];
+  for (let i = 0; i < rawBlobs.length; i += 1) {
+    if (used[i] === 1) continue;
+    const a = rawBlobs[i]!;
+    used[i] = 1;
+    let bestPartner = -1;
+    let bestGap = 13; // <= 12 grid cells (~240px on 1280px stage)
+    const hA = a.maxRow - a.minRow + 1;
+    const signA = a.signedEnergy >= 0 ? 1 : -1;
+    if (Math.abs(a.signedEnergy) >= a.energy * 0.5) {
+      for (let j = i + 1; j < rawBlobs.length; j += 1) {
+        if (used[j] === 1) continue;
+        const b = rawBlobs[j]!;
+        const signB = b.signedEnergy >= 0 ? 1 : -1;
+        if (signB === signA || Math.abs(b.signedEnergy) < b.energy * 0.5) {
+          continue;
+        }
+        const hB = b.maxRow - b.minRow + 1;
+        const yOverlap =
+          Math.min(a.maxRow, b.maxRow) - Math.max(a.minRow, b.minRow) + 1;
+        if (yOverlap < 0.6 * Math.min(hA, hB)) continue;
+        const hRatio = Math.min(hA, hB) / Math.max(hA, hB);
+        if (hRatio < 0.6) continue;
+        const gap = Math.max(0, Math.max(a.minCol, b.minCol) - Math.min(a.maxCol, b.maxCol) - 1);
+        if (gap < bestGap) {
+          bestGap = gap;
+          bestPartner = j;
+        }
+      }
+    }
+    let merged = a;
+    if (bestPartner >= 0) {
+      const b = rawBlobs[bestPartner]!;
+      used[bestPartner] = 1;
+      const totalEnergy = a.energy + b.energy;
+      merged = {
+        cx: (a.cx * a.energy + b.cx * b.energy) / totalEnergy,
+        cy: (a.cy * a.energy + b.cy * b.energy) / totalEnergy,
+        minCol: Math.min(a.minCol, b.minCol),
+        maxCol: Math.max(a.maxCol, b.maxCol),
+        minRow: Math.min(a.minRow, b.minRow),
+        maxRow: Math.max(a.maxRow, b.maxRow),
+        cells: a.cells + b.cells,
+        energy: totalEnergy,
+        signedEnergy: a.signedEnergy + b.signedEnergy,
+      };
+    }
+    blobs.push({
+      cx: Math.round((merged.cx / DIFF_GRID_COLS) * scaleX),
+      cy: Math.round((merged.cy / DIFF_GRID_ROWS) * scaleY),
+      bbox: [
+        Math.round((merged.minCol / DIFF_GRID_COLS) * scaleX),
+        Math.round((merged.minRow / DIFF_GRID_ROWS) * scaleY),
+        Math.round(((merged.maxCol + 1) / DIFF_GRID_COLS) * scaleX),
+        Math.round(((merged.maxRow + 1) / DIFF_GRID_ROWS) * scaleY),
+      ],
+      cells: merged.cells,
+      energy: merged.energy,
+    });
+  }
+
+  blobs.sort((a, b) => b.energy - a.energy);
+  return blobs.slice(0, maxBlobs);
+}
+
+/**
+ * Computes zero-decode motion centroids, multi-region transition pairs, and
+ * latency-compensated velocity/lead coordinates purely from cached 64x36
+ * grayscale luma grids. Safely returns `undefined` if any frame lacks a
+ * cached grid or is marked `secureInput`.
+ */
+export function computeMotionKinematics(
+  frames: readonly LiveFrame[],
+  options: MotionKinematicsOptions = {},
+): MotionKinematicsSummary | undefined {
+  if (frames.length < 2 || frames.some((f) => f.secureInput === true)) {
+    return undefined;
+  }
+
+  const coordSpace = options.coordinateSpace ?? "norm1000";
+  const lastFrame = frames[frames.length - 1]!;
+  const safeW =
+    Number.isFinite(lastFrame.width) && lastFrame.width > 0
+      ? lastFrame.width
+      : 1;
+  const safeH =
+    Number.isFinite(lastFrame.height) && lastFrame.height > 0
+      ? lastFrame.height
+      : 1;
+  const scaleX = coordSpace === "norm1000" ? 1000 : safeW;
+  const scaleY = coordSpace === "norm1000" ? 1000 : safeH;
+  const maxDim = Math.max(scaleX, scaleY);
+  const rawLead =
+    typeof options.leadTimeMs === "number" && Number.isFinite(options.leadTimeMs)
+      ? options.leadTimeMs
+      : 500;
+  const leadTimeMs = Math.max(150, Math.min(750, Math.round(rawLead)));
+  const rawThresh =
+    typeof options.cellDeltaThreshold === "number" &&
+    Number.isFinite(options.cellDeltaThreshold)
+      ? options.cellDeltaThreshold
+      : 18;
+  const threshold = Math.max(10, rawThresh);
+  const nativeSelfExcluded = options.nativeSelfExcluded === true;
+  const rawMaxBlobs =
+    typeof options.maxBlobsPerTransition === "number" &&
+    Number.isFinite(options.maxBlobsPerTransition)
+      ? options.maxBlobsPerTransition
+      : 3;
+  const maxBlobs = Math.max(1, Math.min(3, Math.floor(rawMaxBlobs)));
+  const rawMaxTrans =
+    typeof options.maxTransitions === "number" &&
+    Number.isFinite(options.maxTransitions)
+      ? options.maxTransitions
+      : 3;
+  const maxTransitions = Math.max(1, Math.min(4, Math.floor(rawMaxTrans)));
+
+  const allTransitions: Array<MotionTransitionSummary & { midTs: number }> = [];
+  for (let i = 1; i < frames.length; i += 1) {
+    const prev = frames[i - 1]!;
+    const curr = frames[i]!;
+    const dtMs = curr.ts - prev.ts;
+    if (!Number.isFinite(dtMs) || dtMs < 16) continue;
+    const prevGrid = lumaGridCache.get(prev.jpeg);
+    const currGrid = lumaGridCache.get(curr.jpeg);
+    if (!prevGrid || !currGrid) continue;
+    const blobs = extractChangedBlobs(
+      prevGrid,
+      currGrid,
+      scaleX,
+      scaleY,
+      threshold,
+      nativeSelfExcluded,
+      maxBlobs,
+    );
+    if (blobs.length === 0) continue;
+    allTransitions.push({
+      fromSeq: prev.seq,
+      toSeq: curr.seq,
+      dtMs,
+      midTs: (prev.ts + curr.ts) * 0.5,
+      blobs,
+    });
+  }
+
+  if (allTransitions.length === 0) return undefined;
+  const transitions = allTransitions.slice(-maxTransitions);
+
+  // Only extrapolate live velocity & lead when motion is still active on the
+  // latest frame pair so settled targets never receive stale overshoot hints.
+  const tracked: MotionTrackedObject[] = [];
+  const latestTransition = transitions[transitions.length - 1];
+  const isActiveAtLatest = latestTransition?.toSeq === lastFrame.seq;
+  if (isActiveAtLatest && transitions.length >= 2) {
+    const tPrev = transitions[transitions.length - 2]!;
+    const tCurr = transitions[transitions.length - 1]!;
+    const dtSec = (tCurr.midTs - tPrev.midTs) / 1000;
+    if (tPrev.toSeq === tCurr.fromSeq && dtSec >= 0.05 && dtSec <= 3.0) {
+      const matchDistLimit = 0.28 * maxDim;
+      const usedPrev = new Set<number>();
+      for (const cb of tCurr.blobs) {
+        let bestIdx = -1;
+        let bestDist = matchDistLimit;
+        for (let pi = 0; pi < tPrev.blobs.length; pi += 1) {
+          if (usedPrev.has(pi)) continue;
+          const pb = tPrev.blobs[pi]!;
+          const dist = Math.hypot(cb.cx - pb.cx, cb.cy - pb.cy);
+          if (dist <= bestDist) {
+            bestDist = dist;
+            bestIdx = pi;
+          }
+        }
+        if (bestIdx >= 0) {
+          usedPrev.add(bestIdx);
+          const pb = tPrev.blobs[bestIdx]!;
+          const vx = (cb.cx - pb.cx) / dtSec;
+          const vy = (cb.cy - pb.cy) / dtSec;
+          const speed = Math.hypot(vx, vy);
+          // Reject implausible cross-object mismatches (e.g., >35% stage width/s).
+          if (speed > 0.35 * maxDim) {
+            continue;
+          }
+          const halfDtLastSec = tCurr.dtMs / 2000;
+          const currX = cb.cx + vx * halfDtLastSec;
+          const currY = cb.cy + vy * halfDtLastSec;
+          const leadSec = leadTimeMs / 1000;
+          // Clamp lead jump to <= 16% of stage width to avoid runaway extrapolation.
+          const maxLeadJump = 0.16 * maxDim;
+          const leadScale =
+            speed * leadSec > maxLeadJump && speed > 0
+              ? maxLeadJump / (speed * leadSec)
+              : 1;
+          const leadX = currX + vx * leadSec * leadScale;
+          const leadY = currY + vy * leadSec * leadScale;
+          tracked.push({
+            cx: clampCoord(currX, scaleX),
+            cy: clampCoord(currY, scaleY),
+            vx: Math.round(vx),
+            vy: Math.round(vy),
+            leadX: clampCoord(leadX, scaleX),
+            leadY: clampCoord(leadY, scaleY),
+            bbox: cb.bbox,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    coordinateSpace: coordSpace,
+    leadTimeMs,
+    isActiveAtLatest,
+    transitions: transitions.map(({ fromSeq, toSeq, dtMs, blobs }) => ({
+      fromSeq,
+      toSeq,
+      dtMs,
+      blobs,
+    })),
+    tracked,
+  };
+}
+
+export function formatMotionKinematicsNote(
+  summary: MotionKinematicsSummary | undefined,
+): string | undefined {
+  if (!summary || summary.transitions.length === 0) return undefined;
+  const maxChars = 175;
+  const parts: string[] = [];
+  let len = 0;
+  const appendPart = (text: string): boolean => {
+    const sep = parts.length > 0 ? 3 : 0; // " · "
+    if (len + sep + text.length > maxChars) return false;
+    parts.push(text);
+    len += sep + text.length;
+    return true;
+  };
+  if (summary.tracked.length > 0) {
+    const trackEntries: string[] = [];
+    for (const obj of summary.tracked.slice(0, 2)) {
+      const vxStr = obj.vx >= 0 ? `+${String(obj.vx)}` : String(obj.vx);
+      const vyStr = obj.vy >= 0 ? `+${String(obj.vy)}` : String(obj.vy);
+      const vel =
+        obj.vy !== 0 ? `v=(${vxStr},${vyStr})/s` : `vx=${vxStr}/s`;
+      trackEntries.push(
+        `(${String(obj.cx)},${String(obj.cy)}) ${vel} lead@${String(summary.leadTimeMs)}ms=(${String(obj.leadX)},${String(obj.leadY)})`,
+      );
+    }
+    if (!appendPart(`Track: ${trackEntries.join("; ")}`)) {
+      appendPart(`Track: ${trackEntries[0]!}`);
+    }
+  }
+  const transEntries = summary.transitions.slice(-3).map((tr) => {
+    const blobs = tr.blobs
+      .slice(0, 2)
+      .map((b) => `[${String(b.cx)},${String(b.cy)}]`)
+      .join("&");
+    return `${String(tr.fromSeq)}->${String(tr.toSeq)}:${blobs}`;
+  });
+  const keptTrans: string[] = [];
+  for (let i = transEntries.length - 1; i >= 0; i -= 1) {
+    const candidate = [transEntries[i]!, ...keptTrans];
+    const deltaPart = `Δ: ${candidate.join(" | ")}`;
+    const sep = parts.length > 0 ? 3 : 0;
+    if (len + sep + deltaPart.length <= maxChars) {
+      keptTrans.unshift(transEntries[i]!);
+    } else {
+      break;
+    }
+  }
+  if (keptTrans.length > 0) {
+    appendPart(`Δ: ${keptTrans.join(" | ")}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 /**
  * Decodes a base64-encoded 64x36 8-bit top-down grayscale grid (`2,304` raw bytes)
  * emitted by the native companion so Node can run visual diffing with zero JPEG decode.
@@ -2615,12 +3067,16 @@ export class LiveFrameStore implements LiveFrameSource {
       if (index === picked.length - 1) {
         return frame;
       }
+      const prevGrid = lumaGridCache.get(frame.jpeg);
       const scaled = downscaleJpegWithDimensions(
         frame.jpeg,
         this.#params.motionFrameMaxEdge,
         this.#params.motionFrameJpegQuality,
         { width: frame.width, height: frame.height },
       );
+      if (prevGrid) {
+        lumaGridCache.set(scaled.jpeg, prevGrid);
+      }
       return {
         ...frame,
         jpeg: scaled.jpeg,
@@ -2718,12 +3174,16 @@ export class LiveFrameStore implements LiveFrameSource {
         });
       } else {
         syncFallbackJobsCount += 1;
+        const prevGrid = lumaGridCache.get(frame.jpeg);
         const scaled = downscaleJpegWithDimensions(
           frame.jpeg,
           this.#params.motionFrameMaxEdge,
           this.#params.motionFrameJpegQuality,
           { width: frame.width, height: frame.height },
         );
+        if (prevGrid) {
+          lumaGridCache.set(scaled.jpeg, prevGrid);
+        }
         result[i] = {
           ...frame,
           jpeg: scaled.jpeg,
@@ -2747,6 +3207,10 @@ export class LiveFrameStore implements LiveFrameSource {
             ? workerRes.results[j]
             : undefined;
         if (scaled) {
+          const prevGrid = lumaGridCache.get(frame.jpeg);
+          if (prevGrid) {
+            lumaGridCache.set(scaled.jpeg, prevGrid);
+          }
           result[idx] = {
             ...frame,
             jpeg: scaled.jpeg,
@@ -2755,12 +3219,16 @@ export class LiveFrameStore implements LiveFrameSource {
           };
         } else {
           syncFallbackJobsCount += 1;
+          const prevGrid = lumaGridCache.get(frame.jpeg);
           const fallback = downscaleJpegWithDimensions(
             frame.jpeg,
             this.#params.motionFrameMaxEdge,
             this.#params.motionFrameJpegQuality,
             { width: frame.width, height: frame.height },
           );
+          if (prevGrid) {
+            lumaGridCache.set(fallback.jpeg, prevGrid);
+          }
           result[idx] = {
             ...frame,
             jpeg: fallback.jpeg,

@@ -171,6 +171,7 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   dblclick: "double_click",
   rightclick: "right_click",
   leftclick: "click",
+  mouseclick: "click",
   tap: "click",
   hover: "move",
   mousemove: "move",
@@ -419,9 +420,61 @@ function stripInlineComment(src: string): string {
       }
       return src.slice(0, i).trimEnd();
     }
+    if (
+      ch === "/" &&
+      normQuotes[i + 1] === "/" &&
+      i > 0 &&
+      /\s/.test(src[i - 1]!) &&
+      /\s/.test(src.slice(0, i).trim())
+    ) {
+      return src.slice(0, i).trimEnd();
+    }
     i += 1;
   }
   return src;
+}
+
+function stripStrayThinkCloseOutsideQuotes(line: string): string {
+  const trimmed = line.trimStart();
+  if (trimmed.startsWith("#") || THINK_OPEN_RE.test(line)) {
+    return line;
+  }
+  const tagRe = /<\/(?:think|thinking|reasoning)>/gi;
+  const match = tagRe.exec(line);
+  if (!match) return line;
+  const norm = normalizeQuotes(line);
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < match.index; i += 1) {
+    const ch = norm[i]!;
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < match.index) {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "\\" && i + 1 < match.index) {
+        i += 1;
+      } else if (ch === "'" && !isContractionWordChar(norm[i + 1])) {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (
+      ch === "'" &&
+      isSingleQuoteOpenBoundary(norm, i) &&
+      findClosingSingleQuote(norm, i) !== -1
+    ) {
+      inSingle = true;
+    }
+  }
+  if (inDouble || inSingle) return line;
+  return line.slice(match.index + match[0].length);
 }
 
 /**
@@ -435,6 +488,8 @@ export function normalizeLiveLine(rawLine: string): string | undefined {
     .trim();
   if (!line) return undefined;
   if (FENCE_RE.test(line) || HR_RE.test(line)) return undefined;
+  line = stripStrayThinkCloseOutsideQuotes(line).trim();
+  if (!line) return undefined;
   if (line.includes("DSML")) {
     line = line.replace(DSML_INVOKE_INLINE_RE, "$1 ");
     line = line.replace(DSML_TAG_RE, "").trim();
@@ -2012,6 +2067,8 @@ export class LiveLineParser implements LiveGrammarParser {
         this.#inThink = true;
         line = before;
       }
+    } else {
+      line = stripStrayThinkCloseOutsideQuotes(line);
     }
     const trimmed = line.trim();
     if (

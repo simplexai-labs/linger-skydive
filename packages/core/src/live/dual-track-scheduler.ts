@@ -890,6 +890,12 @@ export class DualTrackScheduler {
       }
     };
     return {
+      get hasHeldInput(): boolean {
+        return binding.executor.hasHeldInput === true;
+      },
+      get isMouseHeld(): boolean {
+        return binding.executor.isMouseHeld === true;
+      },
       beginTask: () => binding.executor.beginTask(),
       endTask: () => binding.executor.endTask(),
       releaseAll: () => binding.executor.releaseAll(),
@@ -926,6 +932,12 @@ export class DualTrackScheduler {
   ): LiveExecutor {
     const clock = this.#clock;
     return {
+      get hasHeldInput(): boolean {
+        return binding.executor.hasHeldInput === true;
+      },
+      get isMouseHeld(): boolean {
+        return binding.executor.isMouseHeld === true;
+      },
       beginTask: () => binding.executor.beginTask(),
       endTask: () => binding.executor.endTask(),
       releaseAll: () => binding.executor.releaseAll(),

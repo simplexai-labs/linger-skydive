@@ -164,6 +164,8 @@ export interface LiveExecutor {
     frame: LiveFrame | undefined,
     signal: AbortSignal,
   ): Promise<LiveActionResult>;
+  readonly hasHeldInput?: boolean;
+  readonly isMouseHeld?: boolean;
   releaseAll(): Promise<void>;
   beginTask(): void;
   endTask(): Promise<void>;

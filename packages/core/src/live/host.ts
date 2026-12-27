@@ -4078,6 +4078,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor & {
     readonly hasHeldInput: boolean;
+    readonly isMouseHeld: boolean;
     hasHighConfidenceAxHit(
       cmd: LiveCommand,
       frame: LiveFrame | undefined,
@@ -4085,6 +4086,7 @@ export class LiveSkydiveHost extends EventEmitter {
   } {
     const ext = baseExecutor as LiveExecutor & {
       readonly hasHeldInput?: boolean;
+      readonly isMouseHeld?: boolean;
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
@@ -4093,6 +4095,9 @@ export class LiveSkydiveHost extends EventEmitter {
     return {
       get hasHeldInput(): boolean {
         return ext.hasHeldInput === true;
+      },
+      get isMouseHeld(): boolean {
+        return ext.isMouseHeld === true;
       },
       hasHighConfidenceAxHit: (
         cmd: LiveCommand,

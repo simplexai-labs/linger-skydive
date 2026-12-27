@@ -97,7 +97,7 @@ export function resolutionNote(
       ? ` Active display logical bounds: origin=(${String(Math.round(rect[0]))},${String(Math.round(rect[1]))}), size=${String(Math.round(rect[2]))}×${String(Math.round(rect[3]))} pt.`
       : "";
   const base = isNorm
-    ? `Screen: frame seq=${String(frame.seq)}${msSuffix}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).${logicalDisplayNote}`
+    ? `Screen: frame seq=${String(frame.seq)}${msSuffix}. Coordinates are normalized 0..1000 on BOTH axes (X in 0..1000, Y in 0..1000; 0 0 = top-left, 500 500 = center, 1000 1000 = bottom-right of the last attached image — scale Y to 0..1000, NOT raw pixels).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}${msSuffix} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.${logicalDisplayNote}`;
   const otherDisplays = (frame.displays ?? []).filter(
     (d) =>
@@ -247,7 +247,7 @@ export function buildLiveSystemPrompt(options: {
       '` → `type "…"` → optional `press Enter` / `press Tab`) (still omitting `done`; runtime AX/UIA geometry and focus guards abort remaining steps automatically if the window, focus, dialog, or layout shifts). Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
     `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands (use \`${hudEllipseCall}\` to frame wide or rectangular widgets). Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
     `- **In-App Canvas Sketching**: Launch ${profile.requestedCanvasHint} only when an editable canvas app is requested, then draw with \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\`.`,
-    '- **Live Audio/Motion & Watch Standby**: Use `wait MS` when tracking ongoing motion or waiting for an imminent audio cue; for open-ended watch requests whose trigger condition has not occurred yet, acknowledge once with `say "…"` + `done "watching"` so passive screen-change watch wakes you automatically.',
+    '- **Live Audio/Motion & Watch Standby**: Use `wait MS` (max 2500 ms; wakes early on motion) only when awaiting an imminent cue or shuffle end (record `# state: ...` before `wait`). Do NOT repeat `wait` when a live canvas needs drawing (`stroke`) or a moving target needs action. For hold-to-track tasks, use `mouse_down X Y`, then `move X Y` each turn (using `lead@…ms`), then `mouse_up X Y` to release — never zero-length `drag X Y X Y`. For open-ended watch requests, emit `say "…"` + `done "watching"`.',
     "- `Trigger: partial speech`: while the speaker is mid-sentence, emit at most ONE safe preparatory command (`move`, `open_app`, `open_url`, `scroll`, `say`, `switch_display`, or HUD ink) or `noop`; never emit `done`, `type`, `press`, `hotkey`, or irreversible actions.",
     '- Request user confirmation via `say "…"` prior to destructive or external-commit actions unless the user explicitly instructed that exact commit.',
     "",
@@ -424,7 +424,11 @@ export function fastContinuationTurn(input: {
   readonly previous: readonly ExecutedLineInfo[];
   readonly msSinceLastAction?: number;
   readonly landing?: readonly [number, number];
+  readonly dragStart?: readonly [number, number];
+  readonly mouseHeld?: boolean;
+  readonly heldPoint?: readonly [number, number];
   readonly motionFrames?: readonly FrameDims[];
+  readonly motionSummary?: string;
   readonly stale?: boolean;
   readonly liveNotes?: readonly string[];
   readonly activePlan?: string;
@@ -450,15 +454,28 @@ export function fastContinuationTurn(input: {
   if (input.previous.length > 0) {
     lines.push("Previous action:", ...input.previous.map(formatExecuted));
   }
-  if (input.landing) {
+  if (input.landing && input.dragStart) {
+    lines.push(
+      `Last drag grabbed at ${String(input.dragStart[0])} ${String(input.dragStart[1])} and dropped at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair marks drop point).`,
+    );
+  } else if (input.landing) {
     lines.push(
       `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
+    );
+  }
+  if (input.mouseHeld) {
+    const at = input.heldPoint
+      ? ` at ${String(input.heldPoint[0])} ${String(input.heldPoint[1])}`
+      : "";
+    lines.push(
+      `Pointer button is currently HELD DOWN${at} — emit move X Y to keep tracking/dragging while held, or mouse_up X Y to release.`,
     );
   }
   const motion = input.motionFrames
     ? motionNote(input.motionFrames)
     : undefined;
   if (motion) lines.push(motion);
+  if (input.motionSummary) lines.push(input.motionSummary);
   if (input.stale) lines.push(STALE_FRAME_WARNING);
   for (const w of input.warnings ?? []) lines.push(`Warning: ${w}`);
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
@@ -479,6 +496,9 @@ export function afterSlowTurn(input: {
   readonly plan: string;
   readonly msSinceLastAction?: number;
   readonly thinkFrames?: readonly FrameDims[];
+  readonly mouseHeld?: boolean;
+  readonly heldPoint?: readonly [number, number];
+  readonly motionSummary?: string;
   readonly liveNotes?: readonly string[];
   readonly recalled?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
@@ -506,6 +526,15 @@ export function afterSlowTurn(input: {
     );
     const motion = motionNote(frames);
     if (motion) lines.push(motion);
+  }
+  if (input.motionSummary) lines.push(input.motionSummary);
+  if (input.mouseHeld) {
+    const at = input.heldPoint
+      ? ` at ${String(input.heldPoint[0])} ${String(input.heldPoint[1])}`
+      : "";
+    lines.push(
+      `Pointer button is currently HELD DOWN${at} — emit move X Y to keep tracking/dragging while held, or mouse_up X Y to release.`,
+    );
   }
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   lines.push(`Follow Arbiter next_plan: ${input.plan}`);
@@ -595,7 +624,7 @@ export function slowReflectTurn(input: {
   lines.push(
     input.postFrame
       ? isNorm
-        ? `Post-action frame seq=${String(input.postFrame.seq)}${postMsSuffix} (latest image above; coordinates are normalized 0..1000).${postLogicalNote}`
+        ? `Post-action frame seq=${String(input.postFrame.seq)}${postMsSuffix} (latest image above; coordinates are normalized 0..1000).`
         : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).${postLogicalNote}`
       : "Post-action frame: none.",
   );
