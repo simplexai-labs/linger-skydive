@@ -160,6 +160,44 @@ const INCOMPLETE_PARTIAL_LEADIN_PREFIXES = new Set<string>([
 
 const CJK_OR_LATIN_ALNUM_RE = /[A-Za-z0-9\u4e00-\u9fff]/u;
 
+const AMBIENT_AUDIO_CUE_FILLERS = new Set<string>([
+  "\u55ef",
+  "\u554a",
+  "\u5443",
+  "\u989d",
+  "\u54e6",
+  "\u5509",
+  "\u54ce",
+  "\u5582",
+  "\u54c8",
+  "\u54c8\u54c8",
+  "uh",
+  "um",
+  "hm",
+  "hmm",
+  "mhm",
+  "huh",
+  "ah",
+  "oh",
+  "ha",
+  "haha",
+  "yeah",
+  "yep",
+]);
+
+/**
+ * Rejects standalone interjection/filler ASR hallucinations emitted over
+ * background game music or SFX (e.g. `"Yeah."`, `"嗯。"`) while preserving
+ * actionable short replies (`"yes"`, `"no"`, `"ok"`, `"stop"`, `"停"`, `"好"`).
+ * Scope callers strictly to ambient audio-cue envelopes.
+ */
+export function isAmbientAudioCueFiller(cleaned: string): boolean {
+  if (!cleaned) return true;
+  const normalized = cleaned.replace(/\s+/gu, " ").trim().toLowerCase();
+  if (!normalized) return true;
+  return AMBIENT_AUDIO_CUE_FILLERS.has(normalized);
+}
+
 /**
  * Rejects short non-CJK/non-Latin background-music ASR hallucinations
  * (e.g. stray Devanagari/Thai/symbol fragments <= 18 code points).

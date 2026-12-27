@@ -34,6 +34,7 @@ import {
   VoiceSessionController,
   buildLiveSystemPrompt,
   computeVisualDiffRatio,
+  isAmbientAudioCueFiller,
   isBackgroundMusicHallucinationPartial,
   parseLiveCommand,
   resolveEffectiveCoordinateSpace,
@@ -1729,7 +1730,7 @@ export function buildArenaLiveTaskPrompt(params: {
   const coordSpace = params.coordinateSpace ?? "pixels";
   const coordLine =
     coordSpace === "norm1000"
-      ? `Coordinate space: normalized 0..1000 x 0..1000 across the ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} stage (emit parenthesized coordinates such as \`click (500, 525)\`).`
+      ? `Coordinate space: normalized 0..1000 x 0..1000 across the ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} stage (e.g., \`click 500 525\`).`
       : `Viewport resolution: ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} pixels (use exact pixel coordinates 0..${LIVE_EVAL_VIEWPORT.width} x 0..${LIVE_EVAL_VIEWPORT.height}).`;
   const lines: string[] = [
     `Complete Interactive Arena task ${params.task.code} (${params.task.id}, dimension ${params.task.dimension}, locale=${params.lang}, seed=${params.seed}).`,
@@ -3435,7 +3436,8 @@ export async function runArenaLiveEval(
                   const cleanedCue = stripVoiceFillers(resolvedCue);
                   if (
                     !cleanedCue ||
-                    isBackgroundMusicHallucinationPartial(cleanedCue)
+                    isBackgroundMusicHallucinationPartial(cleanedCue) ||
+                    isAmbientAudioCueFiller(cleanedCue)
                   ) {
                     continue;
                   }

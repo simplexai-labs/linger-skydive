@@ -85,7 +85,7 @@ import {
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
-import { stripVoiceFillers } from "./triggers.js";
+import { isAmbientAudioCueFiller, stripVoiceFillers } from "./triggers.js";
 import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
 import type {
   ChatMessage,
@@ -1102,11 +1102,17 @@ export class LiveLoop {
     ) {
       return note;
     }
+    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
+      note,
+    );
     const cleanCue = note
       .replace(/^\[[^\]]*\baudio\s+cue[^\]]*\]:\s*/i, "")
       .trim()
       .slice(0, 140);
     const stripped = stripVoiceFillers(cleanCue);
+    if (isAudioCueEnvelope && isAmbientAudioCueFiller(stripped)) {
+      return note;
+    }
     const substantiveCue = stripped.replace(
       /[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a—_()[\]-]/gu,
       "",
@@ -3234,7 +3240,7 @@ export class LiveLoop {
             .join(" | ");
           cyclePeriod = cycleWindow.push(stepSig);
           if (cyclePeriod > 0) {
-            const msg = `Repeated GUI action cycle detected (period ${String(cyclePeriod)}).`;
+            const msg = `Repeated GUI action cycle detected (period ${String(cyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
             slowWarnings.push(msg);
             nextTurnWarnings.push(msg);
           }
@@ -3477,14 +3483,14 @@ export class LiveLoop {
       if (!stopFast) {
         if (onlyWaits) {
           if (
-            consecutiveWaitSteps >= 3 &&
+            consecutiveWaitSteps >= 4 &&
             !hasActiveMotionAtLatest &&
             this.#liveNotes.length === 0
           ) {
             nextTurnWarnings.push(
               `Waited ${String(consecutiveWaitSteps)} consecutive turns and motion settled — emit the next action (click/drag/stroke/move/done) now instead of wait.`,
             );
-          } else if (consecutiveWaitSteps >= 4) {
+          } else if (consecutiveWaitSteps >= 5) {
             nextTurnWarnings.push(
               `Waited ${String(consecutiveWaitSteps)} consecutive turns (wait caps at ${String(this.#params.waitMaxMs)} ms and wakes on motion). Act now if the task requires drawing/clicking/tracking (e.g. stroke or mouse_down + move); only wait if awaiting a shuffle end or audio cue.`,
             );
@@ -3600,7 +3606,11 @@ export class LiveLoop {
           `Pending live stream updates arrived: ${this.#liveNotes.join("; ")}`,
         );
       }
-      if (consecutiveWaitSteps >= 3) {
+      if (consecutiveWaitSteps >= 6) {
+        slowWarnings.push(
+          `Reflex repeated wait ${String(consecutiveWaitSteps)} consecutive times without acting — inspect the latest frame carefully: unless an active animation or shuffle is still moving targets, prescribe a concrete action sequence (click, drag, stroke, mouse_down, or key/hold_key commands) in next_plan rather than another wait.`,
+        );
+      } else if (consecutiveWaitSteps >= 3) {
         slowWarnings.push(
           `Reflex repeated wait ${String(consecutiveWaitSteps)} consecutive times without acting — inspect the latest frame and prescribe a concrete coordinate action (click, stroke, mouse_down, or move) in next_plan rather than another bare wait.`,
         );
@@ -5963,7 +5973,9 @@ export class LiveLoop {
         const effectiveObserveMs =
           this.#liveFrames.length >= 2
             ? Math.min(280, this.#params.waitStreamingObserveMs)
-            : this.#params.waitStreamingObserveMs;
+            : this.#params.waitStreamingObserveMs >= 500
+              ? Math.max(this.#params.waitStreamingObserveMs, 1200)
+              : this.#params.waitStreamingObserveMs;
         const observeMs = Math.min(clampedMs, effectiveObserveMs);
         await this.#sleepUntilWake(observeMs, signal, true);
         return;

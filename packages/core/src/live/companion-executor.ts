@@ -1050,6 +1050,7 @@ export class CompanionExecutor implements LiveExecutor {
   #anyHeldDuringTask = false;
   #calculatorEvaluatedByTypeAtMs: number | undefined;
   readonly #heldModifiers = new Set<string>();
+  readonly #activeHeldKeys = new Set<string>();
   #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
@@ -1066,8 +1067,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#transport = options.transport;
     this.#onVoiceReceipt = options.onVoiceReceipt;
     this.#targetOs =
-      options.targetOs ??
-      (process.platform === "win32" ? "windows" : "macos");
+      options.targetOs ?? (process.platform === "win32" ? "windows" : "macos");
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
     this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
@@ -1239,6 +1239,14 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#mouseHeld || this.#anyHeldDuringTask;
   }
 
+  get hasActiveHeldInput(): boolean {
+    return (
+      this.#mouseHeld ||
+      this.#heldModifiers.size > 0 ||
+      this.#activeHeldKeys.size > 0
+    );
+  }
+
   get isMouseHeld(): boolean {
     return this.#mouseHeld;
   }
@@ -1290,6 +1298,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#flushAllMetaAndAxWaiters();
     this.#settleAllInputs();
     this.#heldModifiers.clear();
+    this.#activeHeldKeys.clear();
     this.#releaseTaskLease("shutdown");
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
@@ -1330,7 +1339,8 @@ export class CompanionExecutor implements LiveExecutor {
       for (const waiter of [...this.#secondaryPeekWaiters]) {
         if (
           waiter.displayId === meta.display_id &&
-          (meta.request_id === undefined || meta.request_id === waiter.requestId)
+          (meta.request_id === undefined ||
+            meta.request_id === waiter.requestId)
         ) {
           this.#secondaryPeekWaiters.delete(waiter);
           clearTimeout(waiter.timer);
@@ -1611,9 +1621,7 @@ export class CompanionExecutor implements LiveExecutor {
     if (
       ax.elements.some(
         (e) =>
-          e.in_dialog === true ||
-          e.role === "AXDialog" ||
-          e.role === "AXSheet",
+          e.in_dialog === true || e.role === "AXDialog" || e.role === "AXSheet",
       )
     ) {
       return undefined;
@@ -1820,9 +1828,7 @@ export class CompanionExecutor implements LiveExecutor {
     if (
       liveAx.elements.some(
         (e) =>
-          e.in_dialog === true ||
-          e.role === "AXDialog" ||
-          e.role === "AXSheet",
+          e.in_dialog === true || e.role === "AXDialog" || e.role === "AXSheet",
       )
     ) {
       return { ok: false, reason: "modal_dialog_opened" };
@@ -2064,6 +2070,7 @@ export class CompanionExecutor implements LiveExecutor {
   onInputNack(nack: ComputerInputNackData): void {
     if (nack.held_released.length > 0) {
       this.#heldModifiers.clear();
+      this.#activeHeldKeys.clear();
       this.#mouseHeld = false;
     }
     if (nack.reason === "secure_input") {
@@ -2151,6 +2158,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
+    this.#activeHeldKeys.clear();
     this.#everReceivedAx = false;
   }
 
@@ -2169,6 +2177,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
+    this.#activeHeldKeys.clear();
   }
 
   async endTask(): Promise<void> {
@@ -2194,6 +2203,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#anyHeldDuringTask = false;
       this.#calculatorEvaluatedByTypeAtMs = undefined;
       this.#heldModifiers.clear();
+      this.#activeHeldKeys.clear();
       this.#releaseTaskLease("completed", hadDisplayLock);
     }
   }
@@ -2205,10 +2215,12 @@ export class CompanionExecutor implements LiveExecutor {
       this.#mouseHeld ||
       this.#anyHeldDuringTask ||
       this.#heldModifiers.size > 0 ||
+      this.#activeHeldKeys.size > 0 ||
       hadUnsettled;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#heldModifiers.clear();
+    this.#activeHeldKeys.clear();
     if (!shouldSend) {
       return;
     }
@@ -3594,6 +3606,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.table_id,
     );
     this.#anyHeldDuringTask = true;
+    this.#activeHeldKeys.add(key);
 
     const downItems: readonly ComputerCommandItem[] = approvedGrant
       ? [approvedGrant.command]
@@ -3608,6 +3621,13 @@ export class CompanionExecutor implements LiveExecutor {
       approvedGrant,
     );
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
+      if (
+        !downRes.sent ||
+        (downRes.error !== "effect_unknown" &&
+          downRes.error !== "command_result_timeout")
+      ) {
+        this.#activeHeldKeys.delete(key);
+      }
       return this.#finishResult(
         cmd,
         startedAt,
@@ -3646,6 +3666,9 @@ export class CompanionExecutor implements LiveExecutor {
           releaseSignal,
           releaseTimeout,
         );
+        if (releaseRes.ok) {
+          this.#activeHeldKeys.delete(key);
+        }
       }
     }
 
@@ -3884,7 +3907,9 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "window": {
-        const op = String(cmd.args.op ?? "").trim().toLowerCase();
+        const op = String(cmd.args.op ?? "")
+          .trim()
+          .toLowerCase();
         const rawApp =
           typeof cmd.args.app === "string" ? cmd.args.app.trim() : "";
         const app = rawApp
@@ -3895,7 +3920,11 @@ export class CompanionExecutor implements LiveExecutor {
         const appSuffix = app ? [app] : [];
         if (op === "snap") {
           const position = String(cmd.args.position ?? "center").trim();
-          const wireArgs: (string | number)[] = ["snap", position, ...appSuffix];
+          const wireArgs: (string | number)[] = [
+            "snap",
+            position,
+            ...appSuffix,
+          ];
           return {
             cmds: [
               {
@@ -5524,12 +5553,18 @@ export class CompanionExecutor implements LiveExecutor {
       const key = String(cmd.args.key ?? "")
         .trim()
         .toLowerCase();
-      if (MODS.has(key)) this.#heldModifiers.add(key);
+      if (key) {
+        this.#activeHeldKeys.add(key);
+        if (MODS.has(key)) this.#heldModifiers.add(key);
+      }
     } else if (cmd.verb === "key_up") {
       const key = String(cmd.args.key ?? "")
         .trim()
         .toLowerCase();
-      this.#heldModifiers.delete(key);
+      if (key) {
+        this.#activeHeldKeys.delete(key);
+        this.#heldModifiers.delete(key);
+      }
     }
   }
 

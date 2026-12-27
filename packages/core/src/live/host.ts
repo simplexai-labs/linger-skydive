@@ -180,6 +180,7 @@ import {
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
 import {
+  isAmbientAudioCueFiller,
   isBackgroundMusicHallucinationPartial,
   LiveTriggerRouter,
   stripVoiceFillers,
@@ -256,6 +257,130 @@ function validateResolvedAdapterConfigError(
     return "OpenAICompatibleModelAdapter requires a baseUrl";
   }
   return undefined;
+}
+
+const SAFE_CONTROL_CHUNK_KEYS = new Set<string>([
+  "w",
+  "a",
+  "s",
+  "d",
+  "q",
+  "e",
+  "space",
+  "up",
+  "down",
+  "left",
+  "right",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+  "pageup",
+  "pagedown",
+  "home",
+  "end",
+]);
+const NON_AX_BURST_MAX_DRAGS = 3;
+const CONTROL_KEY_CHUNK_MAX_ACTIONS = 6;
+const CONTROL_KEY_CHUNK_MAX_HOLD_MS = 1500;
+const NON_AX_DISTINCT_TARGET_MIN_DIST = 24;
+const NON_AX_BURST_VISUAL_PREEMPT_RATIO = 0.12;
+const CHUNK_FRESH_FRAME_WAIT_CAP_MS = 250;
+
+interface ChunkBaselineContext {
+  readonly frontmostBundleId?: string;
+  readonly capturePid?: number;
+  readonly displayId?: number;
+}
+
+function hasDialogAxElement(ax: AxElementsData | undefined): boolean {
+  if (!ax) return false;
+  return ax.elements.some(
+    (e) =>
+      e.in_dialog === true || e.role === "AXDialog" || e.role === "AXSheet",
+  );
+}
+
+function hasFocusedEditableAxElement(ax: AxElementsData | undefined): boolean {
+  if (!ax) return false;
+  return ax.elements.some((e) => e.is_focused_editable === true);
+}
+
+function isSafeControlKeyChunkCommand(cmd: LiveCommand): boolean {
+  if (cmd.kind !== "gui" || cmd.exactControl !== undefined) return false;
+  if (cmd.verb !== "press" && cmd.verb !== "hold_key") return false;
+  const rawKey =
+    typeof cmd.args.key === "string" ? cmd.args.key.trim().toLowerCase() : "";
+  if (!rawKey || rawKey.includes("+")) return false;
+  if (!SAFE_CONTROL_CHUNK_KEYS.has(rawKey)) return false;
+  if (cmd.verb === "hold_key") {
+    const ms = Number(cmd.args.ms);
+    if (!Number.isFinite(ms) || ms <= 0 || ms > CONTROL_KEY_CHUNK_MAX_HOLD_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getNonZeroDragStartPoint(
+  cmd: LiveCommand,
+  frame?: LiveFrame,
+  coordinateSpace?: string,
+): readonly [number, number] | undefined {
+  if (
+    cmd.kind !== "gui" ||
+    cmd.exactControl !== undefined ||
+    cmd.verb !== "drag"
+  ) {
+    return undefined;
+  }
+  const rawX1 = Number(cmd.args.x1);
+  const rawY1 = Number(cmd.args.y1);
+  const rawX2 = Number(cmd.args.x2);
+  const rawY2 = Number(cmd.args.y2);
+  if (
+    !Number.isFinite(rawX1) ||
+    !Number.isFinite(rawY1) ||
+    !Number.isFinite(rawX2) ||
+    !Number.isFinite(rawY2)
+  ) {
+    return undefined;
+  }
+  const maxX =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : frame && frame.width > 0
+        ? frame.width
+        : Infinity;
+  const maxY =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : frame && frame.height > 0
+        ? frame.height
+        : Infinity;
+  const clamp = (v: number, hi: number): number =>
+    Number.isFinite(hi) ? Math.max(0, Math.min(hi, v)) : v;
+  const x1 = clamp(rawX1, maxX);
+  const y1 = clamp(rawY1, maxY);
+  const x2 = clamp(rawX2, maxX);
+  const y2 = clamp(rawY2, maxY);
+  if (Math.hypot(x2 - x1, y2 - y1) < 4) {
+    return undefined;
+  }
+  return [x1, y1];
+}
+
+function isDistinctFromPoints(
+  pt: readonly [number, number],
+  existing: readonly (readonly [number, number])[],
+  minDist = NON_AX_DISTINCT_TARGET_MIN_DIST,
+): boolean {
+  for (const prev of existing) {
+    if (Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) < minDist) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
@@ -586,6 +711,12 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepFormArmed = false;
   #fastStepFormTarget: CoalescedFormTarget | undefined;
   #fastStepFormStage: CoalescedFormStage = "init";
+  #fastStepKeyChunkArmed = false;
+  #fastStepNonAxDragArmed = false;
+  #fastStepNonAxDragStarts: Array<readonly [number, number]> = [];
+  #fastStepBaselineContext: ChunkBaselineContext | undefined;
+  #fastStepPrevFrameSeq = -1;
+  #fastStepPrevFrameTs = -1;
   #fastStepLastActionOk = true;
   #fastStepPrevClickAx: AxElementsData | undefined;
   #fastStepPrevClickMetaSeq = -1;
@@ -3326,7 +3457,9 @@ export class LiveSkydiveHost extends EventEmitter {
     const cleaned = stripVoiceFillers(payload);
     if (
       !cleaned ||
-      (isAudioCueEnvelope && isBackgroundMusicHallucinationPartial(cleaned))
+      (isAudioCueEnvelope &&
+        (isBackgroundMusicHallucinationPartial(cleaned) ||
+          isAmbientAudioCueFiller(cleaned)))
     ) {
       return;
     }
@@ -3388,9 +3521,108 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepFormArmed = false;
     this.#fastStepFormTarget = undefined;
     this.#fastStepFormStage = "init";
+    this.#fastStepKeyChunkArmed = false;
+    this.#fastStepNonAxDragArmed = false;
+    this.#fastStepNonAxDragStarts = [];
+    this.#fastStepBaselineContext = undefined;
+    this.#fastStepPrevFrameSeq = this.#fastStepBaselineFrame?.seq ?? -1;
+    this.#fastStepPrevFrameTs =
+      this.#fastStepBaselineFrame?.captureMonotonicMs ??
+      this.#fastStepBaselineFrame?.ts ??
+      -1;
+    const meta = this.#executor.latestFrameMeta;
+    if (meta) {
+      this.#fastStepBaselineContext = {
+        ...(meta.frontmost_bundle_id !== undefined
+          ? { frontmostBundleId: meta.frontmost_bundle_id }
+          : {}),
+        ...(meta.capture_pid !== undefined
+          ? { capturePid: meta.capture_pid }
+          : {}),
+        ...(meta.display_id !== undefined
+          ? { displayId: meta.display_id }
+          : {}),
+      };
+    }
     this.#fastStepLastActionOk = true;
     this.#fastStepPrevClickAx = undefined;
     this.#fastStepPrevClickMetaSeq = -1;
+  }
+
+  #isContextSafeForChunk(frame: LiveFrame | undefined): boolean {
+    if (
+      this.#settings.mode !== "drive" ||
+      this.#privacyHoldActive ||
+      this.#screenSuspended ||
+      this.#composition.secureInput ||
+      frame?.secureInput === true
+    ) {
+      return false;
+    }
+    const meta = this.#executor.latestFrameMeta;
+    if (
+      meta?.secure_input === true ||
+      isProtectedBundleId(meta?.frontmost_bundle_id) ||
+      isProtectedBundleId(meta?.capture_bundle_id) ||
+      isProtectedBundleId(this.#executor.latestAxElements?.target_bundle_id)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  #hasChunkContextChanged(): boolean {
+    const base = this.#fastStepBaselineContext;
+    const meta = this.#executor.latestFrameMeta;
+    if (base && meta) {
+      if (
+        base.frontmostBundleId !== undefined &&
+        meta.frontmost_bundle_id !== undefined &&
+        meta.frontmost_bundle_id !== base.frontmostBundleId
+      ) {
+        return true;
+      }
+      if (
+        base.capturePid !== undefined &&
+        meta.capture_pid !== undefined &&
+        meta.capture_pid !== base.capturePid
+      ) {
+        return true;
+      }
+      if (
+        base.displayId !== undefined &&
+        meta.display_id !== undefined &&
+        meta.display_id !== base.displayId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #isCleanControlKeyChunkContext(
+    frame: LiveFrame | undefined,
+    hasHeldInput: boolean,
+  ): boolean {
+    if (!this.#isContextSafeForChunk(frame) || hasHeldInput) {
+      return false;
+    }
+    const ax = this.#executor.latestAxElements;
+    if (hasDialogAxElement(ax) || hasFocusedEditableAxElement(ax)) {
+      return false;
+    }
+    return true;
+  }
+
+  #isCleanNonAxDragChunkContext(frame: LiveFrame | undefined): boolean {
+    if (
+      this.#customExecutor !== undefined ||
+      frame === undefined ||
+      !this.#isContextSafeForChunk(frame)
+    ) {
+      return false;
+    }
+    return (this.#executor.latestAxElements?.elements.length ?? 0) === 0;
   }
 
   async *#guardedStreamFast(
@@ -3419,6 +3651,11 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#params.fastMaxCoalescedClicks,
     );
     const maxFormSteps = Math.max(maxActions, 4);
+    const maxKeyChunkActions = Math.max(
+      maxActions,
+      CONTROL_KEY_CHUNK_MAX_ACTIONS,
+    );
+    const maxNonAxDrags = Math.max(maxActions, NON_AX_BURST_MAX_DRAGS);
     const maxWaitActions = Math.max(maxActions, 2);
     const maxMoveActions = Math.max(maxActions, 2);
     const maxCanvasActions = Math.max(maxActions, 24);
@@ -3432,6 +3669,22 @@ export class LiveSkydiveHost extends EventEmitter {
     let streamedFormSteps = 0;
     let streamFormEligible = this.#fastStepCoalesceBaseline !== undefined;
     let streamFormStage: CoalescedFormStage = "init";
+    const streamExec = (this.#customExecutor ?? this.#executor) as {
+      readonly hasActiveHeldInput?: boolean;
+      readonly hasHeldInput?: boolean;
+    };
+    const streamExecutorHeld =
+      (streamExec.hasActiveHeldInput ?? streamExec.hasHeldInput) === true;
+    let streamedKeyChunk = 0;
+    let streamKeyChunkEligible = this.#isCleanControlKeyChunkContext(
+      this.#fastStepBaselineFrame,
+      streamExecutorHeld,
+    );
+    let streamedNonAxDrags = 0;
+    let streamNonAxDragEligible = this.#isCleanNonAxDragChunkContext(
+      this.#fastStepBaselineFrame,
+    );
+    const streamNonAxDragStarts: Array<readonly [number, number]> = [];
     let streamedWait = 0;
     let streamedMove = 0;
     let streamedCanvas = 0;
@@ -3477,6 +3730,9 @@ export class LiveSkydiveHost extends EventEmitter {
               : maxWaitActions;
           let allowAsCoalescedClick = false;
           let allowAsFormStep = false;
+          let allowAsKeyChunk = false;
+          let allowAsNonAxDrag = false;
+          let candidateNonAxDragStart: readonly [number, number] | undefined;
           if (
             !isOverlay &&
             !isWait &&
@@ -3544,12 +3800,64 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (!isOverlay && !isWait && !isMove) {
             streamFormEligible = false;
           }
+          if (
+            !allowAsCoalescedClick &&
+            !allowAsFormStep &&
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamedCoalescedClicks === 0 &&
+            streamedFormSteps === 0 &&
+            streamedNonAxDrags === 0 &&
+            streamKeyChunkEligible &&
+            isSafeControlKeyChunkCommand(cmd)
+          ) {
+            allowAsKeyChunk = true;
+            streamNonAxDragEligible = false;
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamKeyChunkEligible = false;
+          }
+          if (
+            !allowAsCoalescedClick &&
+            !allowAsFormStep &&
+            !allowAsKeyChunk &&
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamedKeyChunk === 0 &&
+            streamNonAxDragEligible
+          ) {
+            const startPt = getNonZeroDragStartPoint(
+              cmd,
+              this.#fastStepBaselineFrame,
+              this.#resolveEffectiveCoordinateSpace(),
+            );
+            if (
+              startPt &&
+              isDistinctFromPoints(startPt, streamNonAxDragStarts)
+            ) {
+              allowAsNonAxDrag = true;
+              candidateNonAxDragStart = startPt;
+            } else {
+              streamNonAxDragEligible = false;
+            }
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamNonAxDragEligible = false;
+          }
           const effectiveGuiCap =
             allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
               ? maxCoalescedClicks
               : allowAsFormStep && streamedGui === streamedFormSteps
                 ? maxFormSteps
-                : maxActions;
+                : allowAsKeyChunk && streamedGui === streamedKeyChunk
+                  ? maxKeyChunkActions
+                  : allowAsNonAxDrag && streamedGui === streamedNonAxDrags
+                    ? maxNonAxDrags
+                    : maxActions;
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
             : isWait
@@ -3589,6 +3897,13 @@ export class LiveSkydiveHost extends EventEmitter {
             }
             if (allowAsFormStep) {
               streamedFormSteps += 1;
+            }
+            if (allowAsKeyChunk) {
+              streamedKeyChunk += 1;
+            }
+            if (allowAsNonAxDrag && candidateNonAxDragStart) {
+              streamedNonAxDrags += 1;
+              streamNonAxDragStarts.push(candidateNonAxDragStart);
             }
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
@@ -4094,6 +4409,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor & {
+    readonly hasActiveHeldInput: boolean;
     readonly hasHeldInput: boolean;
     readonly isMouseHeld: boolean;
     hasHighConfidenceAxHit(
@@ -4102,6 +4418,7 @@ export class LiveSkydiveHost extends EventEmitter {
     ): boolean;
   } {
     const ext = baseExecutor as LiveExecutor & {
+      readonly hasActiveHeldInput?: boolean;
       readonly hasHeldInput?: boolean;
       readonly isMouseHeld?: boolean;
       hasHighConfidenceAxHit?: (
@@ -4110,6 +4427,9 @@ export class LiveSkydiveHost extends EventEmitter {
       ) => boolean;
     };
     return {
+      get hasActiveHeldInput(): boolean {
+        return (ext.hasActiveHeldInput ?? ext.hasHeldInput) === true;
+      },
       get hasHeldInput(): boolean {
         return ext.hasHeldInput === true;
       },
@@ -4183,12 +4503,31 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#params.fastMaxCoalescedClicks,
           );
           const maxFormCap = Math.max(maxCap, 4);
+          const maxKeyChunkCap = Math.max(
+            maxCap,
+            CONTROL_KEY_CHUNK_MAX_ACTIONS,
+          );
+          const maxNonAxDragCap = Math.max(maxCap, NON_AX_BURST_MAX_DRAGS);
           const maxMoveCap = Math.max(maxCap, 2);
           const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
           let coalescedTarget: CoalescedButtonTarget | undefined;
           let formTarget: CoalescedFormTarget | undefined;
           let nextFormStage: CoalescedFormStage | undefined;
+          let allowExecKeyChunk = false;
+          let execNonAxDragStart: readonly [number, number] | undefined;
+          const activeChunkFrame = frame ?? this.#fastStepBaselineFrame;
+          const contextChanged =
+            this.#fastStepActionCount > 0 && this.#hasChunkContextChanged();
+          const allowKeyChunkExec =
+            !contextChanged &&
+            this.#isCleanControlKeyChunkContext(
+              activeChunkFrame,
+              (ext.hasActiveHeldInput ?? ext.hasHeldInput) === true,
+            );
+          const allowNonAxVisualExec =
+            !contextChanged &&
+            this.#isCleanNonAxDragChunkContext(activeChunkFrame);
           if (
             !isOverlay &&
             !isMove &&
@@ -4238,6 +4577,53 @@ export class LiveSkydiveHost extends EventEmitter {
               }
             }
           }
+          if (
+            allowKeyChunkExec &&
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            coalescedTarget === undefined &&
+            formTarget === undefined &&
+            nextFormStage === undefined &&
+            !this.#fastStepCoalesceArmed &&
+            !this.#fastStepFormArmed &&
+            (this.#fastStepActionCount === 0 || this.#fastStepKeyChunkArmed)
+          ) {
+            if (isSafeControlKeyChunkCommand(cmd)) {
+              allowExecKeyChunk = true;
+            } else if (this.#fastStepActionCount > 0) {
+              this.#fastStepKeyChunkArmed = false;
+            }
+          } else if (this.#fastStepActionCount > 0) {
+            this.#fastStepKeyChunkArmed = false;
+          }
+          if (
+            allowNonAxVisualExec &&
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            !allowExecKeyChunk &&
+            !this.#fastStepKeyChunkArmed &&
+            (this.#fastStepActionCount === 0 || this.#fastStepNonAxDragArmed)
+          ) {
+            const startPt = getNonZeroDragStartPoint(
+              cmd,
+              activeChunkFrame,
+              this.#resolveEffectiveCoordinateSpace(),
+            );
+            if (
+              startPt &&
+              isDistinctFromPoints(startPt, this.#fastStepNonAxDragStarts)
+            ) {
+              execNonAxDragStart = startPt;
+            } else if (this.#fastStepActionCount > 0) {
+              this.#fastStepNonAxDragArmed = false;
+            }
+          } else if (this.#fastStepActionCount > 0) {
+            this.#fastStepNonAxDragArmed = false;
+          }
           const effectiveActionCap =
             coalescedTarget !== undefined &&
             (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
@@ -4245,7 +4631,15 @@ export class LiveSkydiveHost extends EventEmitter {
               : (formTarget !== undefined && this.#fastStepActionCount === 0) ||
                   (this.#fastStepFormArmed && nextFormStage !== undefined)
                 ? maxFormCap
-                : maxCap;
+                : allowExecKeyChunk &&
+                    (this.#fastStepActionCount === 0 ||
+                      this.#fastStepKeyChunkArmed)
+                  ? maxKeyChunkCap
+                  : execNonAxDragStart !== undefined &&
+                      (this.#fastStepActionCount === 0 ||
+                        this.#fastStepNonAxDragArmed)
+                    ? maxNonAxDragCap
+                    : maxCap;
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
             preemptReason = "step_preempted";
@@ -4275,7 +4669,10 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (
             this.#fastStepActionCount > 0 &&
             !this.#fastStepLastActionOk &&
-            (this.#fastStepCoalesceArmed || this.#fastStepFormArmed)
+            (this.#fastStepCoalesceArmed ||
+              this.#fastStepFormArmed ||
+              this.#fastStepKeyChunkArmed ||
+              this.#fastStepNonAxDragArmed)
           ) {
             preemptReason = "prior_action_failed";
           } else if (
@@ -4332,17 +4729,83 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (
             this.#fastStepActionCount > 0 &&
             cmd.kind === "gui" &&
-            this.#params.fastBurstVisualPreemptRatio > 0
+            (this.#params.fastBurstVisualPreemptRatio > 0 ||
+              this.#fastStepNonAxDragArmed ||
+              (this.#fastStepKeyChunkArmed &&
+                this.#fastStepBaselineFrame !== undefined))
           ) {
-            const latest = this.#frameStore.latest();
             const baseline = this.#fastStepBaselineFrame;
-            if (latest && baseline && latest.seq !== baseline.seq) {
-              const diff = this.#frameStore.diffRatio(
-                baseline.jpeg,
-                latest.jpeg,
+            const isChunkActive =
+              this.#fastStepNonAxDragArmed || this.#fastStepKeyChunkArmed;
+            const threshold =
+              this.#params.fastBurstVisualPreemptRatio > 0
+                ? isChunkActive
+                  ? Math.min(
+                      this.#params.fastBurstVisualPreemptRatio,
+                      NON_AX_BURST_VISUAL_PREEMPT_RATIO,
+                    )
+                  : this.#params.fastBurstVisualPreemptRatio
+                : NON_AX_BURST_VISUAL_PREEMPT_RATIO;
+            const requiresFreshFrame =
+              this.#fastStepNonAxDragArmed ||
+              (this.#fastStepKeyChunkArmed &&
+                this.#customExecutor === undefined &&
+                baseline !== undefined);
+            if (requiresFreshFrame && baseline !== undefined) {
+              const budgetMs = Math.min(
+                CHUNK_FRESH_FRAME_WAIT_CAP_MS,
+                Math.max(80, this.#params.postActionFreshTimeoutMs),
               );
-              if (diff >= this.#params.fastBurstVisualPreemptRatio) {
-                preemptReason = "visual_change";
+              const freshRes = await this.#frameStore.waitFresh(
+                this.#fastStepPrevFrameTs >= 0
+                  ? this.#fastStepPrevFrameTs
+                  : (baseline.captureMonotonicMs ?? baseline.ts),
+                budgetMs,
+              );
+              if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
+                preemptReason = "live_speech_interrupt";
+              } else if (
+                !this.#isContextSafeForChunk(freshRes.frame) ||
+                this.#hasChunkContextChanged() ||
+                (this.#fastStepNonAxDragArmed &&
+                  !this.#isCleanNonAxDragChunkContext(freshRes.frame)) ||
+                (this.#fastStepKeyChunkArmed &&
+                  !this.#isCleanControlKeyChunkContext(
+                    freshRes.frame,
+                    (ext.hasActiveHeldInput ?? ext.hasHeldInput) === true,
+                  ))
+              ) {
+                preemptReason = "context_changed";
+              } else if (
+                !freshRes.fresh ||
+                !freshRes.frame ||
+                (freshRes.frame.seq <= this.#fastStepPrevFrameSeq &&
+                  !(
+                    this.#fastStepPrevClickMetaSeq >= 0 &&
+                    (this.#executor.latestFrameMeta?.seq ?? -1) >
+                      this.#fastStepPrevClickMetaSeq
+                  ))
+              ) {
+                preemptReason = "stale_frame_timeout";
+              } else {
+                const diff = this.#frameStore.diffRatio(
+                  baseline.jpeg,
+                  freshRes.frame.jpeg,
+                );
+                if (diff >= threshold) {
+                  preemptReason = "visual_change";
+                }
+              }
+            } else {
+              const latest = this.#frameStore.latest();
+              if (latest && baseline && latest.seq !== baseline.seq) {
+                const diff = this.#frameStore.diffRatio(
+                  baseline.jpeg,
+                  latest.jpeg,
+                );
+                if (diff >= threshold) {
+                  preemptReason = "visual_change";
+                }
               }
             }
           }
@@ -4427,9 +4890,39 @@ export class LiveSkydiveHost extends EventEmitter {
               this.#fastStepFormArmed = false;
               this.#fastStepFormTarget = undefined;
             }
+            if (
+              this.#fastStepActionCount === 0 &&
+              allowExecKeyChunk &&
+              coalescedTarget === undefined &&
+              formTarget === undefined
+            ) {
+              this.#fastStepKeyChunkArmed = true;
+            } else if (!allowExecKeyChunk) {
+              this.#fastStepKeyChunkArmed = false;
+            }
+            if (
+              this.#fastStepActionCount === 0 &&
+              execNonAxDragStart !== undefined &&
+              coalescedTarget === undefined &&
+              formTarget === undefined &&
+              !allowExecKeyChunk
+            ) {
+              this.#fastStepNonAxDragArmed = true;
+              this.#fastStepNonAxDragStarts = [execNonAxDragStart];
+            } else if (this.#fastStepNonAxDragArmed && execNonAxDragStart) {
+              this.#fastStepNonAxDragStarts.push(execNonAxDragStart);
+            } else {
+              this.#fastStepNonAxDragArmed = false;
+            }
             this.#fastStepPrevClickAx = this.#executor.latestAxElements;
             this.#fastStepPrevClickMetaSeq =
               this.#executor.latestFrameMeta?.seq ?? -1;
+            const preExecFrame = this.#frameStore.latest();
+            if (preExecFrame) {
+              this.#fastStepPrevFrameSeq = preExecFrame.seq;
+              this.#fastStepPrevFrameTs =
+                preExecFrame.captureMonotonicMs ?? preExecFrame.ts;
+            }
             this.#fastStepActionCount += 1;
           }
           this.#fastStepInFlightActions += 1;

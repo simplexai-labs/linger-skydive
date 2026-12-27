@@ -23,10 +23,7 @@ import {
 import type { AccountDatabase } from "../storage/account-database.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveLoop, type LiveLoopOptions } from "./loop.js";
-import type {
-  LiveModelCallMetrics,
-  SkydivePriority,
-} from "./model-client.js";
+import type { LiveModelCallMetrics, SkydivePriority } from "./model-client.js";
 import type { LiveTargetOs } from "./prompts.js";
 import type {
   LiveActionResult,
@@ -47,7 +44,10 @@ export class BackgroundPhysicalLockError extends Error {
   readonly code = "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN";
   readonly sessionId: string;
 
-  constructor(sessionId: string, detail = "Background worker cannot acquire physical desktop lease") {
+  constructor(
+    sessionId: string,
+    detail = "Background worker cannot acquire physical desktop lease",
+  ) {
     super(`BACKGROUND_PHYSICAL_LOCK_FORBIDDEN (${sessionId}): ${detail}`);
     this.name = "BackgroundPhysicalLockError";
     this.sessionId = sessionId;
@@ -78,7 +78,9 @@ export interface DualTrackTaskResult {
   readonly workerKind?: BackgroundWorkerKind;
   readonly priority: SkydivePriority;
   readonly event: LiveTaskCompletedEvent;
-  readonly ledgerMessages: readonly ReturnType<LiveLoop["ledger"]["messages"]>[number][];
+  readonly ledgerMessages: readonly ReturnType<
+    LiveLoop["ledger"]["messages"]
+  >[number][];
   readonly metrics: DualTrackSessionMetrics;
 }
 
@@ -288,7 +290,7 @@ export class DualTrackScheduler {
       cacheHitRatio: stats.cacheHitRatio,
       ledgerMessages: stats.messages,
       ledgerPrefixEpoch: stats.prefixEpoch,
-      ...(rec.loop.lastCallMetrics ?? rec.lastCallMetrics
+      ...((rec.loop.lastCallMetrics ?? rec.lastCallMetrics)
         ? { lastCallMetrics: rec.loop.lastCallMetrics ?? rec.lastCallMetrics }
         : {}),
     };
@@ -339,7 +341,10 @@ export class DualTrackScheduler {
     | { readonly ok: true; readonly lease: DesktopActuatorLease }
     | {
         readonly ok: false;
-        readonly code: "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN" | "FOREGROUND_LEASE_HELD" | "SCHEDULER_CLOSED";
+        readonly code:
+          | "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN"
+          | "FOREGROUND_LEASE_HELD"
+          | "SCHEDULER_CLOSED";
         readonly error: string;
       } {
     if (this.#closed) {
@@ -398,7 +403,10 @@ export class DualTrackScheduler {
   }
 
   releasePhysicalLease(sessionId: string): boolean {
-    if (this.#foregroundLease && this.#foregroundLease.leaseId === `fg-${sessionId}`) {
+    if (
+      this.#foregroundLease &&
+      this.#foregroundLease.leaseId === `fg-${sessionId}`
+    ) {
       const released = this.#leaseManager.release(
         this.#foregroundLease.leaseId,
         this.#foregroundLease.epoch,
@@ -438,7 +446,8 @@ export class DualTrackScheduler {
       throw new Error("DualTrackScheduler is closed");
     }
 
-    const sessionId = input.sessionId?.trim() || `fg_${randomUUID().slice(0, 12)}`;
+    const sessionId =
+      input.sessionId?.trim() || `fg_${randomUUID().slice(0, 12)}`;
     const executor = input.executor ?? this.#defaultForegroundExecutor;
     const frames = input.frames ?? this.#defaultForegroundFrames;
     if (!executor || !frames) {
@@ -479,7 +488,9 @@ export class DualTrackScheduler {
         sessionId,
         priority: "foreground",
         trackKind: "foreground_desktop",
-        ...(input.os ?? this.#defaultOs ? { os: input.os ?? this.#defaultOs } : {}),
+        ...((input.os ?? this.#defaultOs)
+          ? { os: input.os ?? this.#defaultOs }
+          : {}),
         ...(input.systemPrompt !== undefined
           ? { systemPrompt: input.systemPrompt }
           : {}),
@@ -654,7 +665,8 @@ export class DualTrackScheduler {
     input: BackgroundWorkerTaskInput,
   ): Promise<DualTrackTaskResult> {
     const sessionId =
-      input.sessionId?.trim() || `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
+      input.sessionId?.trim() ||
+      `bg_${input.workerKind}_${randomUUID().slice(0, 10)}`;
     if (
       sessionId === this.#foregroundSessionId ||
       this.#sessions.get(sessionId)?.track === "foreground"
@@ -695,7 +707,9 @@ export class DualTrackScheduler {
         priority: "background",
         trackKind: "background_headless",
         aotIdleCompaction: false,
-        ...(input.os ?? this.#defaultOs ? { os: input.os ?? this.#defaultOs } : {}),
+        ...((input.os ?? this.#defaultOs)
+          ? { os: input.os ?? this.#defaultOs }
+          : {}),
         ...(input.systemPrompt !== undefined
           ? { systemPrompt: input.systemPrompt }
           : {}),
@@ -890,6 +904,12 @@ export class DualTrackScheduler {
       }
     };
     return {
+      get hasActiveHeldInput(): boolean {
+        return (
+          (binding.executor.hasActiveHeldInput ??
+            binding.executor.hasHeldInput) === true
+        );
+      },
       get hasHeldInput(): boolean {
         return binding.executor.hasHeldInput === true;
       },
@@ -932,6 +952,12 @@ export class DualTrackScheduler {
   ): LiveExecutor {
     const clock = this.#clock;
     return {
+      get hasActiveHeldInput(): boolean {
+        return (
+          (binding.executor.hasActiveHeldInput ??
+            binding.executor.hasHeldInput) === true
+        );
+      },
       get hasHeldInput(): boolean {
         return binding.executor.hasHeldInput === true;
       },

@@ -154,7 +154,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   waitFrameCoalesceMs: 180,
   waitStreamingObserveMs: 550,
   maxConsecutiveWaitSteps: 8,
-  maxConsecutiveWaitStepsWithMotion: 16,
+  maxConsecutiveWaitStepsWithMotion: 8,
 
   finalVoiceFrameReuseMs: 2000,
   finalVoiceFrameReuseMaxDiff: 0.015,
