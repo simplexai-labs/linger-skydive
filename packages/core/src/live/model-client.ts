@@ -50,10 +50,7 @@ import type {
 } from "./types.js";
 
 export type SkydiveSettings = Partial<SkydiveSettingsState>;
-export type LiveWireProtocol =
-  | "openai-chat"
-  | "openai-responses"
-  | "anthropic";
+export type LiveWireProtocol = "openai-chat" | "openai-responses" | "anthropic";
 
 export interface ResolveLiveModelConfigInput {
   readonly adapterConfig?: ModelAdapterConfig;
@@ -219,6 +216,10 @@ export interface LiveModelCallMetrics {
 export interface LiveModelCallOptions {
   readonly priority?: SkydivePriority;
   readonly sessionId?: string;
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+  /** Marks auxiliary single-shot calls (e.g. ROI crops) so host guards skip outer preemption reset. */
+  readonly auxiliary?: boolean;
   readonly onMetrics?: (metrics: LiveModelCallMetrics) => void;
   readonly onContextOverflow?: ContextOverflowRecoveryHandler;
 }
@@ -333,6 +334,7 @@ interface CallMetricsState {
   finishReason?: string;
   readonly priority: SkydivePriority;
   readonly sessionId: string;
+  readonly temperatureOverride?: number;
   readonly onContextOverflow?: ContextOverflowRecoveryHandler;
   startedAt: number;
 }
@@ -378,7 +380,9 @@ function normalizeBaseUrl(raw: string | undefined): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
-function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean {
+function messagesContainImageDataUrl(
+  messages: readonly ChatMessage[],
+): boolean {
   for (const msg of messages) {
     if (typeof msg.content === "string") continue;
     for (const part of msg.content) {
@@ -449,7 +453,11 @@ export function isLocalOrPrivateLanBaseUrl(baseUrl: string): boolean {
     ) {
       return true;
     }
-    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+    if (
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd")
+    ) {
       return host.includes(":");
     }
     const ipv4 = host.split(".");
@@ -1051,6 +1059,7 @@ function messagesToPlannerTurnInput(
   params: LiveParams,
   onUsage: (usage: ModelTurnUsage) => void,
   signal: AbortSignal,
+  maxTokensOverride?: number,
 ): PlannerTurnInput {
   let systemPrompt: string | undefined;
   const nonSystem: ChatMessage[] = [];
@@ -1099,11 +1108,12 @@ function messagesToPlannerTurnInput(
     ...(frameJpeg ? { frameJpeg, requiresVision: true } : {}),
     ...(history.length > 0 ? { history } : {}),
     maxOutputTokens:
-      gear === "prefill"
+      maxTokensOverride ??
+      (gear === "prefill"
         ? 1
         : gear === "slow"
           ? params.slowMaxTokens
-          : params.fastMaxTokens,
+          : params.fastMaxTokens),
     enableThinking: gear === "slow",
     ...(gear === "slow"
       ? {
@@ -1454,7 +1464,7 @@ export class LiveModelClient implements LiveModel {
               messages,
               "fast",
               signal,
-              undefined,
+              options?.maxTokens,
               callState,
             )) {
               if (chunk.contentDelta.length > 0) {
@@ -1463,7 +1473,10 @@ export class LiveModelClient implements LiveModel {
                   if (!recordedVisibleTtft && visible.trim().length > 0) {
                     client.#recordCallTtft(
                       callState,
-                      Math.max(0, Math.round(client.#clock() - callState.startedAt)),
+                      Math.max(
+                        0,
+                        Math.round(client.#clock() - callState.startedAt),
+                      ),
                     );
                     recordedVisibleTtft = true;
                   }
@@ -1477,7 +1490,10 @@ export class LiveModelClient implements LiveModel {
               if (!recordedVisibleTtft && tail.trim().length > 0) {
                 client.#recordCallTtft(
                   callState,
-                  Math.max(0, Math.round(client.#clock() - callState.startedAt)),
+                  Math.max(
+                    0,
+                    Math.round(client.#clock() - callState.startedAt),
+                  ),
                 );
                 recordedVisibleTtft = true;
               }
@@ -1936,7 +1952,10 @@ export class LiveModelClient implements LiveModel {
       (jpegBytes.byteLength > 0
         ? `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`
         : undefined);
-    if (!canUseShm && (!inlineDataUrl || inlineDataUrl.length > MAX_PREENCODE_DATA_URL_BYTES)) {
+    if (
+      !canUseShm &&
+      (!inlineDataUrl || inlineDataUrl.length > MAX_PREENCODE_DATA_URL_BYTES)
+    ) {
       return { ok: false, status: "skipped_too_large" };
     }
 
@@ -2002,7 +2021,11 @@ export class LiveModelClient implements LiveModel {
         ) {
           res = await postPreencode(inlineDataUrl, false);
         } else {
-          return { ok: false, status: "circuit_broken", httpStatus: res.status };
+          return {
+            ok: false,
+            status: "circuit_broken",
+            httpStatus: res.status,
+          };
         }
       }
 
@@ -2120,6 +2143,10 @@ export class LiveModelClient implements LiveModel {
       priority: options?.priority ?? fallbackPriority,
       sessionId:
         sanitizeLiveAsciiHeaderField(options?.sessionId) || this.#sessionId,
+      ...(options?.temperature !== undefined &&
+      Number.isFinite(options.temperature)
+        ? { temperatureOverride: options.temperature }
+        : {}),
       ...(options?.onContextOverflow
         ? { onContextOverflow: options.onContextOverflow }
         : {}),
@@ -2374,7 +2401,10 @@ export class LiveModelClient implements LiveModel {
         }
         if (imgUrl.url.startsWith("vision_shm://")) {
           active = true;
-          if (imgUrl.vision_shm === undefined && imgUrl.blob_key === undefined) {
+          if (
+            imgUrl.vision_shm === undefined &&
+            imgUrl.blob_key === undefined
+          ) {
             return part;
           }
           msgChanged = true;
@@ -2634,6 +2664,7 @@ export class LiveModelClient implements LiveModel {
     forceUnitTemperature = false,
     maxTokensOverride?: number,
     omitPreserveThinking = false,
+    temperatureOverride?: number,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -2676,9 +2707,11 @@ export class LiveModelClient implements LiveModel {
       anthropicSlowUnitTemp;
     const temperature = requiresUnitTemp
       ? 1.0
-      : isSlowTemplate
-        ? this.#params.slowTemperature
-        : this.#params.fastTemperature;
+      : temperatureOverride !== undefined
+        ? temperatureOverride
+        : isSlowTemplate
+          ? this.#params.slowTemperature
+          : this.#params.fastTemperature;
 
     const body: Record<string, unknown> = {
       model: cfg.model,
@@ -2754,6 +2787,7 @@ export class LiveModelClient implements LiveModel {
             : gear,
         signal,
         callState,
+        maxTokensOverride,
       );
       return;
     }
@@ -2795,6 +2829,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "prefill",
     signal: AbortSignal,
     callState: CallMetricsState,
+    maxTokensOverride?: number,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -2828,6 +2863,7 @@ export class LiveModelClient implements LiveModel {
         }
       },
       signal,
+      maxTokensOverride,
     );
 
     if (gear === "slow") {
@@ -2886,6 +2922,7 @@ export class LiveModelClient implements LiveModel {
     omitTemperature: boolean,
     maxTokensOverride?: number,
     omitCacheControl = false,
+    temperatureOverride?: number,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
@@ -2895,9 +2932,12 @@ export class LiveModelClient implements LiveModel {
         : gear === "slow"
           ? this.#params.slowMaxTokens
           : this.#params.fastMaxTokens);
-    const temperature = isSlowTemplate
-      ? this.#params.slowTemperature
-      : this.#params.fastTemperature;
+    const temperature =
+      temperatureOverride !== undefined
+        ? temperatureOverride
+        : isSlowTemplate
+          ? this.#params.slowTemperature
+          : this.#params.fastTemperature;
 
     const systemBlocks: string[] = [];
     const converted: Array<{
@@ -3070,6 +3110,7 @@ export class LiveModelClient implements LiveModel {
         omitTemperature,
         maxTokensOverride,
         omitCacheControl,
+        callState.temperatureOverride,
       );
       resetIdleTimer();
       let response = await fetchFn(url, {
@@ -3108,6 +3149,7 @@ export class LiveModelClient implements LiveModel {
                 omitTemperature,
                 maxTokensOverride,
                 omitCacheControl,
+                callState.temperatureOverride,
               );
               resetIdleTimer();
               response = await fetchFn(url, {
@@ -3127,7 +3169,8 @@ export class LiveModelClient implements LiveModel {
           );
         }
 
-        const rejectTemp = "temperature" in body && /temperature/i.test(errText);
+        const rejectTemp =
+          "temperature" in body && /temperature/i.test(errText);
         const rejectCacheControl: boolean =
           !omitCacheControl && /cache_control/i.test(errText);
         if (!rejectTemp && !rejectCacheControl) {
@@ -3146,6 +3189,7 @@ export class LiveModelClient implements LiveModel {
           omitTemperature,
           maxTokensOverride,
           omitCacheControl,
+          callState.temperatureOverride,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
@@ -3364,6 +3408,7 @@ export class LiveModelClient implements LiveModel {
     omitTemperature: boolean,
     omitStore: boolean,
     maxTokensOverride?: number,
+    temperatureOverride?: number,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const rawMaxTokens =
@@ -3375,9 +3420,12 @@ export class LiveModelClient implements LiveModel {
           : this.#params.fastMaxTokens);
     // OpenAI `/responses` enforces `max_output_tokens >= 16`.
     const maxOutputTokens = Math.max(16, rawMaxTokens);
-    const temperature = isSlowTemplate
-      ? this.#params.slowTemperature
-      : this.#params.fastTemperature;
+    const temperature =
+      temperatureOverride !== undefined
+        ? temperatureOverride
+        : isSlowTemplate
+          ? this.#params.slowTemperature
+          : this.#params.fastTemperature;
     const endpointKey = this.#endpointKey(cfg);
     const skipReasoning =
       omitReasoning ||
@@ -3531,10 +3579,7 @@ export class LiveModelClient implements LiveModel {
         for (const item of respObj.output) {
           if (typeof item !== "object" || item === null) continue;
           const outItem = item as Record<string, unknown>;
-          if (
-            outItem.type === "reasoning" &&
-            Array.isArray(outItem.summary)
-          ) {
+          if (outItem.type === "reasoning" && Array.isArray(outItem.summary)) {
             for (const s of outItem.summary) {
               if (
                 typeof s === "object" &&
@@ -3607,6 +3652,7 @@ export class LiveModelClient implements LiveModel {
         omitTemperature,
         omitStore,
         maxTokensOverride,
+        callState.temperatureOverride,
       );
 
       resetIdleTimer();
@@ -3648,6 +3694,7 @@ export class LiveModelClient implements LiveModel {
                 omitTemperature,
                 omitStore,
                 maxTokensOverride,
+                callState.temperatureOverride,
               );
               resetIdleTimer();
               response = await fetchFn(url, {
@@ -3668,11 +3715,12 @@ export class LiveModelClient implements LiveModel {
         }
         const rejectTemperature =
           "temperature" in currentBody && /temperature/i.test(errText);
-        const rejectStore = "store" in currentBody && /\bstore\b/i.test(errText);
+        const rejectStore =
+          "store" in currentBody && /\bstore\b/i.test(errText);
         const rejectTextFormat =
           "text" in currentBody &&
-          (/\btext\b|json_object|format/i.test(errText) &&
-            !/reasoning/i.test(errText));
+          /\btext\b|json_object|format/i.test(errText) &&
+          !/reasoning/i.test(errText);
         const rejectReasoning =
           "reasoning" in currentBody &&
           (/reasoning|effort|unsupported_value|unsupported_parameter/i.test(
@@ -3720,6 +3768,7 @@ export class LiveModelClient implements LiveModel {
           omitTemperature,
           omitStore,
           maxTokensOverride,
+          callState.temperatureOverride,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
@@ -3777,7 +3826,7 @@ export class LiveModelClient implements LiveModel {
         }
 
         const evtType =
-          typeof parsed.type === "string" ? parsed.type : evt.event ?? "";
+          typeof parsed.type === "string" ? parsed.type : (evt.event ?? "");
 
         if (
           evtType === "error" ||
@@ -3862,7 +3911,10 @@ export class LiveModelClient implements LiveModel {
         }
 
         // Non-SSE buffered JSON response fallback (`{ id: "resp_...", output: [...] }`):
-        if (Array.isArray(parsed.output) || typeof parsed.output_text === "string") {
+        if (
+          Array.isArray(parsed.output) ||
+          typeof parsed.output_text === "string"
+        ) {
           recordResponsesUsage(parsed.usage);
           if (typeof parsed.status === "string") {
             this.#recordCallFinishReason(callState, parsed.status);
@@ -4012,6 +4064,7 @@ export class LiveModelClient implements LiveModel {
         forceUnitTemperature,
         maxTokensOverride,
         omitPreserveThinking,
+        callState.temperatureOverride,
       );
 
       resetIdleTimer();
@@ -4060,6 +4113,7 @@ export class LiveModelClient implements LiveModel {
             forceUnitTemperature,
             maxTokensOverride,
             omitPreserveThinking,
+            callState.temperatureOverride,
           );
           resetIdleTimer();
           response = await fetchFn(url, {
@@ -4127,6 +4181,7 @@ export class LiveModelClient implements LiveModel {
           forceUnitTemperature,
           maxTokensOverride,
           omitPreserveThinking,
+          callState.temperatureOverride,
         );
         resetIdleTimer();
         response = await fetchFn(url, {
@@ -4191,6 +4246,7 @@ export class LiveModelClient implements LiveModel {
                 forceUnitTemperature,
                 maxTokensOverride,
                 omitPreserveThinking,
+                callState.temperatureOverride,
               );
               resetIdleTimer();
               response = await fetchFn(url, {
@@ -4322,6 +4378,7 @@ export class LiveModelClient implements LiveModel {
           forceUnitTemperature,
           maxTokensOverride,
           omitPreserveThinking,
+          callState.temperatureOverride,
         );
         resetIdleTimer();
         response = await fetchFn(url, {

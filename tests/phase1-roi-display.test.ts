@@ -15,9 +15,13 @@ import { LiveLedger } from "../packages/core/src/live/ledger.js";
 import {
   clampRoiRectToBounds,
   computeRoi512Plan,
+  extractRoiTargetObjective,
   LiveFrameStore,
+  parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
+  selectRoiZoomProfile,
   shouldTriggerConditional4KRoiZoom,
+  shouldTriggerHighResQuadrantRescue,
 } from "../packages/core/src/live/frames.js";
 import { parseLiveCommand } from "../packages/core/src/live/grammar.js";
 import { LiveLoop } from "../packages/core/src/live/loop.js";
@@ -319,13 +323,114 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(await runFastCount(frame4k, true)).toBe(1);
   });
 
-  it("runs a single 512x512 1:1 native ROI pass on gated 4K non-AX targets and falls back safely on Stage-2 divergence or refusal", async () => {
+  it("runs a hint-free multi-hop Zoom Consistency Router (768->512 on 4K, 512->512 on downscaled 1080p) and falls back safely on divergence or refusal", async () => {
+    const frame1280 = make4KOr1080pFrame({
+      width: 1280,
+      height: 720,
+      sourceWidth: 1280,
+      sourceHeight: 720,
+    });
+    const frame1080Downscaled = make4KOr1080pFrame({
+      width: 1280,
+      height: 720,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    });
     const frame4k = make4KOr1080pFrame({
       width: 1280,
       height: 720,
       sourceWidth: 3840,
       sourceHeight: 2160,
     });
+    const clickCmd = parseLiveCommand("click 500 500")!;
+    // Non-downscaled 1280x720 (CapBench / Arena) stays strictly disabled (0ms overhead).
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: clickCmd,
+        frame: frame1280,
+        hasHighConfidenceAxHit: false,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+      }),
+    ).toBe(false);
+    // Low-res thumbnail/mock frames (< 640px edge or <= 1600px source) never trigger false ROI zoom.
+    const frameThumb = make4KOr1080pFrame({
+      width: 160,
+      height: 90,
+      sourceWidth: 1440,
+      sourceHeight: 900,
+    });
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: clickCmd,
+        frame: frameThumb,
+        hasHighConfidenceAxHit: false,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+      }),
+    ).toBe(false);
+    // Downscaled 1920x1080 -> 1280x720 triggers 512->512 when AX hit is absent, skipped when AX hit exists.
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: clickCmd,
+        frame: frame1080Downscaled,
+        hasHighConfidenceAxHit: false,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: clickCmd,
+        frame: frame1080Downscaled,
+        hasHighConfidenceAxHit: true,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+      }),
+    ).toBe(false);
+    expect(selectRoiZoomProfile(frame1080Downscaled).initialCropSize).toBe(512);
+    expect(selectRoiZoomProfile(frame4k).initialCropSize).toBe(768);
+    expect(selectRoiZoomProfile(frame4k).refineCropSize).toBe(512);
+
+    expect(
+      extractRoiTargetObjective(
+        "Single-screen check: do not click if missing.\nTarget request: Click the Export button",
+      ),
+    ).toBe("Click the Export button");
+    expect(
+      extractRoiTargetObjective(
+        "Target: Click Save\nNote: confirm | Live user updates: Click Cancel instead",
+      ),
+    ).toBe("Click Save | Live user updates: Click Cancel instead");
+    expect(parseRoiRefinementFallback("click [494, 341]", 1000, 1000)).toEqual({
+      kind: "point",
+      x: 494,
+      y: 341,
+    });
+    expect(parseRoiRefinementFallback("464 466", 1000, 1000)).toEqual({
+      kind: "point",
+      x: 464,
+      y: 466,
+    });
+    expect(parseRoiRefinementFallback("X 566 Y 497", 1000, 1000)).toEqual({
+      kind: "point",
+      x: 566,
+      y: 497,
+    });
+    expect(
+      parseRoiRefinementFallback("0.52, 0.48", 1000, 1000),
+    ).toBeUndefined();
+    expect(parseRoiRefinementFallback("noop", 1000, 1000)).toEqual({
+      kind: "noop",
+    });
+    expect(
+      parseRoiRefinementFallback("Click the 66.7 % button", 1000, 1000),
+    ).toBeUndefined();
+
     const plan = computeRoi512Plan({
       frame: frame4k,
       coarseX: 500,
@@ -333,6 +438,14 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       coordinateSpace: "norm1000",
     });
     expect(plan.sourcePixelRect).toEqual([1664, 824, 512, 512]);
+    const plan768 = computeRoi512Plan({
+      frame: frame4k,
+      coarseX: 500,
+      coarseY: 500,
+      coordinateSpace: "norm1000",
+      cropSize: 768,
+    });
+    expect(plan768.sourcePixelRect).toEqual([1536, 696, 768, 768]);
 
     // Direct consistency metric math check
     const accepted = resolveRoiConsistencyRefinement({
@@ -365,10 +478,14 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(diverged.x).toBe(500);
     expect(diverged.y).toBe(500);
 
-    const runWithStage2Line = async (stage2Line: string) => {
+    const runWithStage2Lines = async (
+      stage2Lines: readonly string[],
+      frame: LiveFrame = frame4k,
+    ) => {
       const fastPrompts: ChatMessage[][] = [];
+      const inspectRects: Array<readonly [number, number, number, number]> = [];
       const dispatched: LiveCommand[] = [];
-      let inspectCalls = 0;
+      let stage2Idx = 0;
       const loop = new LiveLoop({
         model: {
           async *streamFast(msgs) {
@@ -376,7 +493,10 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
             if (fastPrompts.length === 1) {
               yield 'click 500 500\ndone "coarse"\n';
             } else {
-              yield stage2Line;
+              const line =
+                stage2Lines[Math.min(stage2Idx, stage2Lines.length - 1)]!;
+              stage2Idx += 1;
+              yield line;
             }
           },
           async completeSlow(): Promise<LiveSlowCompletion> {
@@ -404,12 +524,11 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
             return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
           },
         },
-        frames: new StaticFrameSource(frame4k),
+        frames: new StaticFrameSource(frame),
         getCoordinateSpace: () => "norm1000",
         hasHighConfidenceAxHit: () => false,
         inspectRoi: async (params) => {
-          inspectCalls += 1;
-          expect(params.rect).toEqual(plan.coordRect);
+          inspectRects.push(params.rect);
           return {
             jpeg: createTestJpeg(512, 512, 44),
             width: 512,
@@ -427,38 +546,87 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       return {
         fastCalls: fastPrompts.length,
         fastPrompts,
-        inspectCalls,
+        inspectCalls: inspectRects.length,
+        inspectRects,
         dispatched,
       };
     };
 
-    // 1) Accepted refinement: 2 fastCalls (coarse + single 512x512 ROI pass) -> refined coordinate executed.
-    //    Stage-2 prompt MUST include the user's target objective and coarse estimate inside the crop.
-    const refinedRun = await runWithStage2Line("click 625 500\n");
-    expect(refinedRun.fastCalls).toBe(2);
-    expect(refinedRun.inspectCalls).toBe(1);
+    // 1) 4K 768->512 refinement: 3 fastCalls (coarse + 768 wide + 512 sniper tighten).
+    //    Stage-2 prompt MUST include target objective and MUST NOT include coarse coordinate hint.
+    const refinedRun = await runWithStage2Lines([
+      "click 625 500\n",
+      "click 520 500\n",
+    ]);
+    expect(refinedRun.fastCalls).toBe(3);
+    expect(refinedRun.inspectCalls).toBe(2);
+    expect(refinedRun.inspectRects[0]).toEqual(plan768.coordRect);
     expect(JSON.stringify(refinedRun.fastPrompts[1])).toContain(
       "Click tiny 4K canvas icon",
     );
-    expect(JSON.stringify(refinedRun.fastPrompts[1])).toContain("(500, 500)");
-    expect(refinedRun.dispatched[0]?.args.x).toBe(accepted.x);
+    expect(JSON.stringify(refinedRun.fastPrompts[1])).not.toContain(
+      "(500, 500)",
+    );
+    expect(refinedRun.dispatched[0]?.args.x).toBeGreaterThan(500);
     expect(refinedRun.dispatched[0]?.args.y).toBe(500);
 
-    // 2) Wildly diverging Stage-2 coordinate -> falls back safely to coarse (500, 500).
-    const divergedRun = await runWithStage2Line("click 990 990\n");
-    expect(divergedRun.fastCalls).toBe(2);
+    // 2) Downscaled 1080p 512->512 fast-agree short-circuit (c1 <= 0.18 -> single ROI hop).
+    const fastAgree1080 = await runWithStage2Lines(
+      ["click [540, 500]"],
+      frame1080Downscaled,
+    );
+    expect(fastAgree1080.fastCalls).toBe(2);
+    expect(fastAgree1080.inspectCalls).toBe(1);
+    expect(fastAgree1080.dispatched[0]?.args.x).toBeGreaterThan(500);
+
+    // 3) Zoom-out recovery: hop 1 noop -> hop 2 wide 1024px finds target -> hop 3 512px tightens.
+    const zoomOutRun = await runWithStage2Lines([
+      "noop\n",
+      "click 750 500\n",
+      "click 505 500\n",
+    ]);
+    expect(zoomOutRun.fastCalls).toBe(4);
+    expect(zoomOutRun.inspectCalls).toBe(3);
+    expect(zoomOutRun.dispatched[0]?.args.x).toBeGreaterThan(500);
+
+    // 4) Persistent extreme corner divergence OR distractor lock-in (`c2=0.00` far outside hop-1 0.45 radius)
+    //    -> falls back safely to coarse (500, 500).
+    const divergedRun = await runWithStage2Lines([
+      "click 990 990\n",
+      "click 990 990\n",
+    ]);
+    expect(divergedRun.fastCalls).toBe(3);
     expect(divergedRun.dispatched[0]?.args.x).toBe(500);
     expect(divergedRun.dispatched[0]?.args.y).toBe(500);
 
-    // 3) Stage-2 refusal (`noop`) -> falls back safely to coarse (500, 500).
-    const refusedRun = await runWithStage2Line("noop\n");
-    expect(refusedRun.fastCalls).toBe(2);
+    const distractorLockRun = await runWithStage2Lines([
+      "click 990 990\n",
+      "click 500 500\n",
+    ]);
+    expect(distractorLockRun.fastCalls).toBe(3);
+    expect(distractorLockRun.dispatched[0]?.args.x).toBe(500);
+    expect(distractorLockRun.dispatched[0]?.args.y).toBe(500);
+
+    // 4b) Explicit 1:1 512px `noop` after zoom-out overrides the coarser zoom-out guess.
+    const zoomOutTightNoop = await runWithStage2Lines([
+      "noop\n",
+      "click 700 500\n",
+      "noop\n",
+    ]);
+    expect(zoomOutTightNoop.fastCalls).toBe(4);
+    expect(zoomOutTightNoop.dispatched[0]?.args.x).toBe(500);
+    expect(zoomOutTightNoop.dispatched[0]?.args.y).toBe(500);
+
+    // 5) Persistent Stage-2 refusal (`noop` on both initial crop and zoom-out) -> falls back to coarse (500, 500).
+    const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
+    expect(refusedRun.fastCalls).toBe(3);
     expect(refusedRun.dispatched[0]?.args.x).toBe(500);
     expect(refusedRun.dispatched[0]?.args.y).toBe(500);
 
-    // 4) Step immediately after SlowGear reflection (`after_slow`) skips redundant automatic Stage-2 zoom.
+    // 6) Step immediately after SlowGear actually ran `roi_zoom` skips redundant Stage-2 zoom.
     let afterSlowInspectCalls = 0;
     let afterSlowFastCalls = 0;
+    let afterSlowRound = 0;
     const afterSlowDispatched: LiveCommand[] = [];
     const afterSlowLoop = new LiveLoop({
       model: {
@@ -471,7 +639,19 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
-          if (afterSlowFastCalls === 1) {
+          afterSlowRound += 1;
+          if (afterSlowRound === 1) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: true,
+                next_plan: "roi_zoom 400 280 80 80",
+                user_reply: "",
+              }),
+              elapsedMs: 1,
+            };
+          }
+          if (afterSlowRound === 2) {
             return {
               content: JSON.stringify({
                 goal_met: false,
@@ -526,9 +706,323 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     });
     await afterSlowLoop.submitTask("Click tiny 4K canvas icon");
     expect(afterSlowFastCalls).toBe(2);
-    expect(afterSlowInspectCalls).toBe(0);
+    // Only SlowGear's own roi_zoom inspection occurred; Fast step skipped redundant auto-zoom.
+    expect(afterSlowInspectCalls).toBe(1);
     expect(afterSlowDispatched[0]?.args.x).toBe(420);
     expect(afterSlowDispatched[0]?.args.y).toBe(310);
+
+    // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p).
+    expect(shouldTriggerHighResQuadrantRescue(frame1280, "absent")).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame1080Downscaled, "absent"),
+    ).toBe(false);
+    // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p, guide mode, or "do not click").
+    expect(shouldTriggerHighResQuadrantRescue(frameThumb, "absent")).toBe(
+      false,
+    );
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "guide",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal: "Check if button exists; do NOT click anything",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal: "Click tiny hidden 4K icon",
+      }),
+    ).toBe(true);
+    expect(shouldTriggerHighResQuadrantRescue(frame4k, "done")).toBe(false);
+
+    let qFastCalls = 0;
+    let qInspectCalls = 0;
+    const qDispatched: LiveCommand[] = [];
+    const qLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          qFastCalls += 1;
+          if (qFastCalls === 1) {
+            yield 'done "absent"\n';
+          } else if (qFastCalls === 2) {
+            // Quadrant 0 finds candidate
+            yield "click 500 500\n";
+          } else if (qFastCalls <= 5) {
+            yield "noop\n";
+          } else if (qFastCalls === 6) {
+            // 512px Zoom Consistency confirms candidate near center (c=0.01)
+            yield "click 510 500\n";
+          } else if (qFastCalls === 7) {
+            // Routed back into Fast gear with activePlan `click X Y`!
+            yield 'click 277 275\ndone "clicked"\n';
+          } else {
+            yield 'done "clicked"\n';
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: qDispatched.length === 0 ? "target is absent" : "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          qDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async () => {
+        qInspectCalls += 1;
+        return {
+          jpeg: createTestJpeg(512, 512, 55),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+        };
+      },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await qLoop.submitTask("Click tiny hidden 4K icon");
+    expect(qInspectCalls).toBe(5);
+    expect(qDispatched.filter((c) => c.verb === "click")).toHaveLength(1);
+    expect(qDispatched.some((c) => c.verb === "say")).toBe(false);
+
+    // 8) LiveFrameStore.cropLatestHighResRegion fails closed when a newer secure_input frame arrives.
+    const secureStore = new LiveFrameStore();
+    const safeJpeg = createTestJpeg(320, 180, 11);
+    const secretJpeg = createTestJpeg(320, 180, 99);
+    const f1 = secureStore.ingestCompanionFrame(
+      {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 320,
+        height: 180,
+        scale: 1,
+        active_display_rect: [0, 0, 320, 180],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 320, 180],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        capture_monotonic_ms: 10,
+      },
+      safeJpeg,
+      10,
+    ).frame;
+    secureStore.ingestCompanionFrame(
+      {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 1,
+        width: 320,
+        height: 180,
+        scale: 1,
+        active_display_rect: [0, 0, 320, 180],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 320, 180],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        secure_input: true,
+        capture_monotonic_ms: 20,
+      },
+      secretJpeg,
+      20,
+    );
+    expect(
+      secureStore.cropLatestHighResRegion([0, 0, 100, 100], "pixels", f1),
+    ).toBeUndefined();
+
+    // 9) LiveSkydiveHost forwards auxiliary/maxTokens/temperature without clobbering outer preemption.
+    const seenOpts: Array<{
+      readonly maxTokens?: number;
+      readonly temperature?: number;
+      readonly auxiliary?: boolean;
+    }> = [];
+    let hostFastIdx = 0;
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const hostModel = {
+      streamFast(
+        _m: ChatMessage[],
+        _s: AbortSignal,
+        opts?: {
+          readonly maxTokens?: number;
+          readonly temperature?: number;
+          readonly auxiliary?: boolean;
+        },
+      ) {
+        seenOpts.push({
+          ...(opts?.maxTokens !== undefined
+            ? { maxTokens: opts.maxTokens }
+            : {}),
+          ...(opts?.temperature !== undefined
+            ? { temperature: opts.temperature }
+            : {}),
+          ...(opts?.auxiliary !== undefined
+            ? { auxiliary: opts.auxiliary }
+            : {}),
+        });
+        hostFastIdx += 1;
+        return (async function* () {
+          if (hostFastIdx === 1) {
+            yield 'click 500 500\ndone "coarse"\n';
+          } else {
+            yield "click 510 500\n";
+          }
+        })();
+      },
+      async completeSlow(): Promise<LiveSlowCompletion> {
+        return {
+          content: JSON.stringify({
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "",
+          }),
+          elapsedMs: 1,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 131_072;
+      },
+    } as LiveModel;
+    const hostCheck = new LiveSkydiveHost({
+      transport: hostTransport,
+      dbPath: ":memory:",
+      targetOs: "macos",
+      liveModel: hostModel,
+      settings: {
+        mode: "drive",
+        provider: "openai-compatible",
+        modelName: "qwen4-35b-a3b-ud-q4_k_xl",
+        baseUrl: "http://127.0.0.1:9/v1",
+        supportsVision: true,
+        spokenRepliesEnabled: false,
+      },
+      params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 10 },
+    });
+    await hostCheck.start();
+    const companion = createCompanionClient();
+    try {
+      const compMeta: MediaFrameMetaData = {
+        seq: 1,
+        frame_gen: 1,
+        exclusion_epoch: 0,
+        display_id: 1,
+        width: 1280,
+        height: 720,
+        source_width: 1920,
+        source_height: 1080,
+        scale: 1,
+        active_display_rect: [0, 0, 1920, 1080],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1920, 1080],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        frontmost_bundle_id: "com.apple.finder",
+        frontmost_app: "Finder",
+        cursor: { x: 100, y: 100 },
+        capture_monotonic_ms: 100,
+      };
+      let resolveCreated!: () => void;
+      const createdPromise = new Promise<void>((resolve) => {
+        resolveCreated = resolve;
+      });
+      companion.on("message", (msg) => {
+        if (msg.type === "session.created") {
+          resolveCreated();
+          return;
+        }
+        if (msg.type === "computer.commands") {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+        }
+      });
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: hostCheck.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "1.0.0-test",
+        pid: 1,
+        capabilities: ["vision", "ax", "protocol.v1.1"],
+      });
+      await Promise.race([
+        createdPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+      companion.sendEnvelope("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "not_determined",
+        relaunch_required: false,
+      });
+      const frameIngested = new Promise<void>((resolve) => {
+        hostCheck.once("frame", () => resolve());
+      });
+      companion.sendEnvelope("media.frame.meta", compMeta);
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        100,
+        1,
+        createTestJpeg(1280, 720, 21),
+      );
+      await Promise.race([
+        frameIngested,
+        new Promise<void>((resolve) => setTimeout(resolve, 500)),
+      ]);
+      expect(hostCheck.frameStore.latest()?.seq).toBe(1);
+      await hostCheck.runTurn("Click non-AX 1080p target", { mode: "drive" });
+      expect(seenOpts.length).toBeGreaterThanOrEqual(2);
+      expect(seenOpts[1]).toEqual({
+        maxTokens: 32,
+        temperature: 0,
+        auxiliary: true,
+      });
+    } finally {
+      await hostCheck.stop();
+    }
   });
 
   it("locks active display on task start, suppresses stray cursor-switch meta, supports non-destructive secondary static peek, and unlocks cleanly on endTask", async () => {
@@ -752,9 +1246,12 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         },
       },
     });
-    host.on("peekFrame", (completed: { seq: number; meta: MediaFrameMetaData }) => {
-      peekEvents.push({ seq: completed.seq, meta: completed.meta });
-    });
+    host.on(
+      "peekFrame",
+      (completed: { seq: number; meta: MediaFrameMetaData }) => {
+        peekEvents.push({ seq: completed.seq, meta: completed.meta });
+      },
+    );
 
     await host.start();
     const companion = createCompanionClient();
@@ -780,7 +1277,12 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         scale: 2,
         displays: [
           { display_id: 1, rect: [0, 0, 1280, 720], scale: 2, is_active: true },
-          { display_id: 2, rect: [1280, 0, 1920, 1080], scale: 1, is_active: false },
+          {
+            display_id: 2,
+            rect: [1280, 0, 1920, 1080],
+            scale: 1,
+            is_active: false,
+          },
         ],
         frontmost_bundle_id: "com.apple.calculator",
         frontmost_app: "Calculator",

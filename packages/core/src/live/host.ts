@@ -3070,13 +3070,19 @@ export class LiveSkydiveHost extends EventEmitter {
         const x1 = Math.max(x0 + 1, Math.min(dx + dw, Math.round(gx + gw)));
         const y1 = Math.max(y0 + 1, Math.min(dy + dh, Math.round(gy + gh)));
         const requestId = `roi-${randomUUID()}`;
-        const minSeq = latestMeta?.seq ?? 0;
+        const minSeq = Math.max(
+          latestMeta?.seq ?? 0,
+          this.#composition.frameSeq,
+          this.#frameRing.latestCompleteRoi()?.seq ?? 0,
+          this.#frameRing.latestFrame?.seq ?? 0,
+        );
         const waitPromise = this.#frameRing.waitForRoiFrame(
           (f) =>
             f.meta.request_id === requestId ||
-            (f.seq > minSeq &&
+            (f.meta.request_id === undefined &&
+              f.seq > minSeq &&
               (f.meta.roi_rect !== undefined || f.meta.roi_native_1x === true)),
-          650,
+          1_200,
           params.signal,
         );
         this.#server.sendJson("computer.inspect.request", {
@@ -3557,6 +3563,12 @@ export class LiveSkydiveHost extends EventEmitter {
       ).streamFast(messages, stepAbort.signal, {
         priority: options?.priority ?? "foreground",
         sessionId: options?.sessionId ?? this.#sessionId,
+        ...(options?.maxTokens !== undefined
+          ? { maxTokens: options.maxTokens }
+          : {}),
+        ...(options?.temperature !== undefined
+          ? { temperature: options.temperature }
+          : {}),
         ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
         ...(options?.onContextOverflow
           ? { onContextOverflow: options.onContextOverflow }
@@ -3685,6 +3697,15 @@ export class LiveSkydiveHost extends EventEmitter {
         const effOpts: LiveModelCallOptions = {
           priority,
           sessionId,
+          ...(options?.maxTokens !== undefined
+            ? { maxTokens: options.maxTokens }
+            : {}),
+          ...(options?.temperature !== undefined
+            ? { temperature: options.temperature }
+            : {}),
+          ...(options?.auxiliary !== undefined
+            ? { auxiliary: options.auxiliary }
+            : {}),
           ...(options?.onContextOverflow
             ? { onContextOverflow: options.onContextOverflow }
             : {}),
@@ -3694,6 +3715,13 @@ export class LiveSkydiveHost extends EventEmitter {
             options?.onMetrics?.(m);
           },
         };
+        if (options?.auxiliary === true) {
+          return ext.streamFast(
+            messages,
+            signal,
+            effOpts,
+          ) as LiveModelStreamHandle;
+        }
         const iter = this.#guardedStreamFast(
           baseModel,
           messages,
@@ -3979,8 +4007,31 @@ export class LiveSkydiveHost extends EventEmitter {
     return false;
   }
 
-  #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor {
+  #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor & {
+    readonly hasHeldInput: boolean;
+    hasHighConfidenceAxHit(
+      cmd: LiveCommand,
+      frame: LiveFrame | undefined,
+    ): boolean;
+  } {
+    const ext = baseExecutor as LiveExecutor & {
+      readonly hasHeldInput?: boolean;
+      hasHighConfidenceAxHit?: (
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+      ) => boolean;
+    };
     return {
+      get hasHeldInput(): boolean {
+        return ext.hasHeldInput === true;
+      },
+      hasHighConfidenceAxHit: (
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+      ): boolean =>
+        typeof ext.hasHighConfidenceAxHit === "function"
+          ? ext.hasHighConfidenceAxHit(cmd, frame)
+          : false,
       beginTask: () => {
         baseExecutor.beginTask();
       },

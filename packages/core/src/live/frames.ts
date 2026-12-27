@@ -491,8 +491,178 @@ export function cropJpegRegion(
 }
 
 export const DEFAULT_4K_ROI_MIN_SOURCE_EDGE = 2560;
+export const DEFAULT_ROI_MIN_DOWNSCALED_SOURCE_EDGE = 1600;
+export const DEFAULT_ROI_MIN_FRAME_EDGE = 640;
+export const DEFAULT_ROI_MIN_DOWNSCALE_RATIO = 1.15;
+export const DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO = 2.0;
 export const DEFAULT_4K_ROI_CROP_SIZE = 512;
+export const DEFAULT_4K_ROI_INITIAL_CROP_SIZE = 768;
+export const DEFAULT_ROI_ZOOM_OUT_MAX_SIZE = 1024;
+export const DEFAULT_ROI_CONSISTENCY_AGREE = 0.18;
+export const DEFAULT_ROI_CONSISTENCY_RECENTER = 0.25;
+export const DEFAULT_ROI_MAX_HOPS = 3;
 export const DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE = 0.45;
+
+export interface RoiZoomProfile {
+  readonly initialCropSize: number;
+  readonly refineCropSize: number;
+  readonly zoomOutMaxSize: number;
+  readonly tauAgree: number;
+  readonly tauRecenter: number;
+  readonly maxHops: number;
+  readonly downscaleRatio: number;
+}
+
+/**
+ * Selects the coarse-to-fine Zoom Consistency Router crop profile based on the
+ * frame's downscale ratio relative to its native source resolution:
+ * - High-res / >=2x downscale (e.g. 2560..6016px -> 1280px): `768 -> 512`
+ * - Moderate downscale (e.g. 1920x1080 -> 1280x720): `512 -> 512`
+ * Both crop sizes stay within a 1024-visual-token 1:1 native budget.
+ */
+export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
+  const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
+  const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
+  const frameW = Math.max(1, frame.width > 0 ? frame.width : srcW);
+  const frameH = Math.max(1, frame.height > 0 ? frame.height : srcH);
+  const downscaleRatio = Math.max(srcW / frameW, srcH / frameH);
+  const useWideInitial =
+    Math.max(srcW, srcH) > DEFAULT_4K_ROI_MIN_SOURCE_EDGE ||
+    downscaleRatio >= DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO;
+  return {
+    initialCropSize: useWideInitial
+      ? DEFAULT_4K_ROI_INITIAL_CROP_SIZE
+      : DEFAULT_4K_ROI_CROP_SIZE,
+    refineCropSize: DEFAULT_4K_ROI_CROP_SIZE,
+    zoomOutMaxSize: DEFAULT_ROI_ZOOM_OUT_MAX_SIZE,
+    tauAgree: DEFAULT_ROI_CONSISTENCY_AGREE,
+    tauRecenter: DEFAULT_ROI_CONSISTENCY_RECENTER,
+    maxHops: DEFAULT_ROI_MAX_HOPS,
+    downscaleRatio,
+  };
+}
+
+/**
+ * Extracts a concise single-line target objective from multi-line task wrappers
+ * (e.g. trailing `Target request: ...` / `Target: ...` / `Objective: ...`).
+ */
+export function extractRoiTargetObjective(rawGoal: string): string {
+  const trimmed = rawGoal.trim();
+  if (!trimmed) return "";
+  const updateSep = trimmed.indexOf(" | Live user updates:");
+  const updateSuffix = updateSep >= 0 ? trimmed.slice(updateSep) : "";
+  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
+  const lines = body.split(/\r?\n/);
+  let matched: string | undefined;
+  for (const line of lines) {
+    const m =
+      /^\s*(?:target\s+request|target|locate|objective)\s*:\s*(.+?)\s*$/i.exec(
+        line,
+      );
+    if (m && m[1]) {
+      matched = m[1].trim();
+    }
+  }
+  const core = matched && matched.length > 0 ? matched : body.trim();
+  return `${core}${updateSuffix}`.trim();
+}
+
+const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)\b/i;
+const ROI_POINT_FALLBACK_RE =
+  /^(?:(?:click|double_click|right_click)\s+)?[[(]?\s*(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[\])]?$/i;
+
+/**
+ * Strictly anchored fallback parser for Stage-2 ROI crop replies when a VLM
+ * emits bracketed/comma/bare coordinate pairs (e.g. `click [494, 341]`,
+ * `464 466`, `X 566 Y 497`) or `noop`. Rejects arbitrary prose and ambiguous
+ * `[0, 1]` fractional pairs in `norm1000` space.
+ */
+export function parseRoiRefinementFallback(
+  raw: string,
+  maxX: number,
+  maxY: number,
+):
+  | { readonly kind: "point"; readonly x: number; readonly y: number }
+  | { readonly kind: "noop" }
+  | undefined {
+  const trimmed = raw
+    .trim()
+    .replace(/^`+|`+$/g, "")
+    .trim();
+  if (!trimmed) return undefined;
+  if (ROI_NOOP_RE.test(trimmed)) {
+    return { kind: "noop" };
+  }
+  const m = ROI_POINT_FALLBACK_RE.exec(trimmed);
+  if (!m) return undefined;
+  const rawX = m[1]!;
+  const rawY = m[2]!;
+  const x = Number(rawX);
+  const y = Number(rawY);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x > maxX ||
+    y > maxY
+  ) {
+    return undefined;
+  }
+  if (
+    maxX === 1000 &&
+    maxY === 1000 &&
+    (rawX.includes(".") || rawY.includes(".")) &&
+    x <= 1 &&
+    y <= 1 &&
+    !(x === 0 && y === 0)
+  ) {
+    return undefined;
+  }
+  return { kind: "point", x, y };
+}
+
+const ABSENT_CLAIM_RE =
+  /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
+const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+
+/**
+ * Returns `true` ONLY when a drive-mode click task ended with an "absent /
+ * not found" claim without clicking on a heavily downscaled >=2x
+ * high-resolution (>=2560px) screenshot (never fires on 1280x720 CapBench/Arena,
+ * 1920x1080 OSWorld-G, guide mode, or read-only "do not click" checks).
+ */
+export function shouldTriggerHighResQuadrantRescue(
+  frame: LiveFrame | undefined,
+  doneSummary?: string,
+  userReply?: string,
+  options?: {
+    readonly mode?: string;
+    readonly taskGoal?: string;
+  },
+): boolean {
+  if (!frame || frame.secureInput === true) return false;
+  if (options?.mode !== undefined && options.mode !== "drive") return false;
+  if (
+    options?.taskGoal !== undefined &&
+    NEGATIVE_CLICK_INTENT_RE.test(options.taskGoal)
+  ) {
+    return false;
+  }
+  const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
+  const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
+  if (Math.max(srcW, srcH) < DEFAULT_4K_ROI_MIN_SOURCE_EDGE) return false;
+  if (Math.max(frame.width, frame.height) < DEFAULT_ROI_MIN_FRAME_EDGE) {
+    return false;
+  }
+  if (frame.width <= 0 || frame.height <= 0) return false;
+  const profile = selectRoiZoomProfile(frame);
+  if (profile.downscaleRatio < DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO)
+    return false;
+  const combined = `${doneSummary ?? ""} ${userReply ?? ""}`.trim();
+  if (!combined) return false;
+  return ABSENT_CLAIM_RE.test(combined);
+}
 
 export interface Conditional4KRoiGateInput {
   readonly command: LiveCommand;
@@ -503,13 +673,16 @@ export interface Conditional4KRoiGateInput {
   readonly isSpeculative: boolean;
   readonly hasQueuedGuiFollowup?: boolean;
   readonly minSourceEdge?: number;
+  readonly minDownscaleRatio?: number;
 }
 
 const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 
 /**
- * Strictly gated 4K ROI zoom trigger: returns `true` ONLY when ALL 3 conditions hold:
- * (1) `max(sourceWidth, sourceHeight) > 2560` (4K/5K display),
+ * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
+ * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
+ *     1920x1080/2560x1440/4K/5K/6K -> 1280px) OR `max(sourceWidth, sourceHeight) > 2560`
+ *     (so non-downscaled 1280x720 CapBench/Arena frames pay zero latency cost),
  * (2) no high-confidence AX/UIA control hit at the coarse coordinate, AND
  * (3) non-motion / non-continuous drag/game turn on a single-action task step.
  */
@@ -543,7 +716,26 @@ export function shouldTriggerConditional4KRoiZoom(
   const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
   const srcW = frame.sourceWidth ?? frame.width;
   const srcH = frame.sourceHeight ?? frame.height;
-  return Math.max(srcW, srcH) > minEdge;
+  if (Math.max(srcW, srcH) > minEdge) return true;
+  if (
+    input.minSourceEdge !== undefined &&
+    input.minDownscaleRatio === undefined
+  ) {
+    return false;
+  }
+  const minRatio = input.minDownscaleRatio ?? DEFAULT_ROI_MIN_DOWNSCALE_RATIO;
+  const srcMax = Math.max(srcW, srcH);
+  const frameMax = Math.max(frame.width, frame.height);
+  if (
+    frameMax >= DEFAULT_ROI_MIN_FRAME_EDGE &&
+    srcMax > DEFAULT_ROI_MIN_DOWNSCALED_SOURCE_EDGE &&
+    frame.width > 0 &&
+    frame.height > 0
+  ) {
+    const downscaleRatio = Math.max(srcW / frame.width, srcH / frame.height);
+    if (downscaleRatio > minRatio) return true;
+  }
+  return false;
 }
 
 export interface Roi512Plan {
@@ -2155,7 +2347,7 @@ export class LiveFrameStore implements LiveFrameSource {
       lumaGridCache.set(scaledJpeg, currGrid);
     }
 
-    this.#lastRawCompanionJpeg = jpeg;
+    this.#lastRawCompanionJpeg = secureInput ? undefined : jpeg;
 
     // Scaled output bytes identical to previous stored frame -> deduplicate.
     if (prevFrame && byteEquals(prevFrame.jpeg, scaledJpeg)) {
@@ -2323,8 +2515,20 @@ export class LiveFrameStore implements LiveFrameSource {
     fallbackFrame?: LiveFrame,
   ): CroppedJpegRegionResult | undefined {
     const refFrame = fallbackFrame ?? this.#latestFrame;
-    if (refFrame?.secureInput === true) return undefined;
-    const sourceJpeg = this.#lastRawCompanionJpeg ?? refFrame?.jpeg;
+    if (
+      refFrame?.secureInput === true ||
+      this.#latestFrame?.secureInput === true
+    ) {
+      return undefined;
+    }
+    const rawMatchesRef =
+      this.#lastRawCompanionJpeg !== undefined &&
+      (!fallbackFrame ||
+        this.#latestFrame === undefined ||
+        fallbackFrame.seq === this.#latestFrame.seq);
+    const sourceJpeg = rawMatchesRef
+      ? this.#lastRawCompanionJpeg
+      : refFrame?.jpeg;
     if (!sourceJpeg) return undefined;
     return cropJpegRegion(sourceJpeg, rect, space, {
       quality: 90,
