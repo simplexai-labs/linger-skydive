@@ -3108,6 +3108,9 @@ export async function runArenaLiveEval(
       let host: LiveSkydiveHost | undefined;
       let companion: SkydiveControlClient | undefined;
       let motionPollTimer: ReturnType<typeof setInterval> | undefined;
+      let cuePollTimer: ReturnType<typeof setInterval> | undefined;
+      let activeCueDrain: Promise<void> | undefined;
+      let cueDrainNeedsFollowUp = false;
 
       try {
         await page.setViewportSize({
@@ -3351,7 +3354,7 @@ export async function runArenaLiveEval(
           };
 
           const recentSpokenCues: string[] = [];
-          const drainAndForwardSpokenCues = async (): Promise<void> => {
+          const runCueDrainOnce = async (): Promise<void> => {
             if (!page.drainSpokenCues || !host) return;
             const cues = await page.drainSpokenCues();
             const drainAtMs = now();
@@ -3361,6 +3364,8 @@ export async function runArenaLiveEval(
               let resolvedCue = "";
               let onsetAnchorTag = "";
               let isPitchCue = false;
+              let cueOnsetMs: number | undefined;
+              let cueAnchorSeq: number | undefined;
 
               const pcmLiveMatch =
                 /^__pcm16_24k_b64__:([A-Za-z0-9+/=]+)(?:@(\d+)ms)?$/i.exec(
@@ -3370,6 +3375,9 @@ export async function runArenaLiveEval(
                 /^__pcm_sha256__:([0-9a-f]{64})(?:@(\d+)ms)?$/i.exec(
                   trimmedRaw,
                 );
+              const pitchAgeMatch = /^(\[AUDIO PITCH\].*?)(?:@(\d+)ms)?$/i.exec(
+                trimmedRaw,
+              );
 
               if (pcmLiveMatch?.[1]) {
                 if (audioMode === "acoustic-live" && sttSidecar) {
@@ -3385,8 +3393,10 @@ export async function runArenaLiveEval(
                 const ageMs = pcmLiveMatch[2] ? Number(pcmLiveMatch[2]) : 0;
                 const onsetMs =
                   drainAtMs - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
+                cueOnsetMs = onsetMs;
                 const anchorSeq = resolveAnchorFrameSeq(onsetMs);
                 if (anchorSeq !== undefined) {
+                  cueAnchorSeq = anchorSeq;
                   onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
                 }
               } else if (pcmOracleMatch?.[1]) {
@@ -3401,13 +3411,21 @@ export async function runArenaLiveEval(
                 const ageMs = pcmOracleMatch[2] ? Number(pcmOracleMatch[2]) : 0;
                 const onsetMs =
                   drainAtMs - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
+                cueOnsetMs = onsetMs;
                 const anchorSeq = resolveAnchorFrameSeq(onsetMs);
                 if (anchorSeq !== undefined) {
+                  cueAnchorSeq = anchorSeq;
                   onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
                 }
-              } else if (trimmedRaw.startsWith("[AUDIO PITCH]")) {
+              } else if (pitchAgeMatch?.[1]) {
                 isPitchCue = true;
-                resolvedCue = trimmedRaw;
+                const ageMs = pitchAgeMatch[2]
+                  ? Number(pitchAgeMatch[2])
+                  : undefined;
+                resolvedCue =
+                  ageMs !== undefined && Number.isFinite(ageMs)
+                    ? `${pitchAgeMatch[1]} (onset_age=${String(Math.max(0, ageMs))}ms)`
+                    : pitchAgeMatch[1];
               } else {
                 resolvedCue = trimmedRaw;
               }
@@ -3432,10 +3450,38 @@ export async function runArenaLiveEval(
                 if (host.isRunning) {
                   // Spoken task updates preempt stale queued Fast actions in real time,
                   // whereas continuous musical pitch observations wake `wait` non-destructively.
-                  host.pushLiveSpeech(formatted, { preempt: !isPitchCue });
+                  host.pushLiveSpeech(formatted, {
+                    preempt: !isPitchCue,
+                    ...(!isPitchCue && cueOnsetMs !== undefined
+                      ? { onsetMs: cueOnsetMs }
+                      : {}),
+                    ...(!isPitchCue && cueAnchorSeq !== undefined
+                      ? { anchorCompanionSeq: cueAnchorSeq }
+                      : {}),
+                  });
                 }
               }
             }
+          };
+          const drainAndForwardSpokenCues = (opts?: {
+            readonly forceFollowUp?: boolean;
+          }): Promise<void> => {
+            if (activeCueDrain) {
+              if (opts?.forceFollowUp !== false) {
+                cueDrainNeedsFollowUp = true;
+              }
+              return activeCueDrain;
+            }
+            const runner = (async (): Promise<void> => {
+              do {
+                cueDrainNeedsFollowUp = false;
+                await runCueDrainOnce();
+              } while (cueDrainNeedsFollowUp && !arenaFinishedEarly);
+            })().finally(() => {
+              activeCueDrain = undefined;
+            });
+            activeCueDrain = runner;
+            return runner;
           };
 
           let messageQueue: Promise<void> = Promise.resolve();
@@ -3496,7 +3542,16 @@ export async function runArenaLiveEval(
                       return;
                     }
 
-                    await page.waitForTimeout(80);
+                    const isKeyOnlyBatch =
+                      msg.data.cmds.length > 0 &&
+                      msg.data.cmds.every(
+                        (c) =>
+                          c.verb === "press" ||
+                          c.verb === "type" ||
+                          ((c.verb === "hold" || c.verb === "release") &&
+                            c.args[0] !== "mouse"),
+                      );
+                    await page.waitForTimeout(isKeyOnlyBatch ? 24 : 80);
                     await drainAndForwardSpokenCues();
                     const frameDecision = await pushCompanionViewportFrame({
                       observeDedup: true,
@@ -3607,6 +3662,23 @@ export async function runArenaLiveEval(
               .catch(() => {});
           }, 180);
           motionPollTimer.unref?.();
+
+          // Fast decoupled audio-cue watcher (zero screenshots) so voice onset
+          // and musical pitch cues wake `wait` within ~50 ms instead of ~180 ms.
+          cuePollTimer = setInterval(() => {
+            if (
+              busyExecutingBatch ||
+              arenaFinishedEarly ||
+              activeCueDrain ||
+              !companion?.isConnected
+            ) {
+              return;
+            }
+            void drainAndForwardSpokenCues({ forceFollowUp: false }).catch(
+              () => {},
+            );
+          }, 50);
+          cuePollTimer.unref?.();
 
           const taskDeadlineMs = taskStartMs + taskTimeoutMs;
           const taskTimeoutTimer = setTimeout(() => {
@@ -3734,6 +3806,10 @@ export async function runArenaLiveEval(
             }
           } finally {
             clearTimeout(taskTimeoutTimer);
+            if (cuePollTimer) {
+              clearInterval(cuePollTimer);
+              cuePollTimer = undefined;
+            }
             if (motionPollTimer) {
               clearInterval(motionPollTimer);
               motionPollTimer = undefined;
@@ -3741,6 +3817,7 @@ export async function runArenaLiveEval(
           }
 
           await messageQueue;
+          await activeCueDrain?.catch(() => {});
           runtimeSnapshot = host.getFullDuplexRuntimeSnapshot();
 
           promptTokens =
@@ -3794,6 +3871,9 @@ export async function runArenaLiveEval(
         const raw = err instanceof Error ? err.message : String(err);
         errorMsg = scrubSecrets(raw, secrets);
       } finally {
+        if (cuePollTimer) {
+          clearInterval(cuePollTimer);
+        }
         if (motionPollTimer) {
           clearInterval(motionPollTimer);
         }
@@ -4275,8 +4355,10 @@ export async function createPlaywrightLiveEvalBrowser(
             };
           }
 
-          // Causal black-box Web Audio YIN pitch tap at AudioContext.destination
-          // for pure-melody challenges (B2 Chorus, E1 Duet).
+          // Causal black-box Web Audio 8192-FFT spectral-onset pitch tap at
+          // AudioContext.destination for pure-melody challenges (B2 Chorus).
+          // Tracks monophonic melodic salience cleanly even across overlapping
+          // note tails without sub-octave doubling or YIN overlap dropouts.
           const noteNames = [
             "C",
             "C#",
@@ -4291,61 +4373,129 @@ export async function createPlaywrightLiveEvalBrowser(
             "A#",
             "B",
           ];
-          const yinEstimateHz = (
-            samples: Float32Array,
+          const estimateDominantPitch = (
+            dbBuf: Float32Array,
+            prevDbBuf: Float32Array | null,
             sr: number,
-          ): number | null => {
-            let sumSq = 0;
-            for (let i = 0; i < samples.length; i += 1) {
-              const v = samples[i] ?? 0;
-              sumSq += v * v;
-            }
-            if (Math.sqrt(sumSq / samples.length) < 0.012) return null;
-            const minTau = Math.max(2, Math.floor(sr / 880));
-            const maxTau = Math.min(
-              Math.floor(samples.length / 2),
-              Math.ceil(sr / 240),
-            );
-            if (maxTau <= minTau + 2) return null;
-            const win = samples.length - maxTau;
-            const cmnd = new Float32Array(maxTau + 1);
-            cmnd[0] = 1;
-            let runSum = 0;
-            for (let tau = 1; tau <= maxTau; tau += 1) {
-              let d = 0;
-              for (let j = 0; j < win; j += 1) {
-                const diff = (samples[j] ?? 0) - (samples[j + tau] ?? 0);
-                d += diff * diff;
+            fftSize: number,
+          ): {
+            readonly hz: number;
+            readonly midi: number;
+            readonly db: number;
+            readonly onsetJumpDb: number;
+          } | null => {
+            const binHz = sr / fftSize;
+            const minBin = Math.max(2, Math.floor(220 / binHz));
+            const maxBin = Math.min(dbBuf.length - 3, Math.ceil(960 / binHz));
+            if (maxBin <= minBin + 2) return null;
+
+            let bestBin = -1;
+            let bestDb = -68;
+            for (let k = minBin; k <= maxBin; k += 1) {
+              const v = dbBuf[k] ?? -120;
+              if (
+                v > bestDb &&
+                v >= (dbBuf[k - 1] ?? -120) &&
+                v >= (dbBuf[k + 1] ?? -120)
+              ) {
+                bestDb = v;
+                bestBin = k;
               }
-              runSum += d;
-              cmnd[tau] = runSum > 0 ? (d * tau) / runSum : 1;
             }
-            let bestTau = -1;
-            for (let tau = minTau; tau <= maxTau; tau += 1) {
-              if ((cmnd[tau] ?? 1) < 0.18) {
-                while (
-                  tau + 1 <= maxTau &&
-                  (cmnd[tau + 1] ?? 1) < (cmnd[tau] ?? 1)
+            if (bestBin < 0) return null;
+
+            // Check monophonic salience vs strongest unrelated peak (> 3 bins away
+            // and not the 2nd/3rd harmonic of the candidate fundamental) so
+            // polyphonic accompaniment chords do not emit noisy pitch lines.
+            let runnerUpDb = -120;
+            for (let k = minBin; k <= maxBin; k += 1) {
+              if (Math.abs(k - bestBin) <= 3) continue;
+              const ratio = k / bestBin;
+              if (
+                Math.abs(ratio - 2) < 0.08 ||
+                Math.abs(ratio - 3) < 0.08 ||
+                Math.abs(ratio - 0.5) < 0.05
+              ) {
+                continue;
+              }
+              const v = dbBuf[k] ?? -120;
+              if (v > runnerUpDb) runnerUpDb = v;
+            }
+            // During overlapping note tails, prefer the highest rising onset peak
+            // if a new note attacked strongly (>= 12 dB jump) within 14 dB of best.
+            let usedOnsetOverride = false;
+            if (prevDbBuf) {
+              let bestOnsetBin = -1;
+              let bestOnsetJump = 12;
+              for (let k = minBin; k <= maxBin; k += 1) {
+                const v = dbBuf[k] ?? -120;
+                if (
+                  v < bestDb - 14 ||
+                  v < -62 ||
+                  v < (dbBuf[k - 1] ?? -120) ||
+                  v < (dbBuf[k + 1] ?? -120)
                 ) {
-                  tau += 1;
+                  continue;
                 }
-                bestTau = tau;
-                break;
+                const rawPrev = prevDbBuf[k];
+                const prevClamped =
+                  typeof rawPrev === "number" && Number.isFinite(rawPrev)
+                    ? Math.max(-100, rawPrev)
+                    : -100;
+                const jump = v - prevClamped;
+                if (jump > bestOnsetJump) {
+                  bestOnsetJump = jump;
+                  bestOnsetBin = k;
+                }
+              }
+              if (bestOnsetBin >= 0 && Math.abs(bestOnsetBin - bestBin) > 2) {
+                bestBin = bestOnsetBin;
+                bestDb = dbBuf[bestOnsetBin] ?? bestDb;
+                usedOnsetOverride = true;
               }
             }
-            if (bestTau < 0) return null;
-            let refined = bestTau;
-            if (bestTau > 1 && bestTau < maxTau) {
-              const s0 = cmnd[bestTau - 1] ?? 0;
-              const s1 = cmnd[bestTau] ?? 0;
-              const s2 = cmnd[bestTau + 1] ?? 0;
-              const denom = 2 * (2 * s1 - s2 - s0);
-              if (Math.abs(denom) > 1e-6) {
-                refined = bestTau + (s2 - s0) / denom;
+            if (!usedOnsetOverride && bestDb - runnerUpDb < 6) {
+              return null;
+            }
+
+            // Reject harmonic-only peak if its sub-octave carries >= -8 dB energy.
+            const rawHalfBin = Math.round(bestBin / 2);
+            let bestHalfBin = -1;
+            let bestHalfDb = -120;
+            for (
+              let hb = Math.max(minBin, rawHalfBin - 1);
+              hb <= Math.min(maxBin, rawHalfBin + 1);
+              hb += 1
+            ) {
+              const hv = dbBuf[hb] ?? -120;
+              if (hv > bestHalfDb) {
+                bestHalfDb = hv;
+                bestHalfBin = hb;
               }
             }
-            const hz = sr / Math.max(1, refined);
-            return Number.isFinite(hz) && hz >= 230 && hz <= 900 ? hz : null;
+            if (bestHalfBin >= minBin && bestHalfDb >= bestDb - 8) {
+              bestBin = bestHalfBin;
+              bestDb = bestHalfDb;
+            }
+
+            const y0 = dbBuf[bestBin - 1] ?? bestDb;
+            const y1 = bestDb;
+            const y2 = dbBuf[bestBin + 1] ?? bestDb;
+            const denom = y0 - 2 * y1 + y2;
+            const shift =
+              Math.abs(denom) > 1e-6
+                ? Math.max(-0.5, Math.min(0.5, (0.5 * (y0 - y2)) / denom))
+                : 0;
+            const hz = (bestBin + shift) * binHz;
+            if (!Number.isFinite(hz) || hz < 215 || hz > 980) return null;
+            const midi = Math.round(69 + 12 * Math.log2(hz / 440));
+            const rawPrevBest = prevDbBuf ? prevDbBuf[bestBin] : undefined;
+            const prevBestClamped =
+              typeof rawPrevBest === "number" && Number.isFinite(rawPrevBest)
+                ? Math.max(-100, rawPrevBest)
+                : -100;
+            const onsetJumpDb = prevDbBuf ? bestDb - prevBestClamped : 0;
+            return { hz, midi, db: bestDb, onsetJumpDb };
           };
 
           const nodeProto = g.AudioNode?.prototype;
@@ -4355,7 +4505,31 @@ export async function createPlaywrightLiveEvalBrowser(
             typeof nodeProto.connect === "function"
           ) {
             const origConnect = nodeProto.connect;
+            const origDisconnect =
+              typeof (nodeProto as { disconnect?: unknown }).disconnect ===
+              "function"
+                ? (
+                    nodeProto as {
+                      disconnect: (...args: unknown[]) => unknown;
+                    }
+                  ).disconnect
+                : undefined;
+            const tappedNodes = new WeakSet<object>();
+            const pitchBusByCtx = new WeakMap<object, object>();
             let internalTapConnect = false;
+            if (origDisconnect) {
+              (
+                nodeProto as { disconnect: (...args: unknown[]) => unknown }
+              ).disconnect = function (
+                this: object,
+                ...args: unknown[]
+              ): unknown {
+                if (args.length === 0) {
+                  tappedNodes.delete(this);
+                }
+                return origDisconnect.apply(this, args);
+              };
+            }
             nodeProto.connect = function (
               this: AudioNodeProtoLike,
               destination: unknown,
@@ -4372,103 +4546,298 @@ export async function createPlaywrightLiveEvalBrowser(
               if (
                 !internalTapConnect &&
                 ctx &&
+                typeof (ctx as { startRendering?: unknown }).startRendering !==
+                  "function" &&
                 destination === ctx.destination &&
-                !ctx.__skydivePitchTapped &&
                 typeof ctx.createBiquadFilter === "function" &&
                 typeof ctx.createAnalyser === "function" &&
                 typeof ctx.createGain === "function"
               ) {
-                ctx.__skydivePitchTapped = true;
-                try {
-                  internalTapConnect = true;
-                  const hp = ctx.createBiquadFilter();
-                  hp.type = "highpass";
-                  hp.frequency.value = 235;
-                  hp.Q.value = 0.707;
-                  const analyser = ctx.createAnalyser();
-                  analyser.fftSize = 2048;
-                  const zeroGain = ctx.createGain();
-                  zeroGain.gain.value = 0;
-                  origConnect.call(this, hp);
-                  hp.connect(analyser);
-                  analyser.connect(zeroGain);
-                  zeroGain.connect(ctx.destination);
+                let sharedHp = pitchBusByCtx.get(ctx);
+                if (!sharedHp && !ctx.__skydivePitchTapped) {
+                  ctx.__skydivePitchTapped = true;
+                  try {
+                    internalTapConnect = true;
+                    const hp = ctx.createBiquadFilter();
+                    hp.type = "highpass";
+                    hp.frequency.value = 200;
+                    hp.Q.value = 0.707;
+                    const analyser = ctx.createAnalyser();
+                    analyser.fftSize = 8192;
+                    (
+                      analyser as unknown as { smoothingTimeConstant?: number }
+                    ).smoothingTimeConstant = 0;
+                    const zeroGain = ctx.createGain();
+                    zeroGain.gain.value = 0;
+                    hp.connect(analyser);
+                    analyser.connect(zeroGain);
+                    zeroGain.connect(ctx.destination);
+                    sharedHp = hp;
+                    pitchBusByCtx.set(ctx, hp);
+                    tappedNodes.add(hp);
+                    tappedNodes.add(analyser);
+                    tappedNodes.add(zeroGain);
 
-                  const buf = new Float32Array(2048);
-                  let candidateMidi = -1;
-                  let candidateFrames = 0;
-                  let lastEmittedMidi = -1;
-                  let silentFrames = 0;
-                  const phraseNotes: string[] = [];
-                  const flushPhrase = (): void => {
-                    if (phraseNotes.length === 0) return;
-                    const seqText = phraseNotes.splice(0, phraseNotes.length);
-                    pushCue(`[AUDIO PITCH] ${seqText.join(" -> ")}`);
-                  };
+                    const binCount =
+                      (
+                        analyser as unknown as {
+                          readonly frequencyBinCount?: number;
+                        }
+                      ).frequencyBinCount ?? 4096;
+                    const freqBuf = new Float32Array(binCount);
+                    let prevFreqBuf: Float32Array | null = null;
+                    let candidateMidi = -1;
+                    let candidateFrames = 0;
+                    let lastEmittedMidi = -1;
+                    let silentFrames = 0;
+                    let referenceLen = 0;
+                    let referenceRel = "";
+                    let referencePhraseIdx = 0;
+                    let emittedEarlyAtLen = false;
+                    let phraseIndex = 0;
+                    let lastPhraseEndMs = 0;
+                    let phraseStartMs = 0;
+                    let lastNoteAtMs = 0;
+                    let sawSpeechSinceLastPhrase = false;
+                    const phraseNotes: Array<{
+                      readonly label: string;
+                      readonly midi: number;
+                      readonly atMs: number;
+                    }> = [];
+                    const emitPhrase = (
+                      notes: ReadonlyArray<{
+                        readonly label: string;
+                        readonly midi: number;
+                        readonly atMs: number;
+                      }>,
+                      status: "ended" | "onset" | "cont",
+                      isReference: boolean,
+                    ): void => {
+                      if (notes.length < 2) return;
+                      phraseIndex += 1;
+                      if (isReference) {
+                        referencePhraseIdx = phraseIndex;
+                      }
+                      const baseMidi = notes[0]!.midi;
+                      const rel = notes
+                        .map((n) => {
+                          const d = n.midi - baseMidi;
+                          return d > 0 ? `+${String(d)}` : String(d);
+                        })
+                        .join(",");
+                      const gapMs =
+                        lastPhraseEndMs > 0
+                          ? Math.max(
+                              0,
+                              Math.round(phraseStartMs - lastPhraseEndMs),
+                            )
+                          : 0;
+                      const gapTag = gapMs > 0 ? ` gap=${String(gapMs)}ms` : "";
+                      const lastAtMs = Math.round(
+                        notes[notes.length - 1]!.atMs,
+                      );
+                      const contourTag = isReference
+                        ? ` [REF #${String(referencePhraseIdx)}]`
+                        : referenceRel
+                          ? rel === referenceRel
+                            ? ` [MATCH=YES vs #${String(referencePhraseIdx)} ref=[${referenceRel}]]`
+                            : ` [MATCH=NO vs #${String(referencePhraseIdx)} ref=[${referenceRel}]]`
+                          : "";
+                      pushCue(
+                        `[AUDIO PITCH] #${String(phraseIndex)} (${status}, len=${String(notes.length)}${gapTag}) rel=[${rel}]${contourTag} | ${notes.map((n) => n.label).join(" -> ")}`,
+                        lastAtMs,
+                      );
+                    };
+                    const flushPhrase = (): void => {
+                      if (phraseNotes.length === 0) return;
+                      const notes = phraseNotes.splice(0, phraseNotes.length);
+                      const gapMs =
+                        lastPhraseEndMs > 0
+                          ? Math.round(phraseStartMs - lastPhraseEndMs)
+                          : 0;
+                      let becameRef = false;
+                      if (
+                        (sawSpeechSinceLastPhrase || gapMs > 4500) &&
+                        notes.length >= 4 &&
+                        notes.length <= 10
+                      ) {
+                        referenceLen = 0;
+                        referenceRel = "";
+                        referencePhraseIdx = 0;
+                        sawSpeechSinceLastPhrase = false;
+                      }
+                      if (
+                        referenceLen === 0 &&
+                        notes.length >= 4 &&
+                        notes.length <= 10
+                      ) {
+                        const baseMidi = notes[0]!.midi;
+                        referenceLen = notes.length;
+                        referenceRel = notes
+                          .map((n) => {
+                            const d = n.midi - baseMidi;
+                            return d > 0 ? `+${String(d)}` : String(d);
+                          })
+                          .join(",");
+                        becameRef = true;
+                      }
+                      if (!emittedEarlyAtLen && notes.length >= 2) {
+                        emitPhrase(notes, "ended", becameRef);
+                      } else if (
+                        emittedEarlyAtLen &&
+                        referenceLen > 0 &&
+                        notes.length > referenceLen
+                      ) {
+                        emitPhrase(notes.slice(-referenceLen), "cont", false);
+                      }
+                      emittedEarlyAtLen = false;
+                      lastPhraseEndMs = performance.now();
+                    };
 
-                  let prevRms = 0;
-                  const pitchTimer = setInterval(() => {
-                    if (
-                      (ctx as { readonly state?: string }).state === "closed"
-                    ) {
-                      flushPhrase();
-                      clearInterval(pitchTimer);
-                      return;
-                    }
-                    if (activeSpeechClips > 0) {
-                      candidateMidi = -1;
-                      candidateFrames = 0;
-                      return;
-                    }
-                    analyser.getFloatTimeDomainData(buf);
-                    let sumSq = 0;
-                    for (let i = 0; i < buf.length; i += 1) {
-                      const v = buf[i] ?? 0;
-                      sumSq += v * v;
-                    }
-                    const curRms = Math.sqrt(sumSq / buf.length);
-                    if (prevRms > 0.01 && curRms > prevRms * 1.45) {
-                      // Re-articulated note attack onset allows repeated identical notes.
-                      lastEmittedMidi = -1;
-                    }
-                    prevRms = curRms;
-                    const hz = yinEstimateHz(buf, ctx.sampleRate || 48_000);
-                    if (hz === null) {
-                      silentFrames += 1;
-                      candidateMidi = -1;
-                      candidateFrames = 0;
-                      if (silentFrames >= 2) {
+                    const pitchTimer = setInterval(() => {
+                      if (
+                        (ctx as { readonly state?: string }).state === "closed"
+                      ) {
+                        flushPhrase();
+                        clearInterval(pitchTimer);
+                        pitchBusByCtx.delete(ctx);
+                        try {
+                          (
+                            hp as unknown as { disconnect?: () => void }
+                          ).disconnect?.();
+                          (
+                            analyser as unknown as { disconnect?: () => void }
+                          ).disconnect?.();
+                          (
+                            zeroGain as unknown as { disconnect?: () => void }
+                          ).disconnect?.();
+                        } catch {
+                          // Ignore teardown disconnect failures.
+                        }
+                        return;
+                      }
+                      if (activeSpeechClips > 0) {
+                        sawSpeechSinceLastPhrase = true;
+                        candidateMidi = -1;
+                        candidateFrames = 0;
+                        return;
+                      }
+                      (
+                        analyser as unknown as {
+                          getFloatFrequencyData(target: Float32Array): void;
+                        }
+                      ).getFloatFrequencyData(freqBuf);
+                      const est = estimateDominantPitch(
+                        freqBuf,
+                        prevFreqBuf,
+                        ctx.sampleRate || 48_000,
+                        8192,
+                      );
+                      if (!prevFreqBuf) {
+                        prevFreqBuf = new Float32Array(binCount);
+                      }
+                      prevFreqBuf.set(freqBuf);
+                      if (!est) {
+                        silentFrames += 1;
+                        candidateMidi = -1;
+                        candidateFrames = 0;
+                        if (silentFrames >= 2) {
+                          lastEmittedMidi = -1;
+                        }
+                        if (silentFrames >= 12 && phraseNotes.length > 0) {
+                          flushPhrase();
+                        }
+                        return;
+                      }
+                      if (
+                        est.onsetJumpDb >= 20 &&
+                        est.midi === lastEmittedMidi &&
+                        performance.now() - lastNoteAtMs >= 220
+                      ) {
+                        // Re-articulated repeated note attack onset.
                         lastEmittedMidi = -1;
                       }
-                      if (silentFrames >= 10 && phraseNotes.length > 0) {
-                        flushPhrase();
+                      silentFrames = 0;
+                      if (est.midi === candidateMidi) {
+                        candidateFrames += 1;
+                      } else {
+                        candidateMidi = est.midi;
+                        candidateFrames = 1;
                       }
-                      return;
-                    }
-                    silentFrames = 0;
-                    const midi = Math.round(69 + 12 * Math.log2(hz / 440));
-                    if (midi === candidateMidi) {
-                      candidateFrames += 1;
-                    } else {
-                      candidateMidi = midi;
-                      candidateFrames = 1;
-                    }
-                    if (candidateFrames >= 2 && midi !== lastEmittedMidi) {
-                      lastEmittedMidi = midi;
-                      const oct = Math.floor(midi / 12) - 1;
-                      const nm = noteNames[((midi % 12) + 12) % 12] ?? "C";
-                      phraseNotes.push(
-                        `${nm}${String(oct)}(${String(Math.round(hz))}Hz)`,
-                      );
-                      if (phraseNotes.length >= 5) {
-                        flushPhrase();
+                      if (
+                        candidateFrames >= 2 &&
+                        est.midi !== lastEmittedMidi
+                      ) {
+                        lastEmittedMidi = est.midi;
+                        const nowNoteMs = performance.now();
+                        lastNoteAtMs = nowNoteMs;
+                        if (phraseNotes.length === 0) {
+                          phraseStartMs = nowNoteMs;
+                          if (
+                            sawSpeechSinceLastPhrase ||
+                            (lastPhraseEndMs > 0 &&
+                              nowNoteMs - lastPhraseEndMs > 4500)
+                          ) {
+                            referenceLen = 0;
+                            referenceRel = "";
+                            referencePhraseIdx = 0;
+                            sawSpeechSinceLastPhrase = false;
+                          }
+                        }
+                        const oct = Math.floor(est.midi / 12) - 1;
+                        const nm =
+                          noteNames[((est.midi % 12) + 12) % 12] ?? "C";
+                        phraseNotes.push({
+                          label: `${nm}${String(oct)}(${String(Math.round(est.hz))}Hz)`,
+                          midi: est.midi,
+                          atMs: nowNoteMs,
+                        });
+                        if (
+                          referenceLen >= 4 &&
+                          phraseNotes.length === referenceLen
+                        ) {
+                          emitPhrase(phraseNotes, "onset", false);
+                          emittedEarlyAtLen = true;
+                        } else if (
+                          referenceLen >= 4 &&
+                          phraseNotes.length >= referenceLen + 4
+                        ) {
+                          emitPhrase(
+                            phraseNotes.slice(-referenceLen),
+                            "cont",
+                            false,
+                          );
+                          phraseNotes.splice(
+                            0,
+                            phraseNotes.length - referenceLen,
+                          );
+                          emittedEarlyAtLen = true;
+                        } else if (
+                          referenceLen === 0 &&
+                          phraseNotes.length >= 12
+                        ) {
+                          flushPhrase();
+                        }
                       }
-                    }
-                  }, 25);
-                } catch {
-                  // Ignore non-standard Web Audio tap failures.
-                } finally {
-                  internalTapConnect = false;
+                    }, 25);
+                  } catch {
+                    // Ignore non-standard Web Audio tap failures.
+                  } finally {
+                    internalTapConnect = false;
+                  }
+                }
+                // Tap EVERY distinct AudioNode connected to ctx.destination
+                // (not just the very first per-note GainNode!).
+                if (sharedHp && !tappedNodes.has(this)) {
+                  tappedNodes.add(this);
+                  try {
+                    internalTapConnect = true;
+                    origConnect.call(this, sharedHp);
+                  } catch {
+                    // Ignore non-standard Web Audio fan-in failures.
+                  } finally {
+                    internalTapConnect = false;
+                  }
                 }
               }
               return res;
@@ -5194,7 +5563,8 @@ export async function createPlaywrightLiveEvalBrowser(
                   const raw = item.text.trim();
                   if (
                     (raw.startsWith("__pcm_sha256__:") ||
-                      raw.startsWith("__pcm16_24k_b64__:")) &&
+                      raw.startsWith("__pcm16_24k_b64__:") ||
+                      raw.startsWith("[AUDIO PITCH]")) &&
                     typeof item.onsetPerfMs === "number"
                   ) {
                     const ageMs = Math.max(0, nowPerfMs - item.onsetPerfMs);

@@ -85,6 +85,8 @@ import {
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
+import { stripVoiceFillers } from "./triggers.js";
+import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -110,6 +112,9 @@ import type {
 export interface LivePushUpdate {
   readonly speech?: string;
   readonly wakeWait?: boolean;
+  readonly preempt?: boolean;
+  readonly onsetMs?: number;
+  readonly anchorCompanionSeq?: number;
   readonly frame?: LiveFrame;
   readonly ratio?: number;
   readonly continuousSpeechMs?: number;
@@ -199,6 +204,12 @@ export interface LiveLoopOptions {
   readonly aotSliceBudgetMs?: number;
   /** Callback invoked when AOT idle-slice compaction compacts one or more frames. */
   readonly onAotCompaction?: (result: AotFrameCompactionResult) => void;
+  /** Callback invoked when a speech cue locks onto a timestamped visual frame anchor. */
+  readonly onOnsetAnchorLocked?: (anchor: {
+    readonly seq: number;
+    readonly companionSeq?: number;
+    readonly deltaMs: number;
+  }) => void;
 }
 
 interface ExtendedLiveModel extends LiveModel {
@@ -536,8 +547,35 @@ export class LiveLoop {
   #hasUrgentLiveSpeech = false;
   #activeWaitHasQueuedFollowUps = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
+  #lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
   readonly #recentInstantCommands = new Map<string, RecentInstantEntry>();
+  readonly #onsetAnchorTracker = new OnsetFrameAnchorTracker({
+    lookbackWindowMs: 2_500,
+    maxCheckpoints: 64,
+  });
+  readonly #recentFrameSeqByCompanionSeq = new Map<
+    number,
+    { readonly seq: number; readonly ts: number; readonly secureInput: boolean }
+  >();
+  #latestAnchorFrameSecure = false;
+  #activeOnsetAnchor:
+    | {
+        readonly frameSeq: number;
+        readonly deltaMs: number;
+        readonly cueText: string;
+        readonly createdAtMs: number;
+        readonly createdAtStep: number;
+      }
+    | undefined;
+  readonly #onOnsetAnchorLocked:
+    | ((anchor: {
+        readonly seq: number;
+        readonly companionSeq?: number;
+        readonly deltaMs: number;
+      }) => void)
+    | undefined;
+  #currentTaskStep = 0;
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
@@ -621,6 +659,7 @@ export class LiveLoop {
     this.#aotSliceBudgetMs =
       options.aotSliceBudgetMs ?? AOT_DEFAULT_SLICE_BUDGET_MS;
     this.#onAotCompaction = options.onAotCompaction;
+    this.#onOnsetAnchorLocked = options.onOnsetAnchorLocked;
     this.#tokenBudgetGuard =
       options.tokenBudgetGuard ??
       new TokenBudgetGuard({
@@ -1017,11 +1056,151 @@ export class LiveLoop {
     return release;
   }
 
+  #recordFrameForOnsetAnchor(frame: LiveFrame | undefined): void {
+    if (!frame) return;
+    const isSecure = frame.secureInput === true;
+    this.#latestAnchorFrameSecure = isSecure;
+    const ts = Number.isFinite(frame.ts) ? frame.ts : this.#clock();
+    if (
+      typeof frame.companionSeq === "number" &&
+      Number.isInteger(frame.companionSeq) &&
+      frame.companionSeq > 0
+    ) {
+      if (this.#recentFrameSeqByCompanionSeq.has(frame.companionSeq)) {
+        this.#recentFrameSeqByCompanionSeq.delete(frame.companionSeq);
+      }
+      this.#recentFrameSeqByCompanionSeq.set(frame.companionSeq, {
+        seq: frame.seq,
+        ts,
+        secureInput: isSecure,
+      });
+      while (this.#recentFrameSeqByCompanionSeq.size > 48) {
+        const oldestKey = this.#recentFrameSeqByCompanionSeq
+          .keys()
+          .next().value;
+        if (oldestKey === undefined) break;
+        this.#recentFrameSeqByCompanionSeq.delete(oldestKey);
+      }
+    }
+    if (isSecure) {
+      this.#onsetAnchorTracker.reset();
+      this.#activeOnsetAnchor = undefined;
+      return;
+    }
+    this.#onsetAnchorTracker.recordFrame(frame.seq, ts);
+  }
+
+  #lockOnsetAnchorForSpeech(
+    note: string,
+    onsetMs: number | undefined,
+    anchorCompanionSeq: number | undefined,
+  ): string {
+    if (this.#executor.isMouseHeld === true) return note;
+    if (
+      this.#latestAnchorFrameSecure ||
+      this.#frames.latest()?.secureInput === true
+    ) {
+      return note;
+    }
+    const cleanCue = note
+      .replace(/^\[[^\]]*\baudio\s+cue[^\]]*\]:\s*/i, "")
+      .trim()
+      .slice(0, 140);
+    const stripped = stripVoiceFillers(cleanCue);
+    const substantiveCue = stripped.replace(
+      /[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a—_()[\]-]/gu,
+      "",
+    );
+    const hasWideScript =
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+        substantiveCue,
+      );
+    const minLen = hasWideScript ? 2 : 3;
+    if (Array.from(substantiveCue).length < minLen) return note;
+
+    const effectiveOnsetMs =
+      onsetMs !== undefined && Number.isFinite(onsetMs)
+        ? onsetMs
+        : this.#clock();
+
+    let resolvedSeq: number | undefined;
+    let deltaMs = 0;
+    let matchedCompanionSeq: number | undefined;
+    if (
+      anchorCompanionSeq !== undefined &&
+      Number.isInteger(anchorCompanionSeq) &&
+      anchorCompanionSeq > 0
+    ) {
+      const mapped = this.#recentFrameSeqByCompanionSeq.get(anchorCompanionSeq);
+      if (mapped?.secureInput === true) {
+        return note;
+      }
+      if (mapped) {
+        resolvedSeq = mapped.seq;
+        matchedCompanionSeq = anchorCompanionSeq;
+        deltaMs = Math.max(0, Math.round(effectiveOnsetMs - mapped.ts));
+      }
+    }
+    if (resolvedSeq === undefined) {
+      const locked = this.#onsetAnchorTracker.markSpeechOnset(effectiveOnsetMs);
+      if (locked) {
+        resolvedSeq = locked.anchorFrameSeq;
+        deltaMs = Math.max(0, Math.round(locked.deltaMs));
+      }
+    }
+    if (resolvedSeq === undefined) return note;
+
+    this.#activeOnsetAnchor = {
+      frameSeq: resolvedSeq,
+      deltaMs,
+      cueText: cleanCue,
+      createdAtMs: this.#clock(),
+      createdAtStep: this.#currentTaskStep,
+    };
+    this.#onOnsetAnchorLocked?.({
+      seq: resolvedSeq,
+      ...(matchedCompanionSeq !== undefined
+        ? { companionSeq: matchedCompanionSeq }
+        : {}),
+      deltaMs,
+    });
+    return `${note} [live_frame=seq#${String(resolvedSeq)}]`;
+  }
+
+  #formatActiveOnsetAnchorNote(
+    step: number,
+    stepTs: number,
+    drainedNotes: readonly string[],
+    hasActiveMotion = false,
+  ): string | undefined {
+    if (hasActiveMotion) return undefined;
+    const anchor = this.#activeOnsetAnchor;
+    if (!anchor) return undefined;
+    if (stepTs - anchor.createdAtMs > 30_000) return undefined;
+    if (step - anchor.createdAtStep > 16) return undefined;
+    if (drainedNotes.some((n) => n.includes(anchor.cueText))) return undefined;
+    return `Speech-onset anchor (frame seq=${String(anchor.frameSeq)}, delta=${String(anchor.deltaMs)}ms): "${anchor.cueText}" — count relative visual/temporal references from frame seq=${String(anchor.frameSeq)}.`;
+  }
+
   /** Feeds live speech transcripts or motion frames into an active task. */
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
+    if (update.frame !== undefined) {
+      this.#recordFrameForOnsetAnchor(update.frame);
+    }
     if (update.speech !== undefined) {
-      const note = update.speech.trim();
+      const rawNote = update.speech.trim();
+      const shouldLockAnchor =
+        update.anchorCompanionSeq !== undefined ||
+        (update.onsetMs !== undefined && Number.isFinite(update.onsetMs));
+      const note =
+        rawNote.length > 0 && shouldLockAnchor
+          ? this.#lockOnsetAnchorForSpeech(
+              rawNote,
+              update.onsetMs,
+              update.anchorCompanionSeq,
+            )
+          : rawNote;
       if (note.length > 0) {
         const prev = this.#liveNotes[this.#liveNotes.length - 1];
         if (prev !== note) {
@@ -1033,14 +1212,19 @@ export class LiveLoop {
             );
           }
           this.#hasPendingLiveSpeech = true;
-          // An accepted update invalidates just the old verdict. Never abort
-          // the task or renew its action budget when the user steers.
-          this.#activeRun?.reflection?.abort();
-          if (update.wakeWait !== false) {
+          this.#lastLiveSpeechCueAt = this.#clock();
+          const shouldPreempt = update.preempt !== false;
+          // An accepted update invalidates just the old verdict. Passive
+          // non-preempting audio/pitch observations (`preempt: false`) wake
+          // standalone waits without aborting an in-flight Slow-gear audit.
+          if (shouldPreempt) {
+            this.#activeRun?.reflection?.abort();
+          }
+          if (shouldPreempt && update.wakeWait !== false) {
             this.#hasUrgentLiveSpeech = true;
           }
           if (
-            update.wakeWait !== false ||
+            (shouldPreempt && update.wakeWait !== false) ||
             !this.#activeWaitHasQueuedFollowUps
           ) {
             this.#wakeWait("speech");
@@ -1390,6 +1574,11 @@ export class LiveLoop {
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
+    this.#activeOnsetAnchor = undefined;
+    this.#onsetAnchorTracker.reset();
+    this.#recentFrameSeqByCompanionSeq.clear();
+    this.#latestAnchorFrameSecure = false;
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
     this.#recentInstantCommands.clear();
@@ -1762,6 +1951,10 @@ export class LiveLoop {
 
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
+    this.#currentTaskStep = 0;
+    this.#activeOnsetAnchor = undefined;
+    this.#onsetAnchorTracker.clearCurrentAnchor();
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
     this.#goalAmendments = [];
@@ -2338,8 +2531,10 @@ export class LiveLoop {
 
     let step = 0;
     let burst = 0;
+    let motionBurstDeferrals = 0;
     let consecutiveWaitSteps = 0;
     let consecutiveStaleContextSteps = 0;
+    this.#recordFrameForOnsetAnchor(initialFrame);
     let firstStepTtftMs: number | undefined;
     const standaloneInstantGoal = matchStandaloneInstantCommand(goal, this.#os);
 
@@ -2416,6 +2611,7 @@ export class LiveLoop {
       handle.reflection = undefined;
       step += 1;
       burst += 1;
+      this.#currentTaskStep = step;
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
@@ -2510,6 +2706,12 @@ export class LiveLoop {
         const thinkDims = pendingFrames
           .map(toFrameDims)
           .filter((d): d is FrameDims => d !== undefined);
+        const onsetAnchorNote = this.#formatActiveOnsetAnchorNote(
+          step,
+          stepTs,
+          drainedNotes,
+          motionSummary?.includes("Track:") === true,
+        );
         userText = afterSlowTurn({
           ts: stepTs,
           goal: effectiveGoal,
@@ -2524,6 +2726,7 @@ export class LiveLoop {
             ? { heldPoint: promptLanding }
             : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
+          ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           liveNotes: drainedNotes,
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
@@ -2538,6 +2741,12 @@ export class LiveLoop {
         const motionDims = pendingFrames
           .map(toFrameDims)
           .filter((d): d is FrameDims => d !== undefined);
+        const onsetAnchorNote = this.#formatActiveOnsetAnchorNote(
+          step,
+          stepTs,
+          drainedNotes,
+          motionSummary?.includes("Track:") === true,
+        );
         userText = fastContinuationTurn({
           ts: stepTs,
           goal: effectiveGoal,
@@ -2558,6 +2767,7 @@ export class LiveLoop {
             : {}),
           ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
+          ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           ...(prevStale ? { stale: true } : {}),
           liveNotes: drainedNotes,
           ...(activePlan !== undefined ? { activePlan } : {}),
@@ -2861,6 +3071,14 @@ export class LiveLoop {
 
       // Post-action settle + fresh-frame wait (§9.5).
       if (hasGuiAction) {
+        if (
+          (succeededGuiResults.length > 0 || stepRes.sawDone) &&
+          this.#activeOnsetAnchor !== undefined &&
+          this.#activeOnsetAnchor.createdAtStep < step
+        ) {
+          this.#activeOnsetAnchor = undefined;
+          this.#onsetAnchorTracker.clearCurrentAnchor();
+        }
         consecutiveWaitSteps = 0;
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
@@ -3180,7 +3398,8 @@ export class LiveLoop {
               maxTransitions: 4,
             })
           : undefined;
-      const nextMotionSummary = formatMotionKinematicsNote(nextMotionKinematics);
+      const nextMotionSummary =
+        formatMotionKinematicsNote(nextMotionKinematics);
       const hasActiveMotionAtLatest =
         nextMotionKinematics?.isActiveAtLatest === true;
       const nextMotionFrames =
@@ -3194,7 +3413,26 @@ export class LiveLoop {
         }
       }
 
+      if (postFrame) {
+        this.#recordFrameForOnsetAnchor(postFrame);
+      }
       // Fast stop conditions (§9.6).
+      const liveAudioStreamActive =
+        this.#clock() - this.#lastLiveSpeechCueAt <= 4_500;
+      if (
+        ((hasActiveMotionAtLatest && !onlyWaits) || liveAudioStreamActive) &&
+        !stepHadError &&
+        stepRes.parseErrorCount === 0 &&
+        !stepRes.sawEscalate &&
+        !stepRes.sawDone &&
+        cyclePeriod === 0 &&
+        !waitCapReached &&
+        burst >= maxBurst &&
+        motionBurstDeferrals < maxBurst
+      ) {
+        motionBurstDeferrals += 1;
+        burst = maxBurst - 1;
+      }
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
@@ -3597,6 +3835,7 @@ export class LiveLoop {
             recalledSummary = slowRes.recalledSummary;
             skipNext4KRoiZoom = true;
             burst = 0;
+            motionBurstDeferrals = 0;
             consecutiveWaitSteps = 0;
             cycleWindow.clear();
             justReflected = true;
@@ -3679,6 +3918,7 @@ export class LiveLoop {
       // blurry downscaled frame still benefit from 768->512 / 512->512 zoom.
       skipNext4KRoiZoom = slowRes.usedRoiZoom === true;
       burst = 0;
+      motionBurstDeferrals = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
       justReflected = true;
@@ -4753,7 +4993,10 @@ export class LiveLoop {
     ) {
       this.#lastFastStepMs = Math.max(
         250,
-        Math.min(1200, Math.round(this.#lastFastStepMs * 0.6 + stepWallMs * 0.4)),
+        Math.min(
+          1200,
+          Math.round(this.#lastFastStepMs * 0.6 + stepWallMs * 0.4),
+        ),
       );
     }
 
@@ -5717,10 +5960,11 @@ export class LiveLoop {
           now - this.#lastLiveFrameAt <= streamActiveWindow);
 
       if (alreadyStreaming) {
-        const observeMs = Math.min(
-          clampedMs,
-          this.#params.waitStreamingObserveMs,
-        );
+        const effectiveObserveMs =
+          this.#liveFrames.length >= 2
+            ? Math.min(280, this.#params.waitStreamingObserveMs)
+            : this.#params.waitStreamingObserveMs;
+        const observeMs = Math.min(clampedMs, effectiveObserveMs);
         await this.#sleepUntilWake(observeMs, signal, true);
         return;
       }

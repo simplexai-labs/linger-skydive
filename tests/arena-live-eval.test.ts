@@ -767,7 +767,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(req1.authorization).toBe(`Bearer ${secretKey}`);
       expect(req1.body.model).toBe("mock-vlm-vision-35b");
       expect(req1.body.stream).toBe(true);
-      expect(req1.body.temperature).toBe(0.1);
+      expect(req1.body.temperature).toBe(0);
       expect(req1.body.max_tokens).toBe(512);
       expect(req1.body.messages[0]?.role).toBe("system");
       const req1UserContent = req1.body.messages[1]?.content;

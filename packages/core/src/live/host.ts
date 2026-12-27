@@ -1093,6 +1093,9 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#frameStore.sampleMotionAsync(frames, max),
       tokenBudgetGuard,
       isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
+      onOnsetAnchorLocked: () => {
+        this.#metrics.recordOnsetAnchorLocked(1);
+      },
       onSoftPauseAutoResume: () => {
         this.#releaseSpeechHold();
       },
@@ -3299,7 +3302,14 @@ export class LiveSkydiveHost extends EventEmitter {
    * queued GUI actions in the current Fast turn; pass `{ preempt: false }` for
    * passive ambient/system audio cues so active clicks/keypresses complete.
    */
-  pushLiveSpeech(text: string, options?: { readonly preempt?: boolean }): void {
+  pushLiveSpeech(
+    text: string,
+    options?: {
+      readonly preempt?: boolean;
+      readonly onsetMs?: number;
+      readonly anchorCompanionSeq?: number;
+    },
+  ): void {
     const trimmed = text.trim();
     if (!trimmed) return;
     // Strip optional "[Arena spoken audio cue ...]: " envelope so ambient SFX
@@ -3323,7 +3333,14 @@ export class LiveSkydiveHost extends EventEmitter {
     if (options?.preempt !== false) {
       this.#liveSpeechEpoch += 1;
     }
-    this.#loop.pushLive({ speech: trimmed });
+    this.#loop.pushLive({
+      speech: trimmed,
+      ...(options?.preempt !== undefined ? { preempt: options.preempt } : {}),
+      ...(options?.onsetMs !== undefined ? { onsetMs: options.onsetMs } : {}),
+      ...(options?.anchorCompanionSeq !== undefined
+        ? { anchorCompanionSeq: options.anchorCompanionSeq }
+        : {}),
+    });
   }
 
   #flushFastStepIdleWaiters(): void {

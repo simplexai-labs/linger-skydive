@@ -52,7 +52,7 @@ export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
   Object.freeze({
     // Dual-gear
     actionMaxTokens: 768,
-    fastTemperature: 0.1,
+    fastTemperature: 0,
     reflexReasoningEffort: "none",
     reflexEnableThinking: false,
     reflectMaxTokens: 6144,

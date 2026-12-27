@@ -286,7 +286,7 @@ describe("Spec §16.1 Case 1: Streaming execution & SSE usage/thinking flags", (
       model: "qwen-vl-live",
       stream: true,
       max_tokens: 768,
-      temperature: 0.1,
+      temperature: 0,
       stream_options: { include_usage: true },
       chat_template_kwargs: { enable_thinking: false },
     });
@@ -1952,7 +1952,11 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
         }
         if (req.method === "GET" && req.url === "/v1/models") {
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ data: [{ id: "qwen4-35b", max_model_len: 131072 }] }));
+          res.end(
+            JSON.stringify({
+              data: [{ id: "qwen4-35b", max_model_len: 131072 }],
+            }),
+          );
           return;
         }
         if (req.method === "POST" && req.url === "/v1/chat/completions") {
@@ -2079,8 +2083,12 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       seq: [10, 12],
     });
 
-    const tmpDirA = mkdtempSync(path.join(os.tmpdir(), "skydive-vault-unify-a-"));
-    const tmpDirB = mkdtempSync(path.join(os.tmpdir(), "skydive-vault-unify-b-"));
+    const tmpDirA = mkdtempSync(
+      path.join(os.tmpdir(), "skydive-vault-unify-a-"),
+    );
+    const tmpDirB = mkdtempSync(
+      path.join(os.tmpdir(), "skydive-vault-unify-b-"),
+    );
     try {
       const vaultNew = new EpisodicTimelineVault({
         storagePath: tmpDirA,
