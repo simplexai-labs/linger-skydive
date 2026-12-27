@@ -127,6 +127,8 @@ export interface PreencodeFrameOptions {
   readonly mimeType?: string;
   /** True when post-action settle has completed and the loop is idle waiting on a turn. */
   readonly idlePostSettle?: boolean;
+  /** True when an active task is waiting in a post-action settle window (`#waitWaker` armed). */
+  readonly activeSettle?: boolean;
   /** Continuous speech duration in milliseconds (must be >= 450 ms alongside static diffRatio < 0.005). */
   readonly continuousSpeechMs?: number;
   /** Visual diff ratio between consecutive frames (must be < 0.005 during speech). */
@@ -169,7 +171,7 @@ export function shouldTriggerPreencode(
   opts: PreencodeFrameOptions = {},
 ): boolean {
   if (opts.serverIdle === false) return false;
-  if (opts.idlePostSettle === true) return true;
+  if (opts.idlePostSettle === true || opts.activeSettle === true) return true;
   const speechMs = opts.continuousSpeechMs;
   const diffRatio = opts.diffRatio;
   return (
@@ -1262,7 +1264,9 @@ export class LiveModelClient implements LiveModel {
   #lastFinishReason: string | undefined;
   #maxModelLenDetected = false;
   #detectedMaxModelLen: number | undefined;
+  #configEpoch = 0;
   readonly #probedDedupOrigins = new Set<string>();
+  readonly #probePromises = new Map<string, Promise<void>>();
   readonly #autoDetectedDedupOrigins = new Set<string>();
   readonly #probedWithoutDedupOrigins = new Set<string>();
   readonly #disabledDedupOrigins = new Set<string>();
@@ -1367,7 +1371,9 @@ export class LiveModelClient implements LiveModel {
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
       this.#unsupportedPreserveThinkingEndpoints.clear();
       this.#unitTemperatureThinkingEndpoints.clear();
+      this.#configEpoch += 1;
       this.#probedDedupOrigins.clear();
+      this.#probePromises.clear();
       this.#autoDetectedDedupOrigins.clear();
       this.#probedWithoutDedupOrigins.clear();
       this.#disabledDedupOrigins.clear();
@@ -1756,6 +1762,7 @@ export class LiveModelClient implements LiveModel {
     if (!origin || this.#unsupportedLoadsOrigins.has(origin)) {
       return undefined;
     }
+    this.#maybeProbeLoopbackFrameDedup(cfg);
 
     const fetchFn = cfg.fetchFn ?? fetch;
     const ac = new AbortController();
@@ -1894,6 +1901,7 @@ export class LiveModelClient implements LiveModel {
 
     const hasHolFields =
       opts.idlePostSettle !== undefined ||
+      opts.activeSettle !== undefined ||
       opts.continuousSpeechMs !== undefined ||
       opts.diffRatio !== undefined ||
       opts.serverIdle !== undefined;
@@ -1915,6 +1923,41 @@ export class LiveModelClient implements LiveModel {
     if (!origin) {
       return { ok: false, status: "skipped_disabled" };
     }
+
+    // Ensure capability discovery finishes before Turn 1 preencode / vision_shm decides to skip.
+    if (
+      this.#frameDedupOption === undefined ||
+      (this.#visionShmOption === undefined && isLoopbackBaseUrl(cfg.baseUrl))
+    ) {
+      this.#maybeProbeLoopbackFrameDedup(cfg);
+      const pendingProbe = this.#probePromises.get(origin);
+      if (pendingProbe) {
+        if (opts.signal?.aborted) {
+          return { ok: false, status: "skipped_disabled" };
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = (): void => {
+            if (settled) return;
+            settled = true;
+            opts.signal?.removeEventListener("abort", done);
+            clearTimeout(probeWaitTimer);
+            resolve();
+          };
+          const probeWaitTimer = setTimeout(
+            done,
+            FRAME_DEDUP_AUTO_PROBE_TIMEOUT_MS,
+          );
+          probeWaitTimer.unref?.();
+          opts.signal?.addEventListener("abort", done, { once: true });
+          void pendingProbe.finally(done);
+        });
+        if (opts.signal?.aborted) {
+          return { ok: false, status: "skipped_disabled" };
+        }
+      }
+    }
+
     const canUseShm =
       this.#canUseVisionShm(cfg) && isValidVisionShmDescriptor(opts.visionShm);
     const canUseDedup =
@@ -1947,11 +1990,16 @@ export class LiveModelClient implements LiveModel {
     }
 
     const mimeType = opts.mimeType || "image/jpeg";
-    const inlineDataUrl =
-      opts.dataUrl ??
-      (jpegBytes.byteLength > 0
-        ? `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`
-        : undefined);
+    let cachedInlineDataUrl = opts.dataUrl;
+    // Skip eager Base64 encoding on the zero-copy `vision_shm://` fast path; materialize lazily only on fallback.
+    const resolveInlineDataUrl = (): string | undefined => {
+      if (cachedInlineDataUrl !== undefined) return cachedInlineDataUrl;
+      if (jpegBytes.byteLength > 0) {
+        cachedInlineDataUrl = `data:${mimeType};base64,${Buffer.from(jpegBytes).toString("base64")}`;
+      }
+      return cachedInlineDataUrl;
+    };
+    const inlineDataUrl = canUseShm ? undefined : resolveInlineDataUrl();
     if (
       !canUseShm &&
       (!inlineDataUrl || inlineDataUrl.length > MAX_PREENCODE_DATA_URL_BYTES)
@@ -2014,12 +2062,13 @@ export class LiveModelClient implements LiveModel {
         }
         await res.body?.cancel?.().catch(() => undefined);
         usedShm = false;
+        const fallbackDataUrl = resolveInlineDataUrl();
         if (
           this.#frameDedupOption !== false &&
-          inlineDataUrl &&
-          inlineDataUrl.length <= MAX_PREENCODE_DATA_URL_BYTES
+          fallbackDataUrl &&
+          fallbackDataUrl.length <= MAX_PREENCODE_DATA_URL_BYTES
         ) {
-          res = await postPreencode(inlineDataUrl, false);
+          res = await postPreencode(fallbackDataUrl, false);
         } else {
           return {
             ok: false,
@@ -2053,15 +2102,20 @@ export class LiveModelClient implements LiveModel {
         readonly cached?: unknown;
       } | null;
 
-      const localKey = inlineDataUrl
-        ? computeFrameBlobKey(inlineDataUrl)
-        : undefined;
       const serverImageId =
         typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
           ? json.image_id
           : undefined;
+      // Only hash/encode Base64 locally if not on the zero-copy SHM path or if the server omitted `image_id`.
+      const localUrlForKey =
+        usedShm && serverImageId !== undefined
+          ? undefined
+          : resolveInlineDataUrl();
+      const localKey = localUrlForKey
+        ? computeFrameBlobKey(localUrlForKey)
+        : undefined;
       const trackedBytes =
-        inlineDataUrl?.length ??
+        localUrlForKey?.length ??
         Math.ceil(((opts.visionShm?.len ?? 0) * 4) / 3) + 23;
       if (localKey) {
         dedupClient.recordConfirmed(localKey, trackedBytes);
@@ -2249,13 +2303,19 @@ export class LiveModelClient implements LiveModel {
     );
     timer.unref?.();
 
-    void (async (): Promise<void> => {
+    const epoch = this.#configEpoch;
+    let settled = false;
+    const probeHolder: { promise?: Promise<void> } = {};
+    probeHolder.promise = (async (): Promise<void> => {
       try {
         const res = await fetch(`${origin}/health`, {
           method: "GET",
           headers: this.#buildHeaders(cfg),
           signal: ac.signal,
         });
+        if (epoch !== this.#configEpoch) {
+          return;
+        }
         if (!res.ok) {
           this.#probedWithoutDedupOrigins.add(origin);
           return;
@@ -2267,6 +2327,9 @@ export class LiveModelClient implements LiveModel {
           readonly vision_shm?: unknown;
           readonly service?: unknown;
         } | null;
+        if (epoch !== this.#configEpoch) {
+          return;
+        }
 
         if (
           headerFlag === "1" ||
@@ -2290,9 +2353,20 @@ export class LiveModelClient implements LiveModel {
       } catch {
         // Non-blocking best-effort probe: silently ignore non-gateway servers.
       } finally {
+        settled = true;
         clearTimeout(timer);
+        if (
+          epoch === this.#configEpoch &&
+          probeHolder.promise !== undefined &&
+          this.#probePromises.get(origin) === probeHolder.promise
+        ) {
+          this.#probePromises.delete(origin);
+        }
       }
     })();
+    if (!settled) {
+      this.#probePromises.set(origin, probeHolder.promise);
+    }
   }
 
   #canUseVisionShm(cfg: ResolvedLiveModelConfig): boolean {

@@ -4,7 +4,7 @@
  * crosshair overlay helper (spec §8 & §15).
  */
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import os from "node:os";
@@ -321,9 +321,34 @@ function byteEquals(a: Uint8Array, b: Uint8Array): boolean {
   return Buffer.compare(a, b) === 0;
 }
 
-function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
+const DECODED_JPEG_CACHE_MAX_ENTRIES = 2;
+const DECODED_JPEG_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const decodedJpegCache = new Map<
+  string,
+  { readonly image: DecodedRgbaImage; readonly bytes: number }
+>();
+let decodedJpegCacheBytes = 0;
+
+/**
+ * Decodes JPEG bytes to RGBA with a bounded read-only LRU cache (eliminates
+ * redundant 4K `jpeg-js` decodes across multi-crop ROI zoom, 2x2 quadrant
+ * rescue, and patch diffing). Callers MUST NOT mutate `result.data`.
+ */
+function decodeJpegSafe(
+  jpeg: Uint8Array,
+  allowCache = true,
+): DecodedRgbaImage | undefined {
   if (jpeg.byteLength < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
     return undefined;
+  }
+  const cacheKey = allowCache
+    ? `${String(jpeg.byteLength)}:${createHash("sha256").update(jpeg).digest("hex")}`
+    : undefined;
+  const cached = cacheKey ? decodedJpegCache.get(cacheKey) : undefined;
+  if (cached && cacheKey) {
+    decodedJpegCache.delete(cacheKey);
+    decodedJpegCache.set(cacheKey, cached);
+    return cached.image;
   }
   try {
     const decoded = jpegJs.decode(jpeg, {
@@ -340,11 +365,27 @@ function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
     ) {
       return undefined;
     }
-    return {
+    const image: DecodedRgbaImage = {
       width: decoded.width,
       height: decoded.height,
       data: decoded.data,
     };
+    const byteSize = decoded.data.byteLength;
+    if (cacheKey && byteSize <= DECODED_JPEG_CACHE_MAX_BYTES) {
+      while (
+        decodedJpegCache.size >= DECODED_JPEG_CACHE_MAX_ENTRIES ||
+        decodedJpegCacheBytes + byteSize > DECODED_JPEG_CACHE_MAX_BYTES
+      ) {
+        const oldestKey = decodedJpegCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = decodedJpegCache.get(oldestKey);
+        decodedJpegCache.delete(oldestKey);
+        if (oldest) decodedJpegCacheBytes -= oldest.bytes;
+      }
+      decodedJpegCache.set(cacheKey, { image, bytes: byteSize });
+      decodedJpegCacheBytes += byteSize;
+    }
+    return image;
   } catch {
     return undefined;
   }
@@ -2314,7 +2355,7 @@ export class LiveFrameStore implements LiveFrameSource {
       currGrid = precomputedGrid;
       this.#zeroDecodeIngests += 1;
     } else {
-      const decoded = decodeJpegSafe(jpeg);
+      const decoded = decodeJpegSafe(jpeg, !meta.secure_input);
       if (decoded) {
         this.#jpegDecodeIngests += 1;
         const longest = Math.max(decoded.width, decoded.height);
