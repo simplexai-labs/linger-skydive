@@ -1869,7 +1869,7 @@ export class LiveLoop {
         this.#ledger.hasCompactableFrames();
       if (
         aotEligible &&
-        this.#ledger.estimateTokens() <
+        this.#ledger.projectedTokens() <
           this.#params.rolloverIdleRatio * this.#ledger.inputBudget
       ) {
         shouldScheduleAot = true;
@@ -3420,16 +3420,71 @@ export class LiveLoop {
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
-      if (
-        !this.#isRemote() &&
-        this.#params.fastImageStripThreshold > 0 &&
-        this.#ledger.stats().attachedImages >
-          this.#params.fastImageStripThreshold
-      ) {
-        this.#ledger.pruneOldImages(
-          this.#params.fastImageStripThreshold,
-          this.#params.fastImageKeepTurns,
-        );
+      if (!this.#isRemote() && this.#params.fastImageStripThreshold > 0) {
+        const stats = this.#ledger.stats();
+        const avgImgTokens =
+          stats.attachedImages > 0
+            ? this.#ledger.attachedImageTokens() / stats.attachedImages
+            : 0;
+        let effectiveThreshold: number | undefined;
+        if (this.#ledger.hasPromptCalibration) {
+          // Server-calibrated path: avoid false mid-run prunes when vision
+          // patch merging (e.g. Qwen4 32x32) costs ~0.48x–0.62x the generic
+          // heuristic, skip pruning when text dominates, and batch-prune with
+          // hysteresis when images actually drive prompt usage past 72%.
+          const projected = this.#ledger.projectedTokens();
+          if (stats.attachedImages > this.#params.fastImageStripThreshold) {
+            effectiveThreshold = this.#params.fastImageStripThreshold;
+          } else if (
+            projected > 0.72 * stats.inputBudget &&
+            stats.attachedImages > this.#params.localImageStripThreshold
+          ) {
+            const calImgTokens =
+              this.#ledger.attachedImageTokens() *
+              this.#ledger.promptCalibrationScale;
+            if (calImgTokens >= 0.2 * stats.inputBudget) {
+              const avgCalImgTokens = calImgTokens / stats.attachedImages;
+              const excessTokens = Math.max(
+                0,
+                projected - 0.52 * stats.inputBudget,
+              );
+              const dropCount = Math.max(
+                1,
+                Math.ceil(excessTokens / Math.max(1, avgCalImgTokens)),
+              );
+              effectiveThreshold = Math.max(
+                this.#params.localImageStripThreshold,
+                stats.attachedImages - dropCount,
+              );
+            }
+          }
+        } else {
+          // Scale image count cap to 65% of inputBudget so high-motion 640px
+          // tasks keep their prefix intact across 24+ steps on 131K windows,
+          // while 720p/small-window models still batch-prune images before
+          // hitting full summary eviction.
+          const budgetImageCap =
+            avgImgTokens > 0
+              ? Math.max(
+                  4,
+                  Math.floor((0.65 * stats.inputBudget) / avgImgTokens),
+                )
+              : this.#params.fastImageStripThreshold;
+          effectiveThreshold = Math.min(
+            this.#params.fastImageStripThreshold,
+            budgetImageCap,
+          );
+        }
+        if (
+          effectiveThreshold !== undefined &&
+          stats.attachedImages > effectiveThreshold
+        ) {
+          const effectiveKeepTurns = Math.min(
+            this.#params.fastImageKeepTurns,
+            Math.max(1, Math.floor(effectiveThreshold / 2)),
+          );
+          this.#ledger.pruneOldImages(effectiveThreshold, effectiveKeepTurns);
+        }
       }
       if (this.#ledger.evictIfNeeded()) {
         this.#metrics?.increment("evictions");
@@ -3902,6 +3957,8 @@ export class LiveLoop {
     let stepCallMetrics: LiveModelCallMetrics | undefined;
     let stepStreamHandle: LiveModelStreamHandle | undefined;
     let firstVisibleDeltaTtftMs: number | undefined;
+    let sentLedgerEstimate = 0;
+    let sentLedgerEpoch = -1;
     const stepCallStartedAt = this.#clock();
 
     const streamAttempts = input.localCommand ? 0 : 2;
@@ -3964,6 +4021,10 @@ export class LiveLoop {
       };
 
       try {
+        if (!input.ephemeral) {
+          sentLedgerEstimate = this.#ledger.estimateTokens();
+          sentLedgerEpoch = this.#ledger.prefixEpoch;
+        }
         const iterable = (this.#model as ExtendedLiveModel).streamFast(
           requestMessages,
           stepStreamAc.signal,
@@ -3983,6 +4044,10 @@ export class LiveLoop {
                 return undefined;
               }
               didInlineOverflowCompact = true;
+              if (!input.ephemeral) {
+                sentLedgerEstimate = this.#ledger.estimateTokens();
+                sentLedgerEpoch = this.#ledger.prefixEpoch;
+              }
               this.#metrics?.increment("evictions");
               return this.#ledger.currentRequestMessages();
             },
@@ -4155,7 +4220,16 @@ export class LiveLoop {
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    if (!input.localCommand) this.#ledger.recordUsage(usage);
+    if (!input.localCommand) {
+      this.#ledger.recordUsage(usage);
+      if (!input.ephemeral && usage) {
+        this.#ledger.recordPromptCalibration(
+          sentLedgerEstimate,
+          sentLedgerEpoch,
+          usage.promptTokens,
+        );
+      }
+    }
     let budgetExceeded = stage2BudgetExceeded;
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
@@ -5227,7 +5301,7 @@ export class LiveLoop {
 
   #hasReachedAotWatermark(): boolean {
     const ledgerRatio =
-      this.#ledger.estimateTokens() / Math.max(1, this.#ledger.inputBudget);
+      this.#ledger.projectedTokens() / Math.max(1, this.#ledger.inputBudget);
     if (ledgerRatio >= this.#aotWatermarkRatio) {
       return true;
     }
@@ -5294,7 +5368,7 @@ export class LiveLoop {
       }
 
       const ledgerWatermarkHit =
-        this.#ledger.estimateTokens() >=
+        this.#ledger.projectedTokens() >=
         this.#aotWatermarkRatio * this.#ledger.inputBudget;
       const result = await this.#ledger.compactOlderFramesAot({
         minWatermarkRatio: this.#aotWatermarkRatio,

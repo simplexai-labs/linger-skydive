@@ -36,8 +36,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
   it("enforces P2 K2/K3 golden defaults for 6-click AX/UIA coalescing and batch-windowed Fast visual context slimming", () => {
     expect(LIVE_PARAMS.fastMaxCoalescedClicks).toBe(6);
-    expect(LIVE_PARAMS.fastImageStripThreshold).toBe(32);
-    expect(LIVE_PARAMS.fastImageKeepTurns).toBe(6);
+    expect(LIVE_PARAMS.fastImageStripThreshold).toBe(128);
+    expect(LIVE_PARAMS.fastImageKeepTurns).toBe(16);
     expect(LIVE_PARAMS.localImageStripThreshold).toBe(8);
     expect(LIVE_PARAMS.localImageKeepTurns).toBe(4);
     expect(LIVE_PARAMS.contextWindowTokens).toBe(131_072);
@@ -3312,5 +3312,371 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     );
     expect(motionLedger.pruneOldImages(32, 6)).toBe(0);
     expect(motionLedger.prefixEpoch).toBe(epochAfterBatchPrune);
+
+    // Budget-scaled pruning on small-window 1280x720 runs: avoids per-turn thrash
+    // and prunes before full summary eviction triggers.
+    const smallWindowCounts: number[] = [];
+    let smallStep = 0;
+    const smallLoop = new LiveLoop({
+      model: {
+        async *streamFast(messages) {
+          smallStep += 1;
+          let imgs = 0;
+          for (const m of messages) {
+            if (Array.isArray(m.content)) {
+              imgs += m.content.filter((p) => p.type === "image_url").length;
+            }
+          }
+          smallWindowCounts.push(imgs);
+          if (smallStep < 15) {
+            yield "click 100 100\n";
+            return;
+          }
+          yield 'done "finished small window"\n';
+        },
+        completeSlow: () =>
+          Promise.resolve({
+            content:
+              smallStep >= 15
+                ? '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}'
+                : '{"goal_met": false, "keep_running": true, "next_plan": "continue", "user_reply": ""}',
+            elapsedMs: 5,
+          }),
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(32_768),
+      },
+      executor: {
+        beginTask: () => {},
+        endTask: () => Promise.resolve(),
+        releaseAll: () => Promise.resolve(),
+        execute: (cmd) =>
+          Promise.resolve({
+            command: cmd,
+            ok: true,
+            startedAt: smallStep * 100,
+            finishedAt: smallStep * 100 + 10,
+          }),
+      },
+      frames: {
+        latest: () => ({
+          ...current,
+          width: 1280,
+          height: 720,
+        }),
+        capture: () =>
+          Promise.resolve({
+            ...current,
+            width: 1280,
+            height: 720,
+          }),
+        waitFresh: () => {
+          current = { ...makeLiveFrame(), width: 1280, height: 720 };
+          return Promise.resolve({ frame: current, fresh: true });
+        },
+      },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 20,
+      },
+      sleep: () => Promise.resolve(),
+    });
+    const smallDone = await smallLoop.submitTask("Run small-window 720p test");
+    expect(smallDone.status).toBe("completed");
+    // 32768 - 6144 = 26624 inputBudget; 0.65 * 26624 / 1536 = 11 -> batch-prunes at step 12 down to pinned(1) + keepTurns(5) = 6!
+    expect(smallWindowCounts.slice(0, 11)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    ]);
+    expect(smallWindowCounts[11]).toBe(6);
+    expect(smallWindowCounts[12]).toBe(7);
+    await smallLoop.close();
+  });
+
+  it("calibrates LiveLedger prompt budget from server-reported promptTokens without false mid-run eviction or under-estimation", async () => {
+    const { LiveLedger } = await import("./ledger.js");
+    const { resolveLiveParams } = await import("./params.js");
+    const ledger = new LiveLedger({
+      systemPrompt: "System prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 131_072,
+        evictHighRatio: 0.9,
+        rolloverIdleRatio: 0.85,
+        localImageStripThreshold: 0,
+      }),
+    });
+    // Push 190 640x352 frames (~97K heuristic at 512/img, ~47K actual on Qwen4 32x32 merge).
+    for (let i = 0; i < 38; i += 1) {
+      ledger.appendUser(`Step ${String(i)}`, [
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 1, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 2, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 3, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 4, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 5, ts: i, width: 640, height: 352 },
+      ]);
+      ledger.appendAssistant("wait 100");
+    }
+    const estAtSend = ledger.estimateTokens();
+    const epoch = ledger.prefixEpoch;
+    expect(estAtSend).toBeGreaterThan(90_000);
+    // Real Qwen4 prompt tokens (~0.48x heuristic).
+    ledger.recordPromptCalibration(estAtSend, epoch, 47_000);
+    expect(ledger.hasPromptCalibration).toBe(true);
+    expect(ledger.projectedTokens()).toBe(47_000);
+
+    // Adding 40 more 640x352 frames pushes heuristic > 118K (>0.90*124.9K) but calibrated < 70K.
+    for (let i = 38; i < 46; i += 1) {
+      ledger.appendUser(`Step ${String(i)}`, [
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 1, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 2, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 3, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 4, ts: i, width: 640, height: 352 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 5, ts: i, width: 640, height: 352 },
+      ]);
+      ledger.appendAssistant("wait 100");
+    }
+    expect(ledger.estimateTokens()).toBeGreaterThan(0.9 * ledger.inputBudget);
+    expect(ledger.projectedTokens()).toBeLessThan(0.65 * ledger.inputBudget);
+    expect(ledger.evictIfNeeded()).toBe(false);
+    expect(ledger.rolloverIfIdle()).toBe(false);
+    expect(ledger.evictions).toBe(0);
+    expect(ledger.prefixEpoch).toBe(epoch);
+
+    // Out-of-range bogus measurements (<0.20x or >2.5x) and stale epochs are ignored.
+    const curEst = ledger.estimateTokens();
+    ledger.recordPromptCalibration(curEst, epoch, 500);
+    ledger.recordPromptCalibration(curEst, epoch, curEst * 3);
+    ledger.recordPromptCalibration(curEst, epoch - 1, 60_000);
+    expect(ledger.projectedTokens()).toBe(47_000 + (curEst - estAtSend));
+
+    // Small window-share Qwen4 frames (~0.25x heuristic) are accepted.
+    ledger.recordPromptCalibration(curEst, epoch, Math.floor(curEst * 0.25));
+    expect(ledger.hasPromptCalibration).toBe(true);
+    expect(ledger.projectedTokens()).toBe(Math.floor(curEst * 0.25));
+
+    // Downward calibration (~0.48x): compaction targets ~50% REAL usage rather than over-evicting to ~24%.
+    const downLedger = new LiveLedger({
+      systemPrompt: "System prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 131_072,
+        evictHighRatio: 0.9,
+        evictTargetRatio: 0.5,
+        localImageStripThreshold: 0,
+      }),
+    });
+    for (let i = 0; i < 40; i += 1) {
+      downLedger.appendUser(`D${String(i)}`, [
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 1, ts: i, width: 1280, height: 720 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 2, ts: i, width: 1280, height: 720 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 3, ts: i, width: 1280, height: 720 },
+      ]);
+      downLedger.appendAssistant("wait 100");
+    }
+    const downEst = downLedger.estimateTokens();
+    const downActual = Math.ceil(0.92 * downLedger.inputBudget);
+    const downScale = downActual / downEst;
+    downLedger.recordPromptCalibration(downEst, downLedger.prefixEpoch, downActual);
+    expect(downLedger.evictIfNeeded()).toBe(true);
+    // Remaining heuristic tokens * downScale should land near 0.5 * inputBudget (not ~0.25x).
+    expect(downLedger.estimateTokens() * downScale).toBeGreaterThan(
+      0.38 * downLedger.inputBudget,
+    );
+
+    // Upward calibration (~2.0x with heuristic < target): compacts to ~50% REAL usage in one pass
+    // instead of evicting only 1 pair per turn and thrashing prefixEpoch every step.
+    const upLedger = new LiveLedger({
+      systemPrompt: "System prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 131_072,
+        evictHighRatio: 0.9,
+        evictTargetRatio: 0.5,
+        localImageStripThreshold: 0,
+      }),
+    });
+    for (let i = 0; i < 30; i += 1) {
+      upLedger.appendUser(`U${String(i)}`, [
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i + 1, ts: i, width: 1280, height: 720 },
+      ]);
+      upLedger.appendAssistant("wait 100");
+    }
+    const upEst = upLedger.estimateTokens();
+    expect(upEst).toBeLessThan(0.5 * upLedger.inputBudget);
+    const upActual = Math.ceil(0.92 * upLedger.inputBudget);
+    const upScale = upActual / upEst;
+    upLedger.recordPromptCalibration(upEst, upLedger.prefixEpoch, upActual);
+    expect(upLedger.evictIfNeeded()).toBe(true);
+    expect(upLedger.hasPromptCalibration).toBe(false);
+    expect(upLedger.estimateTokens() * upScale).toBeLessThanOrEqual(
+      0.6 * upLedger.inputBudget,
+    );
+
+    // AOT compaction watermark respects downward calibration (no premature downscale at ~37% real usage).
+    const aotLedger = new LiveLedger({
+      systemPrompt: "System prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 131_072,
+        localImageStripThreshold: 8,
+      }),
+    });
+    for (let i = 0; i < 22; i += 1) {
+      aotLedger.appendUser(`A${String(i)}`, [
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 1, ts: i, width: 1280, height: 720 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 2, ts: i, width: 1280, height: 720 },
+        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 3, ts: i, width: 1280, height: 720 },
+      ]);
+      aotLedger.appendAssistant("wait 100");
+    }
+    expect(aotLedger.estimateTokens()).toBeGreaterThan(0.75 * aotLedger.inputBudget);
+    aotLedger.recordPromptCalibration(
+      aotLedger.estimateTokens(),
+      aotLedger.prefixEpoch,
+      Math.floor(0.37 * aotLedger.inputBudget),
+    );
+    const aotRes = await aotLedger.compactOlderFramesAot({ minWatermarkRatio: 0.75 });
+    expect(aotRes.compactedImages).toBe(0);
+
+    // Conservative upward calibration triggers eviction early before server overflow.
+    ledger.recordPromptCalibration(curEst, epoch, Math.ceil(0.92 * ledger.inputBudget));
+    expect(ledger.evictIfNeeded()).toBe(true);
+    expect(ledger.hasPromptCalibration).toBe(false);
+    expect(ledger.prefixEpoch).toBeGreaterThan(epoch);
+  });
+
+  it("wires LiveLoop calibrated pruning (skips text-heavy thrash, batch-prunes image-heavy with hysteresis) and SlowGear calibration", async () => {
+    const { LiveLoop } = await import("./loop.js");
+    const { ContextOverflowError } = await import("./model-client.js");
+    const makeFrame = (seq: number) => ({
+      seq,
+      companionSeq: seq,
+      frameGen: 1,
+      ts: seq * 100,
+      width: 1280,
+      height: 720,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      dataUrl: "data:image/jpeg;base64,/9j/2Q==",
+      sha256: `f-${String(seq)}`,
+      displayId: 1,
+    });
+
+    // 1. Text-heavy session with calibrated > 72% real usage and only 5 images (<20% image share)
+    // must NOT thrash pruneOldImages.
+    let seq = 1;
+    let textStep = 0;
+    const textCounts: number[] = [];
+    let fastUsage:
+      | { promptTokens: number; completionTokens: number }
+      | undefined;
+    const textLoop = new LiveLoop({
+      model: {
+        get lastUsage() {
+          return fastUsage;
+        },
+        async *streamFast(messages) {
+          textStep += 1;
+          let imgs = 0;
+          for (const m of messages) {
+            if (Array.isArray(m.content)) {
+              imgs += m.content.filter((p) => p.type === "image_url").length;
+            }
+          }
+          textCounts.push(imgs);
+          fastUsage = { promptTokens: 20_000, completionTokens: 10 };
+          yield textStep < 5
+            ? `click ${String(100 + textStep * 40)} ${String(100 + textStep * 20)}\n`
+            : 'done "ok"\n';
+        },
+        completeSlow: () =>
+          Promise.resolve({
+            content:
+              textStep >= 5
+                ? '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}'
+                : '{"goal_met": false, "keep_running": true, "next_plan": "continue", "user_reply": ""}',
+            elapsedMs: 5,
+            usage: { promptTokens: 20_000, completionTokens: 20 },
+          }),
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(32_768),
+      },
+      executor: {
+        beginTask: () => {},
+        endTask: () => Promise.resolve(),
+        releaseAll: () => Promise.resolve(),
+        execute: (cmd) =>
+          Promise.resolve({
+            command: cmd,
+            ok: true,
+            startedAt: textStep * 10,
+            finishedAt: textStep * 10 + 1,
+          }),
+      },
+      frames: {
+        latest: () => makeFrame(seq),
+        capture: () => Promise.resolve(makeFrame(seq)),
+        waitFresh: () => {
+          seq += 1;
+          return Promise.resolve({ frame: makeFrame(seq), fresh: true });
+        },
+      },
+      params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 20 },
+      sleep: () => Promise.resolve(),
+    });
+    // Seed large text history (~17K text tokens on 26,624 budget) plus 1 calibration call.
+    textLoop.ledger.appendUser("T".repeat(60_000), [makeFrame(0)]);
+    textLoop.ledger.appendAssistant("ok");
+    textLoop.ledger.recordPromptCalibration(
+      textLoop.ledger.estimateTokens(),
+      textLoop.ledger.prefixEpoch,
+      Math.floor(0.75 * textLoop.ledger.inputBudget),
+    );
+    await textLoop.submitTask("Small text-heavy check");
+    expect(textLoop.ledger.hasPromptCalibration).toBe(true);
+    expect(textCounts).toEqual([2, 3, 4, 5, 6]);
+    await textLoop.close();
+
+    // 2. SlowGear records calibration on success and resets calibration on ContextOverflowError retry.
+    const { SlowGear } = await import("./slow-gear.js");
+    const { LiveLedger } = await import("./ledger.js");
+    const { LiveHistory } = await import("./history.js");
+    const slowLedger = new LiveLedger({ systemPrompt: "sys" });
+    slowLedger.appendUser("S", [
+      { dataUrl: "data:image/jpeg;base64,AA==", seq: 1, ts: 1, width: 1280, height: 720 },
+      { dataUrl: "data:image/jpeg;base64,AA==", seq: 2, ts: 2, width: 1280, height: 720 },
+    ]);
+    let slowAttempts = 0;
+    const sg = new SlowGear({
+      ledger: slowLedger,
+      history: new LiveHistory(),
+      model: {
+        async *streamFast() {
+          yield "";
+        },
+        completeSlow: () => {
+          slowAttempts += 1;
+          if (slowAttempts === 1) {
+            return Promise.reject(new ContextOverflowError(400, "overflow"));
+          }
+          return Promise.resolve({
+            content:
+              '{"goal_met": false, "keep_running": true, "next_plan": "go", "user_reply": ""}',
+            elapsedMs: 5,
+            usage: { promptTokens: 1200, completionTokens: 20 },
+          });
+        },
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(131_072),
+      },
+    });
+    const slowRes = await sg.reflect({
+      goal: "check",
+      step: 1,
+      maxSteps: 10,
+      executed: [],
+      warnings: [],
+      postFrame: makeFrame(2),
+      signal: new AbortController().signal,
+    });
+    expect(slowRes.decision.nextActionPlan).toBe("go");
+    expect(slowAttempts).toBe(2);
+    expect(slowLedger.hasPromptCalibration).toBe(true);
+    expect(slowLedger.projectedTokens()).toBeGreaterThan(1200);
+    expect(slowLedger.projectedTokens()).toBeLessThan(1300);
   });
 });

@@ -999,6 +999,8 @@ export class SlowGear {
       this.#metrics?.increment("evictions");
     }
     let messages = this.#ledger.messages();
+    let sentLedgerEstimate = this.#ledger.estimateTokens();
+    let sentLedgerEpoch = this.#ledger.prefixEpoch;
     this.#metrics?.increment("slowGearCalls");
     let completion: LiveSlowCompletion;
     try {
@@ -1011,6 +1013,8 @@ export class SlowGear {
       ) {
         this.#metrics?.increment("evictions");
         messages = this.#ledger.messages();
+        sentLedgerEstimate = this.#ledger.estimateTokens();
+        sentLedgerEpoch = this.#ledger.prefixEpoch;
         completion = await this.#model.completeSlow(messages, signal);
       } else {
         throw err;
@@ -1018,6 +1022,11 @@ export class SlowGear {
     }
     this.#ledger.recordUsage(completion.usage);
     if (completion.usage) {
+      this.#ledger.recordPromptCalibration(
+        sentLedgerEstimate,
+        sentLedgerEpoch,
+        completion.usage.promptTokens,
+      );
       this.#metrics?.recordUsage?.(completion.usage);
       if (this.#tokenBudgetGuard) {
         const uncached =

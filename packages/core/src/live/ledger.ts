@@ -208,6 +208,9 @@ export class LiveLedger {
   #promptTotal = 0;
   #cachedTotal = 0;
   #lastUsage: Usage | undefined;
+  #calEpoch = -1;
+  #calSentEstimate = 0;
+  #calActualTokens = 0;
 
   constructor(options: LiveLedgerOptions) {
     this.#systemPrompt = options.systemPrompt;
@@ -236,6 +239,7 @@ export class LiveLedger {
     this.#systemPrompt = nextPrompt;
     this.#systemWire = { role: "system", content: nextPrompt };
     this.#prefixEpoch += 1;
+    this.#clearCalibration();
     if (this.#turns.length > 0) {
       this.#needsPrefill = true;
     }
@@ -403,9 +407,84 @@ export class LiveLedger {
     return total;
   }
 
+  #clearCalibration(): void {
+    this.#calEpoch = -1;
+    this.#calSentEstimate = 0;
+    this.#calActualTokens = 0;
+  }
+
+  /**
+   * Records a server-reported `promptTokens` measurement for the exact
+   * committed ledger snapshot sent on `sentEpoch`, allowing budget guards to
+   * avoid false mid-run pruning/eviction when a vision tokenizer (e.g. Qwen4
+   * 32x32 patch merging) uses fewer tokens than the conservative heuristic.
+   */
+  recordPromptCalibration(
+    sentEstimate: number,
+    sentEpoch: number,
+    actualPromptTokens: number | undefined,
+  ): void {
+    if (sentEpoch !== this.#prefixEpoch) return;
+    if (
+      typeof actualPromptTokens !== "number" ||
+      !Number.isFinite(actualPromptTokens) ||
+      actualPromptTokens <= 0
+    ) {
+      return;
+    }
+    if (
+      typeof sentEstimate !== "number" ||
+      !Number.isFinite(sentEstimate) ||
+      sentEstimate < 1000
+    ) {
+      return;
+    }
+    if (
+      actualPromptTokens < sentEstimate * 0.2 ||
+      actualPromptTokens > sentEstimate * 2.5
+    ) {
+      return;
+    }
+    this.#calEpoch = sentEpoch;
+    this.#calSentEstimate = sentEstimate;
+    this.#calActualTokens = Math.floor(actualPromptTokens);
+  }
+
+  get hasPromptCalibration(): boolean {
+    return (
+      this.#calEpoch === this.#prefixEpoch &&
+      this.#calActualTokens > 0 &&
+      this.#calSentEstimate >= 1000
+    );
+  }
+
+  get promptCalibrationScale(): number {
+    return this.hasPromptCalibration
+      ? this.#calActualTokens / this.#calSentEstimate
+      : 1;
+  }
+
+  /**
+   * Projected prompt token count for the current ledger plus `extraTokens`.
+   * Uses server-calibrated append-only deltas when available on the current
+   * `prefixEpoch`, otherwise falls back to `estimateTokens()`.
+   */
+  projectedTokens(extraTokens = 0): number {
+    const extra = Math.max(0, extraTokens);
+    const est = this.estimateTokens();
+    if (this.hasPromptCalibration) {
+      return (
+        this.#calActualTokens +
+        Math.max(0, est - this.#calSentEstimate) +
+        extra
+      );
+    }
+    return est + extra;
+  }
+
   /** Before a model call: compact once usage reaches the high watermark. */
   evictIfNeeded(extraTokens = 0): boolean {
-    const projected = this.estimateTokens() + Math.max(0, extraTokens);
+    const projected = this.projectedTokens(extraTokens);
     if (projected < this.#params.evictHighRatio * this.inputBudget) {
       return false;
     }
@@ -415,7 +494,7 @@ export class LiveLedger {
   /** After a task: compact once usage reaches the idle watermark or prune excess local images. */
   rolloverIfIdle(): boolean {
     if (
-      this.estimateTokens() >=
+      this.projectedTokens() >=
       this.#params.rolloverIdleRatio * this.inputBudget
     ) {
       if (!this.#keepInitialFrame) {
@@ -589,6 +668,7 @@ export class LiveLedger {
 
     if (changed) {
       this.#prefixEpoch += 1;
+      this.#clearCalibration();
       this.#needsPrefill = true;
     }
     return changed;
@@ -631,6 +711,7 @@ export class LiveLedger {
     }
     if (stripped > 0) {
       this.#prefixEpoch += 1;
+      this.#clearCalibration();
       if (markNeedsPrefill) {
         this.#needsPrefill = true;
       }
@@ -689,11 +770,12 @@ export class LiveLedger {
     options: AotFrameCompactionOptions = {},
   ): Promise<AotFrameCompactionResult> {
     const tokensBefore = this.estimateTokens();
+    const watermarkTokens = this.projectedTokens();
     const minWatermarkRatio =
       options.minWatermarkRatio ?? AOT_DEFAULT_WATERMARK_RATIO;
     if (
       !options.force &&
-      tokensBefore < minWatermarkRatio * this.inputBudget
+      watermarkTokens < minWatermarkRatio * this.inputBudget
     ) {
       return {
         compactedImages: 0,
@@ -849,6 +931,7 @@ export class LiveLedger {
 
     if (compactedImages > 0) {
       this.#prefixEpoch += 1;
+      this.#clearCalibration();
       this.#needsPrefill = true;
     }
 
@@ -882,6 +965,17 @@ export class LiveLedger {
     return this.#promptTotal > 0 ? this.#cachedTotal / this.#promptTotal : 0;
   }
 
+  /** Estimated tokens consumed by currently attached images across all turns. */
+  attachedImageTokens(): number {
+    let total = 0;
+    for (const turn of this.#turns) {
+      for (const img of turn.images) {
+        total += this.#estimateImageTokens(img);
+      }
+    }
+    return total;
+  }
+
   stats(): LiveLedgerStats {
     return {
       messages: this.#turns.length + 1,
@@ -902,6 +996,7 @@ export class LiveLedger {
     this.#turns = [];
     this.#pending = undefined;
     this.#prefixEpoch += 1;
+    this.#clearCalibration();
     this.#needsPrefill = false;
   }
 
@@ -985,13 +1080,17 @@ export class LiveLedger {
       end -= 2;
     }
 
-    let baseEstimate = this.estimateTokens() + extraTokens;
-    if (existingSummary) baseEstimate -= this.#turnTokens(existingSummary);
+    const scale = this.promptCalibrationScale;
+    let baseEstimate = this.projectedTokens(extraTokens);
+    if (existingSummary) {
+      baseEstimate -= Math.floor(this.#turnTokens(existingSummary) * scale);
+    }
     if (existingSummaryAck) {
-      baseEstimate -= this.#turnTokens(existingSummaryAck);
+      baseEstimate -= Math.floor(this.#turnTokens(existingSummaryAck) * scale);
     }
 
     const ackTokens = estimateLiveTextTokens(SUMMARY_ACK_TEXT);
+    const summaryScale = Math.max(1, scale);
     const evicted: Turn[] = [];
     let cursor = start;
     let summaryText = "";
@@ -999,7 +1098,9 @@ export class LiveLedger {
     while (cursor + 1 < end) {
       const summaryOverhead =
         evicted.length > 0
-          ? estimateLiveTextTokens(summaryText) + ackTokens
+          ? Math.ceil(
+              (estimateLiveTextTokens(summaryText) + ackTokens) * summaryScale,
+            )
           : 0;
       if (evicted.length > 0 && baseEstimate + summaryOverhead <= target) {
         break;
@@ -1008,7 +1109,9 @@ export class LiveLedger {
       const assistant = this.#turns[cursor + 1];
       if (user?.role !== "user" || assistant?.role !== "assistant") break;
       evicted.push(user, assistant);
-      baseEstimate -= this.#turnTokens(user) + this.#turnTokens(assistant);
+      baseEstimate -= Math.floor(
+        (this.#turnTokens(user) + this.#turnTokens(assistant)) * scale,
+      );
       cursor += 2;
       summaryText = this.#buildSummary(existingSummary?.text, evicted);
     }
@@ -1040,6 +1143,7 @@ export class LiveLedger {
     ];
     this.#evictions += 1;
     this.#prefixEpoch += 1;
+    this.#clearCalibration();
     this.#needsPrefill = true;
     return true;
   }
