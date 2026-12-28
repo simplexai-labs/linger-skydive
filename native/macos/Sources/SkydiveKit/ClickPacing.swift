@@ -1,4 +1,5 @@
 import AppKit
+import os
 import QuartzCore
 
 /// A review is a non-mutating pause. A completed pause cannot authorize a command.
@@ -86,13 +87,12 @@ protocol ClickReviewDisplay: AnyObject {
 }
 
 final class ClickPacing: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending: ClickReview?
-    var active: Bool { lock.withLock { pending != nil } }
+    private let pendingState = OSAllocatedUnfairLock<ClickReview?>(initialState: nil)
+    var active: Bool { pendingState.withLock { $0 != nil } }
 
     @discardableResult
     func finish(tab: Bool) -> Bool {
-        let current = lock.withLock { pending }
+        let current = pendingState.withLock { $0 }
         return current?.finish(tab: tab) == true
     }
 
@@ -100,12 +100,12 @@ final class ClickPacing: @unchecked Sendable {
                  valid: () -> Bool, requestPicture: () -> Void) -> CommandExecutionOutcome {
         let rejected = CommandExecutionOutcome(ok: false, error: "review_cancelled",
                                                 status: .skipped, code: .reviewCancelled)
-        guard !Thread.isMainThread, valid(), lock.withLock({
+        guard !Thread.isMainThread, valid(), pendingState.withLock({ pending in
             guard pending == nil else { return false }
             pending = review
             return true
         }) else { return rejected }
-        defer { lock.withLock { pending = nil } }
+        defer { pendingState.withLock { $0 = nil } }
         display.showReview(review)
         requestPicture()
         let result = review.wait(valid: valid)

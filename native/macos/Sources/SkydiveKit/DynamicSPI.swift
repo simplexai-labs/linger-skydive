@@ -234,9 +234,9 @@ public final class DynamicSPI: @unchecked Sendable {
         root: AXUIElement,
         attributes: [String] = DynamicSPI.safeHierarchyAttributes,
         arrayAttributes: [String] = DynamicSPI.defaultHierarchyArrayAttributes,
-        maxArrayCount: Int = 96,
+        maxArrayCount: Int = 48,
         truncateStrings: Int = 160,
-        maxDepth: Int = 12
+        maxDepth: Int = 8
     ) -> [AXUIElement: [String: Any]]? {
         guard ensureLoadedIfEnabled() else { return nil }
         let (fn, disabled, kArr, kTrunc, kMax, kDepth) = lock.withLock {

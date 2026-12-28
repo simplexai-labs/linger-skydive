@@ -806,6 +806,108 @@ public enum AXBackgroundActionResult: Equatable, Sendable {
     case failed(AXExecutionError)
 }
 
+/// Tracks Chromium/Electron accessibility enablement attributes that Skydive
+/// itself flipped from non-true to `true`, and restores ONLY those attributes
+/// back to `false` once observation stops or targets switch. External screen
+/// readers (e.g. VoiceOver) that already had an attribute set to `true` are
+/// never disabled.
+final class AXAttributeLifecycle: @unchecked Sendable {
+    static let trackedAttributes: [String] = [
+        "AXManualAccessibility",
+        "AXEnhancedUserInterface",
+    ]
+
+    typealias ReadBoolOp = @Sendable (_ pid: pid_t, _ app: AXUIElement, _ attribute: String) -> Bool
+    typealias WriteBoolOp = @Sendable (_ pid: pid_t, _ app: AXUIElement, _ attribute: String, _ value: Bool) -> AXError
+
+    private let lock = NSLock()
+    private var activatedByPID: [pid_t: Set<String>] = [:]
+    private let readBool: ReadBoolOp
+    private let writeBool: WriteBoolOp
+
+    init(
+        readBool: @escaping ReadBoolOp = { pid, app, attr in
+            AXAttributeLifecycle.liveReadBool(pid: pid, app: app, attribute: attr)
+        },
+        writeBool: @escaping WriteBoolOp = { pid, app, attr, value in
+            AXAttributeLifecycle.liveWriteBool(pid: pid, app: app, attribute: attr, value: value)
+        }
+    ) {
+        self.readBool = readBool
+        self.writeBool = writeBool
+    }
+
+    private static func liveReadBool(pid _: pid_t, app: AXUIElement, attribute: String) -> Bool {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &ref) == .success,
+              let num = ref as? NSNumber else {
+            return false
+        }
+        return num.boolValue
+    }
+
+    private static func liveWriteBool(pid _: pid_t, app: AXUIElement, attribute: String, value: Bool) -> AXError {
+        AXUIElementSetAttributeValue(
+            app,
+            attribute as CFString,
+            value ? kCFBooleanTrue : kCFBooleanFalse
+        )
+    }
+
+    func activateIfNeeded(pid: pid_t, appElement: AXUIElement) {
+        guard pid > 0 else { return }
+        let alreadyManaged = lock.withLock { activatedByPID[pid] }
+        if alreadyManaged != nil {
+            return
+        }
+        var flipped: Set<String> = []
+        for attr in Self.trackedAttributes {
+            if readBool(pid, appElement, attr) {
+                continue
+            }
+            let status = writeBool(pid, appElement, attr, true)
+            // Chromium/Electron frequently return `.notImplemented` (-25208) even
+            // while applying `AXEnhancedUserInterface` / `AXManualAccessibility`.
+            if status == .success || status == .notImplemented || readBool(pid, appElement, attr) {
+                flipped.insert(attr)
+            }
+        }
+        lock.withLock {
+            // Store even an empty set so we do not repeat 2x read+write IPCs on
+            // every subsequent AX scan for a native AppKit or VoiceOver-managed app.
+            if activatedByPID[pid] == nil {
+                activatedByPID[pid] = flipped
+            } else {
+                activatedByPID[pid]?.formUnion(flipped)
+            }
+        }
+    }
+
+    func restoreAll(exceptPID: pid_t?) {
+        let toRestore: [(pid_t, Set<String>)] = lock.withLock {
+            var entries: [(pid_t, Set<String>)] = []
+            for (pid, attrs) in activatedByPID where pid != exceptPID {
+                if !attrs.isEmpty {
+                    entries.append((pid, attrs))
+                }
+                activatedByPID.removeValue(forKey: pid)
+            }
+            return entries
+        }
+        for (pid, attrs) in toRestore {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.15)
+            for attr in Self.trackedAttributes where attrs.contains(attr) {
+                _ = writeBool(pid, app, attr, false)
+            }
+        }
+    }
+
+    func trackedPIDsForTesting() -> [pid_t: Set<String>] {
+        lock.withLock { activatedByPID }
+    }
+}
+
 public final class AXSnapshotBuilder: @unchecked Sendable {
     private static let textRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
@@ -920,14 +1022,31 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     private let maxCachedTables = 12
     private var stableIDMapper = AXStableIDMapper()
     private var forceNextKeyframeFlag = false
+    private let attributeLifecycle: AXAttributeLifecycle
 
     public convenience init(privacyPolicy: PrivacyPolicy) {
         self.init(privacyPolicy: privacyPolicy, windowAccess: { .unrestricted })
     }
 
-    init(privacyPolicy: PrivacyPolicy, windowAccess: @escaping @Sendable () -> AXWindowAccess) {
+    init(
+        privacyPolicy: PrivacyPolicy,
+        windowAccess: @escaping @Sendable () -> AXWindowAccess,
+        attributeLifecycle: AXAttributeLifecycle = AXAttributeLifecycle()
+    ) {
         self.privacyPolicy = privacyPolicy
         self.windowAccess = windowAccess
+        self.attributeLifecycle = attributeLifecycle
+    }
+
+    deinit {
+        attributeLifecycle.restoreAll(exceptPID: nil)
+    }
+
+    /// Restores any `AXManualAccessibility` / `AXEnhancedUserInterface` flags
+    /// that Skydive itself flipped from `false` to `true`, leaving external
+    /// screen-reader state (e.g. VoiceOver) untouched.
+    public func restoreActivatedAXAttributes(exceptPID: pid_t? = nil) {
+        attributeLifecycle.restoreAll(exceptPID: exceptPID)
     }
 
     /// Forces the next AX snapshot to start a fresh keyframe chain (e.g. on thread rotation or app switch).
@@ -967,11 +1086,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             return tableRevision
         }
         let restricted = access.requiresWindow(for: pid)
+        attributeLifecycle.restoreAll(exceptPID: pid)
         let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.35)
-        // Enable full accessibility trees on Chromium/Electron apps (no-op on native AppKit).
-        _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetMessagingTimeout(appElement, 0.15)
+        // Temporarily enable Chromium/Electron accessibility trees only when not
+        // already active; restore back to false once the task/observation ends so
+        // Electron renderers do not remain permanently in VoiceOver DOM-sync mode.
+        attributeLifecycle.activateIfNeeded(pid: pid, appElement: appElement)
 
         // A window-only walk can leave Chromium's web area dormant. Read the
         // application role first so its renderer can publish page controls.
@@ -1025,7 +1146,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var secureRects: [CGRect] = []
         var selectionAllowed = Set<AXUIElement>()
         var visited = 0
-        let maxVisited = 3000
+        let maxVisited = 1200
         let maxDepth = AXTraversal.maxDepth
         let maxCandidates = maxElements * 3
         var queriedWideWebTree = false

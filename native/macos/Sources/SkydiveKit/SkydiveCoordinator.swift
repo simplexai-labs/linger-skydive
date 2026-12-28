@@ -267,10 +267,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var isStarted = false
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
+    private static let minEventAXRescanIntervalMs: Double = 450.0
+    private static let pendingTextSubmissionAXWindowMs: Double = 5_000.0
     private var axObservations = AXObservationQueue()
     private var supportsAXUnchanged = false
     private var supportsAXRevision = false
     private var axScanScheduled = false
+    private var axScheduledWorkItem: DispatchWorkItem?
+    private var axScheduledIsDelayed = false
+    private var axPendingSubmissionUntilMs: Double = 0
     private var axForceSequence: UInt64?
     private var axScanID: Int64 = 0
     private var axCheckTimer: DispatchSourceTimer?
@@ -471,7 +476,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stopMicIfNeeded(commit: false)
         captureManager.stop()
         axObserverMonitor.stop()
-        stateLock.withLock { axObservations.reset() }
+        stateLock.withLock {
+            axObservations.reset()
+            axScheduledWorkItem?.cancel()
+            axScheduledWorkItem = nil
+            axScheduledIsDelayed = false
+            axScanScheduled = false
+            axPendingSubmissionUntilMs = 0
+        }
+        axBuilder.restoreActivatedAXAttributes()
         inputTap.stop()
         runOnMain { [weak self] in self?.shortcutLink.disconnect() }
         hotKeyManager.unregister()
@@ -504,6 +517,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func resetSessionLocked() {
         sessionId = nil
+        axPendingSubmissionUntilMs = 0
+        axScheduledWorkItem?.cancel()
+        axScheduledWorkItem = nil
+        axScheduledIsDelayed = false
+        axScanScheduled = false
         invalidateSpeechFocusLocked()
         hostMicrophone.cancelStart()
         micSuspendedByPrivacy = false
@@ -1229,8 +1247,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         inputTap.onGuardianInput = { [weak self] hardwareTab in
             guard let self else { return false }
+            // Lock-free / leaf-lock fast exit on 120Hz mouseMoved and idle input:
+            // never contend on SkydiveCoordinator.stateLock unless a ClickPacing
+            // countdown or NativeGuardian prompt is actually pending.
+            let clickActive = self.commandExecutor.clickPacing.active
+            let guardianPending = self.commandExecutor.guardian.isPending
+            guard clickActive || guardianPending else { return false }
             let visible = !self.inputTap.menuActive && self.stateLock.withLock { self.isVisible && self.isStarted }
-            if self.commandExecutor.clickPacing.active && !self.commandExecutor.guardian.isPending {
+            if clickActive && !guardianPending {
                 return self.commandExecutor.clickPacing.finish(tab: hardwareTab && visible) && hardwareTab && visible
             }
             let guardian = self.commandExecutor.guardian
@@ -1763,11 +1787,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // Always request a fresh still frame when Screen Recording is granted so a
         // stationary screen (or recovery after SecureInput / protected app) never starves.
         if mode != .dryRun, PermissionsManager.cachedScreenCaptureAccess() || (mode == .background && source == "voice" && micStarterOverrideForTesting != nil) {
+            let submitted = SkydiveProtocolConstants.monotonicNowMs()
+            stateLock.withLock {
+                axObservations.reset(after: submitted)
+                axPendingSubmissionUntilMs = submitted + Self.pendingTextSubmissionAXWindowMs
+            }
             if PermissionsManager.cachedScreenCaptureAccess() {
                 wakeCaptureIfNeeded(reason: "input_text")
             }
-            let submitted = SkydiveProtocolConstants.monotonicNowMs()
-            stateLock.withLock { axObservations.reset(after: submitted) }
+            syncAXObserverForActivityState(frontmostPID: targetPID)
             if let pid = targetPID, pid != getpid(), targetBundleID != nil {
                 data["target_pid"] = .int(Int64(pid))
                 data["submitted_monotonic_ms"] = .double(submitted)
@@ -1814,6 +1842,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if !Self.isTerminalTurnState(state) && state != .paused {
                     stoppedByKillswitch = false
                 }
+                axPendingSubmissionUntilMs = 0
                 stateChanged = taskState != state
                 taskState = state
                 return true
@@ -2638,10 +2667,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
-    private func shouldObserveAXLocked() -> Bool {
+    private func shouldObserveAXLocked(nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()) -> Bool {
         guard isStarted, !voicePrivacy.blocked else { return false }
         let activeTurn = !Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused
-        return isVisible || activeTurn || isMicStreaming
+        return activeTurn || isMicStreaming || axPendingSubmissionUntilMs > nowMs
     }
 
     private func syncAXObserverForActivityState(frontmostPID: pid_t? = nil) {
@@ -2649,6 +2678,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let active = shouldObserveAXLocked()
             if !active {
                 axObservations.reset()
+                axScheduledWorkItem?.cancel()
+                axScheduledWorkItem = nil
+                axScheduledIsDelayed = false
+                axScanScheduled = false
             }
             return active
         }
@@ -2659,6 +2692,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         } else {
             axObserverMonitor.detachObserver()
+            axQueue.async { [weak self] in
+                self?.axBuilder.restoreActivatedAXAttributes()
+            }
         }
     }
 
@@ -2669,20 +2705,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return axObservations.enqueue(frameSeq: frameSeq, captureMs: captureMs, target: target)
         }
         guard let request else { return }
+        if !force && takeover.isInQuietWait(tracker: inputTap.quietTracker, now: SkydiveProtocolConstants.monotonicNowMs()) {
+            return
+        }
         scanAX(request, force: force)
     }
 
     // The observer thread never walks AX. Collapse bursts into one outstanding
     // wakeup. A later event during capture invalidates the in-flight result.
     private func invalidateAX(pid: pid_t, kind: ObservedAXEventKind) {
-        let result = stateLock.withLock { () -> (AXObservationQueue.Request, Bool)? in
-            guard supportsAXRevision, shouldObserveAXLocked(),
+        let now = SkydiveProtocolConstants.monotonicNowMs()
+        let result = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Double)? in
+            guard supportsAXRevision, shouldObserveAXLocked(nowMs: now),
                   let latest = axObservations.latest, latest.target.pid == pid,
                   !latest.target.background else { return nil }
+            let lastScan = axObservations.lastScanMs
             let first = axObservations.invalidate(pid: pid)
-            return (first ?? latest, first != nil)
+            return (first ?? latest, first != nil, lastScan)
         }
-        guard let (request, notify) = result else { return }
+        guard let (request, notify, lastScanMs) = result else { return }
         if notify {
             socketClient.sendAXElements([
                 "frame_seq": .int(Int64(request.frameSeq)), "target_pid": .int(Int64(pid)),
@@ -2690,32 +2731,58 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "ax_generation": .int(Int64(request.generation)),
             ], kind: .invalidated)
         }
-        scanAX(request, force: false, delayMs: kind == .valueChanged ? 40 : 0)
+        // Yield the target app's UI thread while the user is actively interacting
+        // during takeover; `requestResumeFrame` triggers a fresh frame & AX scan on quiet.
+        if takeover.isInQuietWait(tracker: inputTap.quietTracker, now: now) {
+            return
+        }
+        let baseDelay = kind == .valueChanged ? 40 : 0
+        let elapsedMs = lastScanMs > 0 ? max(0.0, now - lastScanMs) : Self.minEventAXRescanIntervalMs
+        let cooldownRemaining = max(0, Int(ceil(Self.minEventAXRescanIntervalMs - elapsedMs)))
+        let delayMs = max(baseDelay, cooldownRemaining)
+        scanAX(request, force: false, delayMs: delayMs)
     }
 
     private func checkAXCoverage() {
+        let now = SkydiveProtocolConstants.monotonicNowMs()
+        if takeover.isInQuietWait(tracker: inputTap.quietTracker, now: now) {
+            return
+        }
         let request = stateLock.withLock { () -> AXObservationQueue.Request? in
             guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
                   (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused) || isMicStreaming,
                   let request = axObservations.latest, !request.target.background else { return nil }
             let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
-            guard SkydiveProtocolConstants.monotonicNowMs() - axObservations.lastScanMs >= interval else { return nil }
+            guard now - axObservations.lastScanMs >= interval else { return nil }
             return request
         }
         if let request { scanAX(request, force: false) }
     }
 
     private func scanAX(_ request: AXObservationQueue.Request, force: Bool, delayMs: Int = 0) {
-        let schedule = stateLock.withLock { () -> Bool in
-            guard shouldObserveAXLocked() else { return false }
+        let itemToSchedule: DispatchWorkItem? = stateLock.withLock { () -> DispatchWorkItem? in
+            guard shouldObserveAXLocked() else { return nil }
             if force && axObservations.shouldScan(request) { axForceSequence = request.frameSeq }
-            guard !axScanScheduled else { return false }
+            if axScanScheduled {
+                // Allow an urgent forced scan (delay 0) to preempt a pending cooldown-delayed scan.
+                guard force && delayMs == 0 && axScheduledIsDelayed else { return nil }
+                axScheduledWorkItem?.cancel()
+                axScheduledWorkItem = nil
+                axScheduledIsDelayed = false
+            }
+            let item = DispatchWorkItem { [weak self] in
+                self?.runNextAXScan()
+            }
             axScanScheduled = true
-            return true
+            axScheduledWorkItem = item
+            axScheduledIsDelayed = delayMs > 0
+            return item
         }
-        guard schedule else { return }
-        axQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            self?.runNextAXScan()
+        guard let itemToSchedule else { return }
+        if delayMs > 0 {
+            axQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: itemToSchedule)
+        } else {
+            axQueue.async(execute: itemToSchedule)
         }
     }
 
@@ -2723,8 +2790,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let started = SkydiveProtocolConstants.monotonicNowMs()
         let next = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Int64)? in
             axScanScheduled = false
+            axScheduledWorkItem = nil
+            axScheduledIsDelayed = false
             defer { axForceSequence = nil }
-            guard shouldObserveAXLocked(), let request = axObservations.beginScan(at: started) else { return nil }
+            guard shouldObserveAXLocked(nowMs: started), let request = axObservations.beginScan(at: started) else { return nil }
             axScanID &+= 1
             return (request, axForceSequence == request.frameSeq, axScanID)
         }
@@ -3456,6 +3525,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return
             }
             self.emitLauncherState()
+            self.wakeCaptureIfNeeded(reason: "mic_resumed")
+            self.syncAXObserverForActivityState()
             self.overlayController.updateAudioLevel(0.1, micActive: self.micCapture.state == .listening)
             if claim.sttMode == .native {
                 if self.micStarterOverrideForTesting == nil {
@@ -3589,6 +3660,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     return
                 }
                 emitLauncherState()
+                wakeCaptureIfNeeded(reason: "mic_started")
+                syncAXObserverForActivityState()
                 overlayController.updateAudioLevel(0.1, micActive: micCapture.state == .listening)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
@@ -3846,6 +3919,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 rememberMicChoice(true)
                 voiceCues.play(start: true)
                 emitLauncherState()
+                wakeCaptureIfNeeded(reason: "mic_started")
+                syncAXObserverForActivityState()
                 overlayController.updateAudioLevel(0.1, micActive: micCapture.state == .listening)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
@@ -4178,6 +4253,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock { shouldObserveAXLocked() }
     }
 
+    func triggerAXInvalidationForTesting(pid: pid_t, kind: ObservedAXEventKind) {
+        invalidateAX(pid: pid, kind: kind)
+    }
+
+    func setSupportsAXRevisionForTesting(_ enabled: Bool, lastScanMs: Double? = nil) {
+        stateLock.withLock {
+            supportsAXRevision = enabled
+            if let lastScanMs {
+                _ = axObservations.beginScan(at: lastScanMs)
+            }
+        }
+    }
+
+    func isAXScanScheduledForTesting() -> (scheduled: Bool, delayed: Bool) {
+        stateLock.withLock { (axScanScheduled, axScheduledIsDelayed) }
+    }
+
+    func invokeGuardianInputForTesting(hardwareTab: Bool) -> Bool {
+        inputTap.onGuardianInput?(hardwareTab) ?? false
+    }
+
     func observedAXPIDForTesting() -> pid_t {
         axObserverMonitor.currentObservedPID()
     }
@@ -4243,6 +4339,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func triggerUserTakeoverForTesting(scope: InputNackScope = .pointer) {
         triggerUserTakeover(scope: scope)
+    }
+
+    func recordPointerActivityForTesting(
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        pointerQuietMs: Double? = nil
+    ) {
+        if let pointerQuietMs {
+            inputTap.quietTracker.updateQuietPeriods(pointerMs: pointerQuietMs)
+        }
+        inputTap.quietTracker.recordHumanEvent(channel: .pointer, nowMs: nowMs)
     }
 
     func canSubmitFinalizedNativeSpeechForTesting(

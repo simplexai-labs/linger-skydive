@@ -52,6 +52,18 @@ final class Takeover: @unchecked Sendable {
         return max(0, max(beganAt, deadline) - now)
     }
 
+    /// True while a physical user takeover is actively waiting for quiet or speech
+    /// release, during which background AX tree walks should yield to the user.
+    func isInQuietWait(tracker: ChannelQuietTracker, now: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let beganAt else { return false }
+        if waitingForSpeech { return true }
+        let deadline = tracker.resumeAfter
+        guard deadline.isFinite else { return true }
+        return max(beganAt, deadline) > now
+    }
+
     func stamp(_ meta: inout [String: JSONValue], tracker: ChannelQuietTracker) {
         lock.lock()
         defer { lock.unlock() }

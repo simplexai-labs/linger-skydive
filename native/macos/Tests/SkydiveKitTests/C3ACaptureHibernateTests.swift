@@ -177,7 +177,7 @@ final class C3ACaptureHibernateTests: XCTestCase {
             )
         )
 
-        // Becoming visible enables AX observation immediately.
+        // Becoming visible while idle (no active turn, mic off) must NOT enable AX observation (WHI-2014).
         coordinator.handleEnvelopeForTesting(
             WireEnvelope(
                 type: "ui.visibility",
@@ -186,6 +186,22 @@ final class C3ACaptureHibernateTests: XCTestCase {
                 ts: 1_000,
                 data: ["visible": .bool(true), "open_composer": .bool(false)]
             )
+        )
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+        XCTAssertFalse(
+            coordinator.enqueueAXObservationForTesting(
+                frameSeq: 2,
+                pid: 4242,
+                bundleID: "com.google.Chrome"
+            )
+        )
+
+        // Starting mic while visible immediately enables AX observation.
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "idle-ax-session",
+            visible: true,
+            streaming: true,
+            micState: .listening
         )
         XCTAssertTrue(coordinator.shouldObserveAXForTesting())
         XCTAssertTrue(

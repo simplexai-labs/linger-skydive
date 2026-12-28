@@ -1035,16 +1035,20 @@ public final class UserInputTap: @unchecked Sendable {
     }
 
     private func finishPointerReturn(expected: UInt64?) {
-        lock.withLock {
-            guard isDrivingTurn, activeMode == .drive,
-                  let point = returnPosition.take(current: CGEvent(source: nil)?.location, expected: expected) else { return }
-            var display: CGDirectDisplayID = 0
-            var count: UInt32 = 0
-            guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success,
-                  count == 1, CGDisplayIsActive(display) != 0 else { return }
-            // Warp without a hover event. An extra mouseMoved here would be
-            // interpreted as a new takeover on the next task.
-            if CGWarpMouseCursorPosition(point) == .success {
+        let currentCursor = CGEvent(source: nil)?.location
+        let targetPoint: CGPoint? = lock.withLock {
+            guard isDrivingTurn, activeMode == .drive else { return nil }
+            return returnPosition.take(current: currentCursor, expected: expected)
+        }
+        guard let point = targetPoint else { return }
+        var display: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success,
+              count == 1, CGDisplayIsActive(display) != 0 else { return }
+        // Warp without a hover event outside the event-tap lock so a display warp
+        // can never stall the 120Hz CGEventTap callback thread.
+        if CGWarpMouseCursorPosition(point) == .success {
+            lock.withLock {
                 lastSyntheticCursor = point
                 if expected != nil { returnPosition.begin(at: point) }
             }
@@ -1370,6 +1374,73 @@ public final class UserInputTap: @unchecked Sendable {
     }
 
     func handlePhysicalInput(type: CGEventType, event: CGEvent, activeTap: Bool) -> Unmanaged<CGEvent>? {
+        // 120Hz mouseMoved fast path: never acquire coordinator stateLock when no
+        // guardian/click-pacing prompt is pending, collapse UserInputTap locking
+        // to a single acquisition, and skip wall-clock ntpNowMs() when idle/not driving,
+        // while strictly preserving quietTracker & returnPosition cancellation during
+        // user takeover (where `isDrivingTurn` has already flipped to `false`).
+        if type == .mouseMoved {
+            _ = onGuardianInput?(false)
+            let pt = event.location
+            let snapshot = lock.withLock { () -> (driving: Bool, lastSynth: CGPoint?, movedEnough: Bool) in
+                let isDriving = activeMode == .drive && isDrivingTurn
+                if !isDriving {
+                    returnPosition.cancel()
+                    let moved: Bool
+                    if let prev = lastHumanPointerPoint {
+                        moved = hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
+                    } else {
+                        moved = true
+                    }
+                    lastHumanPointerPoint = pt
+                    return (false, nil, moved)
+                }
+                return (true, lastSyntheticCursor, false)
+            }
+            if !snapshot.driving {
+                if snapshot.movedEnough {
+                    quietTracker.recordHumanEvent(
+                        channel: .pointer,
+                        nowMs: SkydiveProtocolConstants.monotonicNowMs()
+                    )
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            let ioHIDType = DynamicSPI.shared.ioHIDEventType(for: event)
+            let distFromSynth: CGFloat? = snapshot.lastSynth.map { hypot(pt.x - $0.x, pt.y - $0.y) }
+            if Self.shouldIgnoreNonHIDMouseJitter(
+                type: type,
+                ioHIDType: ioHIDType,
+                distanceFromLastSyntheticPx: distFromSynth,
+                thresholdPx: pointerMoveImmediatePx
+            ) {
+                return Unmanaged.passUnretained(event)
+            }
+            let movedEnough = lock.withLock { () -> Bool in
+                returnPosition.cancel()
+                defer { lastHumanPointerPoint = pt }
+                guard let prev = lastHumanPointerPoint else { return true }
+                return hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
+            }
+            let monoMs = SkydiveProtocolConstants.monotonicNowMs()
+            let interrupted = evaluatePointerMove(at: pt)
+            if movedEnough || interrupted {
+                quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
+            }
+            guard interrupted else { return Unmanaged.passUnretained(event) }
+            let ntpMs = SkydiveProtocolConstants.ntpNowMs()
+            if enableFirstClickUserTargetRewrite {
+                let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                _ = pointerController.handlePhysicalPointerEvent(
+                    type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                )
+            }
+            onScopedUserTakeover?(.pointer, monoMs, ntpMs)
+            onUserTakeover?()
+            return Unmanaged.passUnretained(event)
+        }
+
         // A small manual nudge may be below the interruption threshold, but
         // is enough to opt out of restoring the pre-task pointer location.
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown ||
@@ -1425,7 +1496,7 @@ public final class UserInputTap: @unchecked Sendable {
         }
         if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown ||
             type == .otherMouseDown || type == .leftMouseDragged || type == .rightMouseDragged ||
-            type == .scrollWheel || type == .mouseMoved || type == .flagsChanged {
+            type == .scrollWheel || type == .flagsChanged {
             let allow = type == .keyDown && keyCode == CGKeyCode(kVK_Tab) &&
                 NativeGuardian.isPhysicalTab(event, active: activeTap, capturing: ownsKeyboard,
                                              secure: secureInputChecker(), hidType: DynamicSPI.shared.ioHIDEventType(for: event))
@@ -1535,74 +1606,36 @@ public final class UserInputTap: @unchecked Sendable {
         let ntpMs = SkydiveProtocolConstants.ntpNowMs()
 
         let driving = lock.withLock { activeMode == .drive && isDrivingTurn }
-        if type == .mouseMoved {
-            if driving {
-                let ioHIDType = DynamicSPI.shared.ioHIDEventType(for: event)
-                let distFromSynth: CGFloat? = lock.withLock {
-                    guard let last = lastSyntheticCursor else { return nil }
-                    return hypot(event.location.x - last.x, event.location.y - last.y)
-                }
-                if Self.shouldIgnoreNonHIDMouseJitter(
-                    type: type,
-                    ioHIDType: ioHIDType,
-                    distanceFromLastSyntheticPx: distFromSynth,
-                    thresholdPx: pointerMoveImmediatePx
-                ) {
-                    return Unmanaged.passUnretained(event)
-                }
-            }
-            cancelPointerReturn()
-            let movedEnough = lock.withLock { () -> Bool in
-                let pt = event.location
-                defer { lastHumanPointerPoint = pt }
-                guard let prev = lastHumanPointerPoint else { return true }
-                return hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
-            }
-            let interrupted = driving && evaluatePointerMove(at: event.location)
-            if movedEnough || interrupted {
-                quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
-            }
-            guard interrupted else { return Unmanaged.passUnretained(event) }
-            if enableFirstClickUserTargetRewrite {
+        guard type != .keyUp else { return Unmanaged.passUnretained(event) }
+        var shouldSwallowMisAimedClick = false
+        if driving && enableFirstClickUserTargetRewrite {
+            if type == .keyDown || type == .flagsChanged {
+                _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
+            } else {
                 let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
                 let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
-                _ = pointerController.handlePhysicalPointerEvent(
+                let outcome = pointerController.handlePhysicalPointerEvent(
                     type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
                 )
-            }
-            onScopedUserTakeover?(.pointer, monoMs, ntpMs)
-        } else {
-            guard type != .keyUp else { return Unmanaged.passUnretained(event) }
-            var shouldSwallowMisAimedClick = false
-            if driving && enableFirstClickUserTargetRewrite {
-                if type == .keyDown || type == .flagsChanged {
-                    _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
-                } else {
-                    let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
-                    let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
-                    let outcome = pointerController.handlePhysicalPointerEvent(
-                        type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
-                    )
-                    if case .swallowAndAbortDrive = outcome {
-                        shouldSwallowMisAimedClick = true
-                    }
+                if case .swallowAndAbortDrive = outcome {
+                    shouldSwallowMisAimedClick = true
                 }
             }
-            if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
-                lock.withLock { lastHumanPointerPoint = event.location }
-            }
-            let activity = quietTracker.recordPhysicalInput(
-                type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
-                flags: event.flags, nowMs: monoMs
-            )
-            guard driving, let activity else {
-                return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
-            }
-            onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
-            if shouldSwallowMisAimedClick && activeTap {
-                onUserTakeover?()
-                return nil
-            }
+        }
+        if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+            lock.withLock { lastHumanPointerPoint = event.location }
+        }
+        let activity = quietTracker.recordPhysicalInput(
+            type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
+            flags: event.flags, nowMs: monoMs
+        )
+        guard driving, let activity else {
+            return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
+        }
+        onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
+        if shouldSwallowMisAimedClick && activeTap {
+            onUserTakeover?()
+            return nil
         }
         onUserTakeover?()
         return Unmanaged.passUnretained(event)

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import os
 
 /// A local approval is valid for a single, unchanged native target. Never deserialize
 /// this state from a companion message. The check ID on its own grants nothing.
@@ -384,7 +385,7 @@ final class NativeGuardian: @unchecked Sendable {
         var stale = false
     }
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var stagingCheck: String?
     private var pending: Permit?
     private var shown = false
