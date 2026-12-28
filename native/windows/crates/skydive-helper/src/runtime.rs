@@ -253,6 +253,7 @@ struct Session {
     lease_owner: Option<String>,
     lease_id: Option<String>,
     lease_expires_at_ms: Option<f64>,
+    display_locked: bool,
     locked_display_id: Option<u32>,
     window_only: bool,
     history: VecDeque<Snapshot>,
@@ -793,24 +794,41 @@ impl Session {
         self.lease_id = Some(lease_id.to_owned());
         self.lease_expires_at_ms = Some(expires_at_ms);
         if owner != "skydive" {
+            self.display_locked = false;
             self.locked_display_id = None;
             b.set_locked_display(None);
             return true;
         }
         if let Some(want_lock) = lock_display {
             if want_lock {
+                self.display_locked = true;
                 let target = d["locked_display_id"]
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0);
+                    .filter(|&v| v > 0)
+                    .or_else(|| {
+                        self.history
+                            .back()
+                            .map(|p| p.frame.display_id)
+                            .filter(|&v| v > 0)
+                    });
                 self.locked_display_id = target;
                 b.set_locked_display(target);
             } else {
+                self.display_locked = false;
                 self.locked_display_id = None;
                 b.set_locked_display(None);
             }
         }
         true
+    }
+
+    fn apply_live_peek_display(&mut self, b: &mut impl Backend, peek_id: u32) {
+        b.set_peek_display(Some(peek_id));
+        if self.display_locked || self.locked_display_id.is_some() {
+            self.locked_display_id = Some(peek_id);
+            b.set_locked_display(Some(peek_id));
+        }
     }
 
     fn check_lease_expiry(&mut self, b: &mut impl Backend, now_ms: f64) {
@@ -819,6 +837,7 @@ impl Session {
             self.lease_has_full_grant = false;
             self.lease_owner = None;
             self.lease_id = None;
+            self.display_locked = false;
             self.locked_display_id = None;
             b.set_locked_display(None);
         }
@@ -920,6 +939,10 @@ impl Session {
             Instant::now(),
         );
         self.safe(&f)?;
+        if self.display_locked && self.locked_display_id.is_none() && f.display_id > 0 {
+            self.locked_display_id = Some(f.display_id);
+            b.set_locked_display(Some(f.display_id));
+        }
         if self.privacy_suppressed {
             self.privacy_suppressed = false;
             w.send("privacy.suppressed", json!({"active":false}))?;
@@ -1504,6 +1527,7 @@ pub fn run(
                         if s.active != on {
                             s.reset(b)?;
                             if !on {
+                                s.display_locked = false;
                                 s.locked_display_id = None;
                                 b.set_locked_display(None);
                             }
@@ -1551,6 +1575,7 @@ pub fn run(
                         }
                         b.set_peek_display(None);
                         b.set_locked_display(None);
+                        s.display_locked = false;
                         s.locked_display_id = None;
                         s.turn_active = false;
                         s.standalone_drive_deadline = None;
@@ -1650,7 +1675,7 @@ pub fn run(
                             .and_then(|v| u32::try_from(v).ok())
                             .filter(|&v| v > 0)
                         {
-                            b.set_peek_display(Some(peek_id));
+                            s.apply_live_peek_display(b, peek_id);
                         }
                         request = d.clone();
                         s.hibernated = false;
@@ -3353,5 +3378,62 @@ mod tests {
         );
         let ax_count = msgs.iter().filter(|m| m["type"] == "ax.elements").count();
         assert_eq!(ax_count, 1, "only initial live observe should emit ax.elements");
+    }
+
+    #[test]
+    fn lock_display_switches_with_live_peek_and_latches_cold_start_display() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.active(true).unwrap();
+        let mut s = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        let mut wire_buf: Vec<u8> = Vec::new();
+        let mut w = Wire {
+            out: &mut wire_buf,
+            seq: 0,
+        };
+        // 1. Cold-start lock_display: true without locked_display_id arms display_locked.
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-cold",
+                "epoch": 2,
+                "expires_at_ms": 20_000.0,
+                "lock_display": true
+            }),
+            10_000.0,
+        ));
+        assert!(s.display_locked);
+        assert_eq!(s.locked_display_id, None);
+        assert_eq!(backend.locked_display, None);
+
+        // 2. First observe captures Display 1 -> latches lock onto Display 1.
+        s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(s.locked_display_id, Some(1));
+        assert_eq!(backend.locked_display, Some(1));
+
+        // 3. Live peek_display_id switch to Display 2 updates lock atomically
+        //    so reset() on the first Display 2 frame never snaps back to Display 1.
+        s.apply_live_peek_display(&mut backend, 2);
+        assert_eq!(backend.peek_display, Some(2));
+        assert_eq!(s.locked_display_id, Some(2));
+        assert_eq!(backend.locked_display, Some(2));
+        s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(backend.peek_display, None);
+        assert_eq!(s.locked_display_id, Some(2));
+        assert_eq!(backend.locked_display, Some(2));
+
+        // 4. Expiry clears display_locked so a later live peek does not re-lock.
+        s.check_lease_expiry(&mut backend, 20_001.0);
+        assert!(!s.display_locked);
+        assert_eq!(s.locked_display_id, None);
+        assert_eq!(backend.locked_display, None);
+        s.apply_live_peek_display(&mut backend, 1);
+        assert_eq!(backend.peek_display, Some(1));
+        assert_eq!(s.locked_display_id, None);
+        assert_eq!(backend.locked_display, None);
     }
 }

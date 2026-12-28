@@ -12,7 +12,9 @@
  *      for `workerKind: "ptc"` (rejecting every `kind === "gui"` command with
  *      `BACKGROUND_PHYSICAL_LOCK_FORBIDDEN`).
  */
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
+import { isIP } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -52,7 +54,9 @@ export interface PlaywrightMouseLike {
   down(options?: {
     readonly button?: "left" | "right" | "middle";
   }): Promise<void>;
-  up(options?: { readonly button?: "left" | "right" | "middle" }): Promise<void>;
+  up(options?: {
+    readonly button?: "left" | "right" | "middle";
+  }): Promise<void>;
   wheel(deltaX: number, deltaY: number): Promise<void>;
 }
 
@@ -151,6 +155,10 @@ export interface PlaywrightBackgroundWorkerPoolOptions {
   readonly blockPrivateNetwork?: boolean;
   /** Allow `about:blank` / `data:` URLs for offline test pages. Defaults to `false`. */
   readonly allowDataUrls?: boolean;
+  /** Optional async DNS resolver override for deterministic SSRF tests. */
+  readonly dnsLookup?: (
+    hostname: string,
+  ) => Promise<readonly { readonly address: string }[]>;
   readonly clock?: LiveClock;
   readonly logger?: LiveLogger;
 }
@@ -311,8 +319,13 @@ export function resolveBackgroundChromiumExecutable(
 }
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const h = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
+    !h ||
     h === "localhost" ||
     h.endsWith(".localhost") ||
     h === "::1" ||
@@ -325,27 +338,113 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
   if (v4) {
     const a = Number(v4[1]);
     const b = Number(v4[2]);
-    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 127 || a === 10 || a === 0 || a >= 224) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    return false;
   }
-  const mappedV4Hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
-  if (mappedV4Hex) {
-    const hi = parseInt(mappedV4Hex[1]!, 16);
-    const lo = parseInt(mappedV4Hex[2]!, 16);
+  if (!h.includes(":")) {
+    return false;
+  }
+  if (h.includes("%")) {
+    return true;
+  }
+  let v6: string;
+  try {
+    v6 = new URL(`http://[${h}]/`).hostname.slice(1, -1).toLowerCase();
+  } catch {
+    return true;
+  }
+  if (v6 === "::1" || v6 === "::") {
+    return true;
+  }
+  const mappedOrCompatV4Hex =
+    /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
+  if (mappedOrCompatV4Hex) {
+    const hi = parseInt(mappedOrCompatV4Hex[1]!, 16);
+    const lo = parseInt(mappedOrCompatV4Hex[2]!, 16);
     const dotted = `${String((hi >> 8) & 0xff)}.${String(hi & 0xff)}.${String((lo >> 8) & 0xff)}.${String(lo & 0xff)}`;
     return isPrivateOrLoopbackHost(dotted);
   }
-  const mappedV4Dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
-  if (mappedV4Dotted) {
-    return isPrivateOrLoopbackHost(mappedV4Dotted[1]!);
+  const mappedOrCompatV4Dotted =
+    /^::(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(v6);
+  if (mappedOrCompatV4Dotted) {
+    return isPrivateOrLoopbackHost(mappedOrCompatV4Dotted[1]!);
   }
-  if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) {
+  // Reject ULA (fc00::/7), link-local (fe80::/10), NAT64 (64:ff9b::/96 & 64:ff9b:1::/48),
+  // 6to4 (2002::/16), and single-group IPv4-compatible IPv6 (::0..::ffff -> 0.0.x.x).
+  if (
+    /^::[0-9a-f]{1,4}$/.test(v6) ||
+    /^f[cd][0-9a-f]{2}:/.test(v6) ||
+    /^fe[89ab][0-9a-f]:/.test(v6) ||
+    v6.startsWith("64:ff9b:") ||
+    v6.startsWith("2002:")
+  ) {
     return true;
   }
   return false;
+}
+
+async function validateBackgroundBrowserUrlWithDns(
+  rawUrl: string,
+  options: {
+    readonly allowedOrigins?: readonly string[];
+    readonly blockPrivateNetwork?: boolean;
+    readonly allowDataUrls?: boolean;
+  },
+  resolver: (
+    hostname: string,
+  ) => Promise<readonly { readonly address: string }[]>,
+): Promise<
+  | { readonly ok: true; readonly url: string }
+  | { readonly ok: false; readonly error: string }
+> {
+  const checked = validateBackgroundBrowserUrl(rawUrl, options);
+  if (!checked.ok) return checked;
+  if (
+    (options.allowedOrigins && options.allowedOrigins.length > 0) ||
+    options.blockPrivateNetwork === false
+  ) {
+    return checked;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(checked.url);
+  } catch {
+    return checked;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return checked;
+  }
+  const host = parsed.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host || isIP(host) !== 0) {
+    return checked;
+  }
+  let records: readonly { readonly address: string }[];
+  try {
+    records = await resolver(host);
+  } catch {
+    return { ok: false, error: `unresolvable_host:${parsed.hostname}` };
+  }
+  if (records.length === 0) {
+    return { ok: false, error: `unresolvable_host:${parsed.hostname}` };
+  }
+  for (const record of records) {
+    if (isPrivateOrLoopbackHost(record.address)) {
+      return {
+        ok: false,
+        error: `blocked_resolved_private_host:${parsed.hostname}`,
+      };
+    }
+  }
+  return checked;
 }
 
 /**
@@ -360,7 +459,9 @@ export function validateBackgroundBrowserUrl(
     readonly blockPrivateNetwork?: boolean;
     readonly allowDataUrls?: boolean;
   },
-): { readonly ok: true; readonly url: string } | { readonly ok: false; readonly error: string } {
+):
+  | { readonly ok: true; readonly url: string }
+  | { readonly ok: false; readonly error: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) return { ok: false, error: "empty_url" };
   if (options?.allowDataUrls && trimmed === "about:blank") {
@@ -561,12 +662,20 @@ export class PlaywrightBackgroundWorkerPool {
       blockPrivateNetwork: this.#options.blockPrivateNetwork,
       allowDataUrls: this.#options.allowDataUrls,
     };
+    const resolver =
+      this.#options.dnsLookup ??
+      ((hostname: string) =>
+        dnsLookup(hostname, { all: true, verbatim: true }));
     let allowBlankPage = options?.initialUrl === undefined;
-    const assertAllowedPageUrl = (rawUrl: string): void => {
+    const assertAllowedPageUrl = async (rawUrl: string): Promise<void> => {
       if (rawUrl === "about:blank" && allowBlankPage) {
         return;
       }
-      const checked = validateBackgroundBrowserUrl(rawUrl, urlPolicy);
+      const checked = await validateBackgroundBrowserUrlWithDns(
+        rawUrl,
+        urlPolicy,
+        resolver,
+      );
       if (!checked.ok) {
         throw new Error(`PLAYWRIGHT_URL_BLOCKED: ${checked.error}`);
       }
@@ -584,7 +693,11 @@ export class PlaywrightBackgroundWorkerPool {
             await route.continue();
             return;
           }
-          const checked = validateBackgroundBrowserUrl(reqUrl, urlPolicy);
+          const checked = await validateBackgroundBrowserUrlWithDns(
+            reqUrl,
+            urlPolicy,
+            resolver,
+          );
           if (!checked.ok) {
             await route.abort("blockedbyclient");
             return;
@@ -595,9 +708,10 @@ export class PlaywrightBackgroundWorkerPool {
       page = await context.newPage();
 
       if (options?.initialUrl) {
-        const checked = validateBackgroundBrowserUrl(
+        const checked = await validateBackgroundBrowserUrlWithDns(
           options.initialUrl,
           urlPolicy,
+          resolver,
         );
         if (!checked.ok) {
           throw new Error(`PLAYWRIGHT_URL_BLOCKED: ${checked.error}`);
@@ -606,7 +720,7 @@ export class PlaywrightBackgroundWorkerPool {
           waitUntil: "domcontentloaded",
           timeout: this.#navigationTimeoutMs,
         });
-        assertAllowedPageUrl(page.url());
+        await assertAllowedPageUrl(page.url());
       } else if (options?.initialHtml !== undefined) {
         await page.setContent(options.initialHtml, { waitUntil: "load" });
       }
@@ -632,15 +746,13 @@ export class PlaywrightBackgroundWorkerPool {
       const captureFrame = async (): Promise<LiveFrame | undefined> => {
         if (workerClosed || !page) return latestFrame;
         try {
-          assertAllowedPageUrl(page.url());
+          await assertAllowedPageUrl(page.url());
           const raw = await page.screenshot({
             type: "jpeg",
             quality: this.#jpegQuality,
           });
           const jpeg =
-            raw instanceof Uint8Array
-              ? raw
-              : new Uint8Array(Buffer.from(raw));
+            raw instanceof Uint8Array ? raw : new Uint8Array(Buffer.from(raw));
           frameSeq += 1;
           const nowTs = Math.max(this.#clock(), lastFrameTs + 1);
           const frame: LiveFrame = {
@@ -719,7 +831,11 @@ export class PlaywrightBackgroundWorkerPool {
       };
 
       const navigate = async (rawUrl: string): Promise<void> => {
-        const checked = validateBackgroundBrowserUrl(rawUrl, urlPolicy);
+        const checked = await validateBackgroundBrowserUrlWithDns(
+          rawUrl,
+          urlPolicy,
+          resolver,
+        );
         if (!checked.ok) {
           throw new Error(`PLAYWRIGHT_URL_BLOCKED: ${checked.error}`);
         }
@@ -728,7 +844,7 @@ export class PlaywrightBackgroundWorkerPool {
           waitUntil: "domcontentloaded",
           timeout: this.#navigationTimeoutMs,
         });
-        assertAllowedPageUrl(page!.url());
+        await assertAllowedPageUrl(page!.url());
         await captureFrame();
       };
 
@@ -741,14 +857,16 @@ export class PlaywrightBackgroundWorkerPool {
       const readPageSummary =
         async (): Promise<PlaywrightBackgroundPageSummary> => {
           const url = page!.url();
-          assertAllowedPageUrl(url);
+          await assertAllowedPageUrl(url);
           const summary = await page!.evaluate(() => {
-            const doc = (globalThis as unknown as {
-              document?: {
-                title?: string;
-                body?: { innerText?: string };
-              };
-            }).document;
+            const doc = (
+              globalThis as unknown as {
+                document?: {
+                  title?: string;
+                  body?: { innerText?: string };
+                };
+              }
+            ).document;
             const title = String(doc?.title ?? "");
             const textPreview = String(doc?.body?.innerText ?? "")
               .replace(/\s+/g, " ")
@@ -843,9 +961,7 @@ export class PlaywrightBackgroundWorkerPool {
                     : normalizeMouseButton(cmd.args.button);
                 await page!.mouse.move(x, y);
                 await page!.mouse.click(x, y, { button });
-                actionLog.push(
-                  `click(${String(x)},${String(y)},${button})`,
-                );
+                actionLog.push(`click(${String(x)},${String(y)},${button})`);
                 break;
               }
               case "double_click": {
@@ -948,7 +1064,9 @@ export class PlaywrightBackgroundWorkerPool {
                 break;
               }
               case "press": {
-                const key = normalizePlaywrightChord(String(cmd.args.key ?? ""));
+                const key = normalizePlaywrightChord(
+                  String(cmd.args.key ?? ""),
+                );
                 if (key) {
                   await page!.keyboard.press(key);
                   actionLog.push(`press(${key})`);
@@ -1006,7 +1124,11 @@ export class PlaywrightBackgroundWorkerPool {
                 break;
               }
               case "wait": {
-                const ms = clamp(Math.round(Number(cmd.args.ms ?? 200)), 0, 2_500);
+                const ms = clamp(
+                  Math.round(Number(cmd.args.ms ?? 200)),
+                  0,
+                  2_500,
+                );
                 await sleepWithAbort(ms, signal);
                 actionLog.push(`wait(${String(ms)})`);
                 break;
@@ -1109,8 +1231,7 @@ export class PlaywrightBackgroundWorkerPool {
     const open = [...this.#openWorkers];
     await Promise.allSettled(open.map((w) => w.close()));
     const browser =
-      this.#browser ??
-      (await this.#browserPromise?.catch(() => undefined));
+      this.#browser ?? (await this.#browserPromise?.catch(() => undefined));
     this.#browser = undefined;
     this.#browserPromise = undefined;
     if (browser) {

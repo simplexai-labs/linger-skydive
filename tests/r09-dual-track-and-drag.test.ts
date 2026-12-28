@@ -166,9 +166,7 @@ function createMockPlaywright(options?: {
                   return Promise.resolve();
                 },
                 dblclick: (x, y) => {
-                  events.push(
-                    `ctx${idStr}.dblclick:${String(x)},${String(y)}`,
-                  );
+                  events.push(`ctx${idStr}.dblclick:${String(x)},${String(y)}`);
                   return Promise.resolve();
                 },
                 down: (opts) => {
@@ -267,9 +265,26 @@ describe("Round 9: Production Playwright Background Worker Pool, PTC Worker & No
       "http://[::1]:8080/",
       "http://[::ffff:127.0.0.1]:9222/json",
       "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://localhost.:8080/v1/status",
+      "http://api.localhost.:8080/",
+      "http://[::127.0.0.1]:8080/",
+      "http://[::7f00:1]:8080/",
+      "http://[::10]:8080/",
+      "http://[64:ff9b::127.0.0.1]:8080/",
+      "http://[64:ff9b:1::1]:8080/",
+      "http://[2002:7f00:1::]:8080/",
+      "http://[febf::1]:8080/",
+      "http://[fc00::1]:8080/",
+      "http://[fd12:3456::1]:8080/",
+      "http://198.18.0.1/",
+      "http://224.0.0.1/",
     ]) {
       expect(validateBackgroundBrowserUrl(bad).ok).toBe(false);
     }
+    // Public domains starting with fc/fd must NOT be falsely blocked as IPv6 ULA.
+    expect(validateBackgroundBrowserUrl("https://fdic.gov/resources").ok).toBe(
+      true,
+    );
     expect(
       validateBackgroundBrowserUrl("data:text/html,<h1>ok</h1>", {
         allowDataUrls: true,
@@ -277,10 +292,72 @@ describe("Round 9: Production Playwright Background Worker Pool, PTC Worker & No
     ).toBe(true);
   });
 
+  it("blocks DNS rebinding and wildcard loopback domains in default private-network mode", async () => {
+    const mock = createMockPlaywright();
+    const pool = new PlaywrightBackgroundWorkerPool({
+      playwright: mock.pw,
+      maxContexts: 1,
+      dnsLookup: (host) => {
+        if (host === "127.0.0.1.nip.io") {
+          return Promise.resolve([{ address: "127.0.0.1" }]);
+        }
+        if (host === "dual.rebind.example") {
+          return Promise.resolve([
+            { address: "93.184.216.34" },
+            { address: "::ffff:169.254.169.254" },
+          ]);
+        }
+        if (host === "v6full.rebind.example") {
+          return Promise.resolve([{ address: "0:0:0:0:0:0:0:1" }]);
+        }
+        if (host === "v6zone.rebind.example") {
+          return Promise.resolve([{ address: "fe80::1%en0" }]);
+        }
+        if (host === "missing.invalid") {
+          return Promise.reject(new Error("ENOTFOUND"));
+        }
+        return Promise.resolve([{ address: "93.184.216.34" }]);
+      },
+    });
+    await expect(
+      pool.acquireWorker({ initialUrl: "http://127.0.0.1.nip.io:8080/" }),
+    ).rejects.toThrow(/blocked_resolved_private_host/);
+    await expect(
+      pool.acquireWorker({ initialUrl: "http://dual.rebind.example/" }),
+    ).rejects.toThrow(/blocked_resolved_private_host/);
+    await expect(
+      pool.acquireWorker({ initialUrl: "http://v6full.rebind.example/" }),
+    ).rejects.toThrow(/blocked_resolved_private_host/);
+    await expect(
+      pool.acquireWorker({ initialUrl: "http://v6zone.rebind.example/" }),
+    ).rejects.toThrow(/blocked_resolved_private_host/);
+    await expect(
+      pool.acquireWorker({ initialUrl: "http://missing.invalid/" }),
+    ).rejects.toThrow(/unresolvable_host/);
+
+    const w = await pool.acquireWorker({
+      initialUrl: "https://public.example/",
+    });
+    const handler = mock.getRouteHandler();
+    let aborted = false;
+    await handler!({
+      request: () => ({ url: () => "http://127.0.0.1.nip.io:9222/json" }),
+      abort: () => {
+        aborted = true;
+        return Promise.resolve();
+      },
+      continue: () => Promise.resolve(),
+    });
+    expect(aborted).toBe(true);
+    await w.close();
+    await pool.close();
+  });
+
   it("enforces route interception, post-goto redirect blocking, non-left mouse release, scroll norm1000 center, and dead-browser relaunch", async () => {
     const mock = createMockPlaywright({
       redirectMap: {
-        "http://127.0.0.1:9999/redir": "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:9999/redir":
+          "http://169.254.169.254/latest/meta-data/",
       },
     });
     const pool = new PlaywrightBackgroundWorkerPool({
@@ -421,7 +498,9 @@ describe("Round 9: Production Playwright Background Worker Pool, PTC Worker & No
           );
         }
         if (headers.get("x-linger-skydive-session-id")?.startsWith("bg_pw_")) {
-          return Promise.resolve(createSseResponse('click 500 500\ndone "clicked"\n'));
+          return Promise.resolve(
+            createSseResponse('click 500 500\ndone "clicked"\n'),
+          );
         }
         return Promise.resolve(
           createSseResponse('say "ptc-done"\ndone "computed"\n'),
@@ -607,7 +686,9 @@ describe("Round 9: Production Playwright Background Worker Pool, PTC Worker & No
         const body = JSON.parse(rawBody) as {
           readonly messages: ChatMessage[];
           readonly response_format?: { readonly type?: string };
-          readonly chat_template_kwargs?: { readonly enable_thinking?: boolean };
+          readonly chat_template_kwargs?: {
+            readonly enable_thinking?: boolean;
+          };
         };
         const isSlow =
           body.response_format?.type === "json_object" ||
