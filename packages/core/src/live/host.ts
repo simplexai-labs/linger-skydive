@@ -1326,12 +1326,20 @@ export class LiveSkydiveHost extends EventEmitter {
       clock: this.#clock,
       instantExecutor: async (cmd, partialText) => {
         const exec = this.#customExecutor ?? this.#executor;
-        const res = await exec.execute(
-          cmd,
-          this.#frameStore.latest(),
-          new AbortController().signal,
-        );
-        this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+        try {
+          const res = await exec.execute(
+            cmd,
+            this.#frameStore.latest(),
+            new AbortController().signal,
+          );
+          this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+        } finally {
+          // `instantExecutor` runs outside `#loop`, so `exec.execute(open_app)` sets
+          // `#buddyState = "working"` / `#launcher.working = true` without a loop idle
+          // transition. Reset back to idle if no real task has started so companion
+          // never gets stranded in `.working` or blocks idle capture hibernation [WHI-2025].
+          this.#resetOrphanWorkingStateIfIdle("instant_complete");
+        }
       },
       onArchiveOnlyFrame: (frame) => {
         this.#loop.history.recordFrame(frame, "watch_archive");
@@ -1503,6 +1511,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#speechActiveStartedAtMs = undefined;
           this.#releaseSpeechHold("allow");
         }
+        this.#resetOrphanWorkingStateIfIdle("voice_no_speech");
       },
       onSpeculativeTranscript: (text) => {
         const trimmed = text.trim();
@@ -3479,6 +3488,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#activeDirectActionCount - 1,
       );
       releaseTurn();
+      this.#resetOrphanWorkingStateIfIdle("direct_action_complete");
     }
   }
 
@@ -5867,7 +5877,11 @@ export class LiveSkydiveHost extends EventEmitter {
       let lastSucceededActionIndex = -1;
       for (let i = 0; i < collector.records.length; i += 1) {
         const r = collector.records[i]!;
-        if (!r.executed && r.verdict.outcome === "block") {
+        if (
+          !r.executed &&
+          r.verdict.outcome === "block" &&
+          r.verdict.reason !== "user_input_superseded_frame"
+        ) {
           lastBlockedIndex = i;
         } else if (r.executed && r.verdict.rule !== "non_acting") {
           lastSucceededActionIndex = i;
@@ -5930,6 +5944,20 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
           );
         }
+      } else if (
+        cancelledReason === "nack:user_takeover" &&
+        !this.#privacyHoldActive &&
+        this.#server.isClientConnected &&
+        !this.#retiring
+      ) {
+        // Never silently vanish when user mouse/keyboard input cancels an active turn [WHI-2025].
+        const takeoverNotice = /[\u4e00-\u9fff]/.test(text)
+          ? "已暂停（检测到键鼠操作），需要继续请随时告诉我。"
+          : "Paused — you took control of the mouse/keyboard.";
+        this.#server.sendJson("say", {
+          text: takeoverNotice,
+          speak: false,
+        });
       }
 
       if (memoryTurn && this.#memory) {
@@ -6637,7 +6665,17 @@ export class LiveSkydiveHost extends EventEmitter {
             globalBrakeReason: "double_escape",
           });
         } else {
+          const wasIdle =
+            !this.isRunning &&
+            !this.#loop.hasActiveTask &&
+            this.#loop.state === "idle" &&
+            this.#activeDirectActionCount === 0;
           void this.#loop.stop(`nack:${msg.data.reason}`);
+          if (msg.data.reason === "user_takeover" && wasIdle) {
+            // Break any Companion/Host state desync where Companion is stranded in `.working`
+            // while Host is already idle (prevents repeated `user_takeover` NACK storms) [WHI-2025].
+            this.#resetOrphanWorkingStateIfIdle("nack_idle_resync", true);
+          }
         }
         this.emit("inputNack", msg.data);
         break;
@@ -8676,6 +8714,43 @@ export class LiveSkydiveHost extends EventEmitter {
     if (this.#idleHibernateTimer !== undefined) {
       clearTimeout(this.#idleHibernateTimer);
       this.#idleHibernateTimer = undefined;
+    }
+  }
+
+  #resetOrphanWorkingStateIfIdle(reason: string, forceSendIdle = false): void {
+    if (
+      this.isRunning ||
+      this.#loop.hasActiveTask ||
+      this.#loop.state !== "idle" ||
+      this.#activeDirectActionCount > 0 ||
+      this.#executor.hasPendingConfirmation
+    ) {
+      return;
+    }
+    // Only reset genuinely stranded active turn states (`thinking`/`working`/`waiting`
+    // or a stale `launcher.working` flag). Never clobber hands-free `.listening`,
+    // `.error`, `.done`, or `.paused` HUD states [WHI-2025].
+    const wasWorking =
+      this.#buddyState === "thinking" ||
+      this.#buddyState === "working" ||
+      this.#buddyState === "waiting" ||
+      (this.#buddyState === "idle" && this.#launcher.working);
+    if (!wasWorking && !forceSendIdle) {
+      return;
+    }
+    if (wasWorking) {
+      this.#buddyState = "idle";
+      this.#launcher.working = false;
+    }
+    if (this.#server.isClientConnected && !this.#retiring) {
+      this.#server.sendJson("computer.label.updated", {
+        state: "idle",
+        label: "Ready",
+      });
+    }
+    if (wasWorking) {
+      this.#emitStatus();
+      this.#armIdleHibernateIfEligible(reason);
     }
   }
 

@@ -5139,6 +5139,12 @@ export class LiveLoop {
             fatalErrorReason = fatal;
             stopStepCommands = true;
             scheduleTerminalStreamAbort?.();
+          } else if (res.error === "user_input_superseded_frame") {
+            // User clicked/typed in an external window after the planning frame was
+            // captured: halt remaining commands in this stale batch (e.g. trailing
+            // `press Return`) so the next step replans on a fresh screenshot [WHI-2025].
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
           } else if (
             isStaleContextError(res.error) &&
             input.executionFrame === undefined &&

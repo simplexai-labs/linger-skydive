@@ -3168,7 +3168,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     companion.on("message", (msg) => {
       if (msg.type === "computer.commands") {
         commandDispatches += 1;
-        const data = msg.data as ComputerCommandsData;
+        const data = msg.data;
         companion.sendEnvelope("computer.command.results", {
           cmd_id: data.cmd_id,
           ok: true,
@@ -3571,6 +3571,331 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(
       Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg)),
     ).not.toBe(0);
+
+    await host.stop("shutdown");
+  });
+
+  it("resets orphan working state after speculative instant open_app, resyncs idle on idle user_takeover NACK, and emits non-spoken takeover notice on active turn cancel (WHI-2025)", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-whi-2025-takeover-resync",
+    });
+    const takeoverRef: { trigger?: () => void } = {};
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      settings: { mode: "drive", speculativeVoicePrefetch: true },
+      liveModel: {
+        async *streamFast() {
+          await new Promise<void>((resolve) => {
+            setTimeout(() => {
+              takeoverRef.trigger?.();
+              setTimeout(resolve, 40);
+            }, 10);
+          });
+          yield 'done "unreachable"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":false,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const companion = pair.createCompanionClient();
+    const labelStates: Array<{ state: string; label?: string }> = [];
+    const sayMessages: Array<{ text: string; speak?: boolean }> = [];
+    let commandDispatches = 0;
+
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.label.updated") {
+        labelStates.push({
+          state: msg.data.state,
+          ...(msg.data.label !== undefined ? { label: msg.data.label } : {}),
+        });
+      }
+      if (msg.type === "say") {
+        sayMessages.push({
+          text: msg.data.text,
+          ...(msg.data.speak !== undefined ? { speak: msg.data.speak } : {}),
+        });
+      }
+      if (msg.type === "computer.commands") {
+        commandDispatches += 1;
+        const data = msg.data;
+        companion.sendEnvelope("computer.command.results", {
+          cmd_id: data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+          lease_epoch: data.lease_epoch,
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.1.0",
+      pid: 9595,
+      capabilities: [
+        "protocol.v1.1",
+        "lease.actuator_epoch",
+        "mic_control",
+        "turn_cancel",
+      ],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    companion.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(1, { capture_monotonic_ms: 8_000 }),
+    );
+    companion.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(64, 36, 40, 80, 120),
+    );
+
+    // 1. Speculative partial triggers instant open_app (`state: "working"`), then speech ends
+    //    without starting a turn -> Host MUST reset back to `idle` so companion is never stranded.
+    companion.sendEnvelope("voice.partial_transcript", {
+      seq: 1,
+      partial_text: "打开计算器",
+    });
+    await vi.waitFor(() => {
+      expect(commandDispatches).toBe(1);
+      expect(labelStates.at(-1)?.state).toBe("idle");
+    });
+    expect(labelStates.some((l) => l.state === "working")).toBe(true);
+    expect(host.getStatus().state).not.toBe("working");
+
+    // 2. Receiving `user_takeover` NACK while Host is already idle MUST emit `state: "idle"`
+    //    to resync any lagged companion and prevent repeated NACK storms.
+    const labelsBeforeIdleNack = labelStates.length;
+    companion.sendEnvelope("computer.input.nack", {
+      reason: "user_takeover",
+      scope: "pointer",
+      held_released: [],
+    });
+    await vi.waitFor(() => {
+      expect(labelStates.length).toBeGreaterThan(labelsBeforeIdleNack);
+    });
+    expect(labelStates.at(-1)?.state).toBe("idle");
+
+    // 3. Active turn cancelled by `nack:user_takeover` emits a clear non-spoken notice
+    //    (never silently vanishing with zero UI feedback).
+    takeoverRef.trigger = () => {
+      companion.sendEnvelope("computer.input.nack", {
+        reason: "user_takeover",
+        scope: "pointer",
+        held_released: [],
+      });
+    };
+    const zhTurn = await host.runTurn("帮我打开明日方舟官网");
+    expect(zhTurn.ok).toBe(false);
+    expect(zhTurn.cancelledReason).toBe("nack:user_takeover");
+    expect(sayMessages.at(-1)).toMatchObject({
+      speak: false,
+    });
+    expect(sayMessages.at(-1)?.text).toContain("已暂停");
+
+    const enTurn = await host.runTurn("Click the save button");
+    expect(enTurn.ok).toBe(false);
+    expect(enTurn.cancelledReason).toBe("nack:user_takeover");
+    expect(sayMessages.at(-1)).toMatchObject({
+      speak: false,
+    });
+    expect(sayMessages.at(-1)?.text).toContain("Paused");
+
+    // 4. P1-2 guard: hands-free `.listening` state must NOT be clobbered to `idle` on `onNoSpeech`.
+    companion.sendEnvelope("launcher.state", {
+      visible: true,
+      working: true,
+      state: "listening",
+      settings_ready: true,
+    });
+    const labelsBeforeNoSpeech = labelStates.length;
+    companion.sendEnvelope("input.audio.start", {
+      sample_rate: 16000,
+      until_release: false,
+    });
+    companion.sendEnvelope("input.audio.end", { commit: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(labelStates.slice(labelsBeforeNoSpeech)).toEqual([]);
+
+    // 5. P2-1 guard: `executeDirectActionLine` resets orphan working state back to `idle` on completion.
+    const labelsBeforeDirect = labelStates.length;
+    const directRes = await host.executeDirectActionLine('open_app "Calculator"');
+    expect(directRes.ok).toBe(true);
+    const directLabels = labelStates.slice(labelsBeforeDirect);
+    expect(directLabels.at(-1)?.state).toBe("idle");
+    expect(host.getStatus().state).not.toBe("working");
+
+    // 6. P1-3 & P1-R2-1 guard:
+    //    (a) Background SCStream meta arriving after user click (3250ms) must NOT overwrite
+    //        the planning frame's observed captureMonotonicMs (1000ms) on initial dispatch.
+    //    (b) `user_input_superseded_frame` must NOT trigger blind replay in CompanionExecutor.
+    let supersededDispatches = 0;
+    const dispatchedPayloads: ComputerCommandsData[] = [];
+    const executorRef: { current?: CompanionExecutor } = {};
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson<TData extends object>(type: string, data: TData): boolean {
+          if (type === "computer.commands") {
+            supersededDispatches += 1;
+            const payload = data as unknown as ComputerCommandsData;
+            dispatchedPayloads.push(payload);
+            queueMicrotask(() => {
+              executorRef.current?.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: false,
+                status: "skipped",
+                code: "stale_context",
+                error: "user_input_superseded_frame",
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+    });
+    executorRef.current = executor;
+    executor.beginTask();
+    executor.onFrameMeta(makeFrameMeta(10, { capture_monotonic_ms: 1_000 }));
+    // Simulate a background SCStream frame arriving at 3250ms after a user click at 3000ms.
+    executor.onFrameMeta(makeFrameMeta(11, { capture_monotonic_ms: 3_250 }));
+    const frame: LiveFrame = {
+      ...makeLiveFrame(10),
+      captureMonotonicMs: 1_000,
+    };
+    const supersededRes = await executor.execute(
+      parseLiveCommand('type "hello"')!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(supersededRes.ok).toBe(false);
+    expect(supersededRes.error).toBe("user_input_superseded_frame");
+    expect(supersededDispatches).toBe(1);
+    expect(dispatchedPayloads[0]?.input_capture_monotonic_ms).toBe(1_000);
+    await executor.endTask();
+
+    // 7. P1-R2-1 batch guard: when `type "hello"` returns `user_input_superseded_frame`,
+    //    LiveLoop MUST abort the remaining commands in the same stale batch (e.g. `press Return`)
+    //    and replan cleanly on the next step.
+    const pair3 = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-whi-2025-batch-abort",
+    });
+    let batchStepCalls = 0;
+    const host3 = new LiveSkydiveHost({
+      transport: pair3.hostTransport,
+      settings: { mode: "drive" },
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 20,
+      },
+      liveModel: {
+        async *streamFast() {
+          batchStepCalls += 1;
+          if (batchStepCalls === 1) {
+            yield 'type "hello"\npress Return\n';
+          } else {
+            yield 'done "Replanned safely"\n';
+          }
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host3.start();
+    const client3 = pair3.createCompanionClient();
+    const batchVerbs: string[] = [];
+    client3.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        for (const c of msg.data.cmds) batchVerbs.push(c.verb);
+        client3.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: false,
+          status: "skipped",
+          code: "stale_context",
+          error: "user_input_superseded_frame",
+        });
+        client3.sendEnvelope(
+          "media.frame.meta",
+          makeFrameMeta(2, { capture_monotonic_ms: 2_000 }),
+        );
+        client3.sendBinary(
+          BINARY_KIND_JPEG,
+          Date.now(),
+          2,
+          makeSolidJpeg(64, 36, 80, 120, 40),
+        );
+      }
+    });
+    client3.connect();
+    client3.sendEnvelope("auth", {
+      token: host3.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.1.0",
+      pid: 9696,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    client3.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    client3.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(1, { capture_monotonic_ms: 1_000 }),
+    );
+    client3.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(64, 36, 40, 80, 120),
+    );
+    const batchTurn = await host3.runTurn("Type hello and press enter");
+    expect({
+      ok: batchTurn.ok,
+      error: batchTurn.error,
+      cancelledReason: batchTurn.cancelledReason,
+      batchStepCalls,
+      batchVerbs,
+    }).toEqual({
+      ok: true,
+      error: undefined,
+      cancelledReason: undefined,
+      batchStepCalls: 2,
+      batchVerbs: ["type"],
+    });
+    await host3.stop("shutdown");
 
     await host.stop("shutdown");
   });

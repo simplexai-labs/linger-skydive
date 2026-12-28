@@ -231,6 +231,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var sessionMode: SkydiveMode = .dryRun
     private var currentMode: SkydiveMode = .dryRun
     private var taskState: BuddyState = .idle
+    /// True only once the active `.drive` turn has actually dispatched physical mouse/keyboard HID
+    /// (`payload.usesPhysicalHID && !payload.isHeldInputCleanup`). Prevents user mouse nudges or
+    /// key releases during model TTFT `.thinking`, Q&A turns, or non-HID `open_app`/`open_url`/`wait`
+    /// from spuriously firing `user_takeover` and silently killing the turn [WHI-2025].
+    private var turnHasPhysicalHID = false
     private var currentState: BuddyState {
         Self.presentationState(task: taskState, nativeListening: isMicStreaming && voiceSttMode == .native)
     }
@@ -527,6 +532,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func resetSessionLocked() {
         sessionId = nil
+        turnHasPhysicalHID = false
         axPendingSubmissionUntilMs = 0
         axScheduledGeneration &+= 1
         axScheduledWorkItem?.cancel()
@@ -1224,6 +1230,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.takeover.cancel()
             let baseSessionMode = self.stateLock.withLock { () -> SkydiveMode in
                 self.taskState = .idle
+                self.turnHasPhysicalHID = false
                 self.stoppedByKillswitch = true
                 self.currentMode = self.sessionMode
                 return self.sessionMode
@@ -1881,28 +1888,45 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     captureManager.retainPlanningFrame(nil)
                     captureManager.setReadingLabels(false)
                 }
-                let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
-                    if Self.isTerminalTurnState(state) {
-                        let prev = currentMode
-                        currentMode = sessionMode
-                        return (prev, sessionMode)
+                let baseSessionMode = interruptionLock.withLock { () -> SkydiveMode in
+                    let (modeNow, sessionBase, hasHID, shouldDrive) = stateLock.withLock {
+                        () -> (SkydiveMode, SkydiveMode, Bool, Bool) in
+                        if Self.isTerminalTurnState(state) || state == .paused {
+                            turnHasPhysicalHID = false
+                        }
+                        if Self.isTerminalTurnState(state) {
+                            let prev = currentMode
+                            currentMode = sessionMode
+                            return (prev, sessionMode, false, false)
+                        }
+                        let drive = currentMode == .drive && turnHasPhysicalHID &&
+                            !voicePrivacy.blocked && (state == .thinking || state == .working)
+                        return (currentMode, sessionMode, turnHasPhysicalHID, drive)
                     }
-                    return (currentMode, sessionMode)
-                }
-                if Self.isTerminalTurnState(state) || state == .paused {
-                    takeover.cancel()
-                    if Self.isTerminalTurnState(state) && activeMode == .drive && modifierTracker.snapshotHeld().isEmpty {
-                        inputTap.finishDrivingPointer()
+                    if Self.isTerminalTurnState(state) || state == .paused {
+                        takeover.cancel()
+                        if Self.isTerminalTurnState(state) && modeNow == .drive && modifierTracker.snapshotHeld().isEmpty {
+                            inputTap.finishDrivingPointer()
+                        }
+                        setDrivingTurnActive(false)
+                    } else if shouldDrive && hasHID {
+                        setDrivingTurnActive(true)
                     }
-                    setDrivingTurnActive(false)
-                } else if activeMode == .drive && (state == .thinking || state == .working) {
-                    setDrivingTurnActive(true)
+                    return sessionBase
                 }
                 if stateChanged && (state == .thinking || state == .working) {
                     captureManager.alignWithFrontmostWindowIfUnpeeked()
                 }
                 let visible = update.forDisplay(allowText: mayPresentReply)
-                overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
+                // Preserve `.listening` HUD when Host resets an orphan working label to `.idle`
+                // while `.native` dictation is still actively streaming (never suppressing
+                // terminal `.paused` snapshots such as `stagnant_ui_loop`) [WHI-2025].
+                if visible.state == .idle,
+                   stateLock.withLock({ isMicStreaming && voiceSttMode == .native }) {
+                    overlayController.updateState(.listening, label: "Listening…", detail: nil)
+                } else {
+                    overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
+                }
                 // The control peer already knows its own label. Publish changes
                 // to the independent host observer without echoing the label.
                 if stateChanged {
@@ -2434,6 +2458,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let verification = payload.needsPostActionFrame ? self.captureManager.actionBaseline(cmdID: payload.cmdId) : nil
             defer { self.axObserverMonitor.setActionTargetElement(nil) }
             var waiter: ActionReceiptWaiter?
+            var newlyArmedPhysicalHID = false
             let outcome: CommandExecutionOutcome
             let requiresActuator = payload.requiresActuator
             if overlapsReview {
@@ -2480,7 +2505,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     self.inputTap.beginDrivingAction()
                     self.overlayController.releaseSubmittedEditorForAction()
                 }
-                if payload.usesPhysicalHID && !payload.isHeldInputCleanup { self.setDrivingTurnActive(true) }
+                if payload.usesPhysicalHID && !payload.isHeldInputCleanup {
+                    newlyArmedPhysicalHID = self.markPhysicalHIDStartedForActiveTurn(expectedGeneration: enqueueGen)
+                }
                 outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen) { [weak self] in
                     guard let self else { return false }
                     guard requiresActuator else { return true }
@@ -2500,10 +2527,26 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
             }
             // Keep monitoring while the planner waits for a receipt, a new
-            // frame or the next model chunk. Do not re-arm after an interruption.
-            if !self.stateLock.withLock({ self.currentMode == .drive &&
-                (self.currentState == .thinking || self.currentState == .working) }) {
-                self.setDrivingTurnActive(false)
+            // frame or the next model chunk after physical HID actuation has begun.
+            // Serialized with interruptionLock so takeover/terminal races cannot leak
+            // turnHasPhysicalHID into a subsequent turn, and skipped stale commands
+            // that never actuated do not leave pre-HID turns armed [WHI-2025].
+            self.interruptionLock.withLock {
+                let keepDriving = self.stateLock.withLock { () -> Bool in
+                    if newlyArmedPhysicalHID && !outcome.ok && outcome.code == .staleContext {
+                        self.turnHasPhysicalHID = false
+                    }
+                    let active = self.currentMode == .drive && self.turnHasPhysicalHID &&
+                        !self.voicePrivacy.blocked &&
+                        (self.currentState == .thinking || self.currentState == .working)
+                    if !active {
+                        self.turnHasPhysicalHID = false
+                    }
+                    return active
+                }
+                if !keepDriving {
+                    self.setDrivingTurnActive(false)
+                }
             }
 
             // A stale frame belongs to this command. Its keyed result below must
@@ -2647,6 +2690,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         interruptionLock.withLock {
             commandExecutor.recordInterruption(monotonicMs: mono, ntpMs: ntp)
             let (corrCmdId, corrId, epoch) = cancelSettlerAndCorrelation()
+            stateLock.withLock { turnHasPhysicalHID = false }
             setDrivingTurnActive(false)
             let released = modifierTracker.releaseIfPermitted()
             var nack: [String: JSONValue] = [
@@ -3022,6 +3066,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             sessionMode = mode
             commandExecutor.recordInterruption()
             currentMode = mode
+            if mode != .drive { turnHasPhysicalHID = false }
             axObservations.reset()
             return true
         }
@@ -3035,8 +3080,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             captureManager.setCaptureTarget(mode: mode, bundleID: nil, pid: nil)
         }
         inputTap.setMode(mode)
-        let active = stateLock.withLock { currentState == .thinking || currentState == .working }
-        setDrivingTurnActive(mode == .drive && active)
+        interruptionLock.withLock {
+            let shouldDrive = stateLock.withLock {
+                currentMode == .drive && turnHasPhysicalHID && !voicePrivacy.blocked &&
+                    (currentState == .thinking || currentState == .working)
+            }
+            setDrivingTurnActive(shouldDrive)
+        }
         overlayController.updateMode(mode)
     }
 
@@ -3258,6 +3308,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let (baseSessionMode, streaming, isNative) = stateLock.withLock {
             () -> (SkydiveMode, Bool, Bool) in
             taskState = .idle
+            turnHasPhysicalHID = false
             stoppedByKillswitch = true
             currentMode = sessionMode
             if voiceSttMode == .native {
@@ -3298,6 +3349,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         cancelPendingConfirmIfAny()
         stateLock.withLock {
             taskState = .idle
+            turnHasPhysicalHID = false
             stoppedByKillswitch = true
         }
         overlayController.updateState(.idle, label: "Stopped", detail: nil)
@@ -3316,6 +3368,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // quiet, re-inspect the fresh screen, and continue without hard-pausing.
         // Moving the mouse while talking ("point and talk" or reaching for the capsule
         // mic button) must never tear down active `.native` dictation [WHI-2011].
+        stateLock.withLock { turnHasPhysicalHID = false }
         setDrivingTurnActive(false)
         let id = takeover.begin(at: interruptMonoMs)
         interruptAndNotify(reason: "user_takeover", scope: scope, mono: interruptMonoMs, ntp: interruptNtpMs, revision: id)
@@ -3332,12 +3385,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         } else {
             // Even a static desktop must produce a fresh image after the user lets go.
+            // Never self-re-arm `setDrivingTurnActive(true)` here (which caused synchronous
+            // re-arm & infinite `user_takeover` NACK storms when `pointerQuietPeriodMs == 0`
+            // or companion `taskState` lagged behind an idle host [WHI-2025]); physical HID
+            // actuation in `handleComputerCommands` re-arms it once the planner resumes.
             guard !commandExecutor.isHeldForVoice(), stateLock.withLock({
                 currentMode == .drive && !voicePrivacy.blocked &&
                 (currentState == .thinking || currentState == .working || currentState == .waiting ||
                  (currentState == .listening && taskState != .paused && !Self.isTerminalTurnState(taskState)))
             }) else { return }
-            setDrivingTurnActive(true)
             captureManager.requestPostActionFrame(after: now)
         }
     }
@@ -3346,6 +3402,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         overlayController.clearSafetyCheck()
         if !pauseForSpeech {
             takeover.cancel()
+            stateLock.withLock { turnHasPhysicalHID = false }
         } else if commandExecutor.isHeldForVoice() {
             // A playback-only clear may have no corresponding release.
             takeover.pauseForSpeech()
@@ -4320,8 +4377,44 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.setSimulatedStreamActiveForTesting(active)
     }
 
+    /// Arms physical-HID takeover tracking under `interruptionLock -> stateLock` so
+    /// a cancelled or post-terminal command can never re-arm `isDrivingTurn` or leak
+    /// `turnHasPhysicalHID` into a subsequent turn [WHI-2025].
+    /// Returns `true` when this call newly flipped `turnHasPhysicalHID` from `false` to `true`.
+    @discardableResult
+    func markPhysicalHIDStartedForActiveTurn(expectedGeneration: UInt64? = nil) -> Bool {
+        interruptionLock.withLock {
+            if let expectedGeneration,
+               commandExecutor.currentCancellationGeneration() != expectedGeneration {
+                return false
+            }
+            let (shouldDrive, newlyArmed) = stateLock.withLock { () -> (Bool, Bool) in
+                guard currentMode == .drive, !voicePrivacy.blocked else { return (false, false) }
+                // Never persist `turnHasPhysicalHID = true` across a terminal/paused boundary.
+                if Self.isTerminalTurnState(taskState) || taskState == .paused {
+                    return (expectedGeneration == nil, false)
+                }
+                let wasArmed = turnHasPhysicalHID
+                turnHasPhysicalHID = true
+                return (true, !wasArmed)
+            }
+            if shouldDrive {
+                setDrivingTurnActive(true)
+            }
+            return newlyArmed
+        }
+    }
+
+    func turnHasPhysicalHIDForTesting() -> Bool {
+        stateLock.withLock { turnHasPhysicalHID }
+    }
+
     func invokeGuardianInputForTesting(hardwareTab: Bool) -> Bool {
         inputTap.onGuardianInput?(hardwareTab) ?? false
+    }
+
+    func isDrivingTurnForTesting() -> Bool {
+        inputTap.isDrivingTurnForTesting()
     }
 
     func observedAXPIDForTesting() -> pid_t {

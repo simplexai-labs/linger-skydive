@@ -368,4 +368,187 @@ final class SmoothnessAndAXLifecycleTests: XCTestCase {
         coordinator.stop(reason: "shutdown")
         wait(for: [mainHopDone], timeout: 2.0)
     }
+
+    func testPreHIDThinkingAndNonHIDLabelsDoNotArmDrivingTurnAndTakeoverNeverSelfRearms() {
+        let sockPath = "/tmp/skydive-pre-hid-takeover-\(UUID().uuidString.prefix(8)).sock"
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: String(repeating: "t", count: 64),
+            shouldExitOnStop: false,
+            allowDemoCapture: false
+        )
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "session.created",
+                id: "sess-whi-2025",
+                seq: 1,
+                ts: 10,
+                data: [
+                    "session_id": .string("s-whi-2025"),
+                    "mode": .string("drive"),
+                    "visible": .bool(true),
+                    "quiet_periods": .object([
+                        "pointer_ms": .int(0),
+                        "keyboard_ms": .int(0),
+                        "click_ms": .int(0),
+                    ]),
+                ]
+            )
+        )
+
+        // 1. Pre-HID `.thinking` (waiting for model TTFT / Q&A) and non-HID `.working` (`open_app`)
+        //    must NOT arm `isDrivingTurn` so mouse nudges or key releases never silently kill the turn.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-think-1",
+                seq: 2,
+                ts: 20,
+                data: ["state": .string("thinking"), "label": .string("Thinking...")]
+            )
+        )
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting(), "Pre-HID .thinking must not arm isDrivingTurn")
+
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-open-app",
+                seq: 3,
+                ts: 30,
+                data: ["state": .string("working"), "label": .string("Opening Google Chrome...")]
+            )
+        )
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting(), "Non-HID working label (open_app) must not arm isDrivingTurn")
+
+        // 2. Once physical HID actuation begins in this turn, isDrivingTurn arms and persists
+        //    across subsequent `.thinking` / `.working` steps of the same turn.
+        coordinator.markPhysicalHIDStartedForActiveTurn()
+        XCTAssertTrue(coordinator.isDrivingTurnForTesting(), "Physical HID command must arm isDrivingTurn")
+
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-think-step2",
+                seq: 4,
+                ts: 40,
+                data: ["state": .string("thinking"), "label": .string("Thinking...")]
+            )
+        )
+        XCTAssertTrue(coordinator.isDrivingTurnForTesting(), "Subsequent step of an active HID turn must keep isDrivingTurn armed")
+
+        // 3. User takeover immediately disarms isDrivingTurn and requestResumeFrame must NOT
+        //    synchronously self-re-arm it even when pointerQuietPeriodMs == 0.
+        coordinator.triggerUserTakeoverForTesting(scope: .pointer)
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting(), "user_takeover must immediately disarm isDrivingTurn without synchronous re-arm")
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting(), "requestResumeFrame must not self-re-arm isDrivingTurn after takeover")
+
+        // 4. Terminal `.done` clears turnHasPhysicalHID so the next turn starts pre-HID again.
+        coordinator.markPhysicalHIDStartedForActiveTurn()
+        XCTAssertTrue(coordinator.isDrivingTurnForTesting())
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-done",
+                seq: 5,
+                ts: 50,
+                data: ["state": .string("done"), "label": .string("Done")]
+            )
+        )
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting())
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-next-turn",
+                seq: 6,
+                ts: 60,
+                data: ["state": .string("thinking"), "label": .string("Thinking...")]
+            )
+        )
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting(), "New turn after terminal state must start with isDrivingTurn=false")
+
+        // 5. P1-1 race guard: a stale cancellation generation (takeover raced ahead of pre-dispatch AX)
+        //    or post-terminal command must NEVER re-arm isDrivingTurn or leak turnHasPhysicalHID.
+        let staleGen = coordinator.currentCancelGenerationForTesting()
+        coordinator.triggerUserTakeoverForTesting(scope: .pointer)
+        XCTAssertFalse(
+            coordinator.markPhysicalHIDStartedForActiveTurn(expectedGeneration: staleGen),
+            "Cancelled enqueueGen must never re-arm turnHasPhysicalHID/isDrivingTurn"
+        )
+        XCTAssertFalse(coordinator.turnHasPhysicalHIDForTesting())
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting())
+
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-done-race",
+                seq: 7,
+                ts: 70,
+                data: ["state": .string("done"), "label": .string("Done")]
+            )
+        )
+        let postDoneGen = coordinator.currentCancelGenerationForTesting()
+        XCTAssertFalse(
+            coordinator.markPhysicalHIDStartedForActiveTurn(expectedGeneration: postDoneGen),
+            "Command completing after terminal state must never persist turnHasPhysicalHID into next turn"
+        )
+        XCTAssertFalse(coordinator.turnHasPhysicalHIDForTesting())
+        XCTAssertFalse(coordinator.isDrivingTurnForTesting())
+    }
+
+    func testExternalMutatingInputDuringPreHIDThinkingSupersedesStaleFrameWhileMouseMoveAndKeyUpDoNot() throws {
+        let tap = UserInputTap(secureInputChecker: { false })
+        tap.setMode(.drive)
+        tap.setDrivingTurn(false)
+        let insideComposer = OSAllocatedUnfairLock(initialState: false)
+        tap.isPointInsideComposer = { _ in insideComposer.withLock { $0 } }
+
+        let fence = DisplayFrameFence()
+        let policy = PrivacyPolicy()
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: tap,
+            frontmostBundleIDProvider: { "com.google.Chrome" },
+            secureInputChecker: { false }
+        )
+        let src = CGEventSource(stateID: .privateState)
+
+        // 1. Mouse move, keyUp, flagsChanged, and clicks inside the Skydive composer must NOT mark external mutating input.
+        let moveEvt = try XCTUnwrap(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 100, y: 100), mouseButton: .left))
+        _ = tap.handlePhysicalInput(type: .mouseMoved, event: moveEvt, activeTap: false)
+        let keyUpEvt = try XCTUnwrap(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
+        _ = tap.handlePhysicalInput(type: .keyUp, event: keyUpEvt, activeTap: false)
+        insideComposer.withLock { $0 = true }
+        let composerClick = try XCTUnwrap(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: 120, y: 120), mouseButton: .left))
+        _ = tap.handlePhysicalInput(type: .leftMouseDown, event: composerClick, activeTap: false)
+        XCTAssertEqual(tap.lastExternalMutatingInputMonotonicMs, 0)
+        XCTAssertFalse(executor.hasExternalMutatingInputAfter(captureMonotonicMs: 1_000))
+
+        // 2. External click outside composer advances lastExternalMutatingInputMonotonicMs and rejects stale `type`
+        //    with `user_input_superseded_frame` so TS replans instead of blindly typing into the wrong control.
+        insideComposer.withLock { $0 = false }
+        let extClick = try XCTUnwrap(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: 320, y: 240), mouseButton: .left))
+        _ = tap.handlePhysicalInput(type: .leftMouseDown, event: extClick, activeTap: false)
+        let externalTs = tap.lastExternalMutatingInputMonotonicMs
+        XCTAssertGreaterThan(externalTs, 0)
+        XCTAssertTrue(executor.hasExternalMutatingInputAfter(captureMonotonicMs: externalTs - 500))
+        XCTAssertFalse(executor.hasExternalMutatingInputAfter(captureMonotonicMs: externalTs + 10))
+
+        let staleTypePayload = ComputerCommandsPayload(
+            cmdId: "cmd-stale-type",
+            mode: .drive,
+            frameSeq: 10,
+            frameGen: fence.currentSnapshot().frameGen,
+            cmds: [ComputerCommand(line: "type \"hello\"", verb: "type", args: [.string("hello")])],
+            inputCaptureMonotonicMs: externalTs - 500
+        )
+        let outcome = executor.execute(payload: staleTypePayload, turnGeneration: executor.currentCancellationGeneration())
+        XCTAssertFalse(outcome.ok)
+        XCTAssertEqual(outcome.error, "user_input_superseded_frame")
+        XCTAssertEqual(outcome.code, .staleContext)
+        XCTAssertEqual(outcome.status, .skipped)
+    }
 }

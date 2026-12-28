@@ -872,6 +872,7 @@ public final class UserInputTap: @unchecked Sendable {
     private var lastSyntheticCursor: CGPoint?
     private var returnPosition = SharedPointer.ReturnPosition()
     private var lastHumanPointerPoint: CGPoint?
+    private var lastExternalMutatingInputMs: Double = 0
     private var recentMoves: [(time: TimeInterval, point: CGPoint)] = []
     private let pointerMoveTolerancePx: CGFloat = 12.0
     private let pointerMoveImmediatePx: CGFloat = 28.0
@@ -1086,6 +1087,14 @@ public final class UserInputTap: @unchecked Sendable {
 
     func lastSyntheticCursorForTesting() -> CGPoint? {
         lock.withLock { lastSyntheticCursor }
+    }
+
+    public var lastExternalMutatingInputMonotonicMs: Double {
+        lock.withLock { lastExternalMutatingInputMs }
+    }
+
+    func isDrivingTurnForTesting() -> Bool {
+        lock.withLock { isDrivingTurn }
     }
 
     func beginReturnPositionForTesting(origin: CGPoint, delivered: CGPoint) -> UInt64 {
@@ -1648,6 +1657,29 @@ public final class UserInputTap: @unchecked Sendable {
 
         let driving = lock.withLock { activeMode == .drive && isDrivingTurn }
         guard type != .keyUp else { return Unmanaged.passUnretained(event) }
+        let isMutatingPointer = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown ||
+            type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged ||
+            type == .scrollWheel
+        let isExternalMutating: Bool = {
+            if type == .keyDown {
+                if let spec = HotKeySpec.fromTap(keyCode, event.flags),
+                   isRegisteredShortcut?(spec) == true {
+                    return false
+                }
+                return !nativeFocus && !inMenu
+            }
+            if isMutatingPointer {
+                return !(isPointInsideComposer?(event.location) ?? false)
+            }
+            return false
+        }()
+        if isExternalMutating {
+            lock.withLock {
+                if monoMs > lastExternalMutatingInputMs {
+                    lastExternalMutatingInputMs = monoMs
+                }
+            }
+        }
         var shouldSwallowMisAimedClick = false
         if driving && enableFirstClickUserTargetRewrite {
             if type == .keyDown || type == .flagsChanged {
@@ -2136,6 +2168,16 @@ public final class CommandExecutor: @unchecked Sendable {
         return mono < earliest
     }
 
+    /// True when the user physically clicked, dragged, scrolled, or typed (`keyDown`)
+    /// into an external window AFTER the planning frame was captured [WHI-2025].
+    /// Excludes `.mouseMoved`, `.keyUp`, `*MouseUp`, `.flagsChanged`, and composer/menu input.
+    public func hasExternalMutatingInputAfter(captureMonotonicMs: Double?) -> Bool {
+        let externalAt = inputTap.lastExternalMutatingInputMonotonicMs
+        guard externalAt > 0 else { return false }
+        guard let mono = captureMonotonicMs, mono.isFinite else { return true }
+        return mono < externalAt
+    }
+
     @discardableResult
     public func cancelCurrentExecution() -> UInt64 {
         stateLock.withLock {
@@ -2500,7 +2542,21 @@ public final class CommandExecutor: @unchecked Sendable {
             for update in updates {
                 let effMono = update.inputCaptureMonotonicMs ?? payload.inputCaptureMonotonicMs
                 let effNtp = update.inputCaptureNtpMs ?? payload.inputCaptureNtpMs
-                if update.op != .cancelled && isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp) {
+                let nonMutatingVerbs: Set<String> = ["open", "wait", "sleep", "release", "inspect"]
+                let streamMutatesExternal: Bool = payload.mode == .drive && (
+                    update.commandType == "type" ||
+                    (update.command.map {
+                        let v = $0.verb.lowercased()
+                        return ModePolicy.actingVerbs.contains(v) && !nonMutatingVerbs.contains(v)
+                    } ?? false)
+                )
+                if update.op != .cancelled && (
+                    isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp) ||
+                    (streamMutatesExternal && hasExternalMutatingInputAfter(captureMonotonicMs: effMono))
+                ) {
+                    let externalSuperseded = streamMutatesExternal &&
+                        hasExternalMutatingInputAfter(captureMonotonicMs: effMono) &&
+                        !isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp)
                     stateLock.withLock {
                         if activeTypingID == update.commandId {
                             activeTypingID = nil
@@ -2509,8 +2565,8 @@ public final class CommandExecutor: @unchecked Sendable {
                     visuals?.cancelStreamingAnnotation(commandId: update.commandId)
                     return CommandExecutionOutcome(
                         ok: false,
-                        error: "stale_context",
-                        observed: ["via": "stale_context"],
+                        error: externalSuperseded ? "user_input_superseded_frame" : "stale_context",
+                        observed: ["via": externalSuperseded ? "external_input_stale" : "stale_context"],
                         status: .skipped,
                         code: .staleContext,
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers()
@@ -2598,6 +2654,23 @@ public final class CommandExecutor: @unchecked Sendable {
                         ok: false,
                         error: "stale_context",
                         observed: ["via": "stale_context"],
+                        status: .skipped,
+                        code: .staleContext,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
+                        abortedAt: itemIndex,
+                        postState: accumulatedPostState.isEmpty ? nil : accumulatedPostState
+                    )
+                }
+                let nonMutatingVerbs: Set<String> = ["open", "wait", "sleep", "release", "inspect"]
+                if payload.mode == .drive && !nonMutatingVerbs.contains(verb) &&
+                    hasExternalMutatingInputAfter(captureMonotonicMs: payload.inputCaptureMonotonicMs) {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "user_input_superseded_frame",
+                        observed: [
+                            "via": "external_input_stale",
+                            "skipped_before_down": "external_input_after_frame",
+                        ],
                         status: .skipped,
                         code: .staleContext,
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers(),

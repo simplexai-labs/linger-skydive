@@ -1057,6 +1057,7 @@ export class CompanionExecutor implements LiveExecutor {
   #secureInputFlag = false;
 
   #taskActive = false;
+  #taskSurfaceRefreshedCaptureMs: number | undefined;
   #displayLocked = false;
   #lockedDisplayId: number | undefined;
   #switchingDisplayToId: number | undefined;
@@ -2193,6 +2194,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   invalidateCapture(): void {
     this.#actionBasis = undefined;
+    this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#cancelPendingConfirm("confirm_stale_context");
     this.#flushAllMetaAndAxWaiters();
     this.#lastSecondaryPeekMeta = undefined;
@@ -2231,6 +2233,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#releaseTaskLease("completed");
     }
     this.#taskActive = true;
+    this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#displayLocked = true;
     this.#lockedDisplayId = this.#latestMeta?.display_id;
     this.#switchingDisplayToId = undefined;
@@ -2258,6 +2261,7 @@ export class CompanionExecutor implements LiveExecutor {
     } finally {
       const hadDisplayLock = this.#displayLocked;
       this.#taskActive = false;
+      this.#taskSurfaceRefreshedCaptureMs = undefined;
       this.#displayLocked = false;
       this.#lockedDisplayId = undefined;
       this.#switchingDisplayToId = undefined;
@@ -2991,8 +2995,12 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.frame_gen ??
         frame?.frameGen ??
         0;
-      const captureMonotonicMs =
-        this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+      const captureMonotonicMs = this.#resolveDispatchCaptureMonotonicMs(
+        frame,
+        retriedContext,
+      );
+      const preDispatchLatestMono =
+        this.#latestMeta?.capture_monotonic_ms ?? captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const preOpenBundleId = this.#latestMeta?.frontmost_bundle_id;
       const payload: ComputerCommandsData = {
@@ -3103,6 +3111,7 @@ export class CompanionExecutor implements LiveExecutor {
         !localScroll &&
         !retriedContext &&
         !signal.aborted &&
+        receipt.error !== "user_input_superseded_frame" &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
@@ -3120,7 +3129,7 @@ export class CompanionExecutor implements LiveExecutor {
         await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#staleContextFreshMetaTimeoutMs,
           signal,
           code === "stale_display_frame"
@@ -3162,7 +3171,7 @@ export class CompanionExecutor implements LiveExecutor {
         const gotFresh = await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#postOpenFreshMetaTimeoutMs,
           signal,
           "post_open_activation",
@@ -3589,8 +3598,11 @@ export class CompanionExecutor implements LiveExecutor {
         "switch_display",
         targetDisplayId,
       );
-      if (switched && this.#displayLocked) {
-        this.#lockedDisplayId = targetDisplayId;
+      if (switched) {
+        this.#recordTaskSurfaceRefresh();
+        if (this.#displayLocked) {
+          this.#lockedDisplayId = targetDisplayId;
+        }
       }
       return switched;
     } finally {
@@ -3836,8 +3848,12 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.frame_gen ??
         frame?.frameGen ??
         0;
-      const captureMonotonicMs =
-        this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+      const captureMonotonicMs = this.#resolveDispatchCaptureMonotonicMs(
+        frame,
+        retriedContext,
+      );
+      const preDispatchLatestMono =
+        this.#latestMeta?.capture_monotonic_ms ?? captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const payload: ComputerCommandsData = {
         cmd_id: cmdId,
@@ -3912,6 +3928,7 @@ export class CompanionExecutor implements LiveExecutor {
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
+        receipt.error !== "user_input_superseded_frame" &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
@@ -3923,7 +3940,7 @@ export class CompanionExecutor implements LiveExecutor {
         await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#staleContextFreshMetaTimeoutMs,
           signal,
           code === "stale_display_frame"
@@ -5147,6 +5164,45 @@ export class CompanionExecutor implements LiveExecutor {
     return false;
   }
 
+  #recordTaskSurfaceRefresh(): void {
+    const mono = this.#latestMeta?.capture_monotonic_ms;
+    if (mono !== undefined && Number.isFinite(mono)) {
+      this.#taskSurfaceRefreshedCaptureMs =
+        this.#taskSurfaceRefreshedCaptureMs !== undefined
+          ? Math.max(this.#taskSurfaceRefreshedCaptureMs, mono)
+          : mono;
+    }
+  }
+
+  /**
+   * Resolves `input_capture_monotonic_ms` for outgoing `computer.commands`:
+   * on initial dispatch (`!retriedContext`), preserves the observed planning
+   * frame's timestamp (`frame.captureMonotonicMs`) so background SCStream frames
+   * emitted after a user's external click/keystroke during TTFT cannot bypass
+   * Swift's `hasExternalMutatingInputAfter` guard, while still honoring explicit
+   * task-local surface refreshes (`open_app`/`open_url`/`switch_display`) [WHI-2025].
+   */
+  #resolveDispatchCaptureMonotonicMs(
+    frame: LiveFrame | undefined,
+    retriedContext: boolean,
+  ): number | undefined {
+    const latestMono = this.#latestMeta?.capture_monotonic_ms;
+    if (retriedContext) {
+      return latestMono ?? frame?.captureMonotonicMs;
+    }
+    const observedMono = frame?.captureMonotonicMs;
+    if (observedMono !== undefined && Number.isFinite(observedMono)) {
+      if (
+        this.#taskSurfaceRefreshedCaptureMs !== undefined &&
+        this.#taskSurfaceRefreshedCaptureMs > observedMono
+      ) {
+        return this.#taskSurfaceRefreshedCaptureMs;
+      }
+      return observedMono;
+    }
+    return latestMono;
+  }
+
   #waitForFreshFrameMeta(
     prevSeq: number,
     prevGen: number,
@@ -5159,6 +5215,15 @@ export class CompanionExecutor implements LiveExecutor {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
     }
+    const onFresh = (): void => {
+      if (
+        reason === "post_open_activation" ||
+        reason === "stale_context_retry" ||
+        reason === "stale_display_frame_retry"
+      ) {
+        this.#recordTaskSurfaceRefresh();
+      }
+    };
     const matchesDisplay = (m: MediaFrameMetaData): boolean =>
       requiredDisplayId === undefined || m.display_id === requiredDisplayId;
     if (
@@ -5166,6 +5231,7 @@ export class CompanionExecutor implements LiveExecutor {
       matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
+      onFresh();
       return Promise.resolve(true);
     }
     const bounded = Math.max(0, Math.round(timeoutMs));
@@ -5178,18 +5244,23 @@ export class CompanionExecutor implements LiveExecutor {
       matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
+      onFresh();
       return Promise.resolve(true);
     }
     return new Promise<boolean>((resolve) => {
+      const finish = (ok: boolean): void => {
+        if (ok) onFresh();
+        resolve(ok);
+      };
       const onAbort = (): void => {
         if (!this.#frameMetaWaiters.delete(waiter)) return;
         clearTimeout(timer);
-        resolve(false);
+        finish(false);
       };
       const timer = setTimeout(() => {
         if (!this.#frameMetaWaiters.delete(waiter)) return;
         signal.removeEventListener("abort", onAbort);
-        resolve(false);
+        finish(false);
       }, bounded);
       timer.unref?.();
 
@@ -5198,7 +5269,7 @@ export class CompanionExecutor implements LiveExecutor {
         prevGen,
         prevMono,
         ...(requiredDisplayId !== undefined ? { requiredDisplayId } : {}),
-        resolve,
+        resolve: finish,
         timer,
         cleanupAbort: () => signal.removeEventListener("abort", onAbort),
       };
