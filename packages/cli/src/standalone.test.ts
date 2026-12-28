@@ -102,7 +102,8 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
       inventory: inv,
       storageDir: path.join(home, "skydive"),
     });
-    expect(payload.preferences.idleCaptureHibernateMs).toBe(0);
+    expect(payload.preferences.idleCaptureHibernateMs).toBe(15_000);
+    expect(payload.preferences.proactiveWatch).toBe(false);
     const voiceCfg = buildProvisionVoiceConfig(payload);
     expect(voiceCfg.voiceMode).toBe("local-live");
     expect(voiceCfg.sttAdapter?.isLocalOnly).toBe(true);

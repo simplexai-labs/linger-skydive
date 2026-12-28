@@ -150,6 +150,61 @@ final class C3ACaptureHibernateTests: XCTestCase {
         wait(for: [visibleRefused], timeout: 1.0)
         XCTAssertFalse(visibleHibBox.withLock { $0 })
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+
+        // With `allowWhenVisible: true` (idle_visible), a visible capsule with no active turn and mic off
+        // MUST hibernate cleanly, while an active turn or streaming mic refuses immediately (WHI-2014).
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "visible-idle-session",
+            visible: true,
+            streaming: false,
+            micState: .off
+        )
+        let visibleIdleAllowed = expectation(description: "visible idle capsule hibernates when allowWhenVisible=true")
+        let visibleIdleOk = OSAllocatedUnfairLock(initialState: false)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 500.0,
+            requestId: "hib-visible-1",
+            allowWhenVisible: true
+        ) { ok in
+            visibleIdleOk.withLock { $0 = ok }
+            visibleIdleAllowed.fulfill()
+        }
+        wait(for: [visibleIdleAllowed], timeout: 1.0)
+        XCTAssertTrue(visibleIdleOk.withLock { $0 })
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+
+        // Wake via capture.power(active), start mic, and verify visible hibernate refuses while mic is active.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "capture.power",
+                id: "wake-1",
+                seq: 2,
+                ts: 2_000,
+                data: ["state": .string("active"), "reason": .string("mic_listening")]
+            )
+        )
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "visible-idle-session",
+            visible: true,
+            streaming: true,
+            micState: .listening
+        )
+        let micRefused = expectation(description: "visible hibernate refused while mic is streaming")
+        let micRefusedBox = OSAllocatedUnfairLock(initialState: true)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 300.0,
+            requestId: "hib-visible-mic",
+            allowWhenVisible: true
+        ) { ok in
+            micRefusedBox.withLock { $0 = ok }
+            micRefused.fulfill()
+        }
+        wait(for: [micRefused], timeout: 1.0)
+        XCTAssertFalse(micRefusedBox.withLock { $0 })
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
     }
 
     func testIdleCoordinatorSkipsAXObservationAndPermissionsRefreshDoesNotWakeHibernatedCapture() {

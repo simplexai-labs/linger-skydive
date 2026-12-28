@@ -64,6 +64,8 @@ export interface SkydiveHostProvisionSpeech {
   };
 }
 
+export const DEFAULT_IDLE_CAPTURE_HIBERNATE_MS = 15_000;
+
 export interface SkydiveHostProvisionPreferences {
   readonly mode: "drive" | "guide" | "dry-run";
   readonly launcherShortcut: string;
@@ -71,8 +73,14 @@ export interface SkydiveHostProvisionPreferences {
   readonly customInstructions?: string;
   readonly sendSystemAudio?: boolean;
   /**
+   * Optional proactive idle screen watch toggle. Defaults to `false` so idle
+   * desktop sessions do not run background VLM watch inferences unless opted in.
+   */
+  readonly proactiveWatch?: boolean;
+  /**
    * Optional idle capture hibernation timeout in ms.
-   * Defaults to `0` (disabled) so live hot frames remain resident without cold wake-up delay.
+   * Defaults to `DEFAULT_IDLE_CAPTURE_HIBERNATE_MS` (15_000ms) so idle sessions
+   * hibernate capture automatically; pass `0` to disable hibernation explicitly.
    */
   readonly idleCaptureHibernateMs?: number;
 }
@@ -320,7 +328,8 @@ export function parseHostProvisionPayload(
     Number.isFinite(rawPrefs.idleCaptureHibernateMs) &&
     rawPrefs.idleCaptureHibernateMs >= 0
       ? Math.floor(rawPrefs.idleCaptureHibernateMs)
-      : 0;
+      : DEFAULT_IDLE_CAPTURE_HIBERNATE_MS;
+  const proactiveWatch = rawPrefs.proactiveWatch === true;
 
   return {
     schemaVersion: 1,
@@ -335,6 +344,7 @@ export function parseHostProvisionPayload(
       ...(typeof rawPrefs.sendSystemAudio === "boolean"
         ? { sendSystemAudio: rawPrefs.sendSystemAudio }
         : {}),
+      proactiveWatch,
       idleCaptureHibernateMs,
     },
   };
@@ -513,6 +523,9 @@ export async function applyHostProvisionPayload(
     engine.setIdleCaptureHibernateMs(
       payload.preferences.idleCaptureHibernateMs,
     );
+  }
+  if (typeof engine.setProactiveWatchEnabled === "function") {
+    engine.setProactiveWatchEnabled(payload.preferences.proactiveWatch === true);
   }
   if (payload.visionModel) {
     engine.updateSetting("provider", payload.visionModel.provider);

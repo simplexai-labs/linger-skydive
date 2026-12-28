@@ -27,7 +27,7 @@ struct StandaloneSettingsSnapshot {
     var mode: String = "drive"
     var launcherShortcut: String = "Command+Shift+Space"
     var opensWithVoice: Bool = true
-    var proactiveWatch: Bool = true
+    var proactiveWatch: Bool = false
     var spokenReplies: Bool = false
 
     static var configURL: URL {

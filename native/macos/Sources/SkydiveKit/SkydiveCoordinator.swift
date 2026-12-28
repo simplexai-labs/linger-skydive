@@ -4412,11 +4412,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let reason = data["reason"]?.stringValue
         let requestId = data["request_id"]?.stringValue
         let drainTimeoutMs = data["drain_timeout_ms"]?.doubleValue ?? 1_500.0
+        let allowWhenVisible = data["allow_when_visible"]?.boolValue ?? (reason == "idle_visible")
         if targetState == "hibernate" {
             requestIdleCaptureHibernate(
                 reason: reason ?? "host_request",
                 drainTimeoutMs: drainTimeoutMs,
-                requestId: requestId
+                requestId: requestId,
+                allowWhenVisible: allowWhenVisible
             )
         } else {
             wakeCaptureIfNeeded(reason: reason ?? "host_request", requestId: requestId)
@@ -4455,22 +4457,39 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     /// Deterministically drains all in-flight command executions + `ActionSettler` receipts
     /// AND all in-flight `ScreenCaptureManager` ROI/still captures before hibernating `SCStream` [D4-08].
+    /// When `allowWhenVisible == true`, hibernation is permitted even while the capsule is visible
+    /// on screen provided no task turn, microphone stream, pending text submission, or command is active.
     public func requestIdleCaptureHibernate(
         reason: String,
         drainTimeoutMs: Double = 1_500.0,
         requestId: String? = nil,
+        allowWhenVisible: Bool = false,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
         let totalBudgetMs = max(20.0, min(10_000.0, drainTimeoutMs))
         let startedAtMs = SkydiveProtocolConstants.monotonicNowMs()
-        let (myCoordGen, hasInFlightCmd, currentlyVisible) = stateLock.withLock {
+        let (myCoordGen, hasInFlightCmd, permitted) = stateLock.withLock {
             () -> (UInt64, Bool, Bool) in
             coordinatorCapturePowerGen &+= 1
             let g = coordinatorCapturePowerGen
             let busy = pendingCommands > 0
-            return (g, busy, isVisible)
+            let allowed: Bool
+            if allowWhenVisible {
+                allowed = !shouldObserveAXLocked(nowMs: startedAtMs) && !busy
+            } else {
+                allowed = !isVisible
+            }
+            return (g, busy, allowed)
         }
-        if currentlyVisible {
+        if !permitted {
+            emitCaptureState(
+                state: "active",
+                generation: captureManager.currentPowerGeneration,
+                drainedCommands: 0,
+                drainedInspects: captureManager.inFlightCapturesCount,
+                reason: "hibernate_refused",
+                requestId: requestId
+            )
             completion?(false)
             return
         }
@@ -4490,10 +4509,21 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            let stillValid = self.stateLock.withLock {
-                self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+            let stillValid = self.stateLock.withLock { () -> Bool in
+                guard self.coordinatorCapturePowerGen == myCoordGen else { return false }
+                return allowWhenVisible
+                    ? (!self.shouldObserveAXLocked() && self.pendingCommands == 0)
+                    : !self.isVisible
             }
             guard stillValid else {
+                self.emitCaptureState(
+                    state: "active",
+                    generation: self.captureManager.currentPowerGeneration,
+                    drainedCommands: 0,
+                    drainedInspects: self.captureManager.inFlightCapturesCount,
+                    reason: "hibernate_refused",
+                    requestId: requestId
+                )
                 completion?(false)
                 return
             }
@@ -4504,13 +4534,24 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     completion?(false)
                     return
                 }
-                let validAtEnd = self.stateLock.withLock {
-                    self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+                let validAtEnd = self.stateLock.withLock { () -> Bool in
+                    guard self.coordinatorCapturePowerGen == myCoordGen else { return false }
+                    return allowWhenVisible
+                        ? (!self.shouldObserveAXLocked() && self.pendingCommands == 0)
+                        : !self.isVisible
                 }
                 guard validAtEnd && hibernated else {
                     if !validAtEnd {
                         self.wakeCaptureIfNeeded(reason: "woken_during_capture_drain")
                     }
+                    self.emitCaptureState(
+                        state: "active",
+                        generation: self.captureManager.currentPowerGeneration,
+                        drainedCommands: 0,
+                        drainedInspects: self.captureManager.inFlightCapturesCount,
+                        reason: "hibernate_refused",
+                        requestId: requestId
+                    )
                     completion?(false)
                     return
                 }

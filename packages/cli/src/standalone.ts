@@ -21,6 +21,7 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
   LiveSkydiveHost,
   hostVoiceIntentFromEnv,
   StdioCompanionTransport,
@@ -213,7 +214,7 @@ export function createDefaultStandaloneConfig(
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
       opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
-      proactiveWatch: overrides.preferences?.proactiveWatch ?? true,
+      proactiveWatch: overrides.preferences?.proactiveWatch ?? false,
       spokenReplies: overrides.preferences?.spokenReplies ?? false,
     },
   };
@@ -697,7 +698,8 @@ export function buildStandaloneProvision(options: {
     preferences: {
       mode: config.preferences.mode,
       launcherShortcut: config.preferences.launcherShortcut,
-      idleCaptureHibernateMs: 0,
+      proactiveWatch: config.preferences.proactiveWatch ?? false,
+      idleCaptureHibernateMs: DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
     },
   };
 }
@@ -908,7 +910,7 @@ export async function runStandalone(
 
   let explicitMode: StandaloneSourceMode | undefined;
   let configure = false;
-  let watchEnabled: boolean = config.preferences.proactiveWatch ?? true;
+  let watchEnabled: boolean = config.preferences.proactiveWatch ?? false;
   let launchApp: string | undefined;
   let launchWinHelper: string | undefined;
   let logFilePath: string | undefined;
@@ -1189,7 +1191,10 @@ export async function runStandalone(
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(
       (companion && process.platform === "darwin") || stdioTransport,
     ),
-    idleCaptureHibernateMs: provision.preferences.idleCaptureHibernateMs ?? 0,
+    idleCaptureHibernateMs:
+      provision.preferences.idleCaptureHibernateMs ??
+      DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
+    proactiveWatchEnabled: watchEnabled,
     params: {
       fastTurnMaxActions: 1,
       slowMaxTokens: 6144,

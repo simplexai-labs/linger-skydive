@@ -737,4 +737,135 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
 
     await engine2.stop("shutdown");
   });
+
+  it("hibernates visible idle capsule after timeout, ignores repeated idle launcher.state, handles fast refusal, and wakes on mic/text/speech (WHI-2014)", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const engine = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      idleCaptureHibernateMs: 80,
+      captureDrainTimeoutMs: 500,
+      settings: { mode: "drive" },
+    });
+    await engine.start();
+
+    const client = pair.createCompanionClient();
+    const capturePowerCommands: CapturePowerData[] = [];
+    const inspectRequests: unknown[] = [];
+    let companionGen = 0;
+    let refuseNextHibernate = false;
+
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.inspect.request") {
+        inspectRequests.push(msg.data);
+      }
+      if (msg.type === "capture.power") {
+        capturePowerCommands.push(msg.data);
+        companionGen += 1;
+        if (msg.data.state === "hibernate" && refuseNextHibernate) {
+          refuseNextHibernate = false;
+          client.sendEnvelope(
+            "capture.state",
+            {
+              state: "active",
+              generation: companionGen,
+              drained_commands: 0,
+              drained_inspects: 0,
+              reason: "hibernate_refused",
+              ...(msg.data.request_id !== undefined
+                ? { request_id: msg.data.request_id }
+                : {}),
+            },
+            { v: "1.1" },
+          );
+          return;
+        }
+        client.sendEnvelope(
+          "capture.state",
+          {
+            state: msg.data.state === "hibernate" ? "hibernated" : "active",
+            generation: companionGen,
+            drained_commands: 0,
+            drained_inspects: 0,
+            reason: msg.data.reason,
+            ...(msg.data.request_id !== undefined
+              ? { request_id: msg.data.request_id }
+              : {}),
+          },
+          { v: "1.1" },
+        );
+      }
+    });
+
+    client.connect();
+    client.sendEnvelope(
+      "auth",
+      {
+        token: engine.authToken,
+        app_version: "1.1.0",
+        pid: 10001,
+        protocol_version: 1,
+        protocol_minor: 1,
+        capabilities: [...DEFAULT_COMPANION_CAPABILITIES],
+      },
+      { v: "1.1" },
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // 1. Opening capsule wakes capture, then staying visible+idle > 80ms hibernates with allow_when_visible=true.
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: true, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+
+    await new Promise((r) => setTimeout(r, 120));
+    const visibleHib = capturePowerCommands.at(-1);
+    expect(visibleHib?.state).toBe("hibernate");
+    expect(visibleHib?.reason).toBe("idle_visible");
+    expect(visibleHib?.allow_when_visible).toBe(true);
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // 2. Repeated visible idle launcher.state must NOT spuriously wake the hibernated stream.
+    const countBefore = capturePowerCommands.length;
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: true, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(capturePowerCommands.length).toBe(countBefore);
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // 3. Starting mic immediately wakes capture and requests a fresh inspect frame, and keeps it awake while listening.
+    const inspectBeforeMic = inspectRequests.length;
+    client.sendEnvelope("mic.state", { state: "listening" }, { v: "1.1" });
+    await new Promise((r) => setTimeout(r, 110));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+    expect(inspectRequests.length).toBeGreaterThan(inspectBeforeMic);
+
+    // 4. Stopping mic re-arms visible-idle timer -> hibernates again after 80ms.
+    client.sendEnvelope("mic.state", { state: "off" }, { v: "1.1" });
+    await new Promise((r) => setTimeout(r, 130));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // 5. Speech onset wakes capture; fast refusal settles immediately without waiting for drain/ack timeout.
+    client.sendEnvelope("voice.speech_onset", { seq: 1 }, { v: "1.1" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+
+    refuseNextHibernate = true;
+    const t0 = performance.now();
+    const res = await engine.drainAndHibernateCapture("idle_visible", 1_000, {
+      allowWhenVisible: true,
+    });
+    expect(res.hibernated).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+
+    await engine.stop("shutdown");
+  });
 });

@@ -98,7 +98,7 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
     expect(SLIDING_WINDOW_PARTIAL_STT_MS).toBe(300);
   });
 
-  it("parses SkydiveHostProvisionPayload with zero idle hibernation by default", () => {
+  it("parses SkydiveHostProvisionPayload with 15s idle hibernation and proactiveWatch=false by default (WHI-2014)", () => {
     const parsed = parseHostProvisionPayload({
       schemaVersion: 1,
       storageDir: "/tmp/skydive-test-store",
@@ -123,8 +123,22 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
       },
     });
 
-    expect(parsed.preferences.idleCaptureHibernateMs).toBe(0);
+    expect(parsed.preferences.idleCaptureHibernateMs).toBe(15_000);
+    expect(parsed.preferences.proactiveWatch).toBe(false);
     expect(parsed.visionModel?.source).toBe("byok");
+    const explicitZero = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: "/tmp/skydive-test-store",
+      speech: { enabled: false },
+      preferences: {
+        mode: "drive",
+        launcherShortcut: "CommandOrControl+Shift+Space",
+        idleCaptureHibernateMs: 0,
+        proactiveWatch: true,
+      },
+    });
+    expect(explicitZero.preferences.idleCaptureHibernateMs).toBe(0);
+    expect(explicitZero.preferences.proactiveWatch).toBe(true);
     const voiceCfg = buildProvisionVoiceConfig(parsed);
     expect(voiceCfg.voiceMode).toBe("local-live");
     expect(voiceCfg.sttAdapter?.isLocalOnly).toBe(true);

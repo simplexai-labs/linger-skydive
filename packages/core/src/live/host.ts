@@ -656,7 +656,7 @@ export class LiveSkydiveHost extends EventEmitter {
   };
 
   #explicitAdapter: ModelAdapter | undefined;
-  #proactiveWatchEnabled = true;
+  #proactiveWatchEnabled = false;
   #lastIngestedCompanionSeq = -1;
   #lastPointerLanding:
     | {
@@ -875,6 +875,7 @@ export class LiveSkydiveHost extends EventEmitter {
         extraSecrets: options.hostEventExtraSecrets,
       });
 
+    this.#proactiveWatchEnabled = options.proactiveWatchEnabled === true;
     this.#idleCaptureHibernateMs =
       options.idleCaptureHibernateMs !== undefined &&
       Number.isFinite(options.idleCaptureHibernateMs) &&
@@ -1797,6 +1798,8 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#companionMicState === "unavailable")
     ) {
       this.controlCompanionMic("start");
+    } else if (!this.isRunning) {
+      this.#armIdleHibernateIfEligible("idle_visible");
     }
     this.#emitStatus();
   }
@@ -2363,10 +2366,39 @@ export class LiveSkydiveHost extends EventEmitter {
     return this.#idleCaptureHibernateMs;
   }
 
+  #canHibernateWhenVisible(): boolean {
+    return (
+      !this.isRunning &&
+      !this.#loop.hasActiveTask &&
+      !this.#launcher.working &&
+      this.#companionMicState !== "listening" &&
+      !this.#proactiveWatchEnabled
+    );
+  }
+
+  #wakeCaptureForActivity(reason: string): void {
+    const wasHibernated =
+      this.#capturePowerState !== "active" ||
+      this.#companionCaptureState?.state === "hibernated" ||
+      this.#companionCaptureState?.state === "draining";
+    this.wakeCapture(reason);
+    if (
+      !this.#screenSuspended &&
+      (wasHibernated ||
+        this.#frameStore.latest() === undefined ||
+        this.#clock() - (this.#frameStore.latest()?.ts ?? 0) > 1_000)
+    ) {
+      this.#requestImmediateCompanionFrame(reason);
+    }
+  }
+
   async drainAndHibernateCapture(
     reason = "capsule_hidden",
     drainTimeoutMs = this.#captureDrainTimeoutMs,
+    options?: { readonly allowWhenVisible?: boolean },
   ): Promise<LiveCaptureHibernateResult> {
+    const allowWhenVisible =
+      options?.allowWhenVisible === true || reason === "idle_visible";
     this.#clearIdleHibernateTimer();
     const myEpoch = ++this.#capturePowerEpoch;
     this.#flushCaptureStateWaiters(undefined);
@@ -2387,12 +2419,15 @@ export class LiveSkydiveHost extends EventEmitter {
     const drainedHost =
       ringDrained && this.#executor.inFlightReceiptCount === 0;
 
+    const blockedByActivity = allowWhenVisible
+      ? !this.#canHibernateWhenVisible()
+      : this.#launcher.visible || this.isRunning;
+
     if (
       this.#capturePowerEpoch !== myEpoch ||
       !this.#companionConnected ||
       !this.#server.isClientConnected ||
-      this.#launcher.visible ||
-      this.isRunning ||
+      blockedByActivity ||
       !this.#negotiatedCapabilities.supportsCaptureIdleHibernate ||
       !this.#companionCapabilities.has("capture.exclusion_epoch")
     ) {
@@ -2428,7 +2463,11 @@ export class LiveSkydiveHost extends EventEmitter {
           finish(undefined);
           return;
         }
-        if (st.state === "hibernated" && st.request_id === requestId) {
+        if (
+          st.request_id === requestId &&
+          (st.state === "hibernated" ||
+            (st.state === "active" && st.reason === "hibernate_refused"))
+        ) {
           finish(st);
         }
       };
@@ -2447,6 +2486,7 @@ export class LiveSkydiveHost extends EventEmitter {
       reason,
       drain_timeout_ms: companionDrainBudget,
       request_id: requestId,
+      ...(allowWhenVisible ? { allow_when_visible: true } : {}),
     });
     if (!sent) {
       this.#reopenCaptureFrames();
@@ -2463,12 +2503,14 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ackState = await ackPromise;
+    const blockedAfterAck = allowWhenVisible
+      ? !this.#canHibernateWhenVisible()
+      : this.#launcher.visible || this.isRunning;
     if (
       this.#capturePowerEpoch !== myEpoch ||
       !this.#companionConnected ||
       !this.#server.isClientConnected ||
-      this.#launcher.visible ||
-      this.isRunning
+      blockedAfterAck
     ) {
       if (this.#capturePowerEpoch === myEpoch) {
         this.wakeCapture("hibernate_interrupted");
@@ -2484,7 +2526,11 @@ export class LiveSkydiveHost extends EventEmitter {
     if (ackState?.state !== "hibernated") {
       this.#capturePowerState = "active";
       this.#reopenCaptureFrames();
-      if (this.#companionConnected && this.#server.isClientConnected) {
+      if (
+        ackState?.reason !== "hibernate_refused" &&
+        this.#companionConnected &&
+        this.#server.isClientConnected
+      ) {
         this.#server.sendJson("capture.power", {
           state: "active",
           reason: "hibernate_ack_timeout",
@@ -3331,6 +3377,10 @@ export class LiveSkydiveHost extends EventEmitter {
   addProactiveWatch(watchRequest: string): void {
     this.#loop.addWatch(watchRequest);
     this.#proactiveWatchEnabled = true;
+    this.#clearIdleHibernateTimer();
+    if (this.#launcher.visible) {
+      this.wakeCapture("proactive_watch_enabled");
+    }
   }
 
   removeProactiveWatch(watchRequest: string): boolean {
@@ -3339,6 +3389,16 @@ export class LiveSkydiveHost extends EventEmitter {
 
   setProactiveWatchEnabled(enabled: boolean): void {
     this.#proactiveWatchEnabled = Boolean(enabled);
+    if (this.#proactiveWatchEnabled) {
+      this.#clearIdleHibernateTimer();
+      if (this.#launcher.visible) {
+        this.wakeCapture("proactive_watch_enabled");
+      }
+    } else {
+      this.#armIdleHibernateIfEligible(
+        this.#launcher.visible ? "idle_visible" : "idle_timeout",
+      );
+    }
   }
 
   history(limit = 100, taskId?: number): readonly HistoryTurn[] {
@@ -5782,6 +5842,9 @@ export class LiveSkydiveHost extends EventEmitter {
             state: "active",
             reason: "session_authenticated",
           });
+          if (this.#launcher.visible && !this.isRunning) {
+            this.#armIdleHibernateIfEligible("idle_visible");
+          }
         }
       }
 
@@ -6097,7 +6160,7 @@ export class LiveSkydiveHost extends EventEmitter {
           visible: msg.data.visible,
           returning: msg.data.returning === true && !msg.data.visible,
         };
-        if (msg.data.visible || msg.data.working) {
+        if ((!wasVisible && msg.data.visible) || msg.data.working) {
           this.wakeCapture("companion_capsule_visible");
           if (
             !wasVisible &&
@@ -6111,10 +6174,13 @@ export class LiveSkydiveHost extends EventEmitter {
           if (!wasVisible && msg.data.visible) {
             this.#voice.prewarmRealtimeSession();
           }
-        } else if (wasVisible && !this.isRunning) {
+        } else if (wasVisible && !msg.data.visible && !this.isRunning) {
           void this.drainAndHibernateCapture("companion_capsule_hidden");
-        } else {
-          this.#armIdleHibernateIfEligible("idle_timeout");
+        }
+        if (!msg.data.working && !this.isRunning) {
+          this.#armIdleHibernateIfEligible(
+            msg.data.visible ? "idle_visible" : "idle_timeout",
+          );
         }
         this.#emitStatus();
         break;
@@ -6147,7 +6213,11 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.state === "hibernated" || msg.data.state === "draining") {
           this.#needsPostWakeInspect = true;
         }
-        if (msg.data.state === "hibernated") {
+        if (
+          msg.data.state === "hibernated" ||
+          (msg.data.state === "active" &&
+            msg.data.reason === "hibernate_refused")
+        ) {
           this.#flushCaptureStateWaiters(msg.data);
         }
         this.emit("captureState", msg.data);
@@ -6251,6 +6321,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
+        this.#wakeCaptureForActivity("voice_speech_onset");
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
           if (this.#speechHeld) {
             this.#pendingSpeechSeq = msg.data.seq;
@@ -6285,6 +6356,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speculative_pause": {
+        this.#wakeCaptureForActivity("voice_speculative_pause");
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
         if (
           this.#resolvedVoiceSttMode() === "server" &&
@@ -6454,6 +6526,16 @@ export class LiveSkydiveHost extends EventEmitter {
         const prevMicState = this.#companionMicState;
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
+        if (msg.data.state === "listening") {
+          this.#wakeCaptureForActivity("mic_listening");
+        } else if (
+          msg.data.state === "off" ||
+          msg.data.state === "muted"
+        ) {
+          this.#armIdleHibernateIfEligible(
+            this.#launcher.visible ? "idle_visible" : "idle_timeout",
+          );
+        }
         if (this.#micSuppressed()) this.#cancelIntent(true);
         const userClosedMic =
           prevMicState === "listening" &&
@@ -6485,6 +6567,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "input.text": {
         if (!this.#enabled) return;
+        this.#wakeCaptureForActivity("input_text");
         if (
           msg.data.source === "voice" &&
           (this.#micSuppressed() || this.#voice.localSpeechUnavailable)
@@ -8107,12 +8190,12 @@ export class LiveSkydiveHost extends EventEmitter {
     if (
       !this.#companionConnected ||
       !this.#server.isClientConnected ||
-      this.#launcher.visible ||
-      this.isRunning
+      this.isRunning ||
+      this.#loop.hasActiveTask
     ) {
       return;
     }
-    if (this.#windowShareCaptureActive) {
+    if (!this.#launcher.visible && this.#windowShareCaptureActive) {
       void this.drainAndHibernateCapture("window_share_active");
       return;
     }
@@ -8123,16 +8206,28 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
     if (this.#idleCaptureHibernateMs <= 0) return;
+    if (this.#launcher.visible && !this.#canHibernateWhenVisible()) {
+      return;
+    }
     this.#idleHibernateTimer = setTimeout(() => {
       this.#idleHibernateTimer = undefined;
       if (
-        this.#companionConnected &&
-        this.#server.isClientConnected &&
-        !this.#launcher.visible &&
-        !this.isRunning
+        !this.#companionConnected ||
+        !this.#server.isClientConnected ||
+        this.isRunning ||
+        this.#loop.hasActiveTask
       ) {
-        void this.drainAndHibernateCapture(reason);
+        return;
       }
+      if (this.#launcher.visible) {
+        if (this.#canHibernateWhenVisible()) {
+          void this.drainAndHibernateCapture("idle_visible", undefined, {
+            allowWhenVisible: true,
+          });
+        }
+        return;
+      }
+      void this.drainAndHibernateCapture(reason);
     }, this.#idleCaptureHibernateMs);
     this.#idleHibernateTimer.unref?.();
   }

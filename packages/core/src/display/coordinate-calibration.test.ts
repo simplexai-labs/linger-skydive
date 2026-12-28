@@ -348,6 +348,7 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
         updatedSettings[key] = value;
       },
       setIdleCaptureHibernateMs: () => {},
+      setProactiveWatchEnabled: () => {},
       reconfigureModelAdapter: async () => {},
       reconfigureVoice: async () => {},
     } as unknown as LiveSkydiveHost;

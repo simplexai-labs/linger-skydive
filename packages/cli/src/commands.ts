@@ -5,6 +5,7 @@ import { basename, posix, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
   BINARY_KIND_JPEG,
+  DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
   FakeModelAdapter,
   LiveSkydiveHost,
   hostVoiceIntentFromEnv,
@@ -362,6 +363,7 @@ export interface ServeCliOptions {
   readonly printToken: boolean;
   readonly provisionStdin: boolean;
   readonly hostIpc: boolean;
+  readonly proactiveWatch: boolean;
 }
 
 const VALID_PROVIDERS = new Set<SkydiveModelProvider>([
@@ -397,6 +399,7 @@ export function parseServeOptions(
   let printToken = false;
   let provisionStdin = false;
   let hostIpc = false;
+  let proactiveWatch = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -446,6 +449,10 @@ export function parseServeOptions(
       provisionStdin = true;
     } else if (arg === "--host-ipc") {
       hostIpc = true;
+    } else if (arg === "--proactive-watch") {
+      proactiveWatch = true;
+    } else if (arg === "--no-proactive-watch") {
+      proactiveWatch = false;
     }
   }
 
@@ -484,6 +491,7 @@ export function parseServeOptions(
     printToken,
     provisionStdin,
     hostIpc,
+    proactiveWatch,
   };
 }
 
@@ -652,7 +660,11 @@ export async function runServe(
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(
       (companion && process.platform === "darwin") || stdioTransport,
     ),
-    idleCaptureHibernateMs: provision?.preferences.idleCaptureHibernateMs ?? 0,
+    idleCaptureHibernateMs:
+      provision?.preferences.idleCaptureHibernateMs ??
+      DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
+    proactiveWatchEnabled:
+      provision?.preferences.proactiveWatch ?? opts.proactiveWatch,
     onPermissionBlocked: (info) => {
       hostIpcHandle?.pushEvent("event.permission_blocked", info);
     },
@@ -779,7 +791,8 @@ export async function runServe(
             mode: opts.mode === "background" ? "drive" : opts.mode,
             launcherShortcut:
               opts.launcherShortcut ?? "CommandOrControl+Shift+Space",
-            idleCaptureHibernateMs: 0,
+            proactiveWatch: opts.proactiveWatch,
+            idleCaptureHibernateMs: DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
           },
         });
       hostIpcHandle = await startHostIpcServer(engine, {

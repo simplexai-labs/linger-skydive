@@ -893,6 +893,7 @@ export interface CapturePowerData {
   readonly reason?: string;
   readonly drain_timeout_ms?: number;
   readonly request_id?: string;
+  readonly allow_when_visible?: boolean;
 }
 
 export interface CaptureStateData {

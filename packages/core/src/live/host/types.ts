@@ -227,6 +227,7 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly authTimeoutMs?: number;
   readonly idleCaptureHibernateMs?: number;
   readonly captureDrainTimeoutMs?: number;
+  readonly proactiveWatchEnabled?: boolean;
   readonly logger?: SkydiveLogger;
   readonly settingsDefaults?: Partial<SkydiveSettingsState>;
   readonly settings?: Partial<SkydiveSettingsState>;

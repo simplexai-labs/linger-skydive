@@ -2,10 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  SkydiveHostProvisionPayload,
-  SkydiveHostProvisionSpeech,
-  SkydiveHostProvisionVisionModel,
+import {
+  DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
+  type SkydiveHostProvisionPayload,
+  type SkydiveHostProvisionSpeech,
+  type SkydiveHostProvisionVisionModel,
 } from "@linger-skydive/core";
 
 const MAX_STATE_BYTES = 512 * 1024;
@@ -631,7 +632,8 @@ export function buildProvisionFromLingerHome(options: {
         (process.platform === "darwin"
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
-      idleCaptureHibernateMs: 0,
+      proactiveWatch: false,
+      idleCaptureHibernateMs: DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
     },
   };
 }
