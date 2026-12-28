@@ -615,6 +615,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
           api_key: secretKey,
           model_id: "mock-vlm-vision-35b",
           context_window: 65536,
+          coordinate_space: "pixels",
         }),
         "utf8",
       );
@@ -1063,6 +1064,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       const vlm = resolveVlmEndpointConfig({
         baseUrl: mockServer.baseUrl,
         model: "mock-vlm-audio-cont",
+        coordinateSpace: "pixels",
       });
 
       const browserFactory: LiveEvalBrowserFactory = {
@@ -1328,6 +1330,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       const vlm = resolveVlmEndpointConfig({
         baseUrl: mockServer.baseUrl,
         model: "mock-vlm-b1-webaudio",
+        coordinateSpace: "pixels",
       });
 
       // Synthesize a real 320ms 24kHz mono PCM16 voiced sine wave for acoustic-live VAD + STT!

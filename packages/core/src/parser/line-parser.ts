@@ -193,6 +193,15 @@ function preprocessLine(rawLine: string): string {
       "",
     )
     .trim();
+  // Unwrap native point tags (e.g. DeepSeek `<|point|>[[x,y]]<|/point|>`) outside
+  // quoted strings into plain `x y` coordinates (using unicode escape for U+FF5C).
+  line = line
+    .replace(
+      /"(?:[^"\\]|\\.)*"|<[|\uFF5C]point[|\uFF5C]>\s*\[+\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]+\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/gi,
+      (token, x?: string, y?: string) =>
+        token.startsWith('"') ? token : `${x ?? ""} ${y ?? ""}`,
+    )
+    .trim();
   // Strip leading list markers like "- ", "* ", "1. ", "2) ".
   line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
   // Strip wrapping inline code backticks when the entire line is wrapped.

@@ -248,9 +248,49 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       resolveEffectiveCoordinateSpace(
         "auto",
         "openai-compatible",
-        "qwen4-35b-a3bx",
+        "deepseek-v4.1-flash",
+      ),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "custom-vlm-alias",
+      ),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "openai/gpt-4.1",
       ),
     ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "anthropic/claude-sonnet-4",
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace("auto", "openai-compatible", "o3-mini"),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "custom-vlm-alias",
+        "pixels",
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "norm1000",
+        "openai-compatible",
+        "openai/gpt-4.1",
+        "pixels",
+      ),
+    ).toBe("norm1000");
     expect(resolveEffectiveCoordinateSpace("auto", "openai", visionModel)).toBe(
       "pixels",
     );
@@ -266,13 +306,6 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
         "pixels",
         "openai-compatible",
         "Ornith-1.5-9B",
-      ),
-    ).toBe("pixels");
-    expect(
-      resolveEffectiveCoordinateSpace(
-        "auto",
-        "openai-compatible",
-        "another-model",
       ),
     ).toBe("pixels");
 

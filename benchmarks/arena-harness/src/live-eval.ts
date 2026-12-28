@@ -108,6 +108,7 @@ export interface ByokCredentialsV2 {
   readonly api_key?: string;
   readonly model_id?: string;
   readonly context_window?: number;
+  readonly coordinate_space?: "auto" | "pixels" | "norm1000";
 }
 
 export interface VlmConfigInput {
@@ -117,6 +118,7 @@ export interface VlmConfigInput {
   readonly endpointPath?: string;
   readonly model?: string;
   readonly apiKey?: string;
+  readonly coordinateSpace?: "auto" | "pixels" | "norm1000";
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -126,6 +128,7 @@ export interface ResolvedVlmConfig {
   readonly model: string;
   readonly apiKey: string;
   readonly contextWindow?: number;
+  readonly coordinateSpace?: "auto" | "pixels" | "norm1000";
   readonly source: "byok-config" | "explicit";
 }
 
@@ -535,6 +538,19 @@ export function resolveVlmEndpointConfig(
     env.OPENAI_API_KEY?.trim() ||
     "";
 
+  const rawCoordSpace = (
+    input.coordinateSpace ??
+    (typeof byok?.coordinate_space === "string" ? byok.coordinate_space : "")
+  )
+    .trim()
+    .toLowerCase();
+  const coordinateSpace =
+    rawCoordSpace === "auto" ||
+    rawCoordSpace === "pixels" ||
+    rawCoordSpace === "norm1000"
+      ? rawCoordSpace
+      : undefined;
+
   return {
     endpointUrl,
     baseUrl: baseUrl.replace(/\/+$/, ""),
@@ -545,6 +561,7 @@ export function resolveVlmEndpointConfig(
     byok.context_window > 0
       ? { contextWindow: byok.context_window }
       : {}),
+    ...(coordinateSpace ? { coordinateSpace } : {}),
     source,
   };
 }
@@ -3046,7 +3063,7 @@ export async function runArenaLiveEval(
 
   const effectiveCoordinateSpace: ResolvedCoordinateSpace =
     resolveEffectiveCoordinateSpace(
-      "auto",
+      options.vlm.coordinateSpace ?? "auto",
       "openai-compatible",
       options.vlm.model,
     );
@@ -3195,6 +3212,7 @@ export async function runArenaLiveEval(
               provider: "openai-compatible",
               modelName: options.vlm.model,
               baseUrl: hostBaseUrl,
+              coordinateSpace: effectiveCoordinateSpace,
               supportsVision: true,
               spokenRepliesEnabled: false,
               systemPrompt: ARENA_CUSTOM_INSTRUCTIONS,

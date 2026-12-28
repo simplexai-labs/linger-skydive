@@ -4394,6 +4394,20 @@ export class LiveLoop {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
       if (
+        this.#isRemote() &&
+        this.#currentTaskStep > 1 &&
+        this.#params.remoteActiveImageStripThreshold > 0
+      ) {
+        // Remote WAN endpoints lack local `linger-blob://` dedup: cap in-flight
+        // multi-step history screenshots with hysteresis (`4 -> 2`) so each turn
+        // avoids re-uploading megabytes of base64 JPEGs over public HTTPS while
+        // skipping background WAN prefills (`stripImagesForRemote`).
+        this.#ledger.stripImagesForRemote(
+          this.#params.remoteActiveImageStripThreshold,
+          this.#params.remoteActiveImageKeepTurns,
+        );
+      }
+      if (
         !this.#isRemote() &&
         this.#params.fastRedundantImageStripThreshold > 0
       ) {

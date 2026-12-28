@@ -54,6 +54,7 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
         path: "/v1",
         api_key: "linger-byok-key",
         model_id: "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+        coordinate_space: "norm1000",
       }),
       "utf8",
     );
@@ -92,6 +93,7 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
     ).toBe("standalone");
     expect(inv.byok?.model).toBe("gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl");
     expect(inv.byok?.baseUrl).toBe("http://192.168.10.118:3425/v1");
+    expect(inv.byok?.coordinateSpace).toBe("norm1000");
     expect(inv.stt?.baseUrl).toBe("http://127.0.0.1:18101/v1");
     expect(inv.stt?.apiKey).toBe("speech-local-key");
     expect(inv.speechInstalled).toBe(true);

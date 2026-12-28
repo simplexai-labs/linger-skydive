@@ -746,6 +746,87 @@ describe("LiveLoop & SlowGear", () => {
     }
   });
 
+  it("batch-prunes active multi-step remote screenshots via remoteActiveImageStripThreshold without touching local endpoints", async () => {
+    // 1. Remote multi-step task caps attached images via 4 -> 2 hysteresis with 0 WAN prefills.
+    const remoteClock = new FakeClock();
+    const remoteModel = new FakeModel();
+    const remoteLoop = new LiveLoop({
+      model: remoteModel,
+      executor: new FakeExecutor(remoteClock),
+      frames: new FakeFrameSource(remoteClock),
+      clock: remoteClock.fn,
+      sleep: fastSleep(remoteClock),
+      isRemoteEndpoint: true,
+      params: {
+        fastBurstMaxSteps: 12,
+        remoteActiveImageStripThreshold: 4,
+        remoteActiveImageKeepTurns: 2,
+      },
+    });
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        remoteModel.enqueueFast([`click ${String(100 + i * 50)} 100\n`]);
+      }
+      remoteModel.enqueueFast(['done "finished"\n']);
+      const task = await remoteLoop.submitTask("Multi-step remote task");
+      expect(task.status).toBe("completed");
+      const seenImageCounts = remoteModel.fastRequests.map((messages) => {
+        let count = 0;
+        for (const m of messages) {
+          if (Array.isArray(m.content)) {
+            count += m.content.filter((p) => p.type === "image_url").length;
+          }
+        }
+        return count;
+      });
+      // Turn 1..4 grow 1,2,3,4; Turn 5 exceeds threshold 4 -> pruned to 2; Turn 6 -> 3; Turn 7 -> 4.
+      expect(seenImageCounts).toEqual([1, 2, 3, 4, 2, 3, 4]);
+      expect(remoteLoop.ledger.prefixEpoch).toBe(1);
+      expect(remoteModel.prefillCalls).toBe(0);
+    } finally {
+      await remoteLoop.close();
+    }
+
+    // 2. Local multi-step task (isRemoteEndpoint: false) is 100% unaffected by remoteActiveImageStripThreshold.
+    const localClock = new FakeClock();
+    const localModel = new FakeModel();
+    const localLoop = new LiveLoop({
+      model: localModel,
+      executor: new FakeExecutor(localClock),
+      frames: new FakeFrameSource(localClock),
+      clock: localClock.fn,
+      sleep: fastSleep(localClock),
+      isRemoteEndpoint: false,
+      params: {
+        fastBurstMaxSteps: 12,
+        remoteActiveImageStripThreshold: 4,
+        remoteActiveImageKeepTurns: 2,
+      },
+    });
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        localModel.enqueueFast([`click ${String(100 + i * 50)} 100\n`]);
+      }
+      localModel.enqueueFast(['done "finished"\n']);
+      const task = await localLoop.submitTask("Multi-step local task");
+      expect(task.status).toBe("completed");
+      const seenLocalCounts = localModel.fastRequests.map((messages) => {
+        let count = 0;
+        for (const m of messages) {
+          if (Array.isArray(m.content)) {
+            count += m.content.filter((p) => p.type === "image_url").length;
+          }
+        }
+        return count;
+      });
+      // Local endpoint retains all 7 turns intact during the task (zero mid-task prune).
+      expect(seenLocalCounts).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(localLoop.ledger.prefixEpoch).toBe(0);
+    } finally {
+      await localLoop.close();
+    }
+  });
+
   it("cancels a running prefill only when the rendered prompt changes", async () => {
     const clock = new FakeClock();
     const model = new FakeModel();

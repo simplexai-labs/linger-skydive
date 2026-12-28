@@ -143,6 +143,16 @@ function discoverByok(
     typeof data.api_key === "string" && data.api_key.trim()
       ? data.api_key.trim()
       : undefined;
+  const rawCoordinateSpace =
+    typeof data.coordinate_space === "string"
+      ? data.coordinate_space.trim().toLowerCase()
+      : "";
+  const coordinateSpace =
+    rawCoordinateSpace === "auto" ||
+    rawCoordinateSpace === "pixels" ||
+    rawCoordinateSpace === "norm1000"
+      ? rawCoordinateSpace
+      : undefined;
 
   return {
     source: "byok",
@@ -151,6 +161,7 @@ function discoverByok(
     model,
     ...(apiKey ? { apiKey } : {}),
     supportsVision: true,
+    ...(coordinateSpace ? { coordinateSpace } : {}),
   };
 }
 
@@ -581,6 +592,9 @@ export function buildProvisionFromLingerHome(options: {
             ? { apiKey: options.visionOverride.apiKey }
             : {}),
           supportsVision: true,
+          ...(options.visionOverride.coordinateSpace
+            ? { coordinateSpace: options.visionOverride.coordinateSpace }
+            : {}),
         }
       : baseVision;
 

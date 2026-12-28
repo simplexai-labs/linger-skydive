@@ -5,6 +5,7 @@ import path from "node:path";
 import type { LiveSkydiveHost } from "../live/host.js";
 import type { ModelAdapterConfig } from "../models/adapters.js";
 import type {
+  SkydiveCoordinateSpace,
   SkydiveMode,
   SkydivePermissionName,
   SkydivePermissionsStatus,
@@ -36,6 +37,8 @@ export interface SkydiveHostProvisionVisionModel {
   readonly model: string;
   readonly apiKey?: string;
   readonly supportsVision: boolean;
+  /** Optional calibrated or explicit coordinate space (`"auto" | "pixels" | "norm1000"`). */
+  readonly coordinateSpace?: SkydiveCoordinateSpace;
 }
 
 export interface SkydiveHostProvisionSpeech {
@@ -189,6 +192,16 @@ export function parseHostProvisionPayload(
       rawEndpoint.length <= 256
         ? rawEndpoint.replace(/\/+$/, "") || undefined
         : undefined;
+    const rawCoordinateSpace =
+      typeof raw.visionModel.coordinateSpace === "string"
+        ? raw.visionModel.coordinateSpace.trim().toLowerCase()
+        : "";
+    const coordinateSpace: SkydiveCoordinateSpace | undefined =
+      rawCoordinateSpace === "auto" ||
+      rawCoordinateSpace === "pixels" ||
+      rawCoordinateSpace === "norm1000"
+        ? rawCoordinateSpace
+        : undefined;
     visionModel = {
       source,
       provider,
@@ -201,6 +214,7 @@ export function parseHostProvisionPayload(
         ? { apiKey: raw.visionModel.apiKey.trim() }
         : {}),
       supportsVision: raw.visionModel.supportsVision !== false,
+      ...(coordinateSpace ? { coordinateSpace } : {}),
     };
   }
 
@@ -508,6 +522,12 @@ export async function applyHostProvisionPayload(
       "supportsVision",
       String(payload.visionModel.supportsVision),
     );
+    if (payload.visionModel.coordinateSpace !== undefined) {
+      engine.updateSetting(
+        "coordinateSpace",
+        payload.visionModel.coordinateSpace,
+      );
+    }
   }
   await engine.reconfigureModelAdapter();
   await engine.reconfigureVoice(buildProvisionVoiceConfig(payload));

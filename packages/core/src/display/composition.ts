@@ -113,23 +113,35 @@ export interface DisplayFenceCheck {
 
 export type ResolvedCoordinateSpace = "pixels" | "norm1000";
 
+const PIXEL_NATIVE_COMPATIBLE_MODEL_RE =
+  /(?:^|[/.])(?:gpt-|claude-|o[134](?:$|[-.:]))/i;
+
 export function resolveEffectiveCoordinateSpace(
   space: SkydiveCoordinateSpace,
   provider?: string,
   model?: string,
+  calibratedSpace?: ResolvedCoordinateSpace,
 ): ResolvedCoordinateSpace {
   if (space === "pixels" || space === "norm1000") {
     return space;
   }
+  if (calibratedSpace === "pixels" || calibratedSpace === "norm1000") {
+    return calibratedSpace;
+  }
   if (provider === "gemini" || provider === "fake") {
     return "norm1000";
   }
-  // These vision models use normalized locations even on non-square images.
-  if (
-    provider === "openai-compatible" &&
-    /(?:^|\/)(?:ornith-1\.5-9b|qwen4-35b-a3b)(?:$|[-.:])/i.test(model ?? "")
-  ) {
-    return "norm1000";
+  if (provider === "openai" || provider === "anthropic") {
+    return "pixels";
+  }
+  // Modern BYOK OpenAI-compatible VLMs (Qwen-VL, DeepSeek-V4, Ornith, GLM-V,
+  // Seed-VL, custom gateway aliases, etc.) overwhelmingly ground in normalized
+  // 0..1000 coordinates; only explicit pixel-native OpenAI/Anthropic model
+  // families routed via an OpenAI-compatible proxy default to raw pixels.
+  if (provider === "openai-compatible") {
+    return PIXEL_NATIVE_COMPATIBLE_MODEL_RE.test((model ?? "").trim())
+      ? "pixels"
+      : "norm1000";
   }
   return "pixels";
 }

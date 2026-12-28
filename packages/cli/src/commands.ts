@@ -674,6 +674,9 @@ export async function runServe(
             modelName: provision.visionModel?.model ?? "unconfigured",
             baseUrl: provision.visionModel?.baseUrl ?? "",
             supportsVision: provision.visionModel?.supportsVision ?? true,
+            ...(provision.visionModel?.coordinateSpace
+              ? { coordinateSpace: provision.visionModel.coordinateSpace }
+              : {}),
           },
           settings: {
             mode: provision.preferences.mode,
@@ -690,6 +693,9 @@ export async function runServe(
                   modelName: provision.visionModel.model,
                   baseUrl: provision.visionModel.baseUrl,
                   supportsVision: provision.visionModel.supportsVision,
+                  ...(provision.visionModel.coordinateSpace
+                    ? { coordinateSpace: provision.visionModel.coordinateSpace }
+                    : {}),
                 }
               : {}),
           },

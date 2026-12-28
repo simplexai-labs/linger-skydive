@@ -41,10 +41,14 @@ export interface LiveParams {
   readonly localImageStripThreshold: number;
   /** Local endpoints: recent unpinned image-bearing turns kept after pruning. */
   readonly localImageKeepTurns: number;
-  /** Remote endpoints: strip images once more than this many are attached. */
+  /** Remote endpoints (post-task): strip images once more than this many are attached. */
   readonly remoteImageStripThreshold: number;
-  /** Remote endpoints: image-bearing turns kept after stripping. */
+  /** Remote endpoints (post-task): image-bearing turns kept after stripping. */
   readonly remoteImageKeepTurns: number;
+  /** Remote endpoints (active multi-step Fast turns): batch-prune older screenshots once more than this many are attached to avoid public WAN base64 re-upload stalls (0 disables). */
+  readonly remoteActiveImageStripThreshold: number;
+  /** Remote endpoints (active multi-step Fast turns): recent image-bearing turns kept after active batch pruning. */
+  readonly remoteActiveImageKeepTurns: number;
 
   readonly frameMaxEdge: number;
   readonly frameJpegQuality: number;
@@ -136,6 +140,8 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   localImageKeepTurns: 4,
   remoteImageStripThreshold: 12,
   remoteImageKeepTurns: 4,
+  remoteActiveImageStripThreshold: 4,
+  remoteActiveImageKeepTurns: 2,
 
   frameMaxEdge: T.watchMaxEdge,
   frameJpegQuality: T.jpegQuality,
