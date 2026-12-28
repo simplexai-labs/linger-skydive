@@ -229,6 +229,8 @@ export interface LiveModelCallOptions {
   readonly temperature?: number;
   /** Marks auxiliary single-shot calls (e.g. ROI crops) so host guards skip outer preemption reset. */
   readonly auxiliary?: boolean;
+  /** Skip the secondary thinking-template (`prefill_slow`) pass when Slow Gear projects a compacted prefix. */
+  readonly skipSlowPrefill?: boolean;
   readonly onMetrics?: (metrics: LiveModelCallMetrics) => void;
   readonly onContextOverflow?: ContextOverflowRecoveryHandler;
 }
@@ -1853,7 +1855,7 @@ export class LiveModelClient implements LiveModel {
           ) &&
           (cfg.providerProfile?.supportsDualTemplatePrefill === true ||
             /deepseek/i.test(cfg.model));
-        if (supportsDualTemplate) {
+        if (supportsDualTemplate && options?.skipSlowPrefill !== true) {
           const drainSlow = async (): Promise<void> => {
             for await (const _chunk of this.#streamEndpoint(
               cfg,

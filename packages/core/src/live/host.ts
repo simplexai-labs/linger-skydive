@@ -4224,6 +4224,9 @@ export class LiveSkydiveHost extends EventEmitter {
         ext.prefill(messages, signal, {
           priority: options?.priority ?? "background",
           sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.skipSlowPrefill !== undefined
+            ? { skipSlowPrefill: options.skipSlowPrefill }
+            : {}),
           ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
         }),
       detectMaxModelLen: () => baseModel.detectMaxModelLen(),

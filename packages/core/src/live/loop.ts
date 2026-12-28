@@ -848,10 +848,18 @@ export class LiveLoop {
           },
         });
       },
-      prefill: (messages, signal) =>
+      prefill: (
+        messages: ChatMessage[],
+        signal: AbortSignal,
+        options?: LiveModelCallOptions,
+      ) =>
         ext.prefill(messages, signal, {
-          priority: "background",
-          sessionId: this.#sessionId,
+          priority: options?.priority ?? "background",
+          sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.skipSlowPrefill !== undefined
+            ? { skipSlowPrefill: options.skipSlowPrefill }
+            : {}),
+          ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
         }),
       detectMaxModelLen: () => baseModel.detectMaxModelLen(),
     };
@@ -1296,6 +1304,7 @@ export class LiveLoop {
         ) {
           void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
         } else if (
+          !this.streamsVision &&
           this.#waitWaker !== undefined &&
           !this.#activeWaitHasQueuedFollowUps &&
           this.#lastActionFinishedAt > 0
@@ -2678,6 +2687,8 @@ export class LiveLoop {
     const targetAbortState = { count: 0 };
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
 
+    const evictionsAtTaskStart = this.#ledger.evictions;
+
     const resolveEffectiveGoal = (): string =>
       this.#goalAmendments.length === 0
         ? goal
@@ -2687,12 +2698,16 @@ export class LiveLoop {
 
     // Compact reminder for continuation turns when the initial prompt is long
     // (> 220 chars, already verbatim in Turn 1 `firstTaskTurn`/`newTaskTurn`).
-    // Always preserves every `Live user updates:` amendment verbatim.
+    // Always preserves every `Live user updates:` amendment verbatim, and falls
+    // back to the full goal if any mid-task ledger eviction may have folded Turn 1.
     const resolveContinuationGoal = (): string => {
-      const compactBase =
-        goal.length <= 220
-          ? goal
-          : `${(goal.split(/\r?\n/u).find((l) => l.trim().length > 0) ?? goal).trim().slice(0, 180)} (see full request in Turn 1)`;
+      if (
+        goal.length <= 220 ||
+        this.#ledger.evictions > evictionsAtTaskStart
+      ) {
+        return resolveEffectiveGoal();
+      }
+      const compactBase = `${(goal.split(/\r?\n/u).find((l) => l.trim().length > 0) ?? goal).trim().slice(0, 180)} (see full request in Turn 1)`;
       return this.#goalAmendments.length === 0
         ? compactBase
         : `${compactBase} | Live user updates: ${this.#goalAmendments
@@ -3921,7 +3936,7 @@ export class LiveLoop {
         if (signal.aborted) break;
         if (!selected)
           return {
-            steps: step,
+            steps: reportedSteps(),
             status: "paused",
             reason: "observation_invalidated",
           };
@@ -6748,12 +6763,16 @@ export class LiveLoop {
     this.#prefillAbort = ac;
     const messages = this.#ledger.messages();
     const sessionId = this.#sessionId;
+    const skipSlowPrefill =
+      this.#params.slowMaxRecentImages > 0 &&
+      this.#ledger.messagesForSlowView().omittedImages > 0;
 
     void (async (): Promise<void> => {
       try {
         await (this.#model as ExtendedLiveModel).prefill(messages, ac.signal, {
           priority: "background",
           sessionId,
+          ...(skipSlowPrefill ? { skipSlowPrefill: true } : {}),
         });
         if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
           this.#metrics?.increment("prefills");

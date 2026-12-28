@@ -3,6 +3,8 @@ import jpeg from "jpeg-js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveLedger } from "./ledger.js";
 import { LiveLoop } from "./loop.js";
+import { LiveModelClient, type LiveModelCallOptions } from "./model-client.js";
+import { ObservationStore } from "./observation-store.js";
 import { LIVE_PARAMS, resolveLiveParams } from "./params.js";
 import { SlowGear } from "./slow-gear.js";
 import type {
@@ -1373,6 +1375,475 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     expect(seenPrompts[0]).toContain("Detailed stage rule text");
     expect(seenPrompts[1]).toContain("(see full request in Turn 1)");
     expect(seenPrompts[1]).not.toContain("Detailed stage rule text");
+    await loop.close();
+  });
+
+  it("ages out unpinned Turn 0 screenshot past slowMaxRecentImages (PR #60) and strips PR #57 boilerplate lines in messagesForSlowView", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "SYS",
+      params: resolveLiveParams({ slowMaxRecentImages: 6 }),
+    });
+    const img = (seq: number) => ({
+      seq,
+      ts: seq * 1000,
+      width: 1280,
+      height: 720,
+      dataUrl: `data:image/jpeg;base64,UNPINNED_${String(seq)}==`,
+    });
+
+    // LiveLoop does not set pinned: true on Turn 0 (PR #60).
+    ledger.appendUser(
+      "[GEAR: REFLEX]\nUser request (text): Complete long multi-step workflow",
+      [img(1)],
+      { tag: "first_task" },
+    );
+    ledger.appendAssistant("click 100 100");
+
+    for (let turn = 2; turn <= 10; turn += 1) {
+      ledger.appendUser(
+        [
+          "[GEAR: REFLEX]",
+          `Goal: Complete long multi-step workflow`,
+          `Previous action:`,
+          `  09:00:0${String(turn % 10)}.000 click ${String(turn * 10)} 100 -> OK`,
+          'Compare the previous pointer target with the control on the newest frame. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
+          "[AX hints, verify visually] editable focused, btn Submit",
+          `Live stream update: milestone ${String(turn)}`,
+        ].join("\n"),
+        [img(turn)],
+        { tag: "fast_continuation" },
+      );
+      ledger.appendAssistant(`click ${String(turn * 10)} 200`);
+    }
+
+    const preserveFrom = ledger.turns.length;
+    ledger.appendUser(
+      [
+        "[GEAR: ARBITER]",
+        "Compare the previous pointer target with the control on the newest frame.",
+        "[AX hints, verify visually] dialog open",
+      ].join("\n"),
+      [img(11)],
+      { tag: "arbiter_verdict" },
+    );
+
+    const epochBefore = ledger.prefixEpoch;
+    const proj = ledger.messagesForSlowView({
+      maxRecentImages: 6,
+      preserveFromTurnIndex: preserveFrom,
+    });
+
+    // 10 historical unpinned images -> oldest 4 (seq 1..4, including Turn 0) omitted;
+    // newest 6 historical (seq 5..10) + active postFrame (seq 11) preserved = 7 images.
+    expect(proj.omittedImages).toBe(4);
+    expect(countMsgImages(proj.messages)).toBe(7);
+    expect(proj.compactedTextTurns).toBe(9);
+    expect(ledger.prefixEpoch).toBe(epochBefore);
+
+    // Turn 0 text stays intact while its aged screenshot is omitted.
+    const turn0Wire = JSON.stringify(proj.messages[1]!.content);
+    expect(turn0Wire).toContain("User request (text): Complete long multi-step workflow");
+    expect(turn0Wire).toContain("[screenshot seq=1 omitted; use recall_history if needed]");
+    expect(turn0Wire).not.toContain("UNPINNED_1==");
+
+    // Historical fast_continuation turns drop both PR #57 boilerplate prefixes while keeping receipts/notes.
+    const histTurn2Wire = JSON.stringify(proj.messages[3]!.content);
+    expect(histTurn2Wire).not.toContain("Compare the previous pointer target");
+    expect(histTurn2Wire).not.toContain("[AX hints, verify visually]");
+    expect(histTurn2Wire).toContain("click 20 100 -> OK");
+    expect(histTurn2Wire).toContain("Live stream update: milestone 2");
+
+    // Active reflection turn (>= preserveFrom) keeps its lines & image untouched.
+    const activeArbiterWire = JSON.stringify(
+      proj.messages[proj.messages.length - 1]!.content,
+    );
+    expect(activeArbiterWire).toContain("Compare the previous pointer target");
+    expect(activeArbiterWire).toContain("[AX hints, verify visually] dialog open");
+    expect(activeArbiterWire).toContain("UNPINNED_11==");
+
+    // Fast ledger stays completely unmutated.
+    expect(countMsgImages(ledger.messages())).toBe(11);
+    expect(JSON.stringify(ledger.messages()[3]!.content)).toContain(
+      "[AX hints, verify visually]",
+    );
+  });
+
+  it("falls back to full verbatim goal in resolveContinuationGoal() once a mid-task eviction occurs", async () => {
+    const clock = new FakeClock();
+    const frames = new SimpleFrameSource(makeSolidJpeg(1));
+    const executor = new SimpleExecutor(clock);
+    const seenPrompts: string[] = [];
+    let turn = 0;
+    const longGoal =
+      "Complete the desktop form workflow.\n" +
+      "Intermediate specification details ".repeat(10) +
+      "TAIL_REQUIREMENT_MUST_SURVIVE_EVICTION";
+    expect(longGoal.length).toBeGreaterThan(220);
+
+    const loop: LiveLoop = new LiveLoop({
+      model: {
+        async *streamFast(msgs) {
+          turn += 1;
+          seenPrompts.push(JSON.stringify(msgs[msgs.length - 1] ?? ""));
+          if (turn === 1) {
+            frames.setCurrent(makeSolidJpeg(2));
+            yield "click 100 100\n";
+            return;
+          }
+          if (turn === 2) {
+            // Simulate mid-task eviction folding Turn 1 before Turn 3 runs.
+            loop.ledger.compactForContextOverflow();
+            frames.setCurrent(makeSolidJpeg(3));
+            yield "click 200 200\n";
+            return;
+          }
+          yield 'done "finished"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 5,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: (ms) => {
+        clock.advance(ms);
+        return Promise.resolve();
+      },
+      params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 20 },
+    });
+
+    const res = await loop.submitTask(longGoal);
+    expect(res.status).toBe("completed");
+    expect(loop.ledger.evictions).toBeGreaterThan(0);
+    // Turn 1: full verbatim goal
+    expect(seenPrompts[0]).toContain("TAIL_REQUIREMENT_MUST_SURVIVE_EVICTION");
+    // Turn 2 (before eviction): compact reminder
+    expect(seenPrompts[1]).toContain("(see full request in Turn 1)");
+    expect(seenPrompts[1]).not.toContain("TAIL_REQUIREMENT_MUST_SURVIVE_EVICTION");
+    // Turn 3 (after mid-task eviction): automatically restored full verbatim goal
+    expect(seenPrompts[2]).toContain("TAIL_REQUIREMENT_MUST_SURVIVE_EVICTION");
+    expect(seenPrompts[2]).not.toContain("(see full request in Turn 1)");
+    await loop.close();
+  });
+
+  it("honors skipSlowPrefill in LiveModelClient.prefill() and aligns LiveLoop background prefill with Slow projection omission", async () => {
+    // 1. LiveModelClient.prefill(): skipSlowPrefill suppresses drainSlow() while keeping drainFast().
+    const seenThinkingFlags: boolean[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:18426/v1",
+      model: "qwen4-35b-a3b",
+      fetchFn: async (_url, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as {
+          chat_template_kwargs?: { enable_thinking?: boolean };
+        };
+        seenThinkingFlags.push(Boolean(body.chat_template_kwargs?.enable_thinking));
+        const sse =
+          'data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n';
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    expect(client.providerProfile.supportsDualTemplatePrefill).toBe(true);
+
+    const msgs: ChatMessage[] = [
+      { role: "system", content: "SYS" },
+      { role: "user", content: "hi" },
+    ];
+    await client.prefill(msgs, new AbortController().signal, {
+      priority: "background",
+    });
+    expect(seenThinkingFlags).toEqual([false, true]);
+
+    seenThinkingFlags.length = 0;
+    await client.prefill(msgs, new AbortController().signal, {
+      priority: "background",
+      skipSlowPrefill: true,
+    });
+    expect(seenThinkingFlags).toEqual([false]);
+
+    // 2. LiveLoop.#maybeStartBackgroundPrefill():
+    //    - passes skipSlowPrefill: true when ledger has > slowMaxRecentImages (omittedImages > 0)
+    //    - omits skipSlowPrefill when local rollover prunes images <= slowMaxRecentImages (omittedImages === 0)
+    const runPrefillCase = async (opts: {
+      readonly localImageStripThreshold: number;
+      readonly localImageKeepTurns: number;
+      readonly slowMaxRecentImages: number;
+      readonly turnsCount: number;
+    }): Promise<LiveModelCallOptions[]> => {
+      const clock = new FakeClock();
+      const frames = new SimpleFrameSource(makeSolidJpeg(1));
+      const executor = new SimpleExecutor(clock);
+      const capturedPrefillOpts: LiveModelCallOptions[] = [];
+      let step = 0;
+
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast() {
+            step += 1;
+            frames.setCurrent(makeSolidJpeg(step + 1));
+            if (step < opts.turnsCount) {
+              yield `click ${String(100 + step * 40)} 100\n`;
+              return;
+            }
+            yield 'done "ok"\n';
+          },
+          async completeSlow(): Promise<LiveSlowCompletion> {
+            return {
+              content:
+                step < opts.turnsCount
+                  ? '{"goal_met":false,"keep_running":true,"next_plan":"continue","user_reply":""}'
+                  : '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+              elapsedMs: 5,
+            };
+          },
+          async prefill(
+            _m: ChatMessage[],
+            _sig: AbortSignal,
+            callOpts?: LiveModelCallOptions,
+          ) {
+            capturedPrefillOpts.push(callOpts ?? {});
+          },
+          async detectMaxModelLen() {
+            return 131_072;
+          },
+        },
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: (ms) => {
+          clock.advance(ms);
+          return Promise.resolve();
+        },
+        params: {
+          prefillOnRollover: true,
+          slowMaxRecentImages: opts.slowMaxRecentImages,
+          localImageStripThreshold: opts.localImageStripThreshold,
+          localImageKeepTurns: opts.localImageKeepTurns,
+          fastBurstMaxSteps: 20,
+          postActionSettleMs: 0,
+          postActionFreshTimeoutMs: 20,
+        },
+      });
+
+      const res = await loop.submitTask("run steps");
+      expect(res.status).toBe("completed");
+      await new Promise((r) => setTimeout(r, 10));
+      await loop.close();
+      return capturedPrefillOpts;
+    };
+
+    // Case A (local 8 -> 4 prune, slowMaxRecentImages: 6 => omittedImages === 0 => dual prefill intact)
+    const localOpts = await runPrefillCase({
+      localImageStripThreshold: 6,
+      localImageKeepTurns: 4,
+      slowMaxRecentImages: 6,
+      turnsCount: 8,
+    });
+    expect(localOpts.length).toBeGreaterThanOrEqual(1);
+    expect(localOpts[localOpts.length - 1]?.skipSlowPrefill).toBeUndefined();
+
+    // Case B (local 8 -> 5 prune, slowMaxRecentImages: 3 => omittedImages === 2 > 0 => skipSlowPrefill: true)
+    const projectedOpts = await runPrefillCase({
+      localImageStripThreshold: 6,
+      localImageKeepTurns: 5,
+      slowMaxRecentImages: 3,
+      turnsCount: 8,
+    });
+    expect(projectedOpts.length).toBeGreaterThanOrEqual(1);
+    expect(projectedOpts[projectedOpts.length - 1]?.skipSlowPrefill).toBe(true);
+  });
+
+  it("guards activeSettle preencode with !streamsVision and returns reportedSteps() on pre-Slow observation_invalidated", async () => {
+    // 1. activeSettle respects !this.streamsVision during audio-streaming wait (waitAudioStreamingObserveMs=1800ms)
+    const runActiveSettleCase = async (
+      withVisionStream: boolean,
+    ): Promise<{ activeSettlePreencodes: number; settledOffers: number }> => {
+      const clock = new FakeClock();
+      const frames = new SimpleFrameSource(makeSolidJpeg(1));
+      const executor = new SimpleExecutor(clock);
+      let activeSettlePreencodes = 0;
+      let settledOffers = 0;
+      let turn = 0;
+      let resolveWaitStarted!: () => void;
+      const waitStarted = new Promise<void>((r) => {
+        resolveWaitStarted = r;
+      });
+
+      const baseModel: Record<string, unknown> = {
+        async *streamFast() {
+          turn += 1;
+          if (turn === 1) {
+            // Active video + passive audio cue during task activates
+            // waitAudioStreamingObserveMs=1800ms on the following `wait 1500`.
+            loop.pushLive({ frame: makeSolidJpeg(2), ratio: 0.02 });
+            loop.pushLive({
+              speech: "[Live Audio] melody note C4",
+              preempt: false,
+              wakeWait: false,
+            });
+            yield "click 100 100\n";
+            return;
+          }
+          if (turn === 2) {
+            yield "wait 1500\n";
+            return;
+          }
+          yield 'done "ok"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 5,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+        async preencodeFrame(
+          _jpeg: Uint8Array,
+          opts?: { readonly activeSettle?: boolean },
+        ) {
+          if (opts?.activeSettle === true) {
+            activeSettlePreencodes += 1;
+          }
+          return { ok: true, status: "ready" };
+        },
+      };
+      if (withVisionStream) {
+        baseModel.offerVisionFrame = (cand: { readonly reason?: string }) => {
+          if (cand.reason === "settled") {
+            settledOffers += 1;
+          }
+        };
+      }
+
+      const loop: LiveLoop = new LiveLoop({
+        model: baseModel as unknown as LiveModel,
+        executor,
+        frames,
+        ...(withVisionStream
+          ? { observations: new ObservationStore(clock.fn) }
+          : {}),
+        clock: clock.fn,
+        sleep: (ms, sig) =>
+          new Promise<void>((resolve) => {
+            if (ms >= 200) resolveWaitStarted();
+            const t = setTimeout(() => {
+              clock.advance(ms);
+              resolve();
+            }, 40);
+            sig?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          }),
+        params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 10 },
+      });
+
+      expect(loop.streamsVision).toBe(withVisionStream);
+      const taskPromise = loop.submitTask("wait during audio stream");
+      await waitStarted;
+      clock.advance(50);
+      loop.pushLive({ frame: makeSolidJpeg(99), ratio: 0.05 });
+      await taskPromise;
+      await loop.close();
+      return { activeSettlePreencodes, settledOffers };
+    };
+
+    const withStream = await runActiveSettleCase(true);
+    expect(withStream.activeSettlePreencodes).toBe(0);
+    expect(withStream.settledOffers).toBe(0);
+
+    const withoutStream = await runActiveSettleCase(false);
+    expect(withoutStream.activeSettlePreencodes).toBeGreaterThanOrEqual(1);
+
+    // 2. Pre-Slow observation_invalidated returns reportedSteps() (1) even when
+    //    passive waits credited decision `step` back to 0 before Slow triggered.
+    const clock = new FakeClock();
+    const initial = makeSolidJpeg(1);
+    const frames = new SimpleFrameSource(initial);
+    const executor = new SimpleExecutor(clock);
+    const observations = new ObservationStore(clock.fn);
+    observations.record(initial, {
+      seq: 1,
+      frame_gen: 1,
+      display_id: 1,
+      width: initial.width,
+      height: initial.height,
+      scale: 1,
+      active_display_rect: [0, 0, initial.width, initial.height],
+      displays: [],
+      cursor: { x: 0, y: 0 },
+      capture_pid: 21,
+      capture_bundle_id: "app",
+    });
+    let joinCalls = 0;
+    let fastCalls = 0;
+    const loop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          fastCalls += 1;
+          yield "wait 100\n";
+        },
+        async joinVisionFrame() {
+          joinCalls += 1;
+          // 1st join is Turn 1 Fast observation; 2nd join is the pre-Slow
+          // reflection observation recheck after 3 passive waits -> invalidate here!
+          if (joinCalls === 2) {
+            observations.clear();
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          throw new Error("Slow should not run after observation_invalidated");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor,
+      frames,
+      observations,
+      clock: clock.fn,
+      sleep: (ms) => {
+        clock.advance(ms);
+        return Promise.resolve();
+      },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        maxPassiveWaitTurnsPerTask: 10,
+        maxConsecutiveWaitSteps: 3,
+      },
+    });
+
+    // Mark active live stream so passive wait turns credit `step` back to 0.
+    loop.pushLive({ frame: initial, ratio: 0.02 });
+    const res = await loop.submitTask("watch stream until motion stops");
+    expect(fastCalls).toBe(3);
+    expect(joinCalls).toBe(2);
+    expect(res.status).toBe("paused");
+    expect(res.reason).toBe("observation_invalidated");
+    expect(res.steps).toBe(1);
     await loop.close();
   });
 });

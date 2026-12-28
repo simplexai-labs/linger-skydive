@@ -182,6 +182,8 @@ const SLOW_VIEW_BOILERPLATE_PREFIXES = [
   "Active surface mode:",
   "Screen:",
   "Check the red crosshair on the newest frame first:",
+  "Compare the previous pointer target with the control on the newest frame.",
+  "[AX hints, verify visually]",
   "Emit EXACTLY ONE",
   "Emit exactly",
   "Emit at most ONE",
@@ -421,10 +423,13 @@ export class LiveLedger {
 
   /**
    * Read-only, non-mutating visual projection for Slow Gear reflection.
-   * Preserves Message 0, 100% of text turns, all pinned frames (Turn 0), and
-   * up to `maxRecentImages` newest unpinned images while omitting older dead
-   * screenshots from the wire copy ONLY — leaving `this.#turns`, `turn.wire`,
-   * and Fast Gear's KV prefix cache (`prefixEpoch`) completely untouched.
+   * Preserves the system message, 100% of text turns, any explicitly `pinned`
+   * frames (for lower-level callers), all frames from `preserveFromTurnIndex..end`,
+   * and up to `maxRecentImages` newest unpinned historical images. Under
+   * `LiveLoop` (where turns are unpinned per PR #60), older screenshots —
+   * including Turn 0 once more than `maxRecentImages` newer frames exist — are
+   * omitted from the wire copy ONLY, leaving `this.#turns`, `turn.wire`, and
+   * Fast Gear's KV prefix cache (`prefixEpoch`) completely untouched.
    */
   messagesForSlowView(options?: {
     readonly maxRecentImages?: number;
