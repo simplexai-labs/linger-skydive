@@ -495,6 +495,11 @@ export async function applyHostProvisionPayload(
       payload.preferences.customInstructions,
     );
   }
+  if (payload.preferences.idleCaptureHibernateMs !== undefined) {
+    engine.setIdleCaptureHibernateMs(
+      payload.preferences.idleCaptureHibernateMs,
+    );
+  }
   if (payload.visionModel) {
     engine.updateSetting("provider", payload.visionModel.provider);
     engine.updateSetting("modelName", payload.visionModel.model);

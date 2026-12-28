@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import os
 
 public enum SkydivePermissionKind: String, Codable, Sendable {
     case screenRecording = "screen_recording"
@@ -17,16 +18,74 @@ public enum SkydivePermissionAction: String, Codable, Sendable {
 }
 
 public final class PermissionsManager: @unchecked Sendable {
+    private struct ScreenCaptureAccessCacheState {
+        var granted: Bool?
+        var checkedAtMs: Double = 0
+        var probe: @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() }
+    }
+
+    private static let screenCaptureAccessCache = OSAllocatedUnfairLock(
+        initialState: ScreenCaptureAccessCacheState()
+    )
+    public static let defaultScreenCaptureAccessCacheTTLMs: Double = 5_000
+
+    /// Cached wrapper around `CGPreflightScreenCaptureAccess()` so hot video/frame
+    /// callbacks avoid issuing synchronous `tccd` Mach IPCs on every frame while
+    /// permission queries, stream starts, and prompts still refresh immediately.
+    public static func cachedScreenCaptureAccess(
+        maxAgeMs: Double = defaultScreenCaptureAccessCacheTTLMs,
+        forceRefresh: Bool = false,
+        nowMs: Double? = nil
+    ) -> Bool {
+        let now = nowMs ?? SkydiveProtocolConstants.monotonicNowMs()
+        let lookup = screenCaptureAccessCache.withLock { state -> (Bool?, (@Sendable () -> Bool)?) in
+            if !forceRefresh,
+               let cached = state.granted,
+               maxAgeMs > 0,
+               now - state.checkedAtMs >= 0,
+               now - state.checkedAtMs < maxAgeMs {
+                return (cached, nil)
+            }
+            return (nil, state.probe)
+        }
+        if let cached = lookup.0 {
+            return cached
+        }
+        let fresh = (lookup.1 ?? { CGPreflightScreenCaptureAccess() })()
+        screenCaptureAccessCache.withLock { state in
+            if state.granted == nil || now >= state.checkedAtMs {
+                state.granted = fresh
+                state.checkedAtMs = now
+            }
+        }
+        return fresh
+    }
+
+    static func setScreenCaptureAccessProbeForTesting(_ probe: (@Sendable () -> Bool)?) {
+        screenCaptureAccessCache.withLock { state in
+            state.granted = nil
+            state.checkedAtMs = 0
+            state.probe = probe ?? { CGPreflightScreenCaptureAccess() }
+        }
+    }
+
+    static func invalidateScreenCaptureAccessCacheForTesting() {
+        screenCaptureAccessCache.withLock { state in
+            state.granted = nil
+            state.checkedAtMs = 0
+        }
+    }
+
     private let initialScreenRecordingGranted: Bool
     private let lock = NSLock()
     private var screenRecordingPrompted = false
 
     public init() {
-        self.initialScreenRecordingGranted = CGPreflightScreenCaptureAccess()
+        self.initialScreenRecordingGranted = Self.cachedScreenCaptureAccess(forceRefresh: true)
     }
 
     public func currentStatus() -> PermissionsSnapshot {
-        let screenOK = CGPreflightScreenCaptureAccess()
+        let screenOK = Self.cachedScreenCaptureAccess(forceRefresh: true)
         let axOK = AXIsProcessTrusted()
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         let prompted = lock.withLock { screenRecordingPrompted }
@@ -71,7 +130,7 @@ public final class PermissionsManager: @unchecked Sendable {
     ) {
         switch action {
         case .openSettings:
-            if permission == .screenRecording && !CGPreflightScreenCaptureAccess() {
+            if permission == .screenRecording && !Self.cachedScreenCaptureAccess(forceRefresh: true) {
                 lock.withLock { screenRecordingPrompted = true }
             }
             openSystemSettings(for: permission)
@@ -87,7 +146,7 @@ public final class PermissionsManager: @unchecked Sendable {
             switch permission {
             case .screenRecording:
                 let granted = CGRequestScreenCaptureAccess()
-                if !granted && !CGPreflightScreenCaptureAccess() {
+                if !granted && !Self.cachedScreenCaptureAccess(forceRefresh: true) {
                     lock.withLock { screenRecordingPrompted = true }
                     openSystemSettings(for: .screenRecording)
                 }

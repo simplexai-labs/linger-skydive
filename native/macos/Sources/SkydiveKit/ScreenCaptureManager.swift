@@ -2166,7 +2166,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard let (stream, filter, display, target) = active(),
               Double(filter.pointPixelScale) == display.scale else { return nil }
         func currentTargets() -> GuardianPatch.Capture? {
-            guard DispatchTime.now() < deadline, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
+            guard DispatchTime.now() < deadline, AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess(),
                   CGDisplayIsActive(display.displayID) != 0, CGDisplayBounds(display.displayID) == display.displayRect,
                   points.allSatisfy({ displayIDForPoint($0) == display.displayID }) else { return nil }
             guard let front = guardianWindows(pid: pid, bundle: target.bundleID, points: points, deadline: deadline),
@@ -2242,7 +2242,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let needed = stateLock.withLock { captureMode == .drive && clicks.needsFreshPixels }
         guard needed else { return matchesClick(point, seq: seq) ? .valid : .changed }
         guard !Thread.isMainThread else { return .unavailable }
-        guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return .permission }
+        guard AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess() else { return .permission }
         let front = readFrontmostAndCursor()
         guard let pid = front.pid, captureAllowed(frontBundle: front.bundleID),
               let context = stateLock.withLock({ () -> (SCStream, SCDisplay, SCContentFilter, Int32, CGRect, CGRect?)? in
@@ -2275,7 +2275,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let result = read()
         guard !result.timedOut else { return .timeout }
         guard let (grid, key) = result.value else { return .unavailable }
-        guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return .permission }
+        guard AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess() else { return .permission }
         let current = readFrontmostAndCursor()
         guard current.pid == pid, captureAllowed(frontBundle: current.bundleID) else { return .context }
         return stateLock.withLock {
@@ -2769,7 +2769,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard !deferred else { return }
         guard let probe = beginWakeRefresh() else { return }
         let permitted: @Sendable () -> Bool = { [weak self] in
-            guard let self, ownsSession(), CGPreflightScreenCaptureAccess() else { return false }
+            guard let self, ownsSession(), PermissionsManager.cachedScreenCaptureAccess() else { return false }
             let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             return self.privacyPolicy.evaluate(frontmostBundleID: bundle) == .allowed
         }
@@ -3149,7 +3149,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 inFlightToken.complete()
                 return
             }
-            guard CGPreflightScreenCaptureAccess() else {
+            guard PermissionsManager.cachedScreenCaptureAccess() else {
                 inFlightToken.complete()
                 return
             }
@@ -3192,7 +3192,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                       let jpeg = Self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality),
                       jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
                 let frontAfter = self.readFrontmostAndCursor()
-                guard self.captureAllowed(frontBundle: frontAfter.bundleID), CGPreflightScreenCaptureAccess() else { return }
+                guard self.captureAllowed(frontBundle: frontAfter.bundleID), PermissionsManager.cachedScreenCaptureAccess() else { return }
                 let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
                 _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
                     guard self.stateLock.withLock({
@@ -3385,7 +3385,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
                 return
             }
-            guard CGPreflightScreenCaptureAccess() else {
+            guard PermissionsManager.cachedScreenCaptureAccess() else {
                 inFlightToken.complete()
                 return
             }
@@ -3446,7 +3446,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     defer { inFlightToken.complete() }
                     let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
                     let frontAfter = self.readFrontmostAndCursor()
-                    guard CGPreflightScreenCaptureAccess(),
+                    guard PermissionsManager.cachedScreenCaptureAccess(),
                           self.captureAllowed(frontBundle: frontAfter.bundleID),
                           let redacted = CaptureRedaction.masking(
                               cgImage,
@@ -3589,7 +3589,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func startOrSwitchStream(preferredDisplayID: CGDirectDisplayID?, peekRequest: String? = nil,
                                      recovery: WakeRestart? = nil) async {
         guard recovery?.permitted() != false else { return }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard PermissionsManager.cachedScreenCaptureAccess(forceRefresh: true) else {
             if let target = stateLock.withLock({ backgroundTarget }) { markTargetUnavailable(target) }
             onError?("tcc_screen_recording_denied")
             return
@@ -4066,7 +4066,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             inFlightToken.complete()
             return
         }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard PermissionsManager.cachedScreenCaptureAccess() else {
             inFlightToken.complete()
             onError?("tcc_screen_recording_denied")
             return
@@ -4104,7 +4104,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 // A speculative read never publishes a frame or advances the
                 // display fence. Keep it off the live capture queue.
                 guard let self, let stream, let area = request.labelArea, let pid = front.pid,
-                      let pixels = CMSampleBufferGetImageBuffer(buffer), CGPreflightScreenCaptureAccess(),
+                      let pixels = CMSampleBufferGetImageBuffer(buffer), PermissionsManager.cachedScreenCaptureAccess(),
                       let rect = self.stateLock.withLock({ () -> CGRect? in
                           guard self.preparationID == ticket, self.stream === stream,
                                 self.latestTarget?.pid == pid else { return nil }
@@ -4141,7 +4141,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                                pid: pid_t, display: CGRect, area: CGRect) {
         func stillAllowed() -> Bool {
             let front = readFrontmostAndCursor()
-            guard front.pid == pid, CGPreflightScreenCaptureAccess(),
+            guard front.pid == pid, PermissionsManager.cachedScreenCaptureAccess(),
                   case .allowed = privacyPolicy.evaluate(frontmostBundleID: front.bundleID) else { return false }
             return stateLock.withLock {
                 isRunning && captureMode == .drive && preparationID == ticket &&
@@ -4523,7 +4523,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             // A text pass can outlast a focus or permission change.
             let front = readFrontmostAndCursor()
             guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
-                  CGPreflightScreenCaptureAccess() else { return }
+                  PermissionsManager.cachedScreenCaptureAccess() else { return }
         }
         guard privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) == .allowed else {
             _ = captureAllowed(frontBundle: frontInfo.bundleID)

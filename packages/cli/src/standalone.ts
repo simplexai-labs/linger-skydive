@@ -1141,7 +1141,7 @@ export async function runStandalone(
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(
       (companion && process.platform === "darwin") || stdioTransport,
     ),
-    idleCaptureHibernateMs: 0,
+    idleCaptureHibernateMs: provision.preferences.idleCaptureHibernateMs ?? 0,
     params: {
       fastTurnMaxActions: 1,
       slowMaxTokens: 6144,

@@ -591,4 +591,150 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
     expect(PROTECTED_MAC_BUNDLE_IDS.length).toBeGreaterThan(0);
     await engine.stop("shutdown");
   });
+
+  it("hibernates immediately on hidden boot when idleCaptureHibernateMs > 0, wakes on capsule visible, and supports live timeout updates (WHI-2006)", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const engine = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      idleCaptureHibernateMs: 120,
+      captureDrainTimeoutMs: 500,
+      settings: { mode: "drive" },
+    });
+    await engine.start();
+
+    const client = pair.createCompanionClient();
+    const capturePowerCommands: CapturePowerData[] = [];
+    let companionGen = 0;
+
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "capture.power") {
+        capturePowerCommands.push(msg.data);
+        companionGen += 1;
+        client.sendEnvelope(
+          "capture.state",
+          {
+            state: msg.data.state === "hibernate" ? "hibernated" : "active",
+            generation: companionGen,
+            drained_commands: 0,
+            drained_inspects: 0,
+            reason: msg.data.reason,
+            ...(msg.data.request_id !== undefined
+              ? { request_id: msg.data.request_id }
+              : {}),
+          },
+          { v: "1.1" },
+        );
+      }
+    });
+
+    client.connect();
+    client.sendEnvelope(
+      "auth",
+      {
+        token: engine.authToken,
+        app_version: "1.1.0",
+        pid: 9999,
+        protocol_version: 1,
+        protocol_minor: 1,
+        capabilities: [...DEFAULT_COMPANION_CAPABILITIES],
+      },
+      { v: "1.1" },
+    );
+
+    // Boot while hidden & idle must hibernate immediately (idle_boot) instead of running capture 24/7.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(capturePowerCommands).toHaveLength(1);
+    expect(capturePowerCommands[0]?.state).toBe("hibernate");
+    expect(capturePowerCommands[0]?.reason).toBe("idle_boot");
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // Repeated hidden launcher.state must not spuriously re-hibernate or wake while already hibernated.
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: false, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 160));
+    expect(capturePowerCommands).toHaveLength(1);
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // Showing capsule wakes capture immediately.
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: true, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(capturePowerCommands.at(-1)?.state).toBe("active");
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+
+    // Hiding capsule hibernates again.
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: false, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(capturePowerCommands.at(-1)?.state).toBe("hibernate");
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    await engine.stop("shutdown");
+
+    // Verify dynamic setIdleCaptureHibernateMs(ms) arms idle hibernate on an active hidden host.
+    const pair2 = createInMemoryCompanionTransportPair();
+    const engine2 = new LiveSkydiveHost({
+      transport: pair2.hostTransport,
+      idleCaptureHibernateMs: 0,
+      captureDrainTimeoutMs: 500,
+      settings: { mode: "drive" },
+    });
+    await engine2.start();
+    const client2 = pair2.createCompanionClient();
+    const cmds2: CapturePowerData[] = [];
+    let gen2 = 0;
+    client2.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "capture.power") {
+        cmds2.push(msg.data);
+        gen2 += 1;
+        client2.sendEnvelope(
+          "capture.state",
+          {
+            state: msg.data.state === "hibernate" ? "hibernated" : "active",
+            generation: gen2,
+            drained_commands: 0,
+            drained_inspects: 0,
+            reason: msg.data.reason,
+            ...(msg.data.request_id !== undefined
+              ? { request_id: msg.data.request_id }
+              : {}),
+          },
+          { v: "1.1" },
+        );
+      }
+    });
+    client2.connect();
+    client2.sendEnvelope(
+      "auth",
+      {
+        token: engine2.authToken,
+        app_version: "1.1.0",
+        pid: 10000,
+        protocol_version: 1,
+        protocol_minor: 1,
+        capabilities: [...DEFAULT_COMPANION_CAPABILITIES],
+      },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cmds2.at(-1)?.state).toBe("active");
+    expect(engine2.getCapturePowerSnapshot().hostState).toBe("active");
+
+    engine2.setIdleCaptureHibernateMs(60);
+    await new Promise((r) => setTimeout(r, 140));
+    expect(cmds2.at(-1)?.state).toBe("hibernate");
+    expect(cmds2.at(-1)?.reason).toBe("idle_config_updated");
+    expect(engine2.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    await engine2.stop("shutdown");
+  });
 });

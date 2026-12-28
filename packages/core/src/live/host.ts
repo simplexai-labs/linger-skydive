@@ -575,7 +575,7 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #targetOs: LiveMetricsTargetOs;
   readonly #server: SkydiveCompanionTransport;
   readonly #udsServer: SkydiveControlServer | undefined;
-  readonly #idleCaptureHibernateMs: number;
+  #idleCaptureHibernateMs: number;
   readonly #captureDrainTimeoutMs: number;
   readonly #allowHardwareVerifiedSpeakerFullDuplex: boolean;
 
@@ -2345,6 +2345,22 @@ export class LiveSkydiveHost extends EventEmitter {
       return this.drainAndHibernateCapture("window_share_active");
     }
     return undefined;
+  }
+
+  setIdleCaptureHibernateMs(ms: number): void {
+    const normalized =
+      Number.isFinite(ms) && ms > 0 ? Math.max(50, Math.floor(ms)) : 0;
+    if (this.#idleCaptureHibernateMs === normalized) return;
+    this.#idleCaptureHibernateMs = normalized;
+    if (normalized <= 0) {
+      this.#clearIdleHibernateTimer();
+      return;
+    }
+    this.#armIdleHibernateIfEligible("idle_config_updated");
+  }
+
+  getIdleCaptureHibernateMs(): number {
+    return this.#idleCaptureHibernateMs;
   }
 
   async drainAndHibernateCapture(
@@ -5755,6 +5771,12 @@ export class LiveSkydiveHost extends EventEmitter {
           !this.isRunning
         ) {
           void this.drainAndHibernateCapture("window_share_active");
+        } else if (
+          this.#idleCaptureHibernateMs > 0 &&
+          !this.#launcher.visible &&
+          !this.isRunning
+        ) {
+          void this.drainAndHibernateCapture("idle_boot");
         } else {
           this.#server.sendJson("capture.power", {
             state: "active",
@@ -8092,6 +8114,12 @@ export class LiveSkydiveHost extends EventEmitter {
     }
     if (this.#windowShareCaptureActive) {
       void this.drainAndHibernateCapture("window_share_active");
+      return;
+    }
+    if (
+      this.#capturePowerState === "hibernated" ||
+      this.#capturePowerState === "draining"
+    ) {
       return;
     }
     if (this.#idleCaptureHibernateMs <= 0) return;

@@ -151,4 +151,145 @@ final class C3ACaptureHibernateTests: XCTestCase {
         XCTAssertFalse(visibleHibBox.withLock { $0 })
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
     }
+
+    func testIdleCoordinatorSkipsAXObservationAndPermissionsRefreshDoesNotWakeHibernatedCapture() {
+        let sockPath = "/tmp/skydive-idle-ax-\(UUID().uuidString.prefix(8)).sock"
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: String(repeating: "c", count: 64),
+            shouldExitOnStop: false,
+            allowDemoCapture: false
+        )
+
+        // Hidden + idle session must NOT observe or queue AX scans (WHI-2006).
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "idle-ax-session",
+            visible: false,
+            streaming: false,
+            micState: .off
+        )
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+        XCTAssertFalse(
+            coordinator.enqueueAXObservationForTesting(
+                frameSeq: 1,
+                pid: 4242,
+                bundleID: "com.google.Chrome"
+            )
+        )
+
+        // Becoming visible enables AX observation immediately.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "ui.visibility",
+                id: "vis-show",
+                seq: 1,
+                ts: 1_000,
+                data: ["visible": .bool(true), "open_composer": .bool(false)]
+            )
+        )
+        XCTAssertTrue(coordinator.shouldObserveAXForTesting())
+        XCTAssertTrue(
+            coordinator.enqueueAXObservationForTesting(
+                frameSeq: 2,
+                pid: 4242,
+                bundleID: "com.google.Chrome"
+            )
+        )
+
+        // Hiding capsule while idle immediately disables AX observation and detaches observer.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "ui.visibility",
+                id: "vis-hide",
+                seq: 2,
+                ts: 2_000,
+                data: ["visible": .bool(false), "open_composer": .bool(false)]
+            )
+        )
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+        XCTAssertFalse(
+            coordinator.enqueueAXObservationForTesting(
+                frameSeq: 3,
+                pid: 4242,
+                bundleID: "com.google.Chrome"
+            )
+        )
+
+        // An active turn (thinking/working) allows AX even while capsule is hidden, then stops on done/idle.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "overlay.status",
+                id: "st-thinking",
+                seq: 3,
+                ts: 3_000,
+                data: ["state": .string("thinking"), "label": .string("Thinking")]
+            )
+        )
+        XCTAssertTrue(coordinator.shouldObserveAXForTesting())
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "overlay.status",
+                id: "st-idle",
+                seq: 4,
+                ts: 4_000,
+                data: ["state": .string("idle"), "label": .string("Idle")]
+            )
+        )
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+
+        // Hibernate capture, then simulate permissions.get and app-switch permissions refresh:
+        // neither may wake a hibernated ScreenCaptureManager.
+        let hibExp = expectation(description: "coordinator hibernates while hidden")
+        let hibOk = OSAllocatedUnfairLock(initialState: false)
+        coordinator.requestIdleCaptureHibernate(reason: "idle_boot", drainTimeoutMs: 500.0) { ok in
+            hibOk.withLock { $0 = ok }
+            hibExp.fulfill()
+        }
+        wait(for: [hibExp], timeout: 1.0)
+        XCTAssertTrue(hibOk.withLock { $0 })
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "permissions.get",
+                id: "perm-1",
+                seq: 5,
+                ts: 5_000,
+                data: [:]
+            )
+        )
+        coordinator.pushPermissionsIfChangedForTesting()
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+    }
+
+    func testCachedScreenCaptureAccessAvoidsPerFramePreflightAndRespectsTTLAndForceRefresh() {
+        let probeCalls = OSAllocatedUnfairLock(initialState: 0)
+        let probeValue = OSAllocatedUnfairLock(initialState: true)
+        PermissionsManager.setScreenCaptureAccessProbeForTesting {
+            probeCalls.withLock { $0 += 1 }
+            return probeValue.withLock { $0 }
+        }
+        defer {
+            PermissionsManager.setScreenCaptureAccessProbeForTesting(nil)
+        }
+
+        // First call populates cache; subsequent per-frame calls within TTL hit cache without calling TCC probe.
+        XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: false, nowMs: 1_000))
+        XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: false, nowMs: 2_500))
+        XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: false, nowMs: 5_999))
+        XCTAssertEqual(probeCalls.withLock { $0 }, 1)
+
+        // Revocation is observed immediately on forceRefresh or once TTL expires.
+        probeValue.withLock { $0 = false }
+        XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: false, nowMs: 5_999))
+        XCTAssertEqual(probeCalls.withLock { $0 }, 1)
+
+        XCTAssertFalse(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: false, nowMs: 6_001))
+        XCTAssertEqual(probeCalls.withLock { $0 }, 2)
+
+        probeValue.withLock { $0 = true }
+        XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: true, nowMs: 6_050))
+        XCTAssertEqual(probeCalls.withLock { $0 }, 3)
+    }
 }
