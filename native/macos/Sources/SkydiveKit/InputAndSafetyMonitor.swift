@@ -1035,23 +1035,64 @@ public final class UserInputTap: @unchecked Sendable {
     }
 
     private func finishPointerReturn(expected: UInt64?) {
-        let currentCursor = CGEvent(source: nil)?.location
-        let targetPoint: CGPoint? = lock.withLock {
-            guard isDrivingTurn, activeMode == .drive else { return nil }
-            return returnPosition.take(current: currentCursor, expected: expected)
+        _ = performPointerReturn(
+            expected: expected,
+            readCursor: { CGEvent(source: nil)?.location },
+            displayActive: { point in
+                var display: CGDirectDisplayID = 0
+                var count: UInt32 = 0
+                return CGGetDisplaysWithPoint(point, 1, &display, &count) == .success
+                    && count == 1
+                    && CGDisplayIsActive(display) != 0
+            },
+            warp: { CGWarpMouseCursorPosition($0) == .success }
+        )
+    }
+
+    @discardableResult
+    func performPointerReturn(
+        expected: UInt64?,
+        readCursor: () -> CGPoint?,
+        displayActive: (CGPoint) -> Bool,
+        warp: (CGPoint) -> Bool
+    ) -> Bool {
+        let currentCursor = readCursor()
+        let taken: (point: CGPoint, revision: UInt64)? = lock.withLock {
+            guard isDrivingTurn, activeMode == .drive,
+                  let point = returnPosition.take(current: currentCursor, expected: expected) else { return nil }
+            return (point, returnPosition.revision)
         }
-        guard let point = targetPoint else { return }
-        var display: CGDirectDisplayID = 0
-        var count: UInt32 = 0
-        guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success,
-              count == 1, CGDisplayIsActive(display) != 0 else { return }
+        guard let taken, displayActive(taken.point) else { return false }
+        // Re-validate state and live cursor proximity right before warping so a
+        // concurrent user takeover, turn end, or new driving action is never clobbered.
+        let stillValidBeforeWarp = lock.withLock {
+            isDrivingTurn && activeMode == .drive && returnPosition.revision == taken.revision
+        }
+        guard stillValidBeforeWarp else { return false }
+        if let liveCursor = readCursor(), let before = currentCursor,
+           hypot(liveCursor.x - before.x, liveCursor.y - before.y) > 2.0 {
+            return false
+        }
         // Warp without a hover event outside the event-tap lock so a display warp
         // can never stall the 120Hz CGEventTap callback thread.
-        if CGWarpMouseCursorPosition(point) == .success {
-            lock.withLock {
-                lastSyntheticCursor = point
-                if expected != nil { returnPosition.begin(at: point) }
-            }
+        guard warp(taken.point) else { return false }
+        return lock.withLock {
+            guard isDrivingTurn && activeMode == .drive && returnPosition.revision == taken.revision else { return false }
+            lastSyntheticCursor = taken.point
+            if expected != nil { returnPosition.begin(at: taken.point) }
+            return true
+        }
+    }
+
+    func lastSyntheticCursorForTesting() -> CGPoint? {
+        lock.withLock { lastSyntheticCursor }
+    }
+
+    func beginReturnPositionForTesting(origin: CGPoint, delivered: CGPoint) -> UInt64 {
+        lock.withLock {
+            returnPosition.begin(at: origin)
+            returnPosition.sent(to: delivered)
+            return returnPosition.revision
         }
     }
 

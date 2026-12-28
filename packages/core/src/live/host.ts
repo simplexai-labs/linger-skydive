@@ -2368,9 +2368,13 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #canHibernateWhenVisible(): boolean {
     return (
+      this.#negotiatedCapabilities.supportsCaptureIdleVisible &&
       !this.isRunning &&
       !this.#loop.hasActiveTask &&
       !this.#launcher.working &&
+      this.#activeDirectActionCount === 0 &&
+      !this.#executor.hasPendingConfirmation &&
+      !this.#hostMic &&
       this.#companionMicState !== "listening" &&
       !this.#proactiveWatchEnabled
     );
@@ -2465,8 +2469,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (
           st.request_id === requestId &&
-          (st.state === "hibernated" ||
-            (st.state === "active" && st.reason === "hibernate_refused"))
+          (st.state === "hibernated" || st.reason === "hibernate_refused")
         ) {
           finish(st);
         }
@@ -2523,7 +2526,21 @@ export class LiveSkydiveHost extends EventEmitter {
       };
     }
 
-    if (ackState?.state !== "hibernated") {
+    if (
+      ackState?.state !== "hibernated" ||
+      ackState?.reason === "hibernate_refused"
+    ) {
+      if (ackState?.state === "hibernated") {
+        // Companion refused this request while already hibernated from an earlier transition:
+        // keep host synchronized with companion's hibernated state without waking it.
+        this.#capturePowerState = "hibernated";
+        return {
+          hibernated: false,
+          epoch: myEpoch,
+          companionAcked: true,
+          drainedHost,
+        };
+      }
       this.#capturePowerState = "active";
       this.#reopenCaptureFrames();
       if (
@@ -5520,9 +5537,9 @@ export class LiveSkydiveHost extends EventEmitter {
       full_duplex: this.getFullDuplexRuntimeSnapshot(),
     });
 
-    if (!this.#launcher.visible) {
-      this.#armIdleHibernateIfEligible("idle_timeout_after_turn");
-    }
+    this.#armIdleHibernateIfEligible(
+      this.#launcher.visible ? "idle_visible" : "idle_timeout_after_turn",
+    );
     this.#emitStatus();
     const queued = this.#queuedVoice;
     if (queued && queued.taskId === turnId) {
@@ -6323,7 +6340,6 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
-        this.#wakeCaptureForActivity("voice_speech_onset");
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
           if (this.#speechHeld) {
             this.#pendingSpeechSeq = msg.data.seq;
@@ -6343,6 +6359,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#acknowledgeCompanionHoldRelease(msg.data.seq);
           break;
         }
+        this.#wakeCaptureForActivity("voice_speech_onset");
         this.#holdForSpeech(msg.data.seq);
         break;
       }
@@ -6358,7 +6375,6 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speculative_pause": {
-        this.#wakeCaptureForActivity("voice_speculative_pause");
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
         if (
           this.#resolvedVoiceSttMode() === "server" &&
@@ -6367,6 +6383,7 @@ export class LiveSkydiveHost extends EventEmitter {
         ) {
           break;
         }
+        this.#wakeCaptureForActivity("voice_speculative_pause");
         if (msg.data.partial_text?.trim()) {
           if (this.#handleIncomingPartialTranscript(msg.data.partial_text)) {
             break;

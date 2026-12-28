@@ -24,7 +24,12 @@ final class SmoothnessAndAXLifecycleTests: XCTestCase {
 
         let lifecycle = AXAttributeLifecycle(
             readBool: { pid, _, attr in
-                store.lock.withLock { store.values[pid]?[attr] ?? false }
+                store.lock.withLock {
+                    if let val = store.values[pid]?[attr] {
+                        return .value(val)
+                    }
+                    return .unset
+                }
             },
             writeBool: { pid, _, attr, value in
                 store.lock.withLock {
@@ -77,6 +82,44 @@ final class SmoothnessAndAXLifecycleTests: XCTestCase {
             store.writes.filter { $0.0 == 303 && $0.2 == false }
         }
         XCTAssertTrue(restoreWritesFor303.isEmpty, "Unsupported native AppKit app must not receive false restore writes")
+
+        // Transient IPC timeout / error must NEVER claim ownership or disable VoiceOver's flag on restore.
+        let transientLifecycle = AXAttributeLifecycle(
+            readBool: { _, _, _ in .transientError },
+            writeBool: { pid, _, attr, value in
+                store.lock.withLock { store.writes.append((pid, attr, value)) }
+                return .success
+            }
+        )
+        let writesBeforeTransient = store.lock.withLock { store.writes.count }
+        let app404 = AXUIElementCreateApplication(404)
+        transientLifecycle.activateIfNeeded(pid: 404, appElement: app404)
+        XCTAssertNil(
+            transientLifecycle.trackedPIDsForTesting()[404],
+            "Transient IPC error must not permanently cache empty set for pid"
+        )
+        transientLifecycle.restoreAll(exceptPID: nil)
+        XCTAssertEqual(
+            store.lock.withLock { store.writes.count },
+            writesBeforeTransient,
+            "Transient AX read failure must neither write nor restore attributes"
+        )
+
+        // Unsupported native AppKit attributes cache `[]` after one probe with zero repeat IPCs.
+        let readCalls = OSAllocatedUnfairLock(initialState: 0)
+        let unsupportedLifecycle = AXAttributeLifecycle(
+            readBool: { _, _, _ in
+                readCalls.withLock { $0 += 1 }
+                return .unsupported
+            },
+            writeBool: { _, _, _, _ in .attributeUnsupported }
+        )
+        let app505 = AXUIElementCreateApplication(505)
+        unsupportedLifecycle.activateIfNeeded(pid: 505, appElement: app505)
+        let readsAfterFirst = readCalls.withLock { $0 }
+        XCTAssertEqual(unsupportedLifecycle.trackedPIDsForTesting()[505], [])
+        unsupportedLifecycle.activateIfNeeded(pid: 505, appElement: app505)
+        XCTAssertEqual(readCalls.withLock { $0 }, readsAfterFirst, "Unsupported app must not be re-probed on subsequent scans")
     }
 
     func testTakeoverQuietWaitSuppressesAXInvalidationScanAndCooldownCoalescesTrailingEdge() {
@@ -222,5 +265,107 @@ final class SmoothnessAndAXLifecycleTests: XCTestCase {
         )
         XCTAssertFalse(coordinator.invokeGuardianInputForTesting(hardwareTab: false))
         XCTAssertFalse(coordinator.invokeGuardianInputForTesting(hardwareTab: true))
+    }
+
+    func testStalePreemptedAXWorkItemNeverClearsReplacementForceSequence() {
+        let sockPath = "/tmp/skydive-stale-ax-\(UUID().uuidString.prefix(8)).sock"
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: String(repeating: "f", count: 64),
+            shouldExitOnStop: false,
+            allowDemoCapture: false
+        )
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "stale-ax-session",
+            visible: true,
+            streaming: true,
+            micState: .listening
+        )
+        let afterStale = coordinator.simulateStaleAXScanInvocationForTesting(forceFrameSeq: 77)
+        XCTAssertTrue(afterStale.scheduled, "Stale preempted work item must not clear axScanScheduled of replacement item")
+        XCTAssertEqual(afterStale.forceSeq, 77, "Stale preempted work item must not clear axForceSequence of replacement item")
+    }
+
+    func testFinishPointerReturnAbortsWhenTakeoverOrTurnEndRacesOutsideLock() {
+        let tap = UserInputTap(secureInputChecker: { false })
+        let seeded = CGPoint(x: 10, y: 20)
+        let origin = CGPoint(x: 40, y: 50)
+        let delivered = CGPoint(x: 300, y: 200)
+        tap.setMode(.drive)
+        tap.setDrivingTurn(true, initialCursor: seeded)
+
+        // 1. User moves pointer between initial take and pre-warp re-read -> warp never runs.
+        let rev0 = tap.beginReturnPositionForTesting(origin: origin, delivered: delivered)
+        var readCount = 0
+        var warpCalled = false
+        let finishedAfterCursorMove = tap.performPointerReturn(
+            expected: rev0,
+            readCursor: {
+                readCount += 1
+                return readCount == 1 ? delivered : CGPoint(x: delivered.x + 25, y: delivered.y)
+            },
+            displayActive: { _ in true },
+            warp: { _ in
+                warpCalled = true
+                return true
+            }
+        )
+        XCTAssertFalse(finishedAfterCursorMove)
+        XCTAssertFalse(warpCalled, "Live cursor movement before warp must abort before CGWarpMouseCursorPosition")
+        XCTAssertEqual(tap.lastSyntheticCursorForTesting(), seeded)
+
+        // 2. User takeover cancels returnPosition while warp is in progress outside lock.
+        let rev1 = tap.beginReturnPositionForTesting(origin: origin, delivered: delivered)
+        let finishedAfterCancel = tap.performPointerReturn(
+            expected: rev1,
+            readCursor: { delivered },
+            displayActive: { _ in true },
+            warp: { _ in
+                tap.cancelPointerReturn()
+                return true
+            }
+        )
+        XCTAssertFalse(finishedAfterCancel, "Concurrent cancelPointerReturn must prevent clobbering lastSyntheticCursor/returnPosition")
+        XCTAssertEqual(tap.lastSyntheticCursorForTesting(), seeded)
+
+        // 3. Turn ends before post-warp state update -> lastSyntheticCursor stays nil.
+        let rev2 = tap.beginReturnPositionForTesting(origin: origin, delivered: delivered)
+        let finishedAfterTurnEnd = tap.performPointerReturn(
+            expected: rev2,
+            readCursor: { delivered },
+            displayActive: { _ in true },
+            warp: { _ in
+                tap.setDrivingTurn(false)
+                return true
+            }
+        )
+        XCTAssertFalse(finishedAfterTurnEnd, "Concurrent setDrivingTurn(false) must prevent clobbering post-turn state")
+        XCTAssertNil(tap.lastSyntheticCursorForTesting())
+    }
+
+    func testStopOnMainThreadDoesNotDeadlockWithAXQueueMainSync() {
+        XCTAssertTrue(Thread.isMainThread)
+        let sockPath = "/tmp/skydive-stop-deadlock-\(UUID().uuidString.prefix(8)).sock"
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: String(repeating: "h", count: 64),
+            shouldExitOnStop: false,
+            allowDemoCapture: false
+        )
+        let axQueueRunning = DispatchSemaphore(value: 0)
+        let mainHopDone = expectation(description: "in-flight axQueue main.sync completes cleanly after stop()")
+
+        // Simulate an active AX scan blocked in resolveTargetApplication -> DispatchQueue.main.sync.
+        coordinator.enqueueAXQueueBlockForTesting {
+            axQueueRunning.signal()
+            DispatchQueue.main.sync {
+                mainHopDone.fulfill()
+            }
+        }
+        XCTAssertEqual(axQueueRunning.wait(timeout: .now() + 2.0), .success)
+
+        // Calling stop() on Main while axQueue is waiting on DispatchQueue.main.sync must NOT deadlock.
+        coordinator.stop(reason: "shutdown")
+        wait(for: [mainHopDone], timeout: 2.0)
     }
 }

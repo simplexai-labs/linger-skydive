@@ -1415,6 +1415,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var exclusions = CaptureWindowExclusions(ids: [], epoch: nil)
     private var isHibernatedState = false
     private var powerGeneration: UInt64 = 0
+    private var pendingHibernateDrainGen: UInt64?
+    private var simulatedStreamActiveForTesting = false
     private var inFlightCaptureCount: Int = 0
     private var captureDrainCallbacks: [@Sendable () -> Void] = []
     private var pendingWakeInspectClosures: [@Sendable () -> Void] = []
@@ -2796,7 +2798,34 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public var isStreamActive: Bool {
-        stateLock.withLock { isRunning && !isHibernatedState && stream != nil }
+        stateLock.withLock { isRunning && !isHibernatedState && (stream != nil || simulatedStreamActiveForTesting) }
+    }
+
+    func setSimulatedStreamActiveForTesting(_ active: Bool) {
+        stateLock.withLock {
+            simulatedStreamActiveForTesting = active
+            if active {
+                isRunning = true
+                isHibernatedState = false
+            }
+        }
+    }
+
+    /// Cancels any in-flight `drainAndHibernate` waiter without restarting an active stream.
+    /// Called by `wakeCaptureIfNeeded` before its `isStreamActive` fast-path return so a
+    /// pending capture drain cannot finalize and silently hibernate a live stream.
+    public func cancelPendingHibernateDrain() {
+        let callbacks: [@Sendable () -> Void] = roiPublishGate.withLock {
+            stateLock.withLock {
+                guard pendingHibernateDrainGen != nil || !captureDrainCallbacks.isEmpty else { return [] }
+                pendingHibernateDrainGen = nil
+                powerGeneration &+= 1
+                let cbs = captureDrainCallbacks
+                captureDrainCallbacks.removeAll()
+                return cbs
+            }
+        }
+        for cb in callbacks { cb() }
     }
 
     var requiresFreshFrame: Bool {
@@ -2849,6 +2878,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 return (false, powerGeneration, false, [])
             }
             powerGeneration &+= 1
+            pendingHibernateDrainGen = nil
             let g = powerGeneration
             let wasHib = isHibernatedState
             isHibernatedState = false
@@ -2889,6 +2919,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     return (true, powerGeneration, 0)
                 }
                 powerGeneration &+= 1
+                pendingHibernateDrainGen = powerGeneration
                 return (false, powerGeneration, inFlightCaptureCount)
             }
         }
@@ -2924,10 +2955,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 self.stateLock.withLock {
                     () -> (Bool, UInt64, SCStream?, (@Sendable () async throws -> Void)?, Bool) in
                     guard self.powerGeneration == myGen else {
+                        if self.pendingHibernateDrainGen == myGen {
+                            self.pendingHibernateDrainGen = nil
+                        }
                         return (false, self.powerGeneration, nil, nil, false)
                     }
+                    self.pendingHibernateDrainGen = nil
                     self.isHibernatedState = true
                     self.isRunning = false
+                    self.simulatedStreamActiveForTesting = false
                     self.updateDisplayMonitorLocked()
                     self.displayLocked = false
                     self.lockedDisplayID = nil

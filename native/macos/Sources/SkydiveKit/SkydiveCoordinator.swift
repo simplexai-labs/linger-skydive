@@ -275,6 +275,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var axScanScheduled = false
     private var axScheduledWorkItem: DispatchWorkItem?
     private var axScheduledIsDelayed = false
+    private var axScheduledGeneration: UInt64 = 0
     private var axPendingSubmissionUntilMs: Double = 0
     private var axForceSequence: UInt64?
     private var axScanID: Int64 = 0
@@ -285,6 +286,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var activeCommandCorrelationId: String?
     private var commandDrainCallbacks: [@Sendable () -> Void] = []
     private var coordinatorCapturePowerGen: UInt64 = 0
+    private var coordinatorCaptureWantsHibernate = false
     private var activeCommandLeaseEpoch: Int64?
     private var pendingCommands = 0
     private var actuatorLease = SessionActuatorLease()
@@ -478,22 +480,30 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         axObserverMonitor.stop()
         stateLock.withLock {
             axObservations.reset()
+            axScheduledGeneration &+= 1
             axScheduledWorkItem?.cancel()
             axScheduledWorkItem = nil
             axScheduledIsDelayed = false
             axScanScheduled = false
             axPendingSubmissionUntilMs = 0
         }
-        axBuilder.restoreActivatedAXAttributes()
+        // Serialize AX attribute restore through axQueue after any in-flight scan finishes
+        // without blocking Main (an in-flight scan can call DispatchQueue.main.sync in
+        // resolveTargetApplication, so axQueue.sync on Main would ABBA-deadlock).
+        let builderToRestore = axBuilder
+        let exitAfterRestore = shouldExitOnStop
         inputTap.stop()
         runOnMain { [weak self] in self?.shortcutLink.disconnect() }
         hotKeyManager.unregister()
         stopHotKey.unregister()
         overlayController.setVisibility(visible: false)
         socketClient.disconnect()
-        if shouldExitOnStop {
-            DispatchQueue.main.async {
-                NSApplication.shared.terminate(nil)
+        axQueue.async {
+            builderToRestore.restoreActivatedAXAttributes()
+            if exitAfterRestore {
+                DispatchQueue.main.async {
+                    NSApplication.shared.terminate(nil)
+                }
             }
         }
     }
@@ -518,6 +528,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func resetSessionLocked() {
         sessionId = nil
         axPendingSubmissionUntilMs = 0
+        axScheduledGeneration &+= 1
         axScheduledWorkItem?.cancel()
         axScheduledWorkItem = nil
         axScheduledIsDelayed = false
@@ -589,10 +600,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.axObserverMonitor.detachObserver()
                 self.stateLock.withLock { self.axObservations.reset() }
                 self.axBuilder.clearTables()
+                let builderToRestore = self.axBuilder
+                let exitAfterRestore = self.shouldExitOnStop
                 self.cancelPendingConfirmIfAny()
-                if self.shouldExitOnStop {
-                    DispatchQueue.main.async {
-                        NSApplication.shared.terminate(nil)
+                self.axQueue.async {
+                    builderToRestore.restoreActivatedAXAttributes()
+                    if exitAfterRestore {
+                        DispatchQueue.main.async {
+                            NSApplication.shared.terminate(nil)
+                        }
                     }
                 }
             }
@@ -2678,6 +2694,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let active = shouldObserveAXLocked()
             if !active {
                 axObservations.reset()
+                axScheduledGeneration &+= 1
                 axScheduledWorkItem?.cancel()
                 axScheduledWorkItem = nil
                 axScheduledIsDelayed = false
@@ -2745,6 +2762,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func checkAXCoverage() {
         let now = SkydiveProtocolConstants.monotonicNowMs()
+        let pendingExpired = stateLock.withLock { () -> Bool in
+            guard axPendingSubmissionUntilMs > 0, now >= axPendingSubmissionUntilMs else { return false }
+            axPendingSubmissionUntilMs = 0
+            return !shouldObserveAXLocked(nowMs: now)
+        }
+        if pendingExpired {
+            syncAXObserverForActivityState()
+            return
+        }
         if takeover.isInQuietWait(tracker: inputTap.quietTracker, now: now) {
             return
         }
@@ -2770,8 +2796,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 axScheduledWorkItem = nil
                 axScheduledIsDelayed = false
             }
+            axScheduledGeneration &+= 1
+            let expectedGeneration = axScheduledGeneration
             let item = DispatchWorkItem { [weak self] in
-                self?.runNextAXScan()
+                self?.runNextAXScan(expectedGeneration: expectedGeneration)
             }
             axScanScheduled = true
             axScheduledWorkItem = item
@@ -2786,9 +2814,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
-    private func runNextAXScan() {
+    private func runNextAXScan(expectedGeneration: UInt64) {
         let started = SkydiveProtocolConstants.monotonicNowMs()
         let next = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Int64)? in
+            guard axScheduledGeneration == expectedGeneration else { return nil }
             axScanScheduled = false
             axScheduledWorkItem = nil
             axScheduledIsDelayed = false
@@ -4270,6 +4299,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock { (axScanScheduled, axScheduledIsDelayed) }
     }
 
+    func simulateStaleAXScanInvocationForTesting(forceFrameSeq: UInt64) -> (scheduled: Bool, forceSeq: UInt64?) {
+        let staleGen = stateLock.withLock { () -> UInt64 in
+            let old = axScheduledGeneration
+            axScheduledGeneration &+= 1
+            axScanScheduled = true
+            axScheduledIsDelayed = false
+            axForceSequence = forceFrameSeq
+            return old
+        }
+        runNextAXScan(expectedGeneration: staleGen)
+        return stateLock.withLock { (axScanScheduled, axForceSequence) }
+    }
+
+    func enqueueAXQueueBlockForTesting(_ block: @escaping @Sendable () -> Void) {
+        axQueue.async(execute: block)
+    }
+
+    func setSimulatedStreamActiveForTesting(_ active: Bool) {
+        captureManager.setSimulatedStreamActiveForTesting(active)
+    }
+
     func invokeGuardianInputForTesting(hardwareTab: Bool) -> Bool {
         inputTap.onGuardianInput?(hardwareTab) ?? false
     }
@@ -4429,11 +4479,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let (started, captureEnabled, flushCbs) = stateLock.withLock {
             () -> (Bool, Bool, [@Sendable () -> Void]) in
             coordinatorCapturePowerGen &+= 1
+            coordinatorCaptureWantsHibernate = false
             let cbs = commandDrainCallbacks
             commandDrainCallbacks.removeAll()
             return (isStarted && sessionId != nil && !voicePrivacy.awaitingUnlock, captureEnabledFromSession, cbs)
         }
         for cb in flushCbs { cb() }
+        // Cancel any in-flight ScreenCaptureManager drain before the `isStreamActive` fast-path
+        // return so an active stream waiting on an in-flight inspect cannot silently hibernate.
+        captureManager.cancelPendingHibernateDrain()
         guard !captureManager.isStreamActive else { return }
         let screenGranted = permissionsManager.currentStatus().screenRecording == "granted"
         let shouldStartStream = started && captureEnabled && screenGranted &&
@@ -4470,8 +4524,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let startedAtMs = SkydiveProtocolConstants.monotonicNowMs()
         let (myCoordGen, hasInFlightCmd, permitted) = stateLock.withLock {
             () -> (UInt64, Bool, Bool) in
-            coordinatorCapturePowerGen &+= 1
-            let g = coordinatorCapturePowerGen
             let busy = pendingCommands > 0
             let allowed: Bool
             if allowWhenVisible {
@@ -4479,11 +4531,18 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             } else {
                 allowed = !isVisible
             }
-            return (g, busy, allowed)
+            // Only bump coordinatorCapturePowerGen when this request is actually permitted
+            // so a refused request cannot cancel an already-draining valid hibernate.
+            guard allowed else {
+                return (coordinatorCapturePowerGen, busy, false)
+            }
+            coordinatorCapturePowerGen &+= 1
+            coordinatorCaptureWantsHibernate = true
+            return (coordinatorCapturePowerGen, busy, true)
         }
         if !permitted {
             emitCaptureState(
-                state: "active",
+                state: captureManager.isHibernated ? "hibernated" : "active",
                 generation: captureManager.currentPowerGeneration,
                 drainedCommands: 0,
                 drainedInspects: captureManager.inFlightCapturesCount,
@@ -4509,21 +4568,23 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            let stillValid = self.stateLock.withLock { () -> Bool in
-                guard self.coordinatorCapturePowerGen == myCoordGen else { return false }
-                return allowWhenVisible
-                    ? (!self.shouldObserveAXLocked() && self.pendingCommands == 0)
-                    : !self.isVisible
+            let (genMatched, activityForbids, wantsHibernate) = self.stateLock.withLock { () -> (Bool, Bool, Bool) in
+                let forbidden = allowWhenVisible
+                    ? (self.shouldObserveAXLocked() || self.pendingCommands > 0)
+                    : self.isVisible
+                return (self.coordinatorCapturePowerGen == myCoordGen, forbidden, self.coordinatorCaptureWantsHibernate)
             }
-            guard stillValid else {
-                self.emitCaptureState(
-                    state: "active",
-                    generation: self.captureManager.currentPowerGeneration,
-                    drainedCommands: 0,
-                    drainedInspects: self.captureManager.inFlightCapturesCount,
-                    reason: "hibernate_refused",
-                    requestId: requestId
-                )
+            guard genMatched && !activityForbids else {
+                if activityForbids || !wantsHibernate {
+                    self.emitCaptureState(
+                        state: self.captureManager.isHibernated ? "hibernated" : "active",
+                        generation: self.captureManager.currentPowerGeneration,
+                        drainedCommands: 0,
+                        drainedInspects: self.captureManager.inFlightCapturesCount,
+                        reason: "hibernate_refused",
+                        requestId: requestId
+                    )
+                }
                 completion?(false)
                 return
             }
@@ -4534,24 +4595,29 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     completion?(false)
                     return
                 }
-                let validAtEnd = self.stateLock.withLock { () -> Bool in
-                    guard self.coordinatorCapturePowerGen == myCoordGen else { return false }
-                    return allowWhenVisible
-                        ? (!self.shouldObserveAXLocked() && self.pendingCommands == 0)
-                        : !self.isVisible
+                let (genMatchedAtEnd, activityForbidsAtEnd, wantsHibernateAtEnd) = self.stateLock.withLock { () -> (Bool, Bool, Bool) in
+                    let forbidden = allowWhenVisible
+                        ? (self.shouldObserveAXLocked() || self.pendingCommands > 0)
+                        : self.isVisible
+                    return (self.coordinatorCapturePowerGen == myCoordGen, forbidden, self.coordinatorCaptureWantsHibernate)
                 }
-                guard validAtEnd && hibernated else {
-                    if !validAtEnd {
+                guard genMatchedAtEnd && !activityForbidsAtEnd && hibernated else {
+                    if activityForbidsAtEnd || (hibernated && !wantsHibernateAtEnd) {
                         self.wakeCaptureIfNeeded(reason: "woken_during_capture_drain")
                     }
-                    self.emitCaptureState(
-                        state: "active",
-                        generation: self.captureManager.currentPowerGeneration,
-                        drainedCommands: 0,
-                        drainedInspects: self.captureManager.inFlightCapturesCount,
-                        reason: "hibernate_refused",
-                        requestId: requestId
-                    )
+                    // Yield silently only when superseded by a newer hibernate request
+                    // (`!genMatchedAtEnd && wantsHibernateAtEnd`); wake-cancelled or
+                    // activity-forbid drains still settle immediately with `hibernate_refused`.
+                    if activityForbidsAtEnd || (genMatchedAtEnd && !hibernated) || (!genMatchedAtEnd && !wantsHibernateAtEnd) {
+                        self.emitCaptureState(
+                            state: self.captureManager.isHibernated ? "hibernated" : "active",
+                            generation: self.captureManager.currentPowerGeneration,
+                            drainedCommands: 0,
+                            drainedInspects: self.captureManager.inFlightCapturesCount,
+                            reason: "hibernate_refused",
+                            requestId: requestId
+                        )
+                    }
                     completion?(false)
                     return
                 }

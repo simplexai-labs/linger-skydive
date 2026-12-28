@@ -124,7 +124,7 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
     });
 
     expect(parsed.preferences.idleCaptureHibernateMs).toBe(15_000);
-    expect(parsed.preferences.proactiveWatch).toBe(false);
+    expect(parsed.preferences.proactiveWatch).toBeUndefined();
     expect(parsed.visionModel?.source).toBe("byok");
     const explicitZero = parseHostProvisionPayload({
       schemaVersion: 1,

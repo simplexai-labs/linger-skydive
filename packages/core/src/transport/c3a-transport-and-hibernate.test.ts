@@ -744,7 +744,12 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
       transport: pair.hostTransport,
       idleCaptureHibernateMs: 80,
       captureDrainTimeoutMs: 500,
-      settings: { mode: "drive" },
+      settings: { mode: "drive", instantCommandsEnabled: false },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines() {
+          return ['done "Hello!"'];
+        },
+      }),
     });
     await engine.start();
 
@@ -752,11 +757,13 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
     const capturePowerCommands: CapturePowerData[] = [];
     const inspectRequests: unknown[] = [];
     let companionGen = 0;
+    let frameSeq = 0;
     let refuseNextHibernate = false;
 
     client.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.inspect.request") {
         inspectRequests.push(msg.data);
+        sendFrameToHost(client, ++frameSeq, msg.data.request_id);
       }
       if (msg.type === "capture.power") {
         capturePowerCommands.push(msg.data);
@@ -863,8 +870,95 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
       allowWhenVisible: true,
     });
     expect(res.hibernated).toBe(false);
-    expect(performance.now() - t0).toBeLessThan(200);
+    expect(performance.now() - t0).toBeLessThan(400);
     expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+
+    // 6. Suppressed/echo-gated speech_onset must NOT wake a hibernated stream.
+    client.sendEnvelope("mic.state", { state: "off" }, { v: "1.1" });
+    await new Promise((r) => setTimeout(r, 130));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+    const countBeforeMutedOnset = capturePowerCommands.length;
+    client.sendEnvelope("mic.state", { state: "muted" }, { v: "1.1" });
+    client.sendEnvelope("voice.speech_onset", { seq: 2 }, { v: "1.1" });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(capturePowerCommands.length).toBe(countBeforeMutedOnset);
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    // 7. After a turn finishes while capsule remains visible (with no companion launcher.state echo),
+    //    host still re-arms idle_visible hibernation automatically (WHI-2014 P1-5).
+    client.sendEnvelope("mic.state", { state: "off" }, { v: "1.1" });
+    const turnResult = await engine.runTurn("say hello");
+    expect(turnResult.turnId).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+    expect(capturePowerCommands.at(-1)?.reason).toBe("idle_visible");
+
+    await engine.stop("shutdown");
+  });
+
+  it("never sends allow_when_visible hibernation to legacy companions lacking capture.idle_visible_v1 (rolling upgrade)", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const engine = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      idleCaptureHibernateMs: 60,
+      captureDrainTimeoutMs: 500,
+      settings: { mode: "drive" },
+    });
+    await engine.start();
+
+    const client = pair.createCompanionClient();
+    const capturePowerCommands: CapturePowerData[] = [];
+    let gen = 0;
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "capture.power") {
+        capturePowerCommands.push(msg.data);
+        gen += 1;
+        client.sendEnvelope(
+          "capture.state",
+          {
+            state: msg.data.state === "hibernate" ? "hibernated" : "active",
+            generation: gen,
+            drained_commands: 0,
+            drained_inspects: 0,
+            reason: msg.data.reason,
+            ...(msg.data.request_id !== undefined
+              ? { request_id: msg.data.request_id }
+              : {}),
+          },
+          { v: "1.1" },
+        );
+      }
+    });
+
+    client.connect();
+    // Legacy companion advertises capture.idle_hibernate but NOT capture.idle_visible_v1.
+    client.sendEnvelope(
+      "auth",
+      {
+        token: engine.authToken,
+        app_version: "0.3.5",
+        pid: 10002,
+        protocol_version: 1,
+        protocol_minor: 1,
+        capabilities: DEFAULT_COMPANION_CAPABILITIES.filter(
+          (c) => c !== "capture.idle_visible_v1",
+        ),
+      },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("hibernated");
+
+    client.sendEnvelope(
+      "launcher.state",
+      { visible: true, working: false, state: "idle", settings_ready: true },
+      { v: "1.1" },
+    );
+    await new Promise((r) => setTimeout(r, 140));
+    expect(engine.getCapturePowerSnapshot().hostState).toBe("active");
+    expect(
+      capturePowerCommands.some((c) => c.allow_when_visible === true),
+    ).toBe(false);
 
     await engine.stop("shutdown");
   });

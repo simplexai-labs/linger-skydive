@@ -586,10 +586,12 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
 
 const EXPLICIT_ROI_TARGET_LINE_RE =
   /^\s*(?:target\s+request|target|locate|objective)\s*:\s*(.+?)\s*$/i;
+const STRICT_SINGLE_TARGET_LABEL_RE =
+  /^\s*(?:target\s+request|target|locate)\s*:\s*(.+?)\s*$/i;
 
 /**
  * Returns `true` when `rawGoal` explicitly wraps a single grounding target
- * (e.g. `Target request: ...` / `Target: ...` / `Locate: ...` / `Objective: ...`).
+ * (e.g. `Target request: ...` / `Target: ...` / `Locate: ...`).
  */
 export function hasExplicitRoiTargetLabel(rawGoal: string): boolean {
   const trimmed = rawGoal.trim();
@@ -597,14 +599,14 @@ export function hasExplicitRoiTargetLabel(rawGoal: string): boolean {
   const updateSep = trimmed.indexOf(" | Live user updates:");
   const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
   for (const line of body.split(/\r?\n/)) {
-    const m = EXPLICIT_ROI_TARGET_LINE_RE.exec(line);
+    const m = STRICT_SINGLE_TARGET_LABEL_RE.exec(line);
     if (m && m[1]?.trim()) return true;
   }
   return false;
 }
 
 const MULTI_STEP_WORKFLOW_RE =
-  /\b(?:then|after\s+that|next|finally)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
+  /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
   /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|check|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to)\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
@@ -620,8 +622,9 @@ export function isSingleTargetClickGoal(rawGoal: string | undefined): boolean {
   const trimmed = rawGoal.trim();
   if (!trimmed) return false;
   if (hasExplicitRoiTargetLabel(trimmed)) return true;
-  const updateSep = trimmed.indexOf(" | Live user updates:");
-  const core = (updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed).trim();
+  const core = extractRoiTargetObjective(trimmed)
+    .split(" | Live user updates:")[0]!
+    .trim();
   if (!core) return false;
   if (MULTI_STEP_WORKFLOW_RE.test(core)) return false;
   return SINGLE_CLICK_INTENT_RE.test(core);

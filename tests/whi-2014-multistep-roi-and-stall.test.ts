@@ -113,8 +113,12 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       }),
     ).toBe(true);
 
-    // Direct single-click free-text goals stay enabled on Step 1.
+    // Direct single-click free-text goals stay enabled on Step 1 (including buttons named "Next").
     expect(isSingleTargetClickGoal("Click tiny hidden 4K icon")).toBe(true);
+    expect(isSingleTargetClickGoal("Click the 'Next' button")).toBe(true);
+    expect(isSingleTargetClickGoal("Click the icon next to Settings")).toBe(
+      true,
+    );
     expect(isSingleTargetClickGoal("帮我点一下右上角设置图标")).toBe(true);
 
     // Multi-step / workflow / arithmetic goals MUST be rejected even on Step 1 (`hasPriorTaskActions = false`).
@@ -124,6 +128,10 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       "在飞书里给张三发消息说晚上见",
       "Click Search and type weather",
       "点击搜索框然后输入小红书",
+      "点击搜索框输入小红书",
+      "关闭弹窗后点击保存",
+      "Click 'New Message', write 'hello', send it",
+      "Objective: Open Settings and disable Bluetooth",
     ]) {
       expect(isSingleTargetClickGoal(goal)).toBe(false);
       expect(

@@ -39,6 +39,7 @@ public enum SkydiveProtocolConstants {
         "voice.dual_track",
         "voice.host_mic_reservation",
         "capture.idle_hibernate",
+        "capture.idle_visible_v1",
         "capture.exclusion_epoch",
         "mic_control",
         "playback_state",

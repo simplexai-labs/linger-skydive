@@ -817,7 +817,14 @@ final class AXAttributeLifecycle: @unchecked Sendable {
         "AXEnhancedUserInterface",
     ]
 
-    typealias ReadBoolOp = @Sendable (_ pid: pid_t, _ app: AXUIElement, _ attribute: String) -> Bool
+    enum ReadResult: Equatable, Sendable {
+        case value(Bool)
+        case unset
+        case unsupported
+        case transientError
+    }
+
+    typealias ReadBoolOp = @Sendable (_ pid: pid_t, _ app: AXUIElement, _ attribute: String) -> ReadResult
     typealias WriteBoolOp = @Sendable (_ pid: pid_t, _ app: AXUIElement, _ attribute: String, _ value: Bool) -> AXError
 
     private let lock = NSLock()
@@ -837,13 +844,26 @@ final class AXAttributeLifecycle: @unchecked Sendable {
         self.writeBool = writeBool
     }
 
-    private static func liveReadBool(pid _: pid_t, app: AXUIElement, attribute: String) -> Bool {
+    private static func liveReadBool(pid _: pid_t, app: AXUIElement, attribute: String) -> ReadResult {
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &ref) == .success,
-              let num = ref as? NSNumber else {
-            return false
+        let status = AXUIElementCopyAttributeValue(app, attribute as CFString, &ref)
+        switch status {
+        case .success:
+            if let num = ref as? NSNumber {
+                return .value(num.boolValue)
+            }
+            return .unset
+        case .noValue:
+            return .unset
+        case .attributeUnsupported:
+            // Electron's custom `AXManualAccessibility` may reject reads while accepting writes;
+            // native AppKit apps legitimately reject `AXEnhancedUserInterface` as unsupported.
+            return attribute == "AXManualAccessibility" ? .unset : .unsupported
+        default:
+            // On transient IPC timeout/cannotComplete, fail safe: never assume false
+            // or claim ownership over an attribute VoiceOver may already have enabled.
+            return .transientError
         }
-        return num.boolValue
     }
 
     private static func liveWriteBool(pid _: pid_t, app: AXUIElement, attribute: String, value: Bool) -> AXError {
@@ -861,24 +881,34 @@ final class AXAttributeLifecycle: @unchecked Sendable {
             return
         }
         var flipped: Set<String> = []
+        var sawTransientError = false
         for attr in Self.trackedAttributes {
-            if readBool(pid, appElement, attr) {
+            let current = readBool(pid, appElement, attr)
+            switch current {
+            case .value(true), .unsupported:
+                // Already enabled by external assistive technology (e.g. VoiceOver) or
+                // legitimately unsupported by this app: never write.
                 continue
-            }
-            let status = writeBool(pid, appElement, attr, true)
-            // Chromium/Electron frequently return `.notImplemented` (-25208) even
-            // while applying `AXEnhancedUserInterface` / `AXManualAccessibility`.
-            if status == .success || status == .notImplemented || readBool(pid, appElement, attr) {
-                flipped.insert(attr)
+            case .transientError:
+                // Unknown prior state due to IPC error/timeout: never claim ownership or later disable.
+                sawTransientError = true
+                continue
+            case .value(false), .unset:
+                let status = writeBool(pid, appElement, attr, true)
+                // Chromium/Electron frequently return `.notImplemented` (-25208) even
+                // while applying `AXEnhancedUserInterface` / `AXManualAccessibility`.
+                if status == .success || status == .notImplemented || readBool(pid, appElement, attr) == .value(true) {
+                    flipped.insert(attr)
+                }
             }
         }
         lock.withLock {
-            // Store even an empty set so we do not repeat 2x read+write IPCs on
-            // every subsequent AX scan for a native AppKit or VoiceOver-managed app.
-            if activatedByPID[pid] == nil {
-                activatedByPID[pid] = flipped
-            } else {
-                activatedByPID[pid]?.formUnion(flipped)
+            if !flipped.isEmpty {
+                activatedByPID[pid, default: []].formUnion(flipped)
+            } else if !sawTransientError && activatedByPID[pid] == nil {
+                // Cache empty set only when reads succeeded cleanly so a transient
+                // timeout does not permanently suppress activation on later scans.
+                activatedByPID[pid] = []
             }
         }
     }
@@ -1418,6 +1448,22 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                         truncated = true
                         break
                     }
+                }
+            }
+        }
+
+        // Defense-in-depth (P0.5): when traversal truncated before visiting all nodes,
+        // still probe the focused element's role/subrole/bounds ONLY (never AXValue)
+        // so a newly focused password field past maxVisited stays masked in visibleSecureRects.
+        if truncated && !restricted,
+           let focusedEl = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString),
+           access.permits(focusedEl, pid: pid) {
+            let (fRole, fSubrole) = identity(of: focusedEl)
+            if AXSecurityFilter.isSecureNode(role: fRole, subrole: fSubrole) {
+                let box = elementBounds(focusedEl)
+                let rect = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+                if !rect.isEmpty && !secureRects.contains(rect) {
+                    secureRects.append(rect)
                 }
             }
         }

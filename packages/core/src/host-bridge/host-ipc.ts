@@ -329,7 +329,10 @@ export function parseHostProvisionPayload(
     rawPrefs.idleCaptureHibernateMs >= 0
       ? Math.floor(rawPrefs.idleCaptureHibernateMs)
       : DEFAULT_IDLE_CAPTURE_HIBERNATE_MS;
-  const proactiveWatch = rawPrefs.proactiveWatch === true;
+  const proactiveWatch =
+    typeof rawPrefs.proactiveWatch === "boolean"
+      ? rawPrefs.proactiveWatch
+      : undefined;
 
   return {
     schemaVersion: 1,
@@ -344,7 +347,7 @@ export function parseHostProvisionPayload(
       ...(typeof rawPrefs.sendSystemAudio === "boolean"
         ? { sendSystemAudio: rawPrefs.sendSystemAudio }
         : {}),
-      proactiveWatch,
+      ...(proactiveWatch !== undefined ? { proactiveWatch } : {}),
       idleCaptureHibernateMs,
     },
   };
@@ -524,8 +527,11 @@ export async function applyHostProvisionPayload(
       payload.preferences.idleCaptureHibernateMs,
     );
   }
-  if (typeof engine.setProactiveWatchEnabled === "function") {
-    engine.setProactiveWatchEnabled(payload.preferences.proactiveWatch === true);
+  if (
+    payload.preferences.proactiveWatch !== undefined &&
+    typeof engine.setProactiveWatchEnabled === "function"
+  ) {
+    engine.setProactiveWatchEnabled(payload.preferences.proactiveWatch);
   }
   if (payload.visionModel) {
     engine.updateSetting("provider", payload.visionModel.provider);

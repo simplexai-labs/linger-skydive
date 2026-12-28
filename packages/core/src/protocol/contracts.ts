@@ -71,6 +71,7 @@ export const SKYDIVE_CAPABILITIES = [
   "voice.host_mic_reservation",
   "capture.exclusion_epoch",
   "capture.idle_hibernate",
+  "capture.idle_visible_v1",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -113,6 +114,7 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "voice.host_mic_reservation",
   "capture.exclusion_epoch",
   "capture.idle_hibernate",
+  "capture.idle_visible_v1",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -151,6 +153,7 @@ export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "voice.host_mic_reservation",
   "capture.exclusion_epoch",
   "capture.idle_hibernate",
+  "capture.idle_visible_v1",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -186,6 +189,7 @@ export interface NegotiatedSkydiveCapabilities {
   readonly supportsActuatorLeaseEpoch: boolean;
   readonly supportsPlaybackGeneration: boolean;
   readonly supportsCaptureIdleHibernate: boolean;
+  readonly supportsCaptureIdleVisible: boolean;
 }
 
 export function negotiateSkydiveCapabilities(
@@ -209,6 +213,7 @@ export function negotiateSkydiveCapabilities(
     supportsActuatorLeaseEpoch: negSet.has("lease.actuator_epoch"),
     supportsPlaybackGeneration: negSet.has("audio.playback_gen"),
     supportsCaptureIdleHibernate: negSet.has("capture.idle_hibernate"),
+    supportsCaptureIdleVisible: negSet.has("capture.idle_visible_v1"),
   };
 }
 

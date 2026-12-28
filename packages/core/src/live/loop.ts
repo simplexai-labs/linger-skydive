@@ -3549,6 +3549,10 @@ export class LiveLoop {
                     12,
                     Math.round((executionFrame?.width ?? 1280) * 0.012),
                   );
+            const nearClickMoved =
+              measuredActionLumaDiff !== undefined
+                ? measuredActionLumaDiff >= 0.001
+                : screenMovedDuringAction;
             const nearPeriod = nearClickWindow.push(
               {
                 verb: guiResults[0]!.command.verb,
@@ -3556,7 +3560,7 @@ export class LiveLoop {
                 y: Number(guiResults[0]!.command.args.y),
               },
               clickRadius,
-              screenMovedDuringAction,
+              nearClickMoved,
             );
             if (cyclePeriod === 0 && nearPeriod > 0) {
               cyclePeriod = nearPeriod;
