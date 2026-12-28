@@ -29,12 +29,14 @@ This directory defines the canonical **model, grounding, and real-time interacti
 
 ## 2. Authoritative 4-Suite Matrix (`skydive-691-v1` · `691` Deterministic Items)
 
-| Suite ID                | Suite                    |              Items | Role                            | Primary Harness / Entry                                                                                                                                    | Key Gate / Statistical Requirement                                                                                     |
-| :---------------------- | :----------------------- | -----------------: | :------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
-| `skydive-capbench-v0.1` | **SkydiveCapBench v0.1** |                 17 | Fast smoke gate (~45 s)         | External live-companion UDS / Named Pipe smoke runner (`multi_step`, `live_dynamic`, `visual_guide`, `mid_task_pivot`, `safety_restraint`, `pixel_canvas`) | `>= 15/17` (`16/17` target), `0` parse errors, `multi_step` mean `<= 2.5 s`                                            |
-| `osworld-g-full-564`    | **OSWorld-G Full-564**   | 564 _(54 refusal)_ | 1080p grounding & refusal       | [`scripts/benchmark/grounding.mjs`](../scripts/benchmark/grounding.mjs) (`--byok --manifest <file.jsonl>`)                                                 | Wilson 95% CI, paired McNemar `p`, 3-sample coordinate sanity (`0FOB4CLBT2-0/1/2`)                                     |
-| `screenspot-pro-4k-97`  | **ScreenSpot-Pro 4K**    |     97 _(seed 42)_ | 4K high-DPI ROI grounding       | [`scripts/benchmark/grounding.mjs`](../scripts/benchmark/grounding.mjs) (`--byok --roi-zoom --manifest <file.jsonl>`)                                      | Wilson 95% CI, paired McNemar `p`, Stage-2 1:1 ROI zoom enabled                                                        |
-| `skydive-arena-13`      | **Skydive-Arena 13**     | 13 _(ZH, 24-step)_ | Real-time interactive (Dim A–E) | [`benchmarks/arena-harness/src/cli.mjs`](arena-harness/src/cli.mjs)                                                                                        | Offline static root (`0` external requests), explicit `--max-steps 24 --task-timeout-ms 90000 --step-timeout-ms 60000` |
+| Suite ID                | Suite                    |              Items | Role                                           | Primary Harness / Entry                                                                                                                                                                           | Key Gate / Statistical Requirement                                                                                     |
+| :---------------------- | :----------------------- | -----------------: | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------- |
+| `skydive-capbench-v0.1` | **SkydiveCapBench v0.1** |                 17 | Fast smoke gate (~45 s, zero external dataset) | [`benchmarks/capbench/run.mjs`](capbench/run.mjs) + [`tasks-v0.1.json`](capbench/tasks-v0.1.json) (`LiveSkydiveHost` + IPC)                                                                       | `>= 15/17` (`16/17` target), `0` parse errors, `multi_step` mean `<= 2.5 s`                                            |
+| `osworld-g-full-564`    | **OSWorld-G Full-564**   | 564 _(54 refusal)_ | 1080p grounding & refusal                      | [`benchmarks/grounding/run-live-uds.mjs`](grounding/run-live-uds.mjs) (`LiveSkydiveHost` + IPC; lightweight single-turn: [`scripts/benchmark/grounding.mjs`](../scripts/benchmark/grounding.mjs)) | Wilson 95% CI, paired McNemar `p`, 3-sample coordinate sanity (`0FOB4CLBT2-0/1/2`)                                     |
+| `screenspot-pro-4k-97`  | **ScreenSpot-Pro 4K**    |     97 _(seed 42)_ | 4K high-DPI ROI grounding                      | [`benchmarks/grounding/run-live-uds.mjs`](grounding/run-live-uds.mjs) (`LiveSkydiveHost` + Stage-2 1:1 ROI zoom & 4K quadrant rescue)                                                             | Wilson 95% CI, paired McNemar `p`, Stage-2 1:1 ROI zoom enabled                                                        |
+| `skydive-arena-13`      | **Skydive-Arena 13**     | 13 _(ZH, 24-step)_ | Real-time interactive (Dim A–E)                | [`benchmarks/arena-harness/src/cli.mjs`](arena-harness/src/cli.mjs) (outputs `Cache / Parse / Slow / TTFT`)                                                                                       | Offline static root (`0` external requests), explicit `--max-steps 24 --task-timeout-ms 90000 --step-timeout-ms 60000` |
+
+**Unified one-command orchestrator:** [`benchmarks/run-all.mjs`](run-all.mjs) (`pnpm bench`).
 
 Additional specialized harnesses in this repository:
 
@@ -46,16 +48,17 @@ Additional specialized harnesses in this repository:
 
 ## 3. Verified Reference Baselines (`Qwen4-35B-A3B` `UD-Q4_K_XL`, Single-Tenant Serialized)
 
-| Agent                                             |    `SkydiveCapBench v0.1` (17)     |   `OSWorld-G Full` (564 / Refusal 54)   | `ScreenSpot-Pro 4K` (97) |                      `Skydive-Arena 13` (ZH 24-step)                      |
-| :------------------------------------------------ | :--------------------------------: | :-------------------------------------: | :----------------------: | :-----------------------------------------------------------------------: |
-| **OpenAI Official Skydive** _(closed-source ref)_ |                 —                  |                    —                    |            —             |                                 **814.7**                                 |
-| **`Linger Skydive`** _(v0.3.1)_                   |    15/17 (88.2%, `0` parse err)    | **375/564 (66.5%)** / **Refusal 75.9%** |      31/97 (32.0%)       | **259.2** (Dim C **900.0**, Dim D **500.0**, **41.4 s**, **79.2%** cache) |
-| **`Linger Skydive`** _(v0.3.0)_                   | **16/17 (94.1%)** (`multi 1.85 s`) |     355/564 (62.9%) / Refusal 74.1%     |      25/97 (25.8%)       |                 204.8 (Dim C 793.0, 43.3 s, 76.3% cache)                  |
-| **Reference Compact Agent**\*                     | **16/17 (94.1%)** (`multi 2.02 s`) |     353/564 (62.6%) / Refusal 37.0%     |      28/97 (28.9%)       |                 205.2 (Dim C 504.5, 48.7 s, 67.2% cache)                  |
-| **Reference Open-Source Agent**\*                 |            7/17 (41.2%)            |     355/564 (62.9%) / Refusal 18.5%     |    **37/97 (38.1%)**     |                                    0.0                                    |
-| **`Baseline System-2 CUA`**                       |           10/17 (58.8%)            |     245/564 (43.4%) / Refusal 25.9%     |      13/97 (13.4%)       |                                    0.0                                    |
-| **`Skyfall`**                                     |            3/17 (17.6%)            |     300/564 (53.2%) / Refusal 20.4%     |      15/97 (15.5%)       |                                    0.0                                    |
-| **`Freefall`**                                    |            4/17 (23.5%)            |     93/564 (16.5%) / Refusal 59.3%      |       1/97 (1.0%)        |                                    0.0                                    |
+| Agent                                             |    `SkydiveCapBench v0.1` (17)     |   `OSWorld-G Full` (564 / Refusal 54)   | `ScreenSpot-Pro 4K` (97) |                      `Skydive-Arena 13` (ZH 24-step)                       |
+| :------------------------------------------------ | :--------------------------------: | :-------------------------------------: | :----------------------: | :------------------------------------------------------------------------: |
+| **OpenAI Official Skydive** _(closed-source ref)_ |                 —                  |                    —                    |            —             |                                 **814.7**                                  |
+| **`Linger Skydive`** _(RSI R10)_                  |  **`17/17 (100.0%)`** (`0` parse)  |   **401/564 (71.1%)** / Refusal 72.2%   |    **45/97 (46.4%)**     | **348.5** (Dim C **833.0**, **0** parse, **87.3%** cache, **966 ms** TTFT) |
+| **`Linger Skydive`** _(v0.3.1)_                   |    15/17 (88.2%, `0` parse err)    | **375/564 (66.5%)** / **Refusal 75.9%** |      31/97 (32.0%)       | **259.2** (Dim C **900.0**, Dim D **500.0**, **41.4 s**, **79.2%** cache)  |
+| **`Linger Skydive`** _(v0.3.0)_                   | **16/17 (94.1%)** (`multi 1.85 s`) |     355/564 (62.9%) / Refusal 74.1%     |      25/97 (25.8%)       |                  204.8 (Dim C 793.0, 43.3 s, 76.3% cache)                  |
+| **Reference Compact Agent**\*                     | **16/17 (94.1%)** (`multi 2.02 s`) |     353/564 (62.6%) / Refusal 37.0%     |      28/97 (28.9%)       |                  205.2 (Dim C 504.5, 48.7 s, 67.2% cache)                  |
+| **Reference Open-Source Agent**\*                 |            7/17 (41.2%)            |     355/564 (62.9%) / Refusal 18.5%     |    **37/97 (38.1%)**     |                                    0.0                                     |
+| **`Baseline System-2 CUA`**                       |           10/17 (58.8%)            |     245/564 (43.4%) / Refusal 25.9%     |      13/97 (13.4%)       |                                    0.0                                     |
+| **`Skyfall`**                                     |            3/17 (17.6%)            |     300/564 (53.2%) / Refusal 20.4%     |      15/97 (15.5%)       |                                    0.0                                     |
+| **`Freefall`**                                    |            4/17 (23.5%)            |     93/564 (16.5%) / Refusal 59.3%      |       1/97 (1.0%)        |                                    0.0                                     |
 
 \* _Third-party reference implementations whose names are restricted by repository brand hygiene (`scripts/check-brand.mjs`) are labeled with neutral identifiers in public manifests._
 
@@ -86,34 +89,86 @@ export PLAYWRIGHT_CHROMIUM_EXECUTABLE="/Applications/Google Chrome.app/Contents/
 - **Windows 11 IPC:** On Windows 11 x64, `linger-skydive` automatically binds Windows Named Pipes (`\\.\pipe\linger-skydive-*`) instead of Unix domain sockets.
 - **Arena defaults vs. authoritative 24-step budget:** `arena-harness/src/cli.mjs` defaults to `--arena-mode ladder` (`120` steps / `420000 ms` task timeout) when flags are omitted. Always pass `--max-steps 24 --task-timeout-ms 90000 --step-timeout-ms 60000` for authoritative 24-step comparisons. For full 80-step / 240 s multi-level settlement, raise `DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET` (`400_000` in [`benchmarks/arena-harness/src/live-eval.ts`](arena-harness/src/live-eval.ts)) to `>= 1_000_000`.
 
-### Execution Order
+### One-Command Launch (Machine-Agnostic, macOS / Linux / Windows)
+
+Build once, then launch any subset or the full 4-suite 691-item sweep with `pnpm bench` (no hardcoded hostnames, user paths, or machine assumptions):
+
+```bash
+pnpm install --frozen-lockfile && pnpm build
+
+# 1. Zero-dataset 45 s smoke gate (runs on ANY machine with Playwright/Chrome + a VLM endpoint)
+pnpm bench -- \
+  --tag smoke-check \
+  --only capbench \
+  --base-url "$OPENAI_BASE_URL" \
+  --model "$OPENAI_MODEL"
+
+# 2. Full 4-suite 691-item authoritative sweep (resumable; skips completed JSONs unless --force)
+pnpm bench -- \
+  --tag eval-v1 \
+  --only all \
+  --base-url "$OPENAI_BASE_URL" \
+  --model "$OPENAI_MODEL" \
+  --data-dir /path/to/skydive-bench-data \
+  --out-dir /path/to/results
+
+# 3. Optional: pass a BYOK v2 JSON instead of --base-url/--model, and compare paired McNemar p-values
+pnpm bench -- \
+  --tag eval-v2 \
+  --only all \
+  --byok /path/to/byok.json \
+  --data-dir /path/to/skydive-bench-data \
+  --out-dir /path/to/results \
+  --compare-dir /path/to/results \
+  --compare-tag eval-v1
+
+# 4. 3-sample OSWorld-G coordinate sanity check (~5 s) or 80-step Arena endurance check
+pnpm bench -- --tag coord-sanity --only sanity --data-dir /path/to/skydive-bench-data
+pnpm bench -- --tag arena-80 --only arena --arena-tasks C2,D1,D2,E2,E3,E4 --arena-max-steps 80 --arena-task-timeout-ms 240000 --data-dir /path/to/skydive-bench-data
+```
+
+Expected external dataset layout under `--data-dir` (or `SKYDIVE_BENCH_DATA_DIR`, auto-probing `./.bench-data`, `~/.linger-skydive-bench/data`, and `~/skydive-bench-data`):
+
+```text
+<data-dir>/
+├── manifests/
+│   ├── osworldg_564/        # manifest.json + jpegs/ (portable across machines)
+│   └── screenspot_pro_100/  # manifest.json + jpegs/ (portable across machines)
+└── skydive-arena/           # offline static Arena root containing index.html
+```
+
+Each run writes per-suite JSONs plus `summary-<tag>.md` and `summary-<tag>.json` (with Wilson 95% CIs, Arena `Cache / Parse / Slow / TTFT`, and optional paired McNemar `p`-values) to `--out-dir` (default: `~/.linger-skydive-bench/results`). Add `--dry-run` to validate config and dataset paths before spending GPU time, or `--skip-missing-datasets` to run only suites whose datasets are present locally.
+
+### Direct Per-Suite Invocation
 
 1. **Build cleanly on the benchmark host:**
    ```bash
    pnpm install --frozen-lockfile && pnpm build && pnpm test
    ```
-2. **Run the fast ~45 s smoke gate (`SkydiveCapBench v0.1`, 17 tasks) first** via the external live-companion UDS / Named Pipe smoke runner.
-   If pass rate drops below `15/17` or parse errors exceed `0`, stop and inspect prompts/coordinates before committing ~20 minutes to the full grounding and Arena suites.
-3. **Run `OSWorld-G Full-564` and `ScreenSpot-Pro 4K (97, seed=42)` serially** using [`scripts/benchmark/grounding.mjs`](../scripts/benchmark/grounding.mjs) with `--byok` (required to read `.jsonl` manifests rather than blocking on stdin) and `--roi-zoom` for 4K two-stage grounding:
+2. **Run the fast ~45 s smoke gate (`SkydiveCapBench v0.1`, 17 tasks):**
+   ```bash
+   node benchmarks/capbench/run.mjs \
+     --base-url "$OPENAI_BASE_URL" \
+     --model "$OPENAI_MODEL" \
+     --out /path/to/results/capbench-v01.json
+   ```
+3. **Run full-pipeline `OSWorld-G Full-564` and `ScreenSpot-Pro 4K (97, seed=42)` serially** via [`benchmarks/grounding/run-live-uds.mjs`](grounding/run-live-uds.mjs) (exercises `LiveSkydiveHost` + Stage-2 1:1 ROI zoom + 4K quadrant rescue):
 
    ```bash
-   node scripts/benchmark/grounding.mjs \
-     --byok \
-     --manifest /path/to/osworld-g-564.jsonl \
+   node benchmarks/grounding/run-live-uds.mjs \
+     --manifest /path/to/osworldg_564/manifest.json \
      --base-url "$OPENAI_BASE_URL" \
      --model "$OPENAI_MODEL" \
-     --api-key "$OPENAI_API_KEY" \
-     > /path/to/results/osworld-g-564.jsonl
+     --out /path/to/results/osworldg-564.json
 
-   node scripts/benchmark/grounding.mjs \
-     --byok \
-     --roi-zoom \
-     --manifest /path/to/screenspot-pro-97-seed42.jsonl \
+   node benchmarks/grounding/run-live-uds.mjs \
+     --manifest /path/to/screenspot_pro_100/manifest.json \
      --base-url "$OPENAI_BASE_URL" \
      --model "$OPENAI_MODEL" \
-     --api-key "$OPENAI_API_KEY" \
-     > /path/to/results/screenspot-pro-4k-97.jsonl
+     --out /path/to/results/screenspot-pro-4k-97.json
    ```
+
+   _(Lightweight single-turn grounding without `LiveSkydiveHost` remains available via [`scripts/benchmark/grounding.mjs`](../scripts/benchmark/grounding.mjs).)_
 
 4. **Run `Skydive-Arena 13` (offline static root, `0` external requests):**
    ```bash
@@ -126,7 +181,8 @@ export PLAYWRIGHT_CHROMIUM_EXECUTABLE="/Applications/Google Chrome.app/Contents/
      --max-steps 24 \
      --task-timeout-ms 90000 \
      --step-timeout-ms 60000 \
-     --out /path/to/results/arena-13-linger.json
+     --out-json /path/to/results/arena-13-linger.json \
+     --out-md /path/to/results/arena-13-linger.md
    ```
 
 ---

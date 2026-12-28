@@ -119,6 +119,18 @@ describe("authoritative benchmark suite manifest & public hygiene", () => {
         text: readFileSync(benchReadmePath, "utf8"),
       },
       { name: "README.md", text: readFileSync(rootReadmePath, "utf8") },
+      ...[
+        "benchmarks/run-all.mjs",
+        "benchmarks/run-all.d.mts",
+        "benchmarks/shared/runtime-config.mjs",
+        "benchmarks/shared/runtime-config.d.mts",
+        "benchmarks/capbench/run.mjs",
+        "benchmarks/capbench/tasks-v0.1.json",
+        "benchmarks/grounding/run-live-uds.mjs",
+      ].map((rel) => ({
+        name: rel,
+        text: readFileSync(path.join(repoRoot, rel), "utf8"),
+      })),
     ];
     const forbiddenPatterns = [
       /\b192\.168\.\d+\.\d+\b/,

@@ -11,13 +11,14 @@
   "scripts": {
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
-    "lint": "eslint --max-warnings=0 packages tests",
+    "lint": "eslint --max-warnings=0 packages tests benchmarks/run-all.mjs benchmarks/run-all.d.mts benchmarks/shared benchmarks/capbench benchmarks/grounding",
     "test": "vitest run --config vitest.config.ts",
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "linger-skydive": "node packages/cli/bin/linger-skydive.mjs",
     "standalone": "node packages/cli/bin/linger-skydive.mjs standalone",
     "standalone:configure": "node packages/cli/bin/linger-skydive.mjs standalone --configure",
+    "bench": "node benchmarks/run-all.mjs",
     "check:brand": "node scripts/check-brand.mjs",
     "check": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm check:brand"
   },

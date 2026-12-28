@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26",
+  "updatedAt": "2026-12-28",
   "scope": "model-and-engine-capability-benchmarks",
+  "unifiedEntry": "benchmarks/run-all.mjs",
   "hostIntegrationMap": "simplexai-labs/linger/.agents/skills/verify-linger/features/skydive.md",
   "referenceModel": {
     "label": "Qwen4-35B-A3B",
@@ -25,7 +26,9 @@
         "pixel_canvas"
       ],
       "headless": true,
-      "runnerKind": "external-host-smoke",
+      "runnerKind": "in-repo",
+      "runnerHint": "benchmarks/capbench/run.mjs",
+      "tasksAsset": "benchmarks/capbench/tasks-v0.1.json",
       "passBar": {
         "minPassed": 15,
         "targetPassed": 16,
@@ -48,8 +51,14 @@
       "resolution": "1920x1080",
       "headless": true,
       "runnerKind": "in-repo",
-      "runnerHint": "scripts/benchmark/grounding.mjs",
-      "runnerFlags": ["--byok", "--manifest", "<osworld-g-564.jsonl>"],
+      "runnerHint": "benchmarks/grounding/run-live-uds.mjs",
+      "runnerFlags": [
+        "--manifest",
+        "<osworldg_564/manifest.json>",
+        "--out",
+        "<out.json>"
+      ],
+      "lightweightAdapterHint": "scripts/benchmark/grounding.mjs",
       "coordinateSanityCheck": {
         "requiredAfterCoordinateOrPromptChanges": true,
         "sampleIds": ["0FOB4CLBT2-0", "0FOB4CLBT2-1", "0FOB4CLBT2-2"],
@@ -75,13 +84,14 @@
       "resolution": "4k",
       "headless": true,
       "runnerKind": "in-repo",
-      "runnerHint": "scripts/benchmark/grounding.mjs",
+      "runnerHint": "benchmarks/grounding/run-live-uds.mjs",
       "runnerFlags": [
-        "--byok",
-        "--roi-zoom",
         "--manifest",
-        "<screenspot-pro-97.jsonl>"
+        "<screenspot_pro_100/manifest.json>",
+        "--out",
+        "<out.json>"
       ],
+      "lightweightAdapterHint": "scripts/benchmark/grounding.mjs",
       "statistics": {
         "wilsonCi95": true,
         "pairedMcNemar": true
@@ -113,6 +123,73 @@
     }
   ],
   "referenceBaselines": [
+    {
+      "agent": "Linger Skydive",
+      "release": "rsi-r10",
+      "date": "2026-12-28",
+      "evaluatedSuites": [
+        "skydive-capbench-v0.1",
+        "osworld-g-full-564",
+        "screenspot-pro-4k-97",
+        "skydive-arena-13"
+      ],
+      "results": {
+        "skydive-capbench-v0.1": {
+          "passed": 17,
+          "total": 17,
+          "ratePct": 100.0,
+          "wilsonCi95": [81.6, 100.0],
+          "parseErrors": 0
+        },
+        "osworld-g-full-564": {
+          "passed": 401,
+          "total": 564,
+          "ratePct": 71.1,
+          "wilsonCi95": [67.2, 74.7],
+          "refusalPassed": 39,
+          "refusalTotal": 54,
+          "refusalRatePct": 72.2,
+          "pairedComparisons": [
+            {
+              "against": "Reference Compact Agent",
+              "mcnemarTwoSidedP": 0.0000139,
+              "discordant": [84, 36]
+            },
+            {
+              "against": "Reference Open-Source Agent",
+              "mcnemarTwoSidedP": 0.000194,
+              "discordant": [97, 51]
+            }
+          ]
+        },
+        "screenspot-pro-4k-97": {
+          "passed": 45,
+          "total": 97,
+          "ratePct": 46.4,
+          "wilsonCi95": [36.8, 56.3],
+          "pairedComparisons": [
+            {
+              "against": "Reference Compact Agent",
+              "mcnemarTwoSidedP": 0.00151,
+              "discordant": [22, 5]
+            }
+          ]
+        },
+        "skydive-arena-13": {
+          "score": 348.5,
+          "passed": 3,
+          "total": 13,
+          "dimC": 833.0,
+          "dimD": 366.5,
+          "avgDurationSec": 38.5,
+          "avgTtftMs": 966,
+          "parseErrors": 0,
+          "slowGearCalls": 42,
+          "cacheHitPct": 87.3,
+          "externalRequests": 0
+        }
+      }
+    },
     {
       "agent": "Linger Skydive",
       "release": "v0.3.1",
