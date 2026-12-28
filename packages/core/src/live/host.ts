@@ -6027,8 +6027,10 @@ export class LiveSkydiveHost extends EventEmitter {
         const revisions =
           this.#negotiatedCapabilities.negotiated.includes("ax_revision_v1");
         if (msg.type === "ax.verified") {
-          if (revisions && this.#observations.verify(msg.data))
+          if (revisions && this.#observations.verify(msg.data)) {
             this.#metrics.recordObservation("axVerified");
+            this.#executor.onAxVerified(msg.data);
+          }
           break;
         }
         if (msg.type === "ax.invalidated") {

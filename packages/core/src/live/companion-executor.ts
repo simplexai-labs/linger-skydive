@@ -33,6 +33,7 @@ import {
   type AxElementEntry,
   type AxElementsData,
   type AxUnchangedData,
+  type AxVerifiedData,
   type ComputerCommandItem,
   type ComputerCommandResultsData,
   type ComputerCommandTargetPoint,
@@ -1131,6 +1132,26 @@ export class CompanionExecutor implements LiveExecutor {
   // A duplicate scan confirms a frame only for the scroll shortcut. Never
   // relabel the original table or grant freshness to AX presses / typing.
   #scrollMeta?: MediaFrameMetaData;
+  // Extends read-only hint freshness for `hasHighConfidenceAxHit` (never native AX actuation).
+  #verifiedAxFrameSeq?: number;
+
+  onAxVerified(proof: AxVerifiedData): void {
+    const ax = this.#latestAx;
+    if (
+      !ax ||
+      ax.table_id !== proof.table_id ||
+      ax.target_pid !== proof.target_pid ||
+      ax.target_bundle_id !== proof.target_bundle_id
+    ) {
+      return;
+    }
+    if (
+      this.#verifiedAxFrameSeq === undefined ||
+      proof.frame_seq > this.#verifiedAxFrameSeq
+    ) {
+      this.#verifiedAxFrameSeq = proof.frame_seq;
+    }
+  }
 
   onAxUnchanged(proof: AxUnchangedData): void {
     const meta = this.#latestMeta,
@@ -1407,6 +1428,7 @@ export class CompanionExecutor implements LiveExecutor {
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
     this.#latestAx = sanitized;
+    this.#verifiedAxFrameSeq = sanitized.frame_seq;
     this.#scrollMeta =
       this.#latestMeta?.seq === sanitized.frame_seq
         ? this.#latestMeta
@@ -2145,6 +2167,7 @@ export class CompanionExecutor implements LiveExecutor {
   invalidateAx(): void {
     this.#controlBinding = undefined;
     this.#latestAx = undefined;
+    this.#verifiedAxFrameSeq = undefined;
     this.#scrollMeta = undefined;
     // Keep historical AX evidence for pre-click target-swap checks.
   }
@@ -2157,6 +2180,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#latestMeta = undefined;
     this.#scrollMeta = undefined;
     this.#latestAx = undefined;
+    this.#verifiedAxFrameSeq = undefined;
     this.#axByCompanionSeq.clear();
   }
 
@@ -4658,7 +4682,9 @@ export class CompanionExecutor implements LiveExecutor {
       return false;
     }
     const pt = this.#projectPoint(rawX, rawY, frame);
-    const hit = this.#resolveAxHit(pt.gx, pt.gy);
+    const hit = this.#resolveAxHit(pt.gx, pt.gy, undefined, {
+      allowVerifiedHintFreshness: true,
+    });
     return (
       hit !== undefined &&
       hit.element.enabled !== false &&
@@ -4671,6 +4697,7 @@ export class CompanionExecutor implements LiveExecutor {
     gx: number,
     gy: number,
     binding?: LiveCommand["exactControl"],
+    options?: { readonly allowVerifiedHintFreshness?: boolean },
   ):
     | { readonly tableId: string; readonly element: AxElementEntry }
     | undefined {
@@ -4691,7 +4718,13 @@ export class CompanionExecutor implements LiveExecutor {
     if (expectedBundle && ax.target_bundle_id !== expectedBundle) {
       return undefined;
     }
-    if (meta && ax.frame_seq !== meta.seq) {
+    const seqAligned =
+      !meta ||
+      ax.frame_seq === meta.seq ||
+      (options?.allowVerifiedHintFreshness === true &&
+        binding === undefined &&
+        this.#verifiedAxFrameSeq === meta.seq);
+    if (!seqAligned) {
       return undefined;
     }
     // Keep the native action bound to the control, not its text descendant.

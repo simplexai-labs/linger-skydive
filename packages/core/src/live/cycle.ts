@@ -71,3 +71,67 @@ export class SignatureWindow {
     this.#items = [];
   }
 }
+
+export interface NearPointClickSample {
+  readonly verb: string;
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * Progress-aware Euclidean near-point click repetition detector (WHI-2014).
+ * Catches jittering repeat clicks within `radius` (e.g. `<= 12` in norm1000)
+ * without grid-bucket aliasing or colliding adjacent compact controls (such as
+ * Calculator keys spaced ~22 units apart). Clears whenever visible screen
+ * progress occurred (`screenMoved === true`), and requires 3 consecutive hits
+ * for period-1 so legitimate double taps (e.g. typing "100") never false-fire.
+ */
+export class NearPointClickWindow {
+  readonly #limit: number;
+  #items: NearPointClickSample[] = [];
+
+  constructor(limit = 6) {
+    this.#limit = Math.max(4, limit);
+  }
+
+  push(
+    sample: NearPointClickSample,
+    radius: number,
+    screenMoved: boolean,
+  ): number {
+    if (screenMoved || !Number.isFinite(radius) || radius <= 0) {
+      this.#items = [];
+      return 0;
+    }
+    this.#items.push(sample);
+    if (this.#items.length > this.#limit) {
+      this.#items.splice(0, this.#items.length - this.#limit);
+    }
+    const n = this.#items.length;
+    const close = (a: NearPointClickSample, b: NearPointClickSample): boolean =>
+      a.verb === b.verb && Math.hypot(a.x - b.x, a.y - b.y) <= radius;
+
+    if (n >= 3) {
+      const a = this.#items[n - 3]!;
+      const b = this.#items[n - 2]!;
+      const c = this.#items[n - 1]!;
+      if (close(a, b) && close(b, c) && close(a, c)) {
+        return 1;
+      }
+    }
+    if (n >= 4) {
+      const a1 = this.#items[n - 4]!;
+      const b1 = this.#items[n - 3]!;
+      const a2 = this.#items[n - 2]!;
+      const b2 = this.#items[n - 1]!;
+      if (close(a1, a2) && close(b1, b2)) {
+        return 2;
+      }
+    }
+    return 0;
+  }
+
+  clear(): void {
+    this.#items = [];
+  }
+}

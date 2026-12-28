@@ -109,6 +109,8 @@ export interface LiveParams {
 
   readonly softPauseAutoResumeMs: number;
   readonly cycleWindow: number;
+  /** Consecutive static GUI actions with virtually zero visual change (`< 0.1%` luma diff on fresh post-action frames) before waking Slow gear (0 disables). */
+  readonly staticNoProgressSlowSteps: number;
   readonly receiptTimeoutMs: number;
 }
 
@@ -194,6 +196,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
 
   softPauseAutoResumeMs: 6000,
   cycleWindow: 8,
+  staticNoProgressSlowSteps: 4,
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
