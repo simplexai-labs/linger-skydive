@@ -556,6 +556,8 @@ export class LiveLoop {
   #activeWaitHasQueuedFollowUps = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
+  #lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
+  #lastAnyLiveEventAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
   readonly #recentInstantCommands = new Map<string, RecentInstantEntry>();
   readonly #onsetAnchorTracker = new OnsetFrameAnchorTracker({
@@ -1229,8 +1231,13 @@ export class LiveLoop {
             );
           }
           this.#hasPendingLiveSpeech = true;
-          this.#lastLiveSpeechCueAt = this.#clock();
+          const speechTs = this.#clock();
+          this.#lastLiveSpeechCueAt = speechTs;
+          this.#lastAnyLiveEventAt = speechTs;
           const shouldPreempt = update.preempt !== false;
+          if (!shouldPreempt) {
+            this.#lastPassiveAudioCueAt = speechTs;
+          }
           // An accepted update invalidates just the old verdict. Passive
           // non-preempting audio/pitch observations (`preempt: false`) wake
           // standalone waits without aborting an in-flight Slow-gear audit.
@@ -1272,7 +1279,9 @@ export class LiveLoop {
           );
         }
       }
-      this.#lastLiveFrameAt = this.#clock();
+      const frameTs = this.#clock();
+      this.#lastLiveFrameAt = frameTs;
+      this.#lastAnyLiveEventAt = frameTs;
       this.#wakeWait("frame");
       if (frame.secureInput !== true) {
         if (update.continuousSpeechMs !== undefined) {
@@ -1630,7 +1639,10 @@ export class LiveLoop {
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
+    this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
+    this.#lastAnyLiveEventAt = Number.NEGATIVE_INFINITY;
     this.#activeOnsetAnchor = undefined;
     this.#onsetAnchorTracker.reset();
     this.#recentFrameSeqByCompanionSeq.clear();
@@ -2008,6 +2020,7 @@ export class LiveLoop {
     this.#liveFrames = [];
     this.#liveNotes = [];
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
+    this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
     this.#currentTaskStep = 0;
     this.#activeOnsetAnchor = undefined;
     this.#onsetAnchorTracker.clearCurrentAnchor();
@@ -2586,10 +2599,16 @@ export class LiveLoop {
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
 
     let step = 0;
+    let turnIndex = 0;
+    let passiveWaitTurns = 0;
     let burst = 0;
     let motionBurstDeferrals = 0;
     let consecutiveWaitSteps = 0;
     let consecutiveStaleContextSteps = 0;
+    let consecutiveSuppressedCycles = 0;
+    let realtimePrematureDoneNudges = 0;
+    const reportedSteps = (): number =>
+      Math.max(step, turnIndex > 0 ? 1 : 0);
     this.#recordFrameForOnsetAnchor(initialFrame);
     let firstStepTtftMs: number | undefined;
     const standaloneInstantGoal = matchStandaloneInstantCommand(goal, this.#os);
@@ -2666,10 +2685,25 @@ export class LiveLoop {
             .map((item) => item.text)
             .join(" -> ")}`;
 
+    // Compact reminder for continuation turns when the initial prompt is long
+    // (> 220 chars, already verbatim in Turn 1 `firstTaskTurn`/`newTaskTurn`).
+    // Always preserves every `Live user updates:` amendment verbatim.
+    const resolveContinuationGoal = (): string => {
+      const compactBase =
+        goal.length <= 220
+          ? goal
+          : `${(goal.split(/\r?\n/u).find((l) => l.trim().length > 0) ?? goal).trim().slice(0, 180)} (see full request in Turn 1)`;
+      return this.#goalAmendments.length === 0
+        ? compactBase
+        : `${compactBase} | Live user updates: ${this.#goalAmendments
+            .map((item) => item.text)
+            .join(" -> ")}`;
+    };
+
     while (step < maxSteps && !signal.aborted) {
       if (!this.#tokenBudgetGuard.checkBudget().allowed) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: "budget_exceeded",
@@ -2697,9 +2731,10 @@ export class LiveLoop {
         }
       }
       handle.reflection = undefined;
+      turnIndex += 1;
       step += 1;
       burst += 1;
-      this.#currentTaskStep = step;
+      this.#currentTaskStep = turnIndex;
       // Preserve ROI, sampled trajectories and already committed voice turns.
       if (
         currentFrame &&
@@ -2711,7 +2746,7 @@ export class LiveLoop {
         if (signal.aborted) break;
         if (!selected)
           return {
-            steps: step - 1,
+            steps: Math.max(step - 1, turnIndex > 1 ? 1 : 0),
             status: "paused",
             reason: "observation_invalidated",
           };
@@ -2721,6 +2756,7 @@ export class LiveLoop {
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
+      const continuationGoal = resolveContinuationGoal();
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
         pendingFrames.length > 0
@@ -2767,7 +2803,7 @@ export class LiveLoop {
           : undefined);
       pendingMotionSummary = undefined;
 
-      if (step === 1) {
+      if (turnIndex === 1) {
         const surfaceMode = this.#getMode();
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
@@ -2803,14 +2839,14 @@ export class LiveLoop {
           .map(toFrameDims)
           .filter((d): d is FrameDims => d !== undefined);
         const onsetAnchorNote = this.#formatActiveOnsetAnchorNote(
-          step,
+          turnIndex,
           stepTs,
           drainedNotes,
           motionSummary?.includes("Track:") === true,
         );
         userText = afterSlowTurn({
           ts: stepTs,
-          goal: effectiveGoal,
+          goal: continuationGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -2838,14 +2874,14 @@ export class LiveLoop {
           .map(toFrameDims)
           .filter((d): d is FrameDims => d !== undefined);
         const onsetAnchorNote = this.#formatActiveOnsetAnchorNote(
-          step,
+          turnIndex,
           stepTs,
           drainedNotes,
           motionSummary?.includes("Track:") === true,
         );
         userText = fastContinuationTurn({
           ts: stepTs,
-          goal: effectiveGoal,
+          goal: continuationGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -2883,7 +2919,7 @@ export class LiveLoop {
 
       const executionFrame = currentFrame;
       const scroll =
-        step === 1 &&
+        turnIndex === 1 &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
         this.#params.reflectMode === "smart" &&
@@ -2896,7 +2932,7 @@ export class LiveLoop {
       // wait and goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
-        step === 1 &&
+        turnIndex === 1 &&
         !this.#softPaused &&
         !drainedNotes.length &&
         !this.#hasPendingLiveSpeech &&
@@ -2913,7 +2949,8 @@ export class LiveLoop {
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
         handle,
-        step,
+        step: turnIndex,
+        consecutiveWaitSteps,
         taskStartedAt,
         userText,
         attachFrames: pendingFrames,
@@ -2928,15 +2965,22 @@ export class LiveLoop {
         onFirstAction,
       });
 
-      if (step === 1 && stepRes.ttftMs !== undefined) {
+      if (turnIndex === 1 && stepRes.ttftMs !== undefined) {
         firstStepTtftMs = stepRes.ttftMs;
       }
-      onStepProgress?.(step, firstStepTtftMs);
-
+      const preliminaryPureWait =
+        stepRes.results.length === 0 &&
+        stepRes.waitCount > 0 &&
+        !stepRes.sawDone &&
+        !stepRes.sawEscalate;
+      onStepProgress?.(
+        preliminaryPureWait ? Math.max(1, step - 1) : reportedSteps(),
+        firstStepTtftMs,
+      );
       if (stepRes.interrupted) {
         if (stepRes.error && !signal.aborted && !handle.interruptStatus) {
           return {
-            steps: step,
+            steps: reportedSteps(),
             ...(firstStepTtftMs !== undefined
               ? { ttftMs: firstStepTtftMs }
               : {}),
@@ -2948,7 +2992,7 @@ export class LiveLoop {
           };
         }
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: handle.interruptStatus ?? "cancelled",
           ...(handle.interruptReason !== undefined
@@ -2959,7 +3003,7 @@ export class LiveLoop {
 
       if (stepRes.fatalErrorReason !== undefined) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: stepRes.fatalErrorReason,
@@ -2968,7 +3012,7 @@ export class LiveLoop {
 
       if (stepRes.budgetExceeded) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: "budget_exceeded",
@@ -3100,7 +3144,7 @@ export class LiveLoop {
       // burning post-action settle + 400 ms waitFresh + Slow thinking reflection.
       const standaloneOpenSatisfied =
         this.#params.reflectMode === "smart" &&
-        step === 1 &&
+        turnIndex === 1 &&
         standaloneInstantGoal !== undefined &&
         (standaloneInstantGoal.verb === "open_app" ||
           standaloneInstantGoal.verb === "open_url") &&
@@ -3160,6 +3204,7 @@ export class LiveLoop {
 
       let postFrame: LiveFrame | undefined;
       let cyclePeriod = 0;
+      let screenMovedDuringAction = false;
       const slowWarnings: string[] = [];
       if (preflightSwapWarning !== undefined) {
         slowWarnings.push(preflightSwapWarning);
@@ -3170,7 +3215,7 @@ export class LiveLoop {
         if (
           (succeededGuiResults.length > 0 || stepRes.sawDone) &&
           this.#activeOnsetAnchor !== undefined &&
-          this.#activeOnsetAnchor.createdAtStep < step
+          this.#activeOnsetAnchor.createdAtStep < turnIndex
         ) {
           this.#activeOnsetAnchor = undefined;
           this.#onsetAnchorTracker.clearCurrentAnchor();
@@ -3223,7 +3268,7 @@ export class LiveLoop {
             fresh.frame.seq <= preStepLatestSeq
           ) {
             return {
-              steps: step,
+              steps: reportedSteps(),
               status: "failed",
               reason: "type_effect_unknown",
             };
@@ -3266,7 +3311,7 @@ export class LiveLoop {
             await this.#sleep(this.#params.postActionSettleMs, signal);
             if (signal.aborted) {
               return {
-                steps: step,
+                steps: reportedSteps(),
                 ...(firstStepTtftMs !== undefined
                   ? { ttftMs: firstStepTtftMs }
                   : {}),
@@ -3400,16 +3445,34 @@ export class LiveLoop {
           consecutiveNoEffectDragStarts = 0;
         }
 
+        if (
+          executionFrame !== undefined &&
+          postFrame !== undefined &&
+          !prevStale &&
+          executionFrame.secureInput !== true &&
+          postFrame.secureInput !== true
+        ) {
+          const actionLumaDiff = computeFrameLumaDiffRatio(
+            executionFrame,
+            postFrame,
+            {
+              excludePoints: [
+                executionFrame.pointerMarker,
+                postFrame.pointerMarker ?? stepRes.lastPointerLanding,
+              ],
+              excludeRadiusCells: 2,
+            },
+          );
+          if (actionLumaDiff !== undefined && actionLumaDiff >= 0.012) {
+            screenMovedDuringAction = true;
+          }
+        }
+
         if (!explicitRepeat) {
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
             .join(" | ");
           cyclePeriod = cycleWindow.push(stepSig);
-          if (cyclePeriod > 0) {
-            const msg = `Repeated GUI action cycle detected (period ${String(cyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
-            slowWarnings.push(msg);
-            nextTurnWarnings.push(msg);
-          }
         }
       } else if (!stepRes.sawDone) {
         lastLanding = undefined;
@@ -3424,7 +3487,7 @@ export class LiveLoop {
       if (scroll) {
         if (signal.aborted)
           return {
-            steps: step,
+            steps: reportedSteps(),
             status: handle.interruptStatus ?? "cancelled",
             reason: handle.interruptReason,
           };
@@ -3434,8 +3497,12 @@ export class LiveLoop {
         });
         if (!this.#goalAmendments.length && !this.#hasUrgentLiveSpeech) {
           return moved
-            ? { steps: step, status: "completed" }
-            : { steps: step, status: "paused", reason: "scroll_unconfirmed" };
+            ? { steps: reportedSteps(), status: "completed" }
+            : {
+                steps: reportedSteps(),
+                status: "paused",
+                reason: "scroll_unconfirmed",
+              };
         }
         nextTurnWarnings.push(
           "One scroll was already dispatched. Do not repeat it. Address the new user update.",
@@ -3452,19 +3519,36 @@ export class LiveLoop {
         const waitCap = motionActive
           ? this.#params.maxConsecutiveWaitStepsWithMotion
           : this.#params.maxConsecutiveWaitSteps;
-        if (motionActive && burst >= maxBurst) {
-          // Keep the burst counter from expiring while motion is actively streaming (§9.5).
-          burst = maxBurst - 1;
-        }
         if (consecutiveWaitSteps >= waitCap) {
           waitCapReached = true;
           slowWarnings.push(
             `Consecutive wait cap (${String(waitCap)}) reached.`,
           );
         }
+        const hasLiveEventStream =
+          this.#clock() - this.#lastAnyLiveEventAt <= 30_000 ||
+          Number.isFinite(this.#lastLiveFrameAt) ||
+          Number.isFinite(this.#lastLiveSpeechCueAt);
+        const passiveWaitCreditable =
+          stepRes.results.length === 0 &&
+          !stepHadError &&
+          stepRes.parseErrorCount === 0 &&
+          !waitCapReached &&
+          hasLiveEventStream &&
+          this.#params.maxPassiveWaitTurnsPerTask > 0 &&
+          passiveWaitTurns < this.#params.maxPassiveWaitTurnsPerTask;
+        if (passiveWaitCreditable) {
+          passiveWaitTurns += 1;
+          step = Math.max(0, step - 1);
+          burst = Math.max(0, burst - 1);
+        } else if (motionActive && burst >= maxBurst) {
+          // Keep the burst counter from expiring while motion is actively streaming (§9.5).
+          burst = maxBurst - 1;
+        }
       } else if (!hasGuiAction) {
         consecutiveWaitSteps = 0;
       }
+      onStepProgress?.(reportedSteps(), firstStepTtftMs);
 
       if (
         control &&
@@ -3514,11 +3598,11 @@ export class LiveLoop {
           role: control.command.exactControl?.role ?? "AXTab",
           confirmed: !!confirmed,
         });
-        if (confirmed) return { steps: step, status: "completed" };
+        if (confirmed) return { steps: reportedSteps(), status: "completed" };
         // The click may already have landed. Never replay it against the
         // original screenshot or credit a bare successful transport receipt.
         return {
-          steps: step,
+          steps: reportedSteps(),
           status: "failed",
           reason: guiResults[0]?.error ?? "control_effect_unconfirmed",
         };
@@ -3593,12 +3677,55 @@ export class LiveLoop {
       // Fast stop conditions (§9.6).
       const liveAudioStreamActive =
         this.#clock() - this.#lastLiveSpeechCueAt <= 4_500;
+      const heldWithActiveChange =
+        this.#executor.isMouseHeld === true &&
+        (hasActiveMotionAtLatest || screenMovedDuringAction);
+      const realtimeStreamActive =
+        hasActiveMotionAtLatest ||
+        liveAudioStreamActive ||
+        heldWithActiveChange;
+      if (drainedNotes.length > 0) {
+        consecutiveSuppressedCycles = 0;
+      }
+      const canSuppressCycle =
+        cyclePeriod > 0 &&
+        realtimeStreamActive &&
+        screenMovedDuringAction &&
+        consecutiveSuppressedCycles < 4;
+      if (canSuppressCycle) {
+        consecutiveSuppressedCycles += 1;
+      } else if (cyclePeriod === 0) {
+        consecutiveSuppressedCycles = 0;
+      }
+      const effectiveCyclePeriod = canSuppressCycle ? 0 : cyclePeriod;
+      if (effectiveCyclePeriod > 0) {
+        const msg = `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
+        slowWarnings.push(msg);
+        nextTurnWarnings.push(msg);
+      }
+      const suppressRealtimeHeldDone =
+        stepRes.sawDone &&
+        !stepRes.sawEscalate &&
+        !stepHadError &&
+        this.#executor.isMouseHeld === true &&
+        hasActiveMotionAtLatest &&
+        step < maxSteps &&
+        realtimePrematureDoneNudges < 2;
+      if (suppressRealtimeHeldDone) {
+        realtimePrematureDoneNudges += 1;
+        nextTurnWarnings.push(
+          "Target is still moving while mouse is held — continue tracking with `move X Y` instead of emitting `done` early.",
+        );
+      }
       if (
-        ((hasActiveMotionAtLatest && !onlyWaits) || liveAudioStreamActive) &&
+        ((hasActiveMotionAtLatest && !onlyWaits) ||
+          liveAudioStreamActive ||
+          heldWithActiveChange) &&
         !stepHadError &&
         stepRes.parseErrorCount === 0 &&
         !stepRes.sawEscalate &&
-        !stepRes.sawDone &&
+        (!stepRes.sawDone || suppressRealtimeHeldDone) &&
+        !repeatedNoEffectDrag &&
         cyclePeriod === 0 &&
         !waitCapReached &&
         burst >= maxBurst &&
@@ -3612,13 +3739,13 @@ export class LiveLoop {
       const stopFast =
         uncertainType ||
         noCommands ||
-        stepRes.sawDone ||
+        (stepRes.sawDone && !suppressRealtimeHeldDone) ||
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
-        cyclePeriod > 0 ||
+        effectiveCyclePeriod > 0 ||
         repeatedNoEffectDrag ||
         waitCapReached ||
-        (!hasGuiAction && !onlyWaits) ||
+        (!hasGuiAction && !onlyWaits && !suppressRealtimeHeldDone) ||
         burstCapReached ||
         maxStepsReached;
 
@@ -3707,7 +3834,7 @@ export class LiveLoop {
         gaveUpWithNoop ||
         bareDoneWithoutAction ||
         taskHadAnyError ||
-        cyclePeriod > 0 ||
+        effectiveCyclePeriod > 0 ||
         repeatedNoEffectDrag ||
         waitCapReached ||
         burstCapReached ||
@@ -3724,7 +3851,7 @@ export class LiveLoop {
           continue;
         }
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "completed",
         };
@@ -3812,7 +3939,7 @@ export class LiveLoop {
       // so a budget rejection never leaks a running recorder coroutine or listener.
       if (!this.#tokenBudgetGuard.checkBudget().allowed) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "failed",
           reason: "budget_exceeded",
@@ -3880,7 +4007,7 @@ export class LiveLoop {
             : undefined;
         slowRes = await this.#slowGear.reflect({
           goal: resolveEffectiveGoal(),
-          step,
+          step: reportedSteps(),
           maxSteps,
           executed: burstExecutedAccumulator,
           ...(slowPostFrame !== undefined ? { postFrame: slowPostFrame } : {}),
@@ -3896,7 +4023,7 @@ export class LiveLoop {
       } catch (err) {
         if (signal.aborted || handle.interruptStatus) {
           return {
-            steps: step,
+            steps: reportedSteps(),
             ...(firstStepTtftMs !== undefined
               ? { ttftMs: firstStepTtftMs }
               : {}),
@@ -3908,7 +4035,7 @@ export class LiveLoop {
         }
         if (err instanceof TokenBudgetExceededError) {
           return {
-            steps: step,
+            steps: reportedSteps(),
             ...(firstStepTtftMs !== undefined
               ? { ttftMs: firstStepTtftMs }
               : {}),
@@ -3937,7 +4064,7 @@ export class LiveLoop {
 
       if (signal.aborted) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: handle.interruptStatus ?? "cancelled",
           ...(handle.interruptReason !== undefined
@@ -3949,7 +4076,7 @@ export class LiveLoop {
       if (!slowRes || reflection.signal.aborted) {
         this.#logger?.info("skydive.live.slow_superseded", {
           taskId: handle.taskId,
-          step,
+          step: turnIndex,
         });
         const newest = thinkFrames.at(-1);
         pendingFrames = newest && !newest.secureInput ? [newest] : [];
@@ -3960,18 +4087,19 @@ export class LiveLoop {
       this.#emit({
         type: "slow_decision",
         taskId: handle.taskId,
-        step,
+        step: turnIndex,
         elapsedMs: slowRes.elapsedMs,
         decision: slowRes.decision,
       });
       this.#logger?.info("skydive.live.slow_decision", {
         taskId: handle.taskId,
-        step,
+        step: turnIndex,
         elapsedMs: slowRes.elapsedMs,
         decision: slowRes.decision,
       });
 
       burstExecutedAccumulator.length = 0;
+      consecutiveSuppressedCycles = 0;
 
       const buildReplyCommand = (
         replyText: string | undefined,
@@ -4013,7 +4141,7 @@ export class LiveLoop {
           );
           if (rescued.budgetExceeded) {
             return {
-              steps: step,
+              steps: reportedSteps(),
               ...(firstStepTtftMs !== undefined
                 ? { ttftMs: firstStepTtftMs }
                 : {}),
@@ -4072,7 +4200,7 @@ export class LiveLoop {
             type: "command.dispatched",
             taskId: handle.taskId,
             command: leadingSay,
-            step,
+            step: turnIndex,
           });
           if (reflectSignal.aborted) continue;
           const sayRes = await this.#executor.execute(
@@ -4083,7 +4211,7 @@ export class LiveLoop {
           if (!sayRes.preempted) {
             this.#recordActionFinished(sayRes.finishedAt);
           }
-          this.#history.recordActionResult(step, sayRes);
+          this.#history.recordActionResult(turnIndex, sayRes);
           this.#emit({
             type: "command.result",
             taskId: handle.taskId,
@@ -4093,7 +4221,7 @@ export class LiveLoop {
         if (handle.pendingIntent) await waitForIntent();
         if (reflectSignal.aborted) continue;
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: slowRes.decision.taskCompleted ? "completed" : "paused",
         };
@@ -4101,7 +4229,7 @@ export class LiveLoop {
 
       if (step >= maxSteps) {
         return {
-          steps: step,
+          steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: "max_steps",
         };
@@ -4143,7 +4271,7 @@ export class LiveLoop {
 
     if (signal.aborted) {
       return {
-        steps: step,
+        steps: reportedSteps(),
         ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
         status: handle.interruptStatus ?? "cancelled",
         ...(handle.interruptReason !== undefined
@@ -4153,7 +4281,7 @@ export class LiveLoop {
     }
 
     return {
-      steps: step,
+      steps: reportedSteps(),
       ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
       status: "max_steps",
     };
@@ -4182,6 +4310,7 @@ export class LiveLoop {
   async #runFastStep(input: {
     readonly handle: ActiveRunHandle;
     readonly step: number;
+    readonly consecutiveWaitSteps?: number;
     readonly taskStartedAt: number;
     readonly userText: string;
     readonly attachFrames: readonly LiveFrame[];
@@ -4235,6 +4364,15 @@ export class LiveLoop {
       this.#ledger.appendUser(userText, images, input.appendOptions);
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+      }
+      if (
+        !this.#isRemote() &&
+        this.#params.fastRedundantImageStripThreshold > 0
+      ) {
+        this.#ledger.pruneRedundantMotionAndWaitImages(
+          this.#params.fastRedundantImageStripThreshold,
+          this.#params.fastRedundantImageKeepTurns,
+        );
       }
       if (!this.#isRemote() && this.#params.fastImageStripThreshold > 0) {
         const stats = this.#ledger.stats();
@@ -4529,16 +4667,20 @@ export class LiveLoop {
                 input.taskStartedAt,
                 signal,
                 queue.length > 0 || isOverlayPacing,
+                input.consecutiveWaitSteps ?? 0,
               );
               const waitEnd = this.#clock();
               if (!signal.aborted) {
                 waitCount += 1;
                 executedLinesForInterrupt.push(cmd.raw);
+                const observedWaitMs = Math.round(waitEnd - waitStart);
                 executedInfos.push({
                   raw:
                     reqMs > this.#params.waitMaxMs
-                      ? `${cmd.raw} (clamped ${String(this.#params.waitMaxMs)}ms, observed ${String(Math.round(waitEnd - waitStart))}ms)`
-                      : cmd.raw,
+                      ? `${cmd.raw} (clamped ${String(this.#params.waitMaxMs)}ms, observed ${String(observedWaitMs)}ms)`
+                      : observedWaitMs > this.#params.waitMaxMs
+                        ? `${cmd.raw} (event-extended, observed ${String(observedWaitMs)}ms)`
+                        : cmd.raw,
                   ok: true,
                   at: waitEnd,
                 });
@@ -6172,6 +6314,7 @@ export class LiveLoop {
     taskStartedAt: number,
     signal: AbortSignal,
     hasQueuedFollowUps = false,
+    consecutiveWaitSteps = 0,
   ): Promise<void> {
     // If unread urgent live speech arrived before `wait` started (or unread
     // soft speech arrived before a standalone polling `wait`), wake in 0 ms.
@@ -6202,24 +6345,59 @@ export class LiveLoop {
         (this.#lastLiveFrameAt >= taskStartedAt &&
           now - this.#lastLiveFrameAt <= streamActiveWindow);
 
+      const hasHeldInput =
+        (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true ||
+        (this.#executor as { isMouseHeld?: boolean }).isMouseHeld === true;
+      const passiveAudioStreamActive =
+        now - this.#lastPassiveAudioCueAt <= 4_500;
+      const hasLiveEventStream =
+        now - this.#lastAnyLiveEventAt <= 30_000 ||
+        Number.isFinite(this.#lastLiveFrameAt) ||
+        Number.isFinite(this.#lastLiveSpeechCueAt);
+
       if (alreadyStreaming) {
-        const effectiveObserveMs =
-          this.#liveFrames.length >= 2
-            ? Math.min(280, this.#params.waitStreamingObserveMs)
-            : this.#params.waitStreamingObserveMs >= 500
-              ? Math.max(this.#params.waitStreamingObserveMs, 1200)
-              : this.#params.waitStreamingObserveMs;
+        const baseObserveMs = this.#params.waitStreamingObserveMs;
+        const effectiveObserveMs = hasHeldInput
+          ? Math.min(280, baseObserveMs)
+          : passiveAudioStreamActive
+            ? baseObserveMs >= 500
+              ? Math.max(
+                  baseObserveMs,
+                  this.#params.waitAudioStreamingObserveMs,
+                )
+              : baseObserveMs
+            : this.#liveFrames.length >= 2
+              ? Math.min(280, baseObserveMs)
+              : baseObserveMs >= 500
+                ? Math.max(baseObserveMs, 1200)
+                : baseObserveMs;
         const observeMs = Math.min(clampedMs, effectiveObserveMs);
         await this.#sleepUntilWake(observeMs, signal, true);
         return;
       }
 
       const started = this.#clock();
-      const wakeReason = await this.#sleepUntilWake(clampedMs, signal, false);
+      const seqBeforeWait = this.#frames.latest()?.seq;
+      let wakeReason = await this.#sleepUntilWake(clampedMs, signal, false);
+      const canExtendIdleWait =
+        !signal.aborted &&
+        !hasHeldInput &&
+        wakeReason === "timeout" &&
+        hasLiveEventStream &&
+        consecutiveWaitSteps >= 1 &&
+        this.#frames.latest()?.seq === seqBeforeWait &&
+        this.#params.waitEventMaxIdleMs > clampedMs;
+      if (canExtendIdleWait) {
+        const extraIdleMs = this.#params.waitEventMaxIdleMs - clampedMs;
+        wakeReason = await this.#sleepUntilWake(extraIdleMs, signal, false);
+      }
       if (signal.aborted || wakeReason !== "frame") return;
 
       const elapsed = Math.max(0, this.#clock() - started);
-      const remaining = Math.max(0, clampedMs - elapsed);
+      const effectiveBudget = canExtendIdleWait
+        ? Math.max(clampedMs, this.#params.waitEventMaxIdleMs)
+        : clampedMs;
+      const remaining = Math.max(0, effectiveBudget - elapsed);
       const coalesceMs = Math.min(remaining, this.#params.waitFrameCoalesceMs);
       if (coalesceMs > 0) {
         await this.#sleepUntilWake(coalesceMs, signal, true);

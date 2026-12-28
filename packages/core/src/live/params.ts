@@ -31,6 +31,12 @@ export interface LiveParams {
   readonly fastImageStripThreshold: number;
   /** Local endpoints (active Fast turns): recent unpinned image-bearing turns kept after batch pruning (`K3`). */
   readonly fastImageKeepTurns: number;
+  /** Local endpoints (active Fast turns): batch-prune redundant intermediate motion/wait-only screenshots once more than this many accumulate (0 disables). */
+  readonly fastRedundantImageStripThreshold: number;
+  /** Local endpoints (active Fast turns): recent unpinned image-bearing turns shielded from redundant motion/wait pruning. */
+  readonly fastRedundantImageKeepTurns: number;
+  /** Slow gear: maximum recent unpinned images attached in Slow's non-mutating visual view (0 disables, sending all ledger images). */
+  readonly slowMaxRecentImages: number;
   /** Local endpoints (idle rollover): prune old images once more than this many are attached. */
   readonly localImageStripThreshold: number;
   /** Local endpoints: recent unpinned image-bearing turns kept after pruning. */
@@ -76,6 +82,12 @@ export interface LiveParams {
   readonly waitFrameCoalesceMs: number;
   /** When frames already stream, `wait` observes at most this long. */
   readonly waitStreamingObserveMs: number;
+  /** When live audio cues are active and no input is held, let polling waits sleep quietly up to this long and wake in 0ms on the next audio/speech event. */
+  readonly waitAudioStreamingObserveMs: number;
+  /** Maximum total wall-clock wait (ms) for event-driven local idle-wait coalescing when zero frame/speech events occur (0 disables). */
+  readonly waitEventMaxIdleMs: number;
+  /** Maximum event-driven passive `wait`-only turns per task excluded from decision step / burst caps (0 disables). */
+  readonly maxPassiveWaitTurnsPerTask: number;
   readonly maxConsecutiveWaitSteps: number;
   readonly maxConsecutiveWaitStepsWithMotion: number;
 
@@ -117,6 +129,9 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   imageTokenEstimate: T.imageTokenEstimate,
   fastImageStripThreshold: 128,
   fastImageKeepTurns: 16,
+  fastRedundantImageStripThreshold: 0,
+  fastRedundantImageKeepTurns: 4,
+  slowMaxRecentImages: 6,
   localImageStripThreshold: 8,
   localImageKeepTurns: 4,
   remoteImageStripThreshold: 12,
@@ -153,6 +168,9 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   waitMaxMs: 2500,
   waitFrameCoalesceMs: 180,
   waitStreamingObserveMs: 550,
+  waitAudioStreamingObserveMs: 1800,
+  waitEventMaxIdleMs: 6000,
+  maxPassiveWaitTurnsPerTask: 10,
   maxConsecutiveWaitSteps: 8,
   maxConsecutiveWaitStepsWithMotion: 8,
 

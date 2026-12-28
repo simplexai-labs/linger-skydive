@@ -169,6 +169,75 @@ export function estimateLiveImageTokens(
   return fallbackTokens;
 }
 
+export interface SlowViewProjection {
+  readonly messages: ChatMessage[];
+  readonly omittedImages: number;
+  readonly compactedTextTurns: number;
+  readonly estimatedTokens: number;
+}
+
+const SLOW_VIEW_BOILERPLATE_PREFIXES = [
+  "[GEAR:",
+  "[MODE:",
+  "Active surface mode:",
+  "Screen:",
+  "Check the red crosshair on the newest frame first:",
+  "Emit EXACTLY ONE",
+  "Emit exactly",
+  "Emit at most ONE",
+  "Output raw DSL lines only",
+] as const;
+
+function compactHistoricalFastTurnTextForSlowView(text: string): string {
+  const kept: string[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (
+      trimmed.startsWith("Goal:") &&
+      !trimmed.includes("Live user updates:")
+    ) {
+      continue;
+    }
+    if (
+      SLOW_VIEW_BOILERPLATE_PREFIXES.some((prefix) =>
+        trimmed.startsWith(prefix),
+      )
+    ) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.length > 0 ? kept.join("\n") : text;
+}
+
+const WAIT_ONLY_ASSISTANT_LINE_RE =
+  /^(?:wait|sleep)\s+\d+(?:\.\d+)?\s*(?:ms|s)?(?:\s*#.*)?$/i;
+
+function isWaitOnlyAssistantText(text: string): boolean {
+  let sawWait = false;
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (WAIT_ONLY_ASSISTANT_LINE_RE.test(trimmed)) {
+      sawWait = true;
+      continue;
+    }
+    return false;
+  }
+  return sawWait;
+}
+
+function isCleanWaitAssistantTurn(turn: Turn | undefined): boolean {
+  return (
+    turn !== undefined &&
+    turn.role === "assistant" &&
+    turn.tag !== "interrupted" &&
+    turn.tag !== "synthetic" &&
+    isWaitOnlyAssistantText(turn.text)
+  );
+}
+
 function toWire(
   role: "user" | "assistant",
   text: string,
@@ -351,6 +420,136 @@ export class LiveLedger {
   }
 
   /**
+   * Read-only, non-mutating visual projection for Slow Gear reflection.
+   * Preserves Message 0, 100% of text turns, all pinned frames (Turn 0), and
+   * up to `maxRecentImages` newest unpinned images while omitting older dead
+   * screenshots from the wire copy ONLY — leaving `this.#turns`, `turn.wire`,
+   * and Fast Gear's KV prefix cache (`prefixEpoch`) completely untouched.
+   */
+  messagesForSlowView(options?: {
+    readonly maxRecentImages?: number;
+    readonly preserveFromTurnIndex?: number;
+  }): SlowViewProjection {
+    const maxRecentImages = Math.max(
+      0,
+      Math.floor(options?.maxRecentImages ?? this.#params.slowMaxRecentImages),
+    );
+    if (maxRecentImages <= 0) {
+      return {
+        messages: this.messages(),
+        omittedImages: 0,
+        compactedTextTurns: 0,
+        estimatedTokens: this.estimateTokens(),
+      };
+    }
+
+    // Freeze the historical projection boundary before the active Slow
+    // reflection turn (`preserveFromTurnIndex`) so every active `postFrame`
+    // and tool-round image (`roi_zoom` / `recall_history`) stays attached AND
+    // the Slow historical prefix stays byte-identical across multi-round tool loops.
+    const preserveFrom =
+      options?.preserveFromTurnIndex !== undefined &&
+      Number.isFinite(options.preserveFromTurnIndex)
+        ? Math.min(
+            this.#turns.length,
+            Math.max(0, Math.floor(options.preserveFromTurnIndex)),
+          )
+        : this.#turns.length;
+
+    const keepMask: boolean[][] = this.#turns.map((t) =>
+      new Array<boolean>(t.images.length).fill(false),
+    );
+    for (let i = preserveFrom; i < this.#turns.length; i += 1) {
+      keepMask[i]?.fill(true);
+    }
+
+    let keptUnpinned = 0;
+    for (let i = preserveFrom - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      const mask = keepMask[i];
+      if (!turn || !mask || turn.images.length === 0) continue;
+      if (turn.pinned) {
+        mask.fill(true);
+        continue;
+      }
+      for (let j = turn.images.length - 1; j >= 0; j -= 1) {
+        if (keptUnpinned < maxRecentImages) {
+          mask[j] = true;
+          keptUnpinned += 1;
+        }
+      }
+    }
+
+    // Only compact repeated historical Fast boilerplate text when the Slow view
+    // is already projecting past `maxRecentImages` (i.e. at least one older
+    // unpinned image is omitted). Short tasks (<= maxRecentImages) keep a 100%
+    // byte-identical Fast->Slow wire prefix (spec §16.1 case 2).
+    let hasOmittedHistoryImages = false;
+    for (let i = 0; i < preserveFrom; i += 1) {
+      const turn = this.#turns[i];
+      const mask = keepMask[i];
+      if (turn && mask && turn.images.length > 0 && !mask.every(Boolean)) {
+        hasOmittedHistoryImages = true;
+        break;
+      }
+    }
+
+    const out: ChatMessage[] = [this.#systemWire];
+    let omittedImages = 0;
+    let compactedTextTurns = 0;
+    let estimatedTokens = estimateLiveTextTokens(this.#systemPrompt);
+
+    for (let i = 0; i < this.#turns.length; i += 1) {
+      const turn = this.#turns[i];
+      const mask = keepMask[i];
+      if (!turn || !mask) continue;
+      const shouldCompactBoilerplate =
+        hasOmittedHistoryImages &&
+        i > 0 &&
+        i < preserveFrom &&
+        turn.role === "user" &&
+        !turn.pinned &&
+        (turn.tag === "fast_continuation" || turn.tag === "after_slow");
+      const baseText = shouldCompactBoilerplate
+        ? compactHistoricalFastTurnTextForSlowView(turn.text)
+        : turn.text;
+      const textCompacted = baseText !== turn.text;
+      if (textCompacted) {
+        compactedTextTurns += 1;
+      }
+
+      if (!textCompacted && (turn.images.length === 0 || mask.every(Boolean))) {
+        out.push(this.#wireOf(turn));
+        estimatedTokens += this.#turnTokens(turn);
+        continue;
+      }
+      const keptImgs: LedgerImage[] = [];
+      const omittedSeqs: string[] = [];
+      for (let j = 0; j < turn.images.length; j += 1) {
+        const img = turn.images[j];
+        if (!img) continue;
+        if (mask[j]) {
+          keptImgs.push(img);
+        } else {
+          omittedSeqs.push(String(img.seq));
+          omittedImages += 1;
+        }
+      }
+      const omittedNote =
+        omittedSeqs.length > 0
+          ? `${baseText}\n[screenshot seq=${omittedSeqs.join(",")} omitted; use recall_history if needed]`
+          : baseText;
+      out.push(toWire(turn.role, omittedNote, keptImgs));
+      estimatedTokens += estimateLiveTextTokens(omittedNote);
+      for (const img of keptImgs) {
+        estimatedTokens += this.#estimateImageTokens(img);
+      }
+    }
+
+    return { messages: out, omittedImages, compactedTextTurns, estimatedTokens };
+  }
+
+  /**
    * Returns the wire messages for the active call, re-incorporating any pending
    * ephemeral user turn (`#pending`) if one is currently open.
    */
@@ -527,6 +726,97 @@ export class LiveLedger {
       );
     }
     return false;
+  }
+
+  /**
+   * Hysteresis batch pruner for low-value redundant screenshots in active local
+   * Fast turns: targets ONLY (1) intermediate frames of older multi-frame
+   * motion bursts (`images.slice(0, -1)`), and (2) all frames of older pure
+   * `wait`-only turns — leaving pinned Turn 0, single-frame post-action
+   * milestone turns, and the `keepRecentTurns` newest image-bearing turns
+   * completely intact. Fires in one clean batch only when eligible redundant
+   * images exceed `threshold`, preserving KV prefix cache stability between
+   * batch prunes while keeping real-time / long-horizon context compact.
+   */
+  pruneRedundantMotionAndWaitImages(
+    threshold = this.#params.fastRedundantImageStripThreshold,
+    keepRecentTurns = this.#params.fastRedundantImageKeepTurns,
+  ): number {
+    if (threshold <= 0) return 0;
+    const protectedTurns = new Set<number>();
+    let keptRecent = 0;
+    for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      if (turn.pinned) {
+        protectedTurns.add(i);
+        continue;
+      }
+      if (keptRecent < keepRecentTurns) {
+        protectedTurns.add(i);
+        keptRecent += 1;
+      }
+    }
+
+    let eligibleRedundant = 0;
+    const plan: Array<{
+      readonly index: number;
+      readonly dropAll: boolean;
+    }> = [];
+    for (let i = 0; i < this.#turns.length; i += 1) {
+      if (protectedTurns.has(i)) continue;
+      const turn = this.#turns[i];
+      if (!turn || turn.role !== "user" || turn.images.length === 0) continue;
+      const prev = this.#turns[i - 1];
+      const next = this.#turns[i + 1];
+      const isTaskOpening =
+        turn.tag === "first_task" || turn.tag === "new_task";
+      const isIntermediatePollingWait =
+        !isTaskOpening &&
+        isCleanWaitAssistantTurn(prev) &&
+        isCleanWaitAssistantTurn(next);
+      if (isIntermediatePollingWait) {
+        eligibleRedundant += turn.images.length;
+        plan.push({ index: i, dropAll: true });
+      } else if (
+        next?.role === "assistant" &&
+        turn.tag !== "slow_tool_recall" &&
+        turn.images.length > 1
+      ) {
+        eligibleRedundant += turn.images.length - 1;
+        plan.push({ index: i, dropAll: false });
+      }
+    }
+
+    if (eligibleRedundant <= threshold) return 0;
+
+    let stripped = 0;
+    for (const item of plan) {
+      const turn = this.#turns[item.index];
+      if (!turn || turn.images.length === 0) continue;
+      if (item.dropAll) {
+        const seqs = turn.images.map((img) => String(img.seq)).join(",");
+        turn.text = `${turn.text}\n[wait screenshot seq=${seqs} archived]`;
+        stripped += turn.images.length;
+        turn.images = [];
+        turn.wire = undefined;
+      } else if (turn.images.length > 1) {
+        const dropped = turn.images.slice(0, -1);
+        const keptLast = turn.images[turn.images.length - 1]!;
+        const seqs = dropped.map((img) => String(img.seq)).join(",");
+        turn.text = `${turn.text}\n[intermediate motion seq=${seqs} archived]`;
+        stripped += dropped.length;
+        turn.images = [keptLast];
+        turn.wire = undefined;
+      }
+    }
+
+    if (stripped > 0) {
+      this.#prefixEpoch += 1;
+      this.#clearCalibration();
+      this.#needsPrefill = true;
+    }
+    return stripped;
   }
 
   /**
