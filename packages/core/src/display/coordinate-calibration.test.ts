@@ -1,6 +1,11 @@
 import { inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { parseHostProvisionPayload } from "../host-bridge/host-ipc.js";
+import {
+  applyHostProvisionPayload,
+  parseHostProvisionPayload,
+} from "../host-bridge/host-ipc.js";
+import { parseLiveLine } from "../live/grammar.js";
+import type { LiveSkydiveHost } from "../live/host.js";
 import { LineParser } from "../parser/line-parser.js";
 import { resolveEffectiveCoordinateSpace } from "./composition.js";
 import {
@@ -18,9 +23,9 @@ import {
 describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", () => {
   it("builds a compact valid 1920x1080 PNG with the red target at (1536, 864)", () => {
     const png = buildCoordinateCalibrationPng();
-    expect(png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(
-      true,
-    );
+    expect(
+      png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+    ).toBe(true);
     expect(png.byteLength).toBeLessThan(15_000);
     // IHDR starts at byte 8 (len=4, type=4, data=13)
     expect(png.subarray(12, 16).toString("ascii")).toBe("IHDR");
@@ -33,7 +38,9 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
     expect(png.subarray(idatStart + 4, idatStart + 8).toString("ascii")).toBe(
       "IDAT",
     );
-    const raw = inflateSync(png.subarray(idatStart + 8, idatStart + 8 + idatLen));
+    const raw = inflateSync(
+      png.subarray(idatStart + 8, idatStart + 8 + idatLen),
+    );
     const stride = 1 + CALIBRATION_IMAGE_WIDTH * 3;
     const pixelAt = (x: number, y: number): [number, number, number] => {
       const off = y * stride + 1 + x * 3;
@@ -46,6 +53,11 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
 
     const dataUrl = buildCoordinateCalibrationPngDataUrl();
     expect(dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+
+    // Defensive copy: mutating returned bytes must not corrupt subsequent calls.
+    png[0] = 0x00;
+    const png2 = buildCoordinateCalibrationPng();
+    expect(png2[0]).toBe(137);
   });
 
   it("extracts and classifies norm1000 vs pixel coordinates cleanly", () => {
@@ -58,6 +70,19 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
     expect(
       extractCalibrationPoint("Image size 1920 1080, center at 800, 800"),
     ).toEqual([800, 800]);
+    // Strips inline <think> reasoning and ignores leading [0, 1000] range mentions.
+    expect(
+      extractCalibrationPoint(
+        "<think>In 1920x1080 pixels the square is at 1536, 864; in 0..1000 space it is 800, 800.</think>\n800 800",
+      ),
+    ).toEqual([800, 800]);
+    expect(extractCalibrationPoint("In [0, 1000] space: 800 800")).toEqual([
+      800, 800,
+    ]);
+    // Linear-time safety against adversarial whitespace input (no O(N^2) ReDoS).
+    const t0 = performance.now();
+    expect(extractCalibrationPoint(`1${" ".repeat(40_000)}a`)).toBeUndefined();
+    expect(performance.now() - t0).toBeLessThan(50);
     expect(
       resolveEffectiveCoordinateSpace(
         "auto",
@@ -144,19 +169,117 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
       ),
     ).toBe("pixels");
 
-    // 3. Network failure degrades cleanly without throwing
+    // 3. Preserves query strings on Azure-style baseUrl, rejects non-HTTP schemes / invalid endpoints, and redacts apiKey from errors.
+    let capturedAzureUrl = "";
+    const azureRes = await probeModelCoordinateSpace({
+      baseUrl:
+        "https://res.openai.azure.com/openai/deployments/vlm?api-version=2024-10-21",
+      model: "vlm",
+      apiKey: "super-secret-token\r\n",
+      fetchFn: async (input) => {
+        capturedAzureUrl =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "800 800" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(capturedAzureUrl).toBe(
+      "https://res.openai.azure.com/openai/deployments/vlm/chat/completions?api-version=2024-10-21",
+    );
+    expect(azureRes.coordinateSpace).toBe("norm1000");
+
+    const badScheme = await probeModelCoordinateSpace({
+      baseUrl: "file:///etc/passwd",
+      model: "vlm",
+    });
+    expect(badScheme.coordinateSpace).toBeUndefined();
+    expect(badScheme.error).toContain("Unsupported calibration URL scheme");
+
+    const badEndpoint = await probeModelCoordinateSpace({
+      baseUrl: "https://example.invalid/v1",
+      endpoint: "//evil.example/steal",
+      model: "vlm",
+    });
+    expect(badEndpoint.coordinateSpace).toBeUndefined();
+    expect(badEndpoint.error).toContain("Invalid calibration endpoint path");
+
+    // 4. Network failure degrades cleanly without throwing and redacts secrets.
     const errRes = await probeModelCoordinateSpace({
       baseUrl: "https://example.invalid/v1",
       model: "broken-vlm",
+      apiKey: "sk-secret-calibration-key",
       fetchFn: async () => {
-        throw new Error("ECONNREFUSED");
+        throw new Error(
+          "ECONNREFUSED with sk-secret-calibration-key and ?api_key=leak123",
+        );
       },
     });
     expect(errRes.coordinateSpace).toBeUndefined();
     expect(errRes.error).toContain("ECONNREFUSED");
+    expect(errRes.error).not.toContain("sk-secret-calibration-key");
+    expect(errRes.error).not.toContain("leak123");
   });
 
-  it("unwraps native point tags outside quotes in LineParser while preserving quoted text", () => {
+  it("unwraps native point tags in both LiveLineParser (parseLiveLine) and LineParser while preserving quoted & string-verb text", () => {
+    // 1. Live Fast-gear parser (`parseLiveLine` in grammar.ts)
+    const liveFullwidth = parseLiveLine(
+      "click <｜point｜>[[602,707]]<｜/point｜>",
+    );
+    expect(liveFullwidth.type).toBe("command");
+    if (liveFullwidth.type === "command") {
+      expect(liveFullwidth.command.verb).toBe("click");
+      expect(liveFullwidth.command.args.x).toBe(602);
+      expect(liveFullwidth.command.args.y).toBe(707);
+    }
+
+    const liveAscii = parseLiveLine("click <|point|>[[602, 707]]<|/point|>");
+    expect(liveAscii.type).toBe("command");
+    if (liveAscii.type === "command") {
+      expect(liveAscii.command.verb).toBe("click");
+      expect(liveAscii.command.args.x).toBe(602);
+      expect(liveAscii.command.args.y).toBe(707);
+    }
+
+    const liveQuoted = parseLiveLine(
+      'type "<｜point｜>[[602,707]]<｜/point｜>"',
+    );
+    expect(liveQuoted.type).toBe("command");
+    if (liveQuoted.type === "command") {
+      expect(liveQuoted.command.verb).toBe("type");
+      expect(liveQuoted.command.args.text).toBe(
+        "<｜point｜>[[602,707]]<｜/point｜>",
+      );
+    }
+
+    const liveTypographicQuoted = parseLiveLine(
+      "say \u201C<｜point｜>[[602,707]]<｜/point｜>\u201D",
+    );
+    expect(liveTypographicQuoted.type).toBe("command");
+    if (liveTypographicQuoted.type === "command") {
+      expect(liveTypographicQuoted.command.verb).toBe("say");
+      expect(liveTypographicQuoted.command.args.text).toBe(
+        "<｜point｜>[[602,707]]<｜/point｜>",
+      );
+    }
+
+    const liveUnquotedType = parseLiveLine(
+      "type <｜point｜>[[602,707]]<｜/point｜>",
+    );
+    expect(liveUnquotedType.type).toBe("command");
+    if (liveUnquotedType.type === "command") {
+      expect(liveUnquotedType.command.verb).toBe("type");
+      expect(liveUnquotedType.command.args.text).toBe(
+        "<｜point｜>[[602,707]]<｜/point｜>",
+      );
+    }
+
+    // 2. Legacy LineParser
     const parser = new LineParser({ coordinateSpace: "norm1000" });
     const clickOutcome = parser.parseLine(
       "click <｜point｜>[[602,707]]<｜/point｜>",
@@ -167,7 +290,9 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
       expect(clickOutcome.command.targetPoint).toEqual([602, 707]);
     }
 
-    const asciiOutcome = parser.parseLine("move <|point|>[[120, 340]]</|point|>");
+    const asciiOutcome = parser.parseLine(
+      "move <|point|>[[120, 340]]</|point|>",
+    );
     expect(asciiOutcome.ok).toBe(true);
     if (asciiOutcome.ok) {
       expect(asciiOutcome.command.verb).toBe("move");
@@ -180,11 +305,24 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
     expect(quotedOutcome.ok).toBe(true);
     if (quotedOutcome.ok) {
       expect(quotedOutcome.command.verb).toBe("type");
-      expect(quotedOutcome.command.text).toBe("<｜point｜>[[602,707]]<｜/point｜>");
+      expect(quotedOutcome.command.text).toBe(
+        "<｜point｜>[[602,707]]<｜/point｜>",
+      );
+    }
+
+    const typographicOutcome = parser.parseLine(
+      "say \u201C<｜point｜>[[602,707]]<｜/point｜>\u201D",
+    );
+    expect(typographicOutcome.ok).toBe(true);
+    if (typographicOutcome.ok) {
+      expect(typographicOutcome.command.verb).toBe("say");
+      expect(typographicOutcome.command.text).toBe(
+        "<｜point｜>[[602,707]]<｜/point｜>",
+      );
     }
   });
 
-  it("parses optional calibrated coordinateSpace on host provision payload", () => {
+  it("parses optional coordinateSpace and resets to auto when reconfiguring to a model without coordinateSpace", async () => {
     const parsed = parseHostProvisionPayload({
       schemaVersion: 1,
       storageDir: "/tmp/skydive-coord-test",
@@ -203,5 +341,37 @@ describe("coordinate-space auto-calibration and safe BYOK defaults (WHI-2009)", 
       },
     });
     expect(parsed.visionModel?.coordinateSpace).toBe("norm1000");
+
+    const updatedSettings: Record<string, string> = {};
+    const fakeEngine = {
+      updateSetting: (key: string, value: string) => {
+        updatedSettings[key] = value;
+      },
+      setIdleCaptureHibernateMs: () => {},
+      reconfigureModelAdapter: async () => {},
+      reconfigureVoice: async () => {},
+    } as unknown as LiveSkydiveHost;
+
+    await applyHostProvisionPayload(fakeEngine, {
+      ...parsed,
+      visionModel: {
+        ...parsed.visionModel!,
+        coordinateSpace: "pixels",
+      },
+    });
+    expect(updatedSettings.coordinateSpace).toBe("pixels");
+
+    // Reconfiguring to a model without coordinateSpace must reset back to "auto".
+    await applyHostProvisionPayload(fakeEngine, {
+      ...parsed,
+      visionModel: {
+        source: "local-downloaded",
+        provider: "openai-compatible",
+        baseUrl: "http://127.0.0.1:18426/v1",
+        model: "qwen4-35b-a3b",
+        supportsVision: true,
+      },
+    });
+    expect(updatedSettings.coordinateSpace).toBe("auto");
   });
 });

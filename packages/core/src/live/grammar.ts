@@ -477,6 +477,76 @@ function stripStrayThinkCloseOutsideQuotes(line: string): string {
   return line.slice(match.index + match[0].length);
 }
 
+const NATIVE_POINT_TAG_RE =
+  /<[|\uFF5C]point[|\uFF5C]>\s*(?:[[({]+\s*)?(-?\d+(?:\.\d+)?)(?:\s*,\s*|\s+)(-?\d+(?:\.\d+)?)(?:\s*[\])}]+)?\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/gi;
+
+/**
+ * Unwraps model-native point tags (e.g. DeepSeek `<|point|>[[602,707]]<|/point|>`)
+ * outside quoted strings and unquoted string-argument verbs (`type`/`say`/`done`/
+ * `escalate`) into plain `x y` coordinates so live Fast-gear actions parse cleanly.
+ */
+function unwrapNativePointTagsOutsideQuotes(src: string): string {
+  if (!/point/i.test(src) || !src.includes("<")) return src;
+  const headMatch = /^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+(.*))?$/.exec(src);
+  if (headMatch?.[1]) {
+    const verb = resolveVerb(headMatch[1]);
+    const rest = headMatch[2] ?? "";
+    if (
+      verb &&
+      STRING_ARG_VERBS.has(verb) &&
+      rest.length > 0 &&
+      !startsWithQuotedOrKeyedArg(rest)
+    ) {
+      return src;
+    }
+  }
+
+  const normQuotes = normalizeQuotes(src);
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+  const flushPlain = (end: number): void => {
+    if (end <= plainStart) return;
+    out += src.slice(plainStart, end).replace(NATIVE_POINT_TAG_RE, "$1 $2");
+  };
+
+  while (i < src.length) {
+    const ch = normQuotes[i]!;
+    if (ch === '"') {
+      flushPlain(i);
+      const quoteStart = i;
+      i += 1;
+      while (i < src.length) {
+        if (normQuotes[i] === "\\" && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (normQuotes[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += src.slice(quoteStart, i);
+      plainStart = i;
+      continue;
+    }
+    if (ch === "'" && isSingleQuoteOpenBoundary(normQuotes, i)) {
+      const close = findClosingSingleQuote(normQuotes, i);
+      if (close !== -1) {
+        flushPlain(i);
+        out += src.slice(i, close + 1);
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  flushPlain(src.length);
+  return out;
+}
+
 /**
  * Strips presentation noise from one raw line. Returns `undefined` when the
  * line carries nothing executable (blank, fence marker, bare tag).
@@ -519,6 +589,8 @@ export function normalizeLiveLine(rawLine: string): string | undefined {
     }
     if (line === before) break;
   }
+  if (!line) return undefined;
+  line = unwrapNativePointTagsOutsideQuotes(line).trim();
   if (!line) return undefined;
   // Normalize function-call style like `click(500, 300)` when the callee is a known verb.
   const fnMatch = FUNC_CALL_VERB_RE.exec(line);
@@ -1076,18 +1148,28 @@ function parseVerbArgs(
       };
       const normalizeSnap = (raw: string | undefined): string | undefined => {
         if (!raw) return undefined;
-        const key = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        const key = raw
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, "_");
         return SNAP_POSITION_ALIASES[key];
       };
       const normalizeDir = (raw: string | undefined): string | undefined => {
         if (!raw) return undefined;
         const key = raw.trim().toLowerCase();
-        if (key === "left" || key === "right" || key === "up" || key === "down") {
+        if (
+          key === "left" ||
+          key === "right" ||
+          key === "up" ||
+          key === "down"
+        ) {
           return key;
         }
         return undefined;
       };
-      const joinTrailingApp = (tokens: readonly Token[]): string | undefined => {
+      const joinTrailingApp = (
+        tokens: readonly Token[],
+      ): string | undefined => {
         const joined = tokens
           .map((t) => t.text.trim())
           .filter(Boolean)
@@ -1102,7 +1184,7 @@ function parseVerbArgs(
       if (rawFirst === "snap" || bareSnap !== undefined) {
         const posToken =
           rawFirst === "snap"
-            ? positionalRaw[1]?.text ?? optMap.get("position")?.text
+            ? (positionalRaw[1]?.text ?? optMap.get("position")?.text)
             : rawFirst;
         const position = normalizeSnap(posToken);
         if (!position) throw new ArgError("invalid_window_position");
@@ -1115,7 +1197,11 @@ function parseVerbArgs(
         return { kind: "gui", args };
       }
 
-      if (rawFirst === "scale" || rawFirst === "shrink" || rawFirst === "grow") {
+      if (
+        rawFirst === "scale" ||
+        rawFirst === "shrink" ||
+        rawFirst === "grow"
+      ) {
         const rest = positionalRaw.slice(1);
         let idx = 0;
         const parseScaleNum = (tok: Token | undefined): number | undefined => {
@@ -1168,7 +1254,9 @@ function parseVerbArgs(
       if (rawFirst === "nudge" || rawFirst === "move") {
         const rest = positionalRaw.slice(1);
         const dir = normalizeDir(
-          rest[0]?.text ?? optMap.get("direction")?.text ?? optMap.get("dir")?.text,
+          rest[0]?.text ??
+            optMap.get("direction")?.text ??
+            optMap.get("dir")?.text,
         );
         if (!dir) throw new ArgError("invalid_window_direction");
         let idx = rest[0] ? 1 : 0;
@@ -1196,7 +1284,11 @@ function parseVerbArgs(
         return { kind: "gui", args };
       }
 
-      if (rawFirst === "rect" || rawFirst === "bounds" || rawFirst === "resize") {
+      if (
+        rawFirst === "rect" ||
+        rawFirst === "bounds" ||
+        rawFirst === "resize"
+      ) {
         const rest = positionalRaw.slice(1);
         const numTokens: Token[] = [];
         let appStartIdx = rest.length;

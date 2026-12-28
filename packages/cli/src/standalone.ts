@@ -28,8 +28,10 @@ import {
   buildProvisionVoiceConfig,
   closeAllCodexAppServers,
   createSafeBashRunner,
+  probeModelCoordinateSpace,
   startHostIpcServer,
   startSettingsSocket,
+  type SkydiveCoordinateSpace,
   type SkydiveHostProvisionPayload,
   type SkydiveHostProvisionSpeech,
   type SkydiveLogger,
@@ -134,6 +136,7 @@ export interface StandaloneConfig {
     readonly baseUrl: string;
     readonly model: string;
     readonly apiKey: string;
+    readonly coordinateSpace?: SkydiveCoordinateSpace;
   };
   readonly voice: {
     readonly backend: StandaloneVoiceBackend;
@@ -183,6 +186,11 @@ export function createDefaultStandaloneConfig(
       baseUrl: overrides.vision?.baseUrl ?? "",
       model: overrides.vision?.model ?? "",
       apiKey: overrides.vision?.apiKey ?? "",
+      ...(overrides.vision?.coordinateSpace === "auto" ||
+      overrides.vision?.coordinateSpace === "pixels" ||
+      overrides.vision?.coordinateSpace === "norm1000"
+        ? { coordinateSpace: overrides.vision.coordinateSpace }
+        : {}),
     },
     voice: {
       backend: overrides.voice?.backend ?? "local-live",
@@ -608,6 +616,9 @@ export function buildStandaloneProvision(options: {
               baseUrl: config.vision.baseUrl,
               model: config.vision.model,
               ...(config.vision.apiKey ? { apiKey: config.vision.apiKey } : {}),
+              ...(config.vision.coordinateSpace
+                ? { coordinateSpace: config.vision.coordinateSpace }
+                : {}),
             },
           }
         : {}),
@@ -661,6 +672,9 @@ export function buildStandaloneProvision(options: {
             model,
             ...(visionApiKey ? { apiKey: visionApiKey } : {}),
             supportsVision: true,
+            ...(config.vision.coordinateSpace
+              ? { coordinateSpace: config.vision.coordinateSpace }
+              : {}),
           },
         }
       : {}),
@@ -837,9 +851,40 @@ async function promptInteractiveConfig(
       if (k) geminiApiKey = k;
     }
 
+    let coordinateSpace: SkydiveCoordinateSpace | undefined =
+      current.vision.coordinateSpace;
+    if (provider === "openai-compatible" && baseUrl && model) {
+      process.stderr.write("  正在执行 1-Shot 坐标系自动标定...\n");
+      const probe = await probeModelCoordinateSpace({
+        baseUrl,
+        model,
+        ...(apiKey ? { apiKey } : {}),
+        timeoutMs: 10_000,
+      });
+      if (probe.coordinateSpace) {
+        coordinateSpace = probe.coordinateSpace;
+        process.stderr.write(
+          `  坐标系自动标定成功: ${probe.coordinateSpace} (${String(probe.elapsedMs)}ms)\n`,
+        );
+      } else {
+        coordinateSpace = "auto";
+        process.stderr.write(
+          `  坐标系自动标定未命中（${probe.error ?? "unclassified"}），使用 auto 默认策略。\n`,
+        );
+      }
+    } else if (provider === "anthropic") {
+      coordinateSpace = "pixels";
+    }
+
     return {
       ...current,
-      vision: { provider, baseUrl, model, apiKey },
+      vision: {
+        provider,
+        baseUrl,
+        model,
+        apiKey,
+        ...(coordinateSpace ? { coordinateSpace } : {}),
+      },
       voice: {
         ...current.voice,
         backend,
@@ -958,7 +1003,10 @@ export async function runStandalone(
   if (logFilePath) {
     try {
       mkdirSync(path.dirname(logFilePath), { recursive: true, mode: 0o700 });
-      if (existsSync(logFilePath) && statSync(logFilePath).size > 10 * 1024 * 1024) {
+      if (
+        existsSync(logFilePath) &&
+        statSync(logFilePath).size > 10 * 1024 * 1024
+      ) {
         renameSync(logFilePath, `${logFilePath}.1`);
       }
     } catch {
@@ -1160,6 +1208,9 @@ export async function runStandalone(
       modelName: provision.visionModel?.model ?? "unconfigured",
       baseUrl: provision.visionModel?.baseUrl ?? "",
       supportsVision: true,
+      ...(provision.visionModel?.coordinateSpace
+        ? { coordinateSpace: provision.visionModel.coordinateSpace }
+        : {}),
     },
     settings: {
       mode: provision.preferences.mode,
@@ -1174,6 +1225,9 @@ export async function runStandalone(
             modelName: provision.visionModel.model,
             baseUrl: provision.visionModel.baseUrl,
             supportsVision: true,
+            ...(provision.visionModel.coordinateSpace
+              ? { coordinateSpace: provision.visionModel.coordinateSpace }
+              : {}),
           }
         : {}),
     },
@@ -1252,6 +1306,10 @@ export async function runStandalone(
             engine.updateSetting("provider", provision.visionModel.provider);
             engine.updateSetting("modelName", provision.visionModel.model);
             engine.updateSetting("baseUrl", provision.visionModel.baseUrl);
+            engine.updateSetting(
+              "coordinateSpace",
+              provision.visionModel.coordinateSpace ?? "auto",
+            );
           }
           await engine.reconfigureModelAdapter();
           await engine.reconfigureVoice(buildProvisionVoiceConfig(provision));

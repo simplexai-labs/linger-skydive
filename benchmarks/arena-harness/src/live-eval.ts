@@ -538,9 +538,15 @@ export function resolveVlmEndpointConfig(
     env.OPENAI_API_KEY?.trim() ||
     "";
 
+  const inheritsByokCoordinateSpace =
+    (!input.baseUrl?.trim() ||
+      input.baseUrl.trim() === byok?.base_url?.trim()) &&
+    (!input.model?.trim() || input.model.trim() === byok?.model_id?.trim());
   const rawCoordSpace = (
     input.coordinateSpace ??
-    (typeof byok?.coordinate_space === "string" ? byok.coordinate_space : "")
+    (inheritsByokCoordinateSpace && typeof byok?.coordinate_space === "string"
+      ? byok.coordinate_space
+      : "")
   )
     .trim()
     .toLowerCase();

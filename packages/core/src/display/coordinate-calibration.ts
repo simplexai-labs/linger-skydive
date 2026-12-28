@@ -2,8 +2,8 @@
  * Zero-dependency 1-shot coordinate-space auto-calibration for BYOK VLMs.
  *
  * Generates a compact (~4 KB) deterministic 1920x1080 PNG containing a single
- * high-contrast red square centered at pixel `(1536, 864)` — which maps to
- * `(800, 800)` in normalized `0..1000` space. Because the horizontal target
+ * high-contrast 121x121 red square centered at pixel `(1536, 864)` — which maps
+ * to `(800, 800)` in normalized `0..1000` space. Because the horizontal target
  * regions `[700..900]` (norm1000) and `[1376..1696]` (pixels) are disjoint by
  * 476+ units, a single neutral vision probe reliably classifies any unknown or
  * custom-aliased VLM without maintaining a hardcoded model-name allowlist.
@@ -18,6 +18,7 @@ export const CALIBRATION_TARGET_NORM1000: readonly [number, number] = [
   800, 800,
 ];
 const CALIBRATION_SQUARE_HALF_SIZE = 60;
+const MAX_CALIBRATION_TEXT_LEN = 8192;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -53,57 +54,57 @@ let cachedCalibrationPng: Buffer | undefined;
 let cachedCalibrationDataUrl: string | undefined;
 
 /**
- * Returns the deterministic 1920x1080 calibration PNG bytes (white canvas with
- * a 120x120 solid red `#E61919` square centered at `(1536, 864)`).
+ * Returns a fresh copy of the deterministic 1920x1080 calibration PNG bytes
+ * (white canvas with a 121x121 solid red `#E61919` square centered at `(1536, 864)`).
  */
 export function buildCoordinateCalibrationPng(): Buffer {
-  if (cachedCalibrationPng) return cachedCalibrationPng;
+  if (!cachedCalibrationPng) {
+    const width = CALIBRATION_IMAGE_WIDTH;
+    const height = CALIBRATION_IMAGE_HEIGHT;
+    const [cx, cy] = CALIBRATION_TARGET_PIXELS;
+    const xMin = cx - CALIBRATION_SQUARE_HALF_SIZE;
+    const xMax = cx + CALIBRATION_SQUARE_HALF_SIZE;
+    const yMin = cy - CALIBRATION_SQUARE_HALF_SIZE;
+    const yMax = cy + CALIBRATION_SQUARE_HALF_SIZE;
 
-  const width = CALIBRATION_IMAGE_WIDTH;
-  const height = CALIBRATION_IMAGE_HEIGHT;
-  const [cx, cy] = CALIBRATION_TARGET_PIXELS;
-  const xMin = cx - CALIBRATION_SQUARE_HALF_SIZE;
-  const xMax = cx + CALIBRATION_SQUARE_HALF_SIZE;
-  const yMin = cy - CALIBRATION_SQUARE_HALF_SIZE;
-  const yMax = cy + CALIBRATION_SQUARE_HALF_SIZE;
+    // 1 filter byte + 3 RGB bytes per pixel per scanline.
+    const stride = 1 + width * 3;
+    const whiteRow = Buffer.alloc(stride, 0xff);
+    whiteRow[0] = 0; // PNG filter type: None
 
-  // 1 filter byte + 3 RGB bytes per pixel per scanline.
-  const stride = 1 + width * 3;
-  const whiteRow = Buffer.alloc(stride, 0xff);
-  whiteRow[0] = 0; // PNG filter type: None
+    const squareRow = Buffer.from(whiteRow);
+    for (let x = xMin; x <= xMax; x += 1) {
+      const offset = 1 + x * 3;
+      squareRow[offset] = 0xe6;
+      squareRow[offset + 1] = 0x19;
+      squareRow[offset + 2] = 0x19;
+    }
 
-  const squareRow = Buffer.from(whiteRow);
-  for (let x = xMin; x <= xMax; x += 1) {
-    const offset = 1 + x * 3;
-    squareRow[offset] = 0xe6;
-    squareRow[offset + 1] = 0x19;
-    squareRow[offset + 2] = 0x19;
+    const raw = Buffer.allocUnsafe(stride * height);
+    for (let y = 0; y < height; y += 1) {
+      const src = y >= yMin && y <= yMax ? squareRow : whiteRow;
+      src.copy(raw, y * stride);
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: Truecolor RGB
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
+
+    const idat = deflateSync(raw, { level: 6 });
+    const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    cachedCalibrationPng = Buffer.concat([
+      signature,
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", idat),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
   }
-
-  const raw = Buffer.allocUnsafe(stride * height);
-  for (let y = 0; y < height; y += 1) {
-    const src = y >= yMin && y <= yMax ? squareRow : whiteRow;
-    src.copy(raw, y * stride);
-  }
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // color type: Truecolor RGB
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-
-  const idat = deflateSync(raw, { level: 6 });
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  cachedCalibrationPng = Buffer.concat([
-    signature,
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
-  return cachedCalibrationPng;
+  return Buffer.from(cachedCalibrationPng);
 }
 
 /**
@@ -116,40 +117,61 @@ export function buildCoordinateCalibrationPngDataUrl(): string {
   return cachedCalibrationDataUrl;
 }
 
-const POINT_TAG_RE =
-  /<[|\uFF5C]point[|\uFF5C]>\s*\[+\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]+\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/i;
+const THINK_BLOCK_RE =
+  /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
+const THINK_OPEN_TAIL_RE = /<(?:think|thinking|reasoning)>[\s\S]*$/i;
+const POINT_TAG_GLOBAL_RE =
+  /<[|\uFF5C]point[|\uFF5C]>\s*(?:[[({]+\s*)?(-?\d+(?:\.\d+)?)(?:\s*,\s*|\s+)(-?\d+(?:\.\d+)?)(?:\s*[\])}]+)?\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/gi;
+// Linear-time separator: `(?:\s*,\s*|\s+)` avoids nested `\s*` + `\s+` backtracking.
 const PAIR_GLOBAL_RE =
-  /(?:^|[^\d.-])(\d+(?:\.\d+)?)\s*(?:,\s*|\s+)(\d+(?:\.\d+)?)(?=$|[^\d.])/g;
+  /(?:^|[^\d.-])(\d+(?:\.\d+)?)(?:\s*,\s*|\s+)(\d+(?:\.\d+)?)(?=$|[^\d.])/g;
 
 /**
  * Extracts a single `(x, y)` numeric coordinate pair from a calibration reply
  * (supporting bare `x y`, `click x y`, `[x, y]`, `(x, y)`, and native point
- * tags such as `<|point|>[[800,800]]<|/point|>`), ignoring echoed `1920 1080`
- * image dimensions if the model repeats them before the target coordinate.
+ * tags such as `<|point|>[[800,800]]<|/point|>`). Strips inline `<think>`
+ * blocks, caps untrusted input length to guarantee linear-time matching, and
+ * prefers the last pair matching a valid calibration target box over leading
+ * image-dimension (`1920 1080`) or range (`0 1000`) mentions.
  */
 export function extractCalibrationPoint(
   rawText: string,
 ): readonly [number, number] | undefined {
-  const trimmed = rawText.trim();
-  if (!trimmed) return undefined;
-  const tagMatch = POINT_TAG_RE.exec(trimmed);
-  if (tagMatch?.[1] !== undefined && tagMatch[2] !== undefined) {
+  const bounded = rawText.slice(0, MAX_CALIBRATION_TEXT_LEN);
+  const cleaned = bounded
+    .replace(THINK_BLOCK_RE, " ")
+    .replace(THINK_OPEN_TAIL_RE, " ")
+    .trim();
+  if (!cleaned) return undefined;
+
+  let lastTaggedMatch: readonly [number, number] | undefined;
+  for (const tagMatch of cleaned.matchAll(POINT_TAG_GLOBAL_RE)) {
     const x = Number(tagMatch[1]);
     const y = Number(tagMatch[2]);
-    if (Number.isFinite(x) && Number.isFinite(y)) return [x, y];
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      lastTaggedMatch = [x, y];
+    }
   }
-  let fallback: readonly [number, number] | undefined;
-  for (const match of trimmed.matchAll(PAIR_GLOBAL_RE)) {
+  if (lastTaggedMatch) return lastTaggedMatch;
+
+  let lastClassified: readonly [number, number] | undefined;
+  let lastNonDimension: readonly [number, number] | undefined;
+  let dimensionFallback: readonly [number, number] | undefined;
+
+  for (const match of cleaned.matchAll(PAIR_GLOBAL_RE)) {
     const x = Number(match[1]);
     const y = Number(match[2]);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
     if (x === CALIBRATION_IMAGE_WIDTH && y === CALIBRATION_IMAGE_HEIGHT) {
-      fallback ??= [x, y];
+      dimensionFallback = [x, y];
       continue;
     }
-    return [x, y];
+    lastNonDimension = [x, y];
+    if (classifyCalibratedCoordinatePoint(x, y) !== undefined) {
+      lastClassified = [x, y];
+    }
   }
-  return fallback;
+  return lastClassified ?? lastNonDimension ?? dimensionFallback;
 }
 
 /**
@@ -194,13 +216,41 @@ export interface ProbeCoordinateSpaceResult {
 }
 
 function resolveProbeEndpointUrl(baseUrl: string, endpoint?: string): string {
-  const trimmedBase = baseUrl.trim().replace(/\/+$/, "");
-  const suffix = (endpoint?.trim() || "/chat/completions").replace(
-    /^\/?/,
-    "/",
+  const parsed = new URL(baseUrl.trim());
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported calibration URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Calibration URL must not embed credentials");
+  }
+  const rawSuffix = endpoint?.trim() || "/chat/completions";
+  if (
+    !rawSuffix.startsWith("/") ||
+    rawSuffix.startsWith("//") ||
+    /[?#\s\\]/.test(rawSuffix) ||
+    rawSuffix.length > 256
+  ) {
+    throw new Error("Invalid calibration endpoint path");
+  }
+  const suffix = rawSuffix.replace(/\/+$/, "") || "/chat/completions";
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = basePath.endsWith(suffix)
+    ? basePath
+    : `${basePath}${suffix}`;
+  return parsed.toString();
+}
+
+function sanitizeProbeError(message: string, apiKey?: string): string {
+  let out = message;
+  const trimmedKey = apiKey?.replace(/[\r\n]+/g, "").trim();
+  if (trimmedKey) {
+    out = out.split(trimmedKey).join("[REDACTED]");
+  }
+  out = out.replace(
+    /([?&](?:api[_-]?key|key|token|access_token|secret)=)[^&\s]+/gi,
+    "$1[REDACTED]",
   );
-  if (trimmedBase.endsWith(suffix)) return trimmedBase;
-  return `${trimmedBase}${suffix}`;
+  return out;
 }
 
 function extractChatCompletionText(payload: unknown): string {
@@ -239,25 +289,40 @@ function extractChatCompletionText(payload: unknown): string {
  * 1920x1080 calibration image to empirically determine whether the model
  * natively outputs `norm1000` (`0..1000`) or raw `pixels` coordinates.
  *
- * Never throws: network, timeout, HTTP, or parse errors return `{ elapsedMs, error }`.
+ * Never throws: network, URL validation, timeout, HTTP, or parse errors return
+ * `{ elapsedMs, error }` with credentials redacted.
  */
 export async function probeModelCoordinateSpace(
   options: ProbeCoordinateSpaceOptions,
 ): Promise<ProbeCoordinateSpaceResult> {
   const startedAt = Date.now();
   const fetchFn = options.fetchFn ?? fetch;
-  const url = resolveProbeEndpointUrl(options.baseUrl, options.endpoint);
+  const cleanApiKey = options.apiKey?.replace(/[\r\n]+/g, "").trim();
+
+  let url: string;
+  try {
+    url = resolveProbeEndpointUrl(options.baseUrl, options.endpoint);
+  } catch (err) {
+    return {
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      error: sanitizeProbeError(
+        err instanceof Error ? err.message : String(err),
+        cleanApiKey,
+      ),
+    };
+  }
+
   const timeoutMs = Math.max(500, options.timeoutMs ?? 15_000);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-  if (options.apiKey?.trim()) {
-    headers.Authorization = `Bearer ${options.apiKey.trim()}`;
+  if (cleanApiKey) {
+    headers.Authorization = `Bearer ${cleanApiKey}`;
   }
 
   const baseBody = {
     model: options.model.trim(),
-    max_tokens: 32,
+    max_tokens: 128,
     temperature: 0,
     messages: [
       {
@@ -303,13 +368,16 @@ export async function probeModelCoordinateSpace(
       response = await send(baseBody);
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       return {
         elapsedMs: Math.max(0, Date.now() - startedAt),
         error: `HTTP ${String(response.status)}`,
       };
     }
     const json: unknown = await response.json();
-    const rawText = extractChatCompletionText(json).trim();
+    const rawText = extractChatCompletionText(json)
+      .slice(0, MAX_CALIBRATION_TEXT_LEN)
+      .trim();
     const rawPoint = extractCalibrationPoint(rawText);
     const coordinateSpace = rawPoint
       ? classifyCalibratedCoordinatePoint(rawPoint[0], rawPoint[1])
@@ -323,7 +391,10 @@ export async function probeModelCoordinateSpace(
   } catch (err) {
     return {
       elapsedMs: Math.max(0, Date.now() - startedAt),
-      error: err instanceof Error ? err.message : String(err),
+      error: sanitizeProbeError(
+        err instanceof Error ? err.message : String(err),
+        cleanApiKey,
+      ),
     };
   } finally {
     clearTimeout(timer);

@@ -133,6 +133,7 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
         baseUrl: "http://127.0.0.1:8000/v1",
         model: "qwen4-vision",
         apiKey: "my-byok-secret",
+        coordinateSpace: "pixels",
       },
       voice: {
         backend: "xai-live",
@@ -149,6 +150,7 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
     saveStandaloneConfig(cfg, cfgPath);
     const loaded = loadStandaloneConfig(cfgPath);
     expect(loaded.vision.apiKey).toBe("my-byok-secret");
+    expect(loaded.vision.coordinateSpace).toBe("pixels");
 
     const xaiPayload = buildStandaloneProvision({
       sourceMode: "standalone",
@@ -156,6 +158,7 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
       env: {},
       storageDir: path.join(dir, "storage"),
     });
+    expect(xaiPayload.visionModel?.coordinateSpace).toBe("pixels");
     const xaiVoice = buildProvisionVoiceConfig(xaiPayload);
     expect(xaiVoice.voiceMode).toBe("xai-live");
     expect(xaiVoice.xaiConfig?.apiKey).toBe("xai-secret-key");
@@ -177,7 +180,9 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
     const dir = makeTempDir("skydive-win-standalone-");
     const fakeHelper = path.join(dir, "skydive-helper.exe");
     writeFileSync(fakeHelper, "MZ", "utf8");
-    expect(autoDiscoverWinCompanionExe({}, "darwin", [fakeHelper])).toBeUndefined();
+    expect(
+      autoDiscoverWinCompanionExe({}, "darwin", [fakeHelper]),
+    ).toBeUndefined();
     expect(
       autoDiscoverWinCompanionExe({ SKYDIVE_WIN_HELPER: fakeHelper }, "win32"),
     ).toBe(fakeHelper);

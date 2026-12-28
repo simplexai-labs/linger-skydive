@@ -193,15 +193,6 @@ function preprocessLine(rawLine: string): string {
       "",
     )
     .trim();
-  // Unwrap native point tags (e.g. DeepSeek `<|point|>[[x,y]]<|/point|>`) outside
-  // quoted strings into plain `x y` coordinates (using unicode escape for U+FF5C).
-  line = line
-    .replace(
-      /"(?:[^"\\]|\\.)*"|<[|\uFF5C]point[|\uFF5C]>\s*\[+\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]+\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/gi,
-      (token, x?: string, y?: string) =>
-        token.startsWith('"') ? token : `${x ?? ""} ${y ?? ""}`,
-    )
-    .trim();
   // Strip leading list markers like "- ", "* ", "1. ", "2) ".
   line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
   // Strip wrapping inline code backticks when the entire line is wrapped.
@@ -210,9 +201,20 @@ function preprocessLine(rawLine: string): string {
   }
   // Typographic quotes inside a string belong to the user. Rewriting those
   // can corrupt typed text and even turn a verified completion into a retry.
+  // Normalize typographic quotes BEFORE unwrapping native point tags so
+  // typographic-quoted strings like `say “<|point|>[[602,707]]<|/point|>”` stay intact.
   line = line.replace(/"(?:[^"\\]|\\.)*"|[\u201C\u201D]/g, (token) =>
     token.startsWith('"') ? token : '"',
   );
+  // Unwrap native point tags (e.g. DeepSeek `<|point|>[[x,y]]<|/point|>`) outside
+  // quoted strings into plain `x y` coordinates (using unicode escape for U+FF5C).
+  line = line
+    .replace(
+      /"(?:[^"\\]|\\.)*"|<[|\uFF5C]point[|\uFF5C]>\s*(?:[[({]+\s*)?(-?\d+(?:\.\d+)?)(?:\s*,\s*|\s+)(-?\d+(?:\.\d+)?)(?:\s*[\])}]+)?\s*<(?:\/[|\uFF5C]|[|\uFF5C]\/)point[|\uFF5C]>/gi,
+      (token, x?: string, y?: string) =>
+        token.startsWith('"') ? token : `${x ?? ""} ${y ?? ""}`,
+    )
+    .trim();
   // Strip trailing inline `# comment` outside quotes while preserving `#N` and `#RRGGBB`.
   line = stripTrailingInlineComment(line);
   // Convert call-style syntax `verb(arg1, arg2)` into `verb arg1 arg2`.

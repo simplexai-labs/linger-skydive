@@ -522,12 +522,10 @@ export async function applyHostProvisionPayload(
       "supportsVision",
       String(payload.visionModel.supportsVision),
     );
-    if (payload.visionModel.coordinateSpace !== undefined) {
-      engine.updateSetting(
-        "coordinateSpace",
-        payload.visionModel.coordinateSpace,
-      );
-    }
+    engine.updateSetting(
+      "coordinateSpace",
+      payload.visionModel.coordinateSpace ?? "auto",
+    );
   }
   await engine.reconfigureModelAdapter();
   await engine.reconfigureVoice(buildProvisionVoiceConfig(payload));

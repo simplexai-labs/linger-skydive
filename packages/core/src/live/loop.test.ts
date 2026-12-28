@@ -1917,10 +1917,10 @@ describe("LiveLoop & SlowGear", () => {
 
   it("passes completedMonotonicMs to waitFresh, skips redundant postActionSettleMs sleep, and serializes #runInstantClear in #activeRun", async () => {
     const clock = new FakeClock();
-    const monotonicFrameSource = new FakeFrameSource(
-      clock,
-      { ...makeFrame(1, clock.now), captureMonotonicMs: 50_000 },
-    );
+    const monotonicFrameSource = new FakeFrameSource(clock, {
+      ...makeFrame(1, clock.now),
+      captureMonotonicMs: 50_000,
+    });
     const executor = new FakeExecutor(clock);
     executor.onExecute = (cmd) => {
       if (cmd.verb === "click") {
@@ -2079,8 +2079,7 @@ describe("LiveLoop & SlowGear", () => {
       },
       async completeSlow() {
         return {
-          content:
-            '{"goal_met": true, "keep_running": false, "next_plan": ""}',
+          content: '{"goal_met": true, "keep_running": false, "next_plan": ""}',
           elapsedMs: 1,
         };
       },
@@ -2105,10 +2104,7 @@ describe("LiveLoop & SlowGear", () => {
 
     // 2) TokenBudgetGuard terminates cleanly with `failed` (`budget_exceeded`).
     const budgetModel = new FakeModel();
-    budgetModel.enqueueFast(
-      ["click 10 10\n"],
-      ["click 20 20\n"],
-    );
+    budgetModel.enqueueFast(["click 10 10\n"], ["click 20 20\n"]);
     const guard = new TokenBudgetGuard({
       taskTokenBudget: 150,
       dailyTokenBudget: 10_000,
@@ -2180,8 +2176,7 @@ describe("LiveLoop & SlowGear", () => {
       },
       async completeSlow() {
         return {
-          content:
-            '{"goal_met": true, "keep_running": false, "next_plan": ""}',
+          content: '{"goal_met": true, "keep_running": false, "next_plan": ""}',
           elapsedMs: 1,
         };
       },
@@ -2198,20 +2193,36 @@ describe("LiveLoop & SlowGear", () => {
       sleep: fastSleep(clock),
     });
     overflowLoop.ledger.appendUser("Old turn 1", [
-      { seq: 91, ts: clock.now, width: 100, height: 100, dataUrl: "data:image/jpeg;base64,AAA" },
+      {
+        seq: 91,
+        ts: clock.now,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,AAA",
+      },
     ]);
     overflowLoop.ledger.appendAssistant("click 1 1");
     overflowLoop.ledger.appendUser("Old turn 2", [
-      { seq: 92, ts: clock.now, width: 100, height: 100, dataUrl: "data:image/jpeg;base64,BBB" },
+      {
+        seq: 92,
+        ts: clock.now,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,BBB",
+      },
     ]);
     overflowLoop.ledger.appendAssistant("click 2 2");
 
     const overflowRes = await overflowLoop.submitTask("Recover from 400");
     expect(overflowRes.status).toBe("completed");
     expect(overflowAttempts).toBe(2);
-    expect(seenCompactedMessages.some((m) =>
-      typeof m.content === "string" && m.content.includes("Compacted earlier timeline"),
-    )).toBe(true);
+    expect(
+      seenCompactedMessages.some(
+        (m) =>
+          typeof m.content === "string" &&
+          m.content.includes("Compacted earlier timeline"),
+      ),
+    ).toBe(true);
     await overflowLoop.close();
   });
 });
