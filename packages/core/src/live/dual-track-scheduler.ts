@@ -21,10 +21,18 @@ import {
   type DesktopActuatorLease,
 } from "../protocol/contracts.js";
 import type { AccountDatabase } from "../storage/account-database.js";
+import {
+  PlaywrightBackgroundWorkerPool,
+  createPtcBackgroundWorkerExecutor,
+  type PlaywrightBackgroundPageSummary,
+  type PlaywrightBackgroundWorkerPoolOptions,
+  type PtcBackgroundWorkerExecutorOptions,
+} from "./background-workers.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveLoop, type LiveLoopOptions } from "./loop.js";
 import type { LiveModelCallMetrics, SkydivePriority } from "./model-client.js";
 import type { LiveTargetOs } from "./prompts.js";
+import type { PtcExecutionResult, PtcRuntimeOptions } from "./ptc-runtime.js";
 import type {
   LiveActionResult,
   LiveClock,
@@ -82,6 +90,34 @@ export interface DualTrackTaskResult {
     LiveLoop["ledger"]["messages"]
   >[number][];
   readonly metrics: DualTrackSessionMetrics;
+  readonly pageSummary?: PlaywrightBackgroundPageSummary;
+  readonly actionLog?: readonly string[];
+  readonly ptcResults?: readonly PtcExecutionResult[];
+}
+
+export interface PlaywrightBackgroundTaskInput {
+  readonly prompt: string;
+  readonly sessionId?: string;
+  readonly initialUrl?: string;
+  readonly initialHtml?: string;
+  readonly viewport?: { readonly width: number; readonly height: number };
+  readonly coordinateSpace?: "norm1000" | "pixels";
+  readonly os?: LiveTargetOs;
+  readonly systemPrompt?: string;
+  readonly customInstructions?: string;
+  readonly loopOptions?: Partial<LiveLoopOptions>;
+}
+
+export interface PtcBackgroundTaskInput {
+  readonly prompt: string;
+  readonly sessionId?: string;
+  readonly initialCode?: string;
+  readonly ptcOptions?: Partial<PtcRuntimeOptions>;
+  readonly executorOptions?: Omit<PtcBackgroundWorkerExecutorOptions, "clock">;
+  readonly os?: LiveTargetOs;
+  readonly systemPrompt?: string;
+  readonly customInstructions?: string;
+  readonly loopOptions?: Partial<LiveLoopOptions>;
 }
 
 export interface ForegroundTaskInput {
@@ -122,6 +158,8 @@ export interface DualTrackSchedulerOptions {
   readonly leaseManager?: DesktopActuatorLeaseManager;
   readonly accountDb?: AccountDatabase;
   readonly maxBackgroundWorkers?: number;
+  readonly playwrightPool?: PlaywrightBackgroundWorkerPool;
+  readonly playwrightPoolOptions?: PlaywrightBackgroundWorkerPoolOptions;
   readonly os?: LiveTargetOs;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
@@ -149,9 +187,10 @@ interface SessionTrackRecord {
     lease: DesktopActuatorLease;
     executor: LiveExecutor;
   };
-  /** Mutable background executor binding updated when reusing a sessionId. */
+  /** Mutable background executor & frames bindings updated when reusing a sessionId. */
   backgroundBinding?: {
     executor: LiveExecutor;
+    frames: LiveFrameSource;
     allowVirtualGui: boolean;
   };
   active: boolean;
@@ -168,7 +207,7 @@ interface SessionTrackRecord {
 
 interface QueuedBackgroundJob {
   readonly sessionId: string;
-  readonly input: BackgroundWorkerTaskInput;
+  readonly run: () => Promise<DualTrackTaskResult>;
   readonly resolve: (result: DualTrackTaskResult) => void;
   readonly reject: (err: unknown) => void;
 }
@@ -206,6 +245,8 @@ export class DualTrackScheduler {
   readonly #defaultOs: LiveTargetOs | undefined;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
+  #playwrightPool: PlaywrightBackgroundWorkerPool | undefined;
+  #ownsPlaywrightPool = false;
 
   readonly #sessions = new Map<string, SessionTrackRecord>();
   readonly #activeBackgroundIds = new Set<string>();
@@ -217,6 +258,7 @@ export class DualTrackScheduler {
   #foregroundLease: DesktopActuatorLease | undefined;
   #foregroundChain: Promise<void> = Promise.resolve();
   #foregroundActiveCount = 0;
+  #stopController = new AbortController();
   #closed = false;
 
   constructor(options: DualTrackSchedulerOptions) {
@@ -234,6 +276,21 @@ export class DualTrackScheduler {
     this.#defaultOs = options.os;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
+    if (options.playwrightPool) {
+      this.#playwrightPool = options.playwrightPool;
+      this.#ownsPlaywrightPool = false;
+    } else if (options.playwrightPoolOptions) {
+      this.#playwrightPool = new PlaywrightBackgroundWorkerPool({
+        clock: this.#clock,
+        logger: this.#logger,
+        ...options.playwrightPoolOptions,
+      });
+      this.#ownsPlaywrightPool = true;
+    }
+  }
+
+  get playwrightPool(): PlaywrightBackgroundWorkerPool | undefined {
+    return this.#playwrightPool;
   }
 
   get leaseManager(): DesktopActuatorLeaseManager {
@@ -612,7 +669,42 @@ export class DualTrackScheduler {
     return new Promise<DualTrackTaskResult>((resolve, reject) => {
       this.#backgroundQueue.push({
         sessionId,
-        input: normalizedInput,
+        run: () => this.#executeBackgroundTask(normalizedInput),
+        resolve,
+        reject,
+      });
+    });
+  }
+
+  #scheduleBackgroundJob(
+    sessionId: string,
+    run: () => Promise<DualTrackTaskResult>,
+  ): Promise<DualTrackTaskResult> {
+    if (this.#closed) {
+      return Promise.reject(new Error("DualTrackScheduler is closed"));
+    }
+    this.#knownBackgroundIds.add(sessionId);
+    if (
+      this.#activeBackgroundIds.size < this.#maxBackgroundWorkers &&
+      !this.#activeBackgroundIds.has(sessionId) &&
+      !this.#backgroundQueue.some((q) => q.sessionId === sessionId)
+    ) {
+      this.#activeBackgroundIds.add(sessionId);
+      return run().finally(() => {
+        this.#activeBackgroundIds.delete(sessionId);
+        this.#drainBackgroundQueue();
+      });
+    }
+    return new Promise<DualTrackTaskResult>((resolve, reject) => {
+      this.#backgroundQueue.push({
+        sessionId,
+        run: () => {
+          this.#activeBackgroundIds.add(sessionId);
+          return run().finally(() => {
+            this.#activeBackgroundIds.delete(sessionId);
+            this.#drainBackgroundQueue();
+          });
+        },
         resolve,
         reject,
       });
@@ -625,7 +717,161 @@ export class DualTrackScheduler {
     return Promise.all(inputs.map((item) => this.submitBackgroundTask(item)));
   }
 
+  /**
+   * Executes a background task inside an isolated headless Playwright
+   * `BrowserContext`/`Page` from the scheduler's worker pool. Never acquires
+   * physical desktop locks and sends `X-Skydive-Priority: background`.
+   */
+  async submitPlaywrightBackgroundTask(
+    input: PlaywrightBackgroundTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    if (this.#closed) {
+      throw new Error("DualTrackScheduler is closed");
+    }
+    if (!this.#playwrightPool) {
+      this.#playwrightPool = new PlaywrightBackgroundWorkerPool({
+        maxContexts: this.#maxBackgroundWorkers,
+        clock: this.#clock,
+        logger: this.#logger,
+      });
+      this.#ownsPlaywrightPool = true;
+    }
+    const pool = this.#playwrightPool;
+    const sessionId =
+      input.sessionId?.trim() || `bg_playwright_${randomUUID().slice(0, 10)}`;
+    if (
+      sessionId === this.#foregroundSessionId ||
+      this.#sessions.get(sessionId)?.track === "foreground"
+    ) {
+      throw new BackgroundPhysicalLockError(
+        sessionId,
+        "Playwright background worker cannot reuse foreground sessionId",
+      );
+    }
+    return this.#scheduleBackgroundJob(sessionId, async () => {
+      const stopSignal = this.#stopController.signal;
+      if (this.#closed || stopSignal.aborted) {
+        throw new Error("Background Playwright task cancelled before launch");
+      }
+      const worker = await pool.acquireWorker({
+        workerId: sessionId,
+        signal: stopSignal,
+        ...(input.initialUrl !== undefined
+          ? { initialUrl: input.initialUrl }
+          : {}),
+        ...(input.initialHtml !== undefined
+          ? { initialHtml: input.initialHtml }
+          : {}),
+        ...(input.viewport !== undefined ? { viewport: input.viewport } : {}),
+        ...(input.coordinateSpace !== undefined
+          ? { coordinateSpace: input.coordinateSpace }
+          : {}),
+      });
+      try {
+        if (this.#closed || stopSignal.aborted) {
+          throw new Error("Background Playwright task cancelled after launch");
+        }
+        const baseRes = await this.#executeBackgroundTask({
+          sessionId,
+          workerKind: "playwright",
+          prompt: input.prompt,
+          executor: worker.executor,
+          frames: worker.frames,
+          allowVirtualGui: true,
+          ...(input.os !== undefined ? { os: input.os } : {}),
+          ...(input.systemPrompt !== undefined
+            ? { systemPrompt: input.systemPrompt }
+            : {}),
+          ...(input.customInstructions !== undefined
+            ? { customInstructions: input.customInstructions }
+            : {}),
+          ...(input.loopOptions !== undefined
+            ? { loopOptions: input.loopOptions }
+            : {}),
+        });
+        const pageSummary = await worker
+          .readPageSummary()
+          .catch(() => undefined);
+        return {
+          ...baseRes,
+          ...(pageSummary ? { pageSummary } : {}),
+          actionLog: worker.getActionLog(),
+        };
+      } finally {
+        await worker.close();
+      }
+    });
+  }
+
+  /**
+   * Executes a pure-compute background PTC task backed by the hardened
+   * `runPtcCode()` worker-thread sandbox (`allowVirtualGui: false`, zero
+   * physical locks, `X-Skydive-Priority: background`).
+   */
+  async submitPtcBackgroundTask(
+    input: PtcBackgroundTaskInput,
+  ): Promise<DualTrackTaskResult> {
+    if (this.#closed) {
+      throw new Error("DualTrackScheduler is closed");
+    }
+    const sessionId =
+      input.sessionId?.trim() || `bg_ptc_${randomUUID().slice(0, 10)}`;
+    if (
+      sessionId === this.#foregroundSessionId ||
+      this.#sessions.get(sessionId)?.track === "foreground"
+    ) {
+      throw new BackgroundPhysicalLockError(
+        sessionId,
+        "PTC background worker cannot reuse foreground sessionId",
+      );
+    }
+    return this.#scheduleBackgroundJob(sessionId, async () => {
+      const stopSignal = this.#stopController.signal;
+      if (this.#closed || stopSignal.aborted) {
+        throw new Error("Background PTC task cancelled before start");
+      }
+      const executor = createPtcBackgroundWorkerExecutor({
+        ...input.executorOptions,
+        clock: this.#clock,
+      });
+      let prompt = input.prompt;
+      if (input.initialCode && input.initialCode.trim().length > 0) {
+        const pre = await executor.runCode(input.initialCode, {
+          ...input.ptcOptions,
+          signal: input.ptcOptions?.signal ?? stopSignal,
+        });
+        const serialized = pre.ok
+          ? JSON.stringify(pre.data)
+          : `error=${pre.error ?? "unknown"}`;
+        prompt = `${input.prompt}\n\n[PTC sandbox result (${String(pre.durationMs)}ms, ok=${String(pre.ok)})]: ${serialized.slice(0, 4096)}`;
+      }
+      const baseRes = await this.#executeBackgroundTask({
+        sessionId,
+        workerKind: "ptc",
+        prompt,
+        executor,
+        allowVirtualGui: false,
+        ...(input.os !== undefined ? { os: input.os } : {}),
+        ...(input.systemPrompt !== undefined
+          ? { systemPrompt: input.systemPrompt }
+          : {}),
+        ...(input.customInstructions !== undefined
+          ? { customInstructions: input.customInstructions }
+          : {}),
+        ...(input.loopOptions !== undefined
+          ? { loopOptions: input.loopOptions }
+          : {}),
+      });
+      return {
+        ...baseRes,
+        ptcResults: executor.getResults(),
+      };
+    });
+  }
+
   async stopAll(reason = "scheduler_stop"): Promise<void> {
+    this.#stopController.abort(new Error(`Background task cancelled: ${reason}`));
+    this.#stopController = new AbortController();
     while (this.#backgroundQueue.length > 0) {
       const queued = this.#backgroundQueue.shift();
       queued?.reject(new Error(`Background task cancelled: ${reason}`));
@@ -654,6 +900,9 @@ export class DualTrackScheduler {
     this.#sessions.clear();
     this.#activeBackgroundIds.clear();
     this.#knownBackgroundIds.clear();
+    if (this.#ownsPlaywrightPool && this.#playwrightPool) {
+      await this.#playwrightPool.close().catch(() => undefined);
+    }
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
     }
@@ -685,15 +934,23 @@ export class DualTrackScheduler {
     const existingRec = this.#sessions.get(sessionId);
     const backgroundBinding = existingRec?.backgroundBinding ?? {
       executor: input.executor,
+      frames,
       allowVirtualGui,
     };
     backgroundBinding.executor = input.executor;
+    backgroundBinding.frames = frames;
     backgroundBinding.allowVirtualGui = allowVirtualGui;
     const guardedExecutor = this.#wrapBackgroundExecutor(
       sessionId,
       input.workerKind,
       backgroundBinding,
     );
+    const delegatedFrames: LiveFrameSource = {
+      latest: () => backgroundBinding.frames.latest(),
+      waitFresh: (afterTs, timeoutMs) =>
+        backgroundBinding.frames.waitFresh(afterTs, timeoutMs),
+      capture: () => backgroundBinding.frames.capture(),
+    };
 
     let loop: LiveLoop;
     let rec: SessionTrackRecord;
@@ -702,7 +959,7 @@ export class DualTrackScheduler {
         ...(input.loopOptions ?? {}),
         model: this.#model,
         executor: guardedExecutor,
-        frames,
+        frames: delegatedFrames,
         sessionId,
         priority: "background",
         trackKind: "background_headless",
@@ -746,6 +1003,7 @@ export class DualTrackScheduler {
       this.#sessions.set(sessionId, rec);
     }
 
+    const alreadyHeldByWrapper = this.#activeBackgroundIds.has(sessionId);
     this.#activeBackgroundIds.add(sessionId);
     rec.active = true;
     this.#recordDbSessionState(sessionId, {
@@ -782,7 +1040,9 @@ export class DualTrackScheduler {
       };
     } finally {
       rec.active = false;
-      this.#activeBackgroundIds.delete(sessionId);
+      if (!alreadyHeldByWrapper) {
+        this.#activeBackgroundIds.delete(sessionId);
+      }
       const hasQueuedForSession = this.#backgroundQueue.some(
         (job) => job.sessionId === sessionId,
       );
@@ -792,7 +1052,9 @@ export class DualTrackScheduler {
         rec.loopClosed = true;
         await loop.close().catch(() => undefined);
       }
-      this.#drainBackgroundQueue();
+      if (!alreadyHeldByWrapper) {
+        this.#drainBackgroundQueue();
+      }
     }
   }
 
@@ -808,10 +1070,7 @@ export class DualTrackScheduler {
       if (readyIdx < 0) break;
       const [next] = this.#backgroundQueue.splice(readyIdx, 1);
       if (!next) break;
-      void this.#executeBackgroundTask(next.input).then(
-        next.resolve,
-        next.reject,
-      );
+      void next.run().then(next.resolve, next.reject);
     }
   }
 

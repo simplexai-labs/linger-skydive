@@ -13,5 +13,7 @@ export * from "./triggers.js";
 export * from "./model-client.js";
 export * from "./metrics.js";
 export * from "./companion-executor.js";
+export * from "./ptc-runtime.js";
+export * from "./background-workers.js";
 export * from "./dual-track-scheduler.js";
 export * from "./host.js";

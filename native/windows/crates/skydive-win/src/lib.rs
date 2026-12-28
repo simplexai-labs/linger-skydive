@@ -69,6 +69,7 @@ mod win_platform {
         interrupted_at: Option<Instant>,
         bounds: Option<[i32; 4]>,
         peek_display_id: Option<u32>,
+        locked_display_id: Option<u32>,
         hotkey: bool,
         pointer_speed_mode: input::PointerSpeedMode,
         host: Option<u32>,
@@ -116,6 +117,7 @@ mod win_platform {
                 interrupted_at: None,
                 bounds: None,
                 peek_display_id: None,
+                locked_display_id: None,
                 hotkey: false,
                 pointer_speed_mode: input::PointerSpeedMode::Balanced,
                 host: None,
@@ -310,6 +312,60 @@ mod win_platform {
             self.peek_display_id = display_id;
         }
 
+        fn set_locked_display(&mut self, display_id: Option<u32>) {
+            self.locked_display_id = display_id;
+        }
+
+        fn capture_static_display(&mut self, display_id: u32) -> Result<Frame> {
+            if !self.active {
+                return Err("tcc_denied");
+            }
+            if self.restricted.is_some() {
+                return Err("window_only");
+            }
+            if display_id == 0 {
+                return Err("invalid_display");
+            }
+            if startup::has_visible_protected_window() {
+                return Err("privacy_suppressed");
+            }
+            let target = startup::Target::current_with_peek(true, Some(display_id))?;
+            let before = self.automation.inspect(&target, None, true)?;
+            // Use pure one-shot GDI BitBlt so static peeks never tear down or
+            // re-create the live primary display's WGC MonitorStream.
+            let mut rgb = self.capture.image_static_monitor(&target)?;
+            if startup::has_visible_protected_window() {
+                return Err("privacy_suppressed");
+            }
+            let rect = target.rect();
+            if !before.password_rects.is_empty() {
+                skydive_proto::image::mask_rgb_rects(
+                    &mut rgb,
+                    rect[2] as u32,
+                    rect[3] as u32,
+                    rect,
+                    &before.password_rects,
+                    4,
+                );
+            }
+            let cursor =
+                input::cursor().unwrap_or(windows::Win32::Foundation::POINT { x: 0, y: 0 });
+            Ok(Frame {
+                rgb,
+                width: rect[2] as u32,
+                height: rect[3] as u32,
+                rect,
+                display_id: target.display(),
+                scale: target.scale,
+                cursor: [cursor.x, cursor.y],
+                pid: target.pid.max(1),
+                app_id: target.app,
+                focus: before.focus,
+                elements: Vec::new(),
+                truncated: false,
+            })
+        }
+
         fn display_topology(
             &self,
             active_display_id: u32,
@@ -355,7 +411,9 @@ mod win_platform {
                 return Err("tcc_denied");
             }
             if self.restricted.is_none() {
-                let target = startup::Target::current_with_peek(true, self.peek_display_id)?;
+                let effective_display =
+                    startup::effective_display_id(self.peek_display_id, self.locked_display_id);
+                let target = startup::Target::current_with_peek(true, effective_display)?;
                 self.interrupted_at = None;
                 let before = self.automation.inspect(&target, None, true)?;
                 let captured = self.capture.image_stamped(&target)?;

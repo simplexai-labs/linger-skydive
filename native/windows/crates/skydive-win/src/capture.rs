@@ -343,6 +343,15 @@ impl Capture {
         Ok(self.image_stamped(target)?.rgb)
     }
 
+    pub fn image_static_monitor(&self, target: &Target) -> Result<Vec<u8>> {
+        let w = (target.screen.right - target.screen.left).max(0) as usize;
+        let h = (target.screen.bottom - target.screen.top).max(0) as usize;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err("invalid_display");
+        }
+        unsafe { gdi_monitor(target.screen, w, h) }
+    }
+
     pub fn image_stamped(&mut self, target: &Target) -> Result<CapturedFrame> {
         if target.unrestricted {
             return self.image_monitor(target);

@@ -36,6 +36,7 @@ import {
   parseLiveCommand,
 } from "./grammar.js";
 import {
+  computeFrameLumaDiffRatio,
   computeMotionKinematics,
   computeRoi512Plan,
   cropJpegRegion,
@@ -2560,6 +2561,8 @@ export class LiveLoop {
     let prevExecutedInfos: ExecutedLineInfo[] = [];
     let prevLanding: readonly [number, number] | undefined;
     let prevDragStart: readonly [number, number] | undefined;
+    let prevNoEffectDragStart: readonly [number, number] | undefined;
+    let consecutiveNoEffectDragStarts = 0;
     let prevHeldMovePoint: readonly [number, number] | undefined;
     let consecutiveSameHeldMoves = 0;
     let pendingMotionSummary: string | undefined;
@@ -3234,6 +3237,88 @@ export class LiveLoop {
               : prevLandingDims;
         }
 
+        const succeededDrags = succeededGuiResults.filter(
+          (r) => r.command.verb === "drag",
+        );
+        if (
+          succeededDrags.length === 1 &&
+          stepRes.lastDragStart !== undefined &&
+          executionFrame !== undefined &&
+          postFrame !== undefined &&
+          !prevStale &&
+          executionFrame.secureInput !== true &&
+          postFrame.secureInput !== true &&
+          executionFrame.width > 0 &&
+          executionFrame.height > 0
+        ) {
+          const dragDiff = computeFrameLumaDiffRatio(executionFrame, postFrame, {
+            excludePoints: [
+              executionFrame.pointerMarker,
+              postFrame.pointerMarker ?? stepRes.lastPointerLanding,
+            ],
+            excludeRadiusCells: 2,
+          });
+          if (dragDiff !== undefined && dragDiff < 0.004) {
+            const grabPt =
+              coordSpace === "norm1000"
+                ? [
+                    Math.round(
+                      (stepRes.lastDragStart[0] / executionFrame.width) * 1000,
+                    ),
+                    Math.round(
+                      (stepRes.lastDragStart[1] / executionFrame.height) * 1000,
+                    ),
+                  ]
+                : stepRes.lastDragStart;
+            const dropPt =
+              stepRes.lastPointerLanding !== undefined
+                ? coordSpace === "norm1000"
+                  ? [
+                      Math.round(
+                        (stepRes.lastPointerLanding[0] / executionFrame.width) *
+                          1000,
+                      ),
+                      Math.round(
+                        (stepRes.lastPointerLanding[1] /
+                          executionFrame.height) *
+                          1000,
+                      ),
+                    ]
+                  : stepRes.lastPointerLanding
+                : undefined;
+            const maxSameGrabDist = coordSpace === "norm1000" ? 32 : 40;
+            if (
+              prevNoEffectDragStart !== undefined &&
+              Math.hypot(
+                grabPt[0] - prevNoEffectDragStart[0],
+                grabPt[1] - prevNoEffectDragStart[1],
+              ) <= maxSameGrabDist
+            ) {
+              consecutiveNoEffectDragStarts += 1;
+            } else {
+              consecutiveNoEffectDragStarts = 1;
+            }
+            prevNoEffectDragStart = [grabPt[0], grabPt[1]];
+            const dropDesc =
+              dropPt !== undefined
+                ? ` -> (${String(dropPt[0])} ${String(dropPt[1])})`
+                : "";
+            const coordHint =
+              coordSpace === "norm1000"
+                ? "on BOTH axes in normalized 0..1000 (not raw pixels; middle is 500, bottom half is >500)"
+                : "on BOTH axes in exact image pixels";
+            const dragMsg = `No-effect drag detected: grabbing at (${String(grabPt[0])} ${String(grabPt[1])})${dropDesc} moved nothing on screen. Do NOT only shift the drop endpoint — re-locate the handle/card center ${coordHint} before retrying.`;
+            slowWarnings.push(dragMsg);
+            nextTurnWarnings.push(dragMsg);
+          } else {
+            prevNoEffectDragStart = undefined;
+            consecutiveNoEffectDragStarts = 0;
+          }
+        } else if (succeededGuiResults.length > 0) {
+          prevNoEffectDragStart = undefined;
+          consecutiveNoEffectDragStarts = 0;
+        }
+
         if (!explicitRepeat) {
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
@@ -3250,6 +3335,9 @@ export class LiveLoop {
         prevDragStart = undefined;
         prevLandingDims = undefined;
       }
+
+      const repeatedNoEffectDrag =
+        hasGuiAction && consecutiveNoEffectDragStarts >= 2;
 
       // This entire goal authorizes one wheel gesture. A receipt alone does
       // not prove movement, and an ambiguous effect never licenses a replay.
@@ -3448,6 +3536,7 @@ export class LiveLoop {
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
         cyclePeriod > 0 ||
+        repeatedNoEffectDrag ||
         waitCapReached ||
         (!hasGuiAction && !onlyWaits) ||
         burstCapReached ||
@@ -3539,6 +3628,7 @@ export class LiveLoop {
         bareDoneWithoutAction ||
         taskHadAnyError ||
         cyclePeriod > 0 ||
+        repeatedNoEffectDrag ||
         waitCapReached ||
         burstCapReached ||
         noCommands;

@@ -249,6 +249,11 @@ struct Session {
     epoch: u64,
     bound_epoch: Option<u64>,
     lease_epoch: Option<u64>,
+    lease_has_full_grant: bool,
+    lease_owner: Option<String>,
+    lease_id: Option<String>,
+    lease_expires_at_ms: Option<f64>,
+    locked_display_id: Option<u32>,
     window_only: bool,
     history: VecDeque<Snapshot>,
     interrupted: Option<Frame>,
@@ -291,6 +296,8 @@ impl Session {
         b.release_checked()?;
         b.set_confirm_pending(false);
         b.set_peek_display(None);
+        // Preserve active lease `locked_display_id` across display-switch resets
+        // triggered on the first frame after `lock_display: true`.
         self.pending_confirm = None;
         self.approved_guardian = None;
         self.history.clear();
@@ -739,6 +746,151 @@ impl Session {
         self.pinned = None;
     }
 
+    fn accept_lease(&mut self, b: &mut impl Backend, d: &Value, now_ms: f64) -> bool {
+        let Some(epoch) = d["epoch"].as_u64().filter(|&ep| ep > 0) else {
+            return false;
+        };
+        let has_full_grant = d["owner"].is_string() || d["expires_at_ms"].is_number();
+        if !has_full_grant {
+            if self.lease_epoch.is_some_and(|cur| epoch < cur) {
+                return false;
+            }
+            self.lease_epoch = Some(epoch);
+            return true;
+        }
+        let Some(owner) = d["owner"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(lease_id) = d["lease_id"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(expires_at_ms) = d["expires_at_ms"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > now_ms)
+        else {
+            return false;
+        };
+        let lock_display = d["lock_display"].as_bool();
+        if let Some(prev_epoch) = self.lease_epoch {
+            let same_holder = self.lease_owner.as_deref() == Some(owner)
+                && self.lease_id.as_deref() == Some(lease_id);
+            let prev_active = self.lease_expires_at_ms.is_some_and(|t| t > now_ms);
+            let prev_exp = self.lease_expires_at_ms.unwrap_or(0.0);
+            let valid_update = epoch > prev_epoch
+                || (!self.lease_has_full_grant && epoch == prev_epoch)
+                || (epoch == prev_epoch
+                    && same_holder
+                    && prev_active
+                    && (expires_at_ms > prev_exp
+                        || (lock_display == Some(false) && expires_at_ms >= prev_exp)));
+            if !valid_update {
+                return false;
+            }
+        }
+        self.lease_epoch = Some(epoch);
+        self.lease_has_full_grant = true;
+        self.lease_owner = Some(owner.to_owned());
+        self.lease_id = Some(lease_id.to_owned());
+        self.lease_expires_at_ms = Some(expires_at_ms);
+        if owner != "skydive" {
+            self.locked_display_id = None;
+            b.set_locked_display(None);
+            return true;
+        }
+        if let Some(want_lock) = lock_display {
+            if want_lock {
+                let target = d["locked_display_id"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                self.locked_display_id = target;
+                b.set_locked_display(target);
+            } else {
+                self.locked_display_id = None;
+                b.set_locked_display(None);
+            }
+        }
+        true
+    }
+
+    fn check_lease_expiry(&mut self, b: &mut impl Backend, now_ms: f64) {
+        if self.lease_expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+            self.lease_expires_at_ms = None;
+            self.lease_has_full_grant = false;
+            self.lease_owner = None;
+            self.lease_id = None;
+            self.locked_display_id = None;
+            b.set_locked_display(None);
+        }
+    }
+
+    fn observe_static_peek(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        request: &Value,
+    ) -> Result<()> {
+        if self.window_only {
+            return Err("window_only");
+        }
+        let Some(display_id) = request["peek_display_id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        else {
+            return Err("invalid_display");
+        };
+        let Some(request_id) = request["request_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Err("invalid_request");
+        };
+        if !request["ax_frame_seq"].is_null() || request["read_labels"] == true {
+            return Err("invalid_request");
+        }
+        let capture_mono_ms = monotonic_ms();
+        let f = b.capture_static_display(display_id)?;
+        self.safe(&f)?;
+        let inspect = request["tier"] == "inspect";
+        let image = f.encode(None, inspect)?;
+        self.seq = self.seq.checked_add(1).ok_or("seq_overflow")?;
+        let seq = self.seq;
+        let ts = now();
+        let (displays, other_display_windows) =
+            b.display_topology(f.display_id, f.rect, f.scale);
+        let mut meta = json!({
+            "epoch": self.epoch,
+            "seq": seq,
+            "frame_gen": self.generation,
+            "display_id": f.display_id,
+            "peek_static": true,
+            "request_id": request_id,
+            "active_display_rect": f.rect,
+            "displays": displays,
+            "width": image.width,
+            "height": image.height,
+            "scale": f.scale,
+            "cursor": {"x": f.cursor[0], "y": f.cursor[1]},
+            "capture_pid": f.pid,
+            "frontmost_bundle_id": f.app_id,
+            "capture_bundle_id": f.app_id,
+            "secure_input": false,
+            "capture_ntp_ms": ts,
+            "capture_monotonic_ms": capture_mono_ms,
+            "tile_count": image.tiles,
+            "tile_budget_tier": if inspect { "inspect" } else { "standard" }
+        });
+        if !other_display_windows.is_empty() {
+            meta["other_display_windows"] = json!(other_display_windows);
+        }
+        if let Some(ep) = self.exclusion_epoch {
+            meta["exclusion_epoch"] = json!(ep);
+        }
+        w.send("media.frame.meta", meta)?;
+        // Static peek never stages vision_shm, never pushes history, never emits ax.elements,
+        // and uses binary kind 4 so it cannot replace the live primary frame stream.
+        write_image(w.out, 4, ts, seq, &image.jpeg)?;
+        Ok(())
+    }
+
     fn safe(&self, f: &Frame) -> Result<()> {
         f.validate()?;
         let id = f.app_id.to_ascii_lowercase();
@@ -893,7 +1045,11 @@ impl Session {
             if self.lease_epoch.is_some_and(|cur| req_lease < cur) {
                 return Err("stale_lease_epoch");
             }
-            self.lease_epoch = Some(req_lease);
+            // Do not mark `lease_has_full_grant` or advance ahead of an
+            // incoming `session.lease` carrying `lock_display` at the same epoch.
+            if !self.lease_has_full_grant {
+                self.lease_epoch = Some(req_lease);
+            }
         }
         if self.active
             && !self.reviewing
@@ -1261,9 +1417,7 @@ pub fn run(
                         w.send("capture.state", state_msg)?;
                     }
                     "session.lease" => {
-                        if let Some(ep) = d["epoch"].as_u64() {
-                            s.lease_epoch = Some(ep);
-                        }
+                        let _ = s.accept_lease(b, d, now());
                     }
                     "confirm.request" => {
                         s.handle_confirm_request(b, &mut w, d)?;
@@ -1349,6 +1503,10 @@ pub fn run(
                         s.epoch = d["epoch"].as_u64().unwrap_or(1);
                         if s.active != on {
                             s.reset(b)?;
+                            if !on {
+                                s.locked_display_id = None;
+                                b.set_locked_display(None);
+                            }
                             s.active = on && c.check().is_ok();
                             transition = None;
                             if s.active {
@@ -1392,6 +1550,8 @@ pub fn run(
                             s.driving = false;
                         }
                         b.set_peek_display(None);
+                        b.set_locked_display(None);
+                        s.locked_display_id = None;
                         s.turn_active = false;
                         s.standalone_drive_deadline = None;
                         b.release_checked()?;
@@ -1477,6 +1637,14 @@ pub fn run(
                         b.hud_event("computer.label.updated", d);
                     }
                     "computer.inspect.request" => {
+                        if d["peek_static"] == true {
+                            if s.active && !s.reviewing {
+                                if let Err("closed") = s.observe_static_peek(b, &mut w, d) {
+                                    return Err("closed");
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(peek_id) = d["peek_display_id"]
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
@@ -1634,6 +1802,7 @@ pub fn run(
             }
         }
         s.check_pending_confirm_expiry(b, &mut w)?;
+        s.check_lease_expiry(b, now());
         let should_capture =
             s.active && !s.reviewing && (!s.hibernated || !request.is_null()) && Instant::now() >= next;
         if should_capture {
@@ -1707,6 +1876,8 @@ mod tests {
         pointer_finishes: usize,
         tts_clears: usize,
         peek_display: Option<u32>,
+        locked_display: Option<u32>,
+        static_peek_count: usize,
         confirm_pending: bool,
         suppress_capture: bool,
         app_id: String,
@@ -1723,6 +1894,8 @@ mod tests {
                 pointer_finishes: 0,
                 tts_clears: 0,
                 peek_display: None,
+                locked_display: None,
+                static_peek_count: 0,
                 confirm_pending: false,
                 suppress_capture: false,
                 app_id: "chrome.exe".to_owned(),
@@ -1763,6 +1936,31 @@ mod tests {
         fn set_peek_display(&mut self, display_id: Option<u32>) {
             self.peek_display = display_id;
         }
+        fn set_locked_display(&mut self, display_id: Option<u32>) {
+            self.locked_display = display_id;
+        }
+        fn capture_static_display(&mut self, display_id: u32) -> Result<Frame> {
+            self.static_peek_count += 1;
+            let (rect, scale) = if display_id == 2 {
+                ([1280, 0, 1920, 1080], 1.25)
+            } else {
+                ([0, 0, 1280, 720], 1.0)
+            };
+            Ok(Frame {
+                rgb: vec![96; 64 * 36 * 3],
+                width: 64,
+                height: 36,
+                rect,
+                display_id,
+                scale,
+                cursor: [100, 100],
+                pid: self.pid,
+                app_id: "static-peek.exe".to_owned(),
+                focus: format!("static-focus-{display_id}"),
+                elements: Vec::new(),
+                truncated: false,
+            })
+        }
         fn display_topology(
             &self,
             active_display_id: u32,
@@ -1790,7 +1988,7 @@ mod tests {
             if self.suppress_capture {
                 return Err("privacy_suppressed");
             }
-            let disp = self.peek_display.unwrap_or(1);
+            let disp = self.peek_display.or(self.locked_display).unwrap_or(1);
             let (rect, scale) = if disp == 2 {
                 ([1280, 0, 1920, 1080], 1.25)
             } else {
@@ -2928,5 +3126,232 @@ mod tests {
             stale_ts < fresh_ts - 50.0,
             "stale frame timestamp ({stale_ts}) must reflect original older capture vs fresh ({fresh_ts})"
         );
+    }
+
+    #[test]
+    fn session_lease_lock_display_enforces_epoch_owner_unlock_and_expiry() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let mut s = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        let now_ms = 10_000.0;
+
+        // 1. Grant skydive lease with lock_display: true, locked_display_id: 2 -> locks display 2.
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-1",
+                "epoch": 2,
+                "expires_at_ms": now_ms + 5_000.0,
+                "lock_display": true,
+                "locked_display_id": 2
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, Some(2));
+        assert_eq!(s.locked_display_id, Some(2));
+
+        // 2. Stale epoch rejected without altering lock.
+        assert!(!s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-old",
+                "epoch": 1,
+                "expires_at_ms": now_ms + 9_000.0,
+                "lock_display": false
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, Some(2));
+
+        // 3. Same epoch unlock with non-decreasing expiry succeeds.
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-1",
+                "epoch": 2,
+                "expires_at_ms": now_ms + 5_000.0,
+                "lock_display": false
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, None);
+
+        // 4. Re-lock at epoch 3, then non-skydive owner preempts and unlocks.
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-2",
+                "epoch": 3,
+                "expires_at_ms": now_ms + 5_000.0,
+                "lock_display": true,
+                "locked_display_id": 2
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, Some(2));
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "user",
+                "lease_id": "lease-user",
+                "epoch": 4,
+                "expires_at_ms": now_ms + 5_000.0
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, None);
+
+        // 5. Expiry unlocks automatically.
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-3",
+                "epoch": 5,
+                "expires_at_ms": now_ms + 1_000.0,
+                "lock_display": true,
+                "locked_display_id": 2
+            }),
+            now_ms,
+        ));
+        assert_eq!(backend.locked_display, Some(2));
+        s.check_lease_expiry(&mut backend, now_ms + 999.0);
+        assert_eq!(backend.locked_display, Some(2));
+        s.check_lease_expiry(&mut backend, now_ms + 1_001.0);
+        assert_eq!(backend.locked_display, None);
+    }
+
+    #[test]
+    fn lock_display_survives_display_switch_reset_and_epoch_only_lease() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.active(true).unwrap();
+        let mut s = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        let mut wire_buf: Vec<u8> = Vec::new();
+        let mut w = Wire {
+            out: &mut wire_buf,
+            seq: 0,
+        };
+        // 1. Capture Display 1 first so history has Display 1.
+        s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(s.history.back().unwrap().frame.display_id, 1);
+
+        // 2. Epoch-only lease at epoch 2 must not poison full grant at epoch 2.
+        assert!(s.accept_lease(&mut backend, &json!({"epoch": 2}), 10_000.0));
+        assert!(s.accept_lease(
+            &mut backend,
+            &json!({
+                "owner": "skydive",
+                "lease_id": "lease-full",
+                "epoch": 2,
+                "expires_at_ms": 20_000.0,
+                "lock_display": true,
+                "locked_display_id": 2
+            }),
+            10_000.0,
+        ));
+        assert_eq!(backend.locked_display, Some(2));
+
+        // 3. Switching to Display 2 triggers Session::reset() inside observe(),
+        //    which must preserve the active lease's locked_display_id.
+        s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(backend.locked_display, Some(2));
+        assert_eq!(s.locked_display_id, Some(2));
+
+        // 4. window_only rejects peek_static fail-closed.
+        s.window_only = true;
+        assert_eq!(
+            s.observe_static_peek(
+                &mut backend,
+                &mut w,
+                &json!({"request_id": "r-win", "peek_display_id": 2, "peek_static": true})
+            ),
+            Err("window_only")
+        );
+    }
+
+    #[test]
+    fn peek_static_is_non_destructive_and_omits_ax_history_and_vision_shm() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.active(true).unwrap();
+        backend.set_peek_display(None);
+
+        let mut s = Session {
+            active: true,
+            generation: 7,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        {
+            s.vision_shm.enabled = true;
+        }
+
+        let mut wire_buf: Vec<u8> = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut wire_buf,
+                seq: 0,
+            };
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            let history_len_before = s.history.len();
+            let gen_before = s.generation;
+            s.observe_static_peek(
+                &mut backend,
+                &mut w,
+                &json!({
+                    "request_id": "peek-req-1",
+                    "peek_display_id": 2,
+                    "peek_static": true,
+                    "tier": "standard"
+                }),
+            )
+            .unwrap();
+            assert_eq!(s.history.len(), history_len_before);
+            assert_eq!(s.generation, gen_before);
+            assert_eq!(backend.peek_display, None);
+            assert_eq!(backend.static_peek_count, 1);
+            // Invalid peek_static requests fail closed.
+            assert!(s
+                .observe_static_peek(
+                    &mut backend,
+                    &mut w,
+                    &json!({"request_id": "", "peek_display_id": 2, "peek_static": true})
+                )
+                .is_err());
+            assert!(s
+                .observe_static_peek(
+                    &mut backend,
+                    &mut w,
+                    &json!({"request_id": "bad", "peek_display_id": 2, "peek_static": true, "read_labels": true})
+                )
+                .is_err());
+        }
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let static_metas: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta" && m["data"]["peek_static"] == true)
+            .collect();
+        assert_eq!(static_metas.len(), 1);
+        assert_eq!(static_metas[0]["data"]["display_id"], 2);
+        assert_eq!(static_metas[0]["data"]["request_id"], "peek-req-1");
+        assert_eq!(static_metas[0]["data"]["frame_gen"], 7);
+        assert!(
+            static_metas[0]["data"].get("vision_shm").is_none(),
+            "static peek must never stage live vision_shm slots"
+        );
+        let ax_count = msgs.iter().filter(|m| m["type"] == "ax.elements").count();
+        assert_eq!(ax_count, 1, "only initial live observe should emit ax.elements");
     }
 }

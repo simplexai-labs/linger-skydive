@@ -52,6 +52,10 @@ pub trait Backend: Sized {
         None
     }
     fn set_peek_display(&mut self, _display_id: Option<u32>) {}
+    fn set_locked_display(&mut self, _display_id: Option<u32>) {}
+    fn capture_static_display(&mut self, _display_id: u32) -> Result<Frame> {
+        Err("unsupported")
+    }
     fn display_topology(
         &self,
         active_display_id: u32,

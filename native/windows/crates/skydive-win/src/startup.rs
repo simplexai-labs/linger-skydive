@@ -781,6 +781,13 @@ impl Target {
     }
 }
 
+pub fn effective_display_id(
+    peek_display_id: Option<u32>,
+    locked_display_id: Option<u32>,
+) -> Option<u32> {
+    peek_display_id.or(locked_display_id)
+}
+
 impl Target {
     pub fn rect(&self) -> [i32; 4] {
         [
@@ -824,5 +831,13 @@ mod tests {
         }
         assert!(!protected("notepad.exe"));
         assert!(!protected("applicationframehost.exe"));
+    }
+
+    #[test]
+    fn effective_display_prefers_peek_over_lock() {
+        assert_eq!(effective_display_id(None, None), None);
+        assert_eq!(effective_display_id(None, Some(2)), Some(2));
+        assert_eq!(effective_display_id(Some(3), None), Some(3));
+        assert_eq!(effective_display_id(Some(3), Some(2)), Some(3));
     }
 }

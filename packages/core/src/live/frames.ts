@@ -1556,6 +1556,82 @@ export function getCachedLumaGrid(
   return lumaGridCache.get(jpeg);
 }
 
+/**
+ * Computes the normalized changed-cell fraction (`0..1`) between two frames on
+ * the 64x36 luma grid, optionally masking a small radius around a stamped
+ * pointer crosshair so crosshair ink never triggers false visual deltas.
+ */
+export function computeFrameLumaDiffRatio(
+  prevFrame: Pick<LiveFrame, "jpeg" | "width" | "height"> | undefined,
+  currFrame: Pick<LiveFrame, "jpeg" | "width" | "height"> | undefined,
+  options?: {
+    readonly cellDeltaThreshold?: number;
+    readonly excludePoint?: readonly [number, number];
+    readonly excludePoints?: readonly (readonly [number, number] | undefined)[];
+    readonly excludeRadiusCells?: number;
+  },
+): number | undefined {
+  if (!prevFrame?.jpeg || !currFrame?.jpeg) return undefined;
+  const resolveGrid = (jpeg: Uint8Array): Float32Array | undefined => {
+    const cached = lumaGridCache.get(jpeg);
+    if (cached) return cached;
+    const decoded = decodeJpegSafe(jpeg);
+    if (!decoded) return undefined;
+    const built = buildLumaGrid(decoded);
+    lumaGridCache.set(jpeg, built);
+    return built;
+  };
+  const prevGrid = resolveGrid(prevFrame.jpeg);
+  const currGrid = resolveGrid(currFrame.jpeg);
+  if (!prevGrid || !currGrid) return undefined;
+
+  const points: Array<readonly [number, number]> = [];
+  if (options?.excludePoint) points.push(options.excludePoint);
+  if (options?.excludePoints) {
+    for (const p of options.excludePoints) {
+      if (p) points.push(p);
+    }
+  }
+  let persistentMask: Uint8Array | undefined;
+  if (points.length > 0 && currFrame.width > 0 && currFrame.height > 0) {
+    const rCells = Math.max(0, Math.round(options?.excludeRadiusCells ?? 2));
+    persistentMask = new Uint8Array(DIFF_GRID_CELLS);
+    for (const pt of points) {
+      if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+      const centerCol = Math.floor(
+        (Math.max(0, Math.min(currFrame.width - 1, pt[0])) / currFrame.width) *
+          DIFF_GRID_COLS,
+      );
+      const centerRow = Math.floor(
+        (Math.max(0, Math.min(currFrame.height - 1, pt[1])) /
+          currFrame.height) *
+          DIFF_GRID_ROWS,
+      );
+      for (
+        let r = Math.max(0, centerRow - rCells);
+        r <= Math.min(DIFF_GRID_ROWS - 1, centerRow + rCells);
+        r += 1
+      ) {
+        for (
+          let c = Math.max(0, centerCol - rCells);
+          c <= Math.min(DIFF_GRID_COLS - 1, centerCol + rCells);
+          c += 1
+        ) {
+          persistentMask[r * DIFF_GRID_COLS + c] = 1;
+        }
+      }
+    }
+  }
+
+  return computeGridDiffRatio(prevGrid, currGrid, {
+    ...(options?.cellDeltaThreshold !== undefined
+      ? { cellDeltaThreshold: options.cellDeltaThreshold }
+      : {}),
+    ...(persistentMask ? { persistentMask } : {}),
+    nativeSelfExcluded: true,
+  });
+}
+
 export interface MotionBlobSummary {
   readonly cx: number;
   readonly cy: number;
