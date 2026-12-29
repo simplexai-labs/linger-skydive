@@ -2705,7 +2705,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           supportsVision: true,
           async *planStream(input) {
             await Promise.resolve();
-            if (input.purpose === "answer_only") {
+            if (input.purpose === "slow_json") {
               yield '{"goal_met":true,"keep_running":false,"next_plan":""}\n';
             } else {
               yield 'say "Opening Calculator"\n';

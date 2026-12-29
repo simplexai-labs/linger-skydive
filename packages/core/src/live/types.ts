@@ -284,7 +284,15 @@ export type LiveStuckSignal =
   | "slow_stuck"
   | "stall_budget_exhausted";
 
+export type LocationIssue = "target_not_found" | "needs_clarification";
+
 export interface LiveSlowDecision {
+  candidateLabels?: readonly string[];
+  reason?:
+    | LocationIssue
+    | "invalid_slow_decision"
+    | "missing_action_receipt"
+    | "click_effect_unknown";
   taskCompleted: boolean;
   shouldContinue: boolean;
   nextActionPlan: string;
@@ -308,6 +316,7 @@ export interface LiveTaskCompletedEvent {
   hadActiveMotion?: boolean;
   hadGuiAttempt?: boolean;
   effectiveGoal?: string;
+  candidateLabels?: readonly string[];
 }
 
 export type LiveLoopEvent =

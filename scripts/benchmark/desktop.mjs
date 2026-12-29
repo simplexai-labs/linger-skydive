@@ -422,16 +422,22 @@ function makeSmokeJpegBase64(width, height, accentX) {
 }
 
 export async function runDesktopSmoke() {
-  let callNum = 0;
+  let fastCalls = 0;
+  let reviews = 0;
   const dispatched = [];
   const scriptedModel = {
     id: "smoke-osworld",
     provider: "fake",
     model: "smoke-v1",
     supportsVision: true,
-    async *planStream() {
-      callNum += 1;
-      if (callNum === 1) {
+    async *planStream(input) {
+      if (input.purpose === "slow_json") {
+        reviews += 1;
+        yield '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}\n';
+        return;
+      }
+      fastCalls += 1;
+      if (fastCalls === 1) {
         yield "click 500 400\n";
       } else {
         yield 'done "completed smoke episode"\n';
@@ -473,8 +479,15 @@ export async function runDesktopSmoke() {
     },
   });
 
-  if (!result.planner_ok || result.actions !== 1 || dispatched.length !== 1) {
-    throw new Error(`OSWorld desktop smoke failed: ${JSON.stringify(result)}`);
+  if (
+    !result.planner_ok ||
+    result.actions !== 1 ||
+    dispatched.length !== 1 ||
+    reviews !== 1
+  ) {
+    throw new Error(
+      `OSWorld desktop smoke failed: ${JSON.stringify({ ...result, reviews })}`,
+    );
   }
   if (
     dispatched[0].verb !== "click" ||

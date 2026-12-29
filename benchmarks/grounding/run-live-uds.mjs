@@ -27,6 +27,7 @@ import {
   makeSocketTempDir,
   median,
   officialGroundingScore,
+  groundingOutcome,
   resolveVlmEndpoint,
   validateTargetOs,
   wilsonCi95,
@@ -495,16 +496,12 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
     });
     const parseErrors = turnRes?.parseErrors?.length ?? 0;
     const turnOk = Boolean(turnRes?.ok);
-    const turnError = turnRes?.error
-      ? scrubSecretText(turnRes.error, endpoint.apiKey).slice(0, 160)
-      : null;
-    // Only explicit, error-free `done` completions with 0 clicks count as a valid abstention/refusal.
-    const abstained =
-      clicks === 0 &&
-      turnOk &&
-      turnRes?.status === "completed" &&
-      Boolean(turnRes?.doneSummary) &&
-      parseErrors === 0;
+    const outcome = groundingOutcome(turnRes, clicks, actions.length);
+    const abstained = outcome === "refusal";
+    const turnError =
+      outcome === "error" && turnRes?.error
+        ? scrubSecretText(turnRes.error, endpoint.apiKey).slice(0, 160)
+        : null;
 
     const snap = host?.getFullDuplexRuntimeSnapshot?.();
     const fastStages = snap?.fastTtft?.stages;
@@ -527,6 +524,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         : {}),
       elapsed_ms: Number((performance.now() - t0).toFixed(1)),
       turn_ok: turnOk,
+      outcome,
       abstained,
       parse_errors: parseErrors,
       error: turnError,
@@ -656,6 +654,7 @@ async function main() {
       point: res.point,
       clicks: res.clicks,
       abstained: res.abstained,
+      outcome: res.outcome ?? "error",
       parse_errors: res.parse_errors,
       ...(res.error ? { error: res.error } : {}),
       actions: res.actions,
@@ -728,6 +727,7 @@ async function main() {
     ...profile,
     suite: opts.suiteName || manifest.suite,
     backend: "linger-uds",
+    scoring_protocol: "explicit-refusal-v2",
     host_machine: hostDescriptor(),
     model: endpoint.model,
     endpoint: endpoint.safeEndpoint,

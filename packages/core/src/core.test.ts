@@ -164,6 +164,20 @@ describe("@linger-skydive/core self-check", () => {
     }
   });
 
+  it.each(["Explain Pokémon", "宝可梦是什么", "Describe Poke Survivor"])(
+    "omits gameplay directions for unrelated questions such as %s",
+    (userText) => {
+      const prompt = buildFencedPlannerPrompt({
+        turnId: "t-question",
+        userText,
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        requiresVision: true,
+      });
+      expect(prompt.user).not.toContain("Poke Survivor gameplay context");
+    },
+  );
+
   it("adds a Poke Survivor survival policy for dodge and pickup requests", () => {
     const prompt = buildFencedPlannerPrompt({
       turnId: "t-poke-survivor",

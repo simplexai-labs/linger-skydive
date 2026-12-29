@@ -175,7 +175,7 @@ export async function runDemo(
     const fastOrSlow = (lines: readonly string[]) =>
       new FakeModelAdapter({
         scriptedLines(input) {
-          return input.purpose === "answer_only"
+          return input.purpose === "slow_json"
             ? [
                 '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
               ]

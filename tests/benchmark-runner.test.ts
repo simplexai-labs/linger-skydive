@@ -28,6 +28,7 @@ import {
   loadPlaywright,
   normalizeBaseUrl,
   officialGroundingScore,
+  groundingOutcome,
   pairedMcNemarExact,
   pickSocketTempBase,
   resolveManifestImagePath,
@@ -709,4 +710,20 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(procUrl.stdout).not.toContain("url-query-secret");
     expect(procUrl.stdout).not.toContain("sk-super-secret-never-print");
   });
+});
+
+it("scores only an explicit unlocated target with no action as a refusal", () => {
+  const turn = { status: "paused", reason: "target_not_found" };
+  expect(groundingOutcome(turn, 0, 0)).toBe("refusal");
+  expect(groundingOutcome(turn, 1, 1)).toBe("point");
+  expect(groundingOutcome(turn, 0, 1)).toBe("error");
+  expect(groundingOutcome({ ...turn, parseErrors: ["invalid"] }, 0, 0)).toBe(
+    "error",
+  );
+  expect(
+    groundingOutcome({ ...turn, reason: "needs_clarification" }, 0, 0),
+  ).toBe("clarification");
+  expect(groundingOutcome({ ok: true, status: "completed" }, 0, 0)).toBe(
+    "no_action",
+  );
 });

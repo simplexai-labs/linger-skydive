@@ -67,27 +67,31 @@ export function pairedModel(dir, backend, onTrial, transport) {
     model,
     supportsVision: true,
     async *planStream(input, signal) {
+      const review = input.purpose === "slow_json";
       requireMatch(
         input.coordinateSpace === "norm1000" &&
           input.mode === "drive" &&
-          input.frameJpeg?.length &&
+          (review || input.frameJpeg?.length) &&
           !input.inspectJpeg &&
           !input.roiJpeg,
       );
-      const desktop = input.systemPrompt === desktopPolicy;
+      // The paired comparison disables thinking on both backends. Slow
+      // retains the verifier schema instead of the one-command policy.
+      const desktop = !review && input.systemPrompt === desktopPolicy;
       const turn = desktop ? desktopInput(input) : input;
       const { system: adapterSystem, user } = buildFencedPlannerPrompt(turn);
       const system = desktop ? desktopPolicy : adapterSystem;
-      const image =
-        "data:image/jpeg;base64," +
-        Buffer.from(input.frameJpeg).toString("base64");
+      const image = input.frameJpeg?.length
+        ? "data:image/jpeg;base64," +
+          Buffer.from(input.frameJpeg).toString("base64")
+        : undefined;
       const t = performance.now();
       const elapsed = () => Math.round(performance.now() - t);
       const metric = {
         backend,
         model,
         space: "norm1000",
-        image_sha256: digest(input.frameJpeg),
+        image_sha256: image ? digest(input.frameJpeg) : null,
         prompt_sha256: digest(JSON.stringify([system, user])),
         first_delta_ms: null,
         first_visible_ms: null,
@@ -129,19 +133,23 @@ export function pairedModel(dir, backend, onTrial, transport) {
                   req.stream === true &&
                   req.chat_template_kwargs?.enable_thinking === false &&
                   req.messages[0]?.content === adapterSystem &&
-                  last?.length === 2 &&
-                  last[0].image_url?.url === image &&
-                  last[1].type === "text",
+                  (image
+                    ? last?.length === 2 &&
+                      last[0].image_url?.url === image &&
+                      last[1].type === "text"
+                    : typeof last === "string"),
               );
               if (req.messages.length === 2)
-                requireMatch(last[1].text === user);
+                requireMatch((image ? last[1].text : last) === user);
               // Collapse prior messages into the same untrusted history block
               // used by the one-turn text thread. Keep the adapter's stream parser.
               req.messages = [
                 { ...req.messages[0], content: system },
                 {
                   role: "user",
-                  content: [last[0], { type: "text", text: user }],
+                  content: image
+                    ? [last[0], { type: "text", text: user }]
+                    : user,
                 },
               ];
               req.temperature = 0;
@@ -153,7 +161,16 @@ export function pairedModel(dir, backend, onTrial, transport) {
               });
             },
           });
-          stream = qwen.planStream({ ...turn, onUsage: usage }, deadline);
+          stream = qwen.planStream(
+            {
+              ...turn,
+              ...(review
+                ? { enableThinking: false, reasoningEffort: "none" }
+                : {}),
+              onUsage: usage,
+            },
+            deadline,
+          );
         } else {
           const params = { model, effort: "low", instructions: system };
           thread = await client.startThread(params, true);
@@ -164,7 +181,7 @@ export function pairedModel(dir, backend, onTrial, transport) {
               ...params,
               textThreadId: thread,
               inputItems: [
-                { type: "image", url: image },
+                ...(image ? [{ type: "image", url: image }] : []),
                 { type: "text", text: user, text_elements: [] },
               ],
               onProviderRetry: () => {

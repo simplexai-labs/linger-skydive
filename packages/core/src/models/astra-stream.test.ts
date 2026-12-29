@@ -110,6 +110,26 @@ function connected(
 }
 
 describe("Codex observation prefixes", () => {
+  it("isolates a visual Slow JSON review from the command thread", async () => {
+    const { adapter, sent, emit, finish, item } = connected();
+    const output = '{"goal_met":true,"keep_running":false}';
+    const pending = adapter.planStream(
+      { ...input, purpose: "slow_json" },
+      new AbortController().signal,
+    );
+    const stream = pending[Symbol.asyncIterator]();
+    const first = stream.next();
+    await nextTick();
+    emit("item/started", { item });
+    finish(output);
+    expect(String((await first).value).trim()).toBe(output);
+    expect((await stream.next()).done).toBe(true);
+    const requests = JSON.stringify(sent);
+    expect(requests).toContain("requested JSON object");
+    expect(requests).toContain("data:image/jpeg;base64,AQID");
+    expect(requests).not.toContain("the answer");
+  });
+
   it("rotates on a memory task or observation purpose change even with one shared signal", async () => {
     const { adapter, sent, emit, finish, item } = connected();
     const task = new AbortController();

@@ -396,6 +396,9 @@ describe("Canary live-testing field regressions (WHI-2039)", () => {
     };
     const loop = new LiveLoop({
       model,
+      // This scenario needs a verified first click, not an unrelated crop
+      // consuming two of the following "wait for page load" responses.
+      hasHighConfidenceAxHit: () => true,
       executor,
       frames: frameSource,
       getMode: () => "drive",

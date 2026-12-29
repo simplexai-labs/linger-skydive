@@ -9,6 +9,7 @@
  * mode) are injected strictly inside per-turn user headers.
  */
 
+import { needsLocationProtocol } from "./task-policy.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
   DisplayInfo,
@@ -355,6 +356,16 @@ function withMsSinceLastAction(
   return { ...frame, msSinceLastAction };
 }
 
+// Keep the shared session prefix and unrelated GUI tasks byte-stable.
+// The target protocol belongs to the current request, including corrections.
+function reflexContract(goal: string): string {
+  if (!needsLocationProtocol(goal)) return REFLEX_OUTPUT_CONTRACT;
+  return (
+    'If the requested control is not visible, use `escalate "target_not_found"`. If the target is ambiguous use `escalate "needs_clarification"`. Never guess, click on a read-only request, or report asking a question as a completed click.\n' +
+    REFLEX_OUTPUT_CONTRACT
+  );
+}
+
 export function firstTaskTurn(input: {
   readonly notes?: readonly string[];
   readonly ts: number;
@@ -383,7 +394,7 @@ export function firstTaskTurn(input: {
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
     ...(input.notes ?? []),
-    REFLEX_OUTPUT_CONTRACT,
+    reflexContract(input.request),
   ].join("\n");
 }
 
@@ -414,7 +425,7 @@ export function newTaskTurn(input: {
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
     ...(input.notes ?? []),
-    REFLEX_OUTPUT_CONTRACT,
+    reflexContract(input.request),
   ].join("\n");
 }
 
@@ -508,7 +519,7 @@ export function fastContinuationTurn(
     input.markerVisible === false
       ? 'Compare the previous pointer target with the control on the newest frame. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.'
       : 'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
-    REFLEX_OUTPUT_CONTRACT,
+    reflexContract(input.goal),
   );
   return lines.join("\n");
 }
@@ -520,6 +531,7 @@ export function afterSlowTurn(input: {
   readonly step: number;
   readonly maxSteps: number;
   readonly plan: string;
+  readonly candidate?: readonly [number, number];
   readonly msSinceLastAction?: number;
   readonly thinkFrames?: readonly FrameDims[];
   readonly mouseHeld?: boolean;
@@ -566,10 +578,17 @@ export function afterSlowTurn(input: {
   }
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   lines.push(`Follow Arbiter next_plan: ${input.plan}`);
+  if (input.candidate) {
+    lines.push(
+      "Candidate location (" +
+        input.candidate.join(", ") +
+        "). Verify identity and permission on the latest screen before acting.",
+    );
+  }
   if (input.recalled) {
     lines.push("Recalled timeline excerpts:", input.recalled);
   }
-  lines.push(REFLEX_OUTPUT_CONTRACT);
+  lines.push(reflexContract(input.goal));
   return lines.join("\n");
 }
 
@@ -682,7 +701,7 @@ export function slowReflectTurn(
       ? "normalized 0..1000, not wrapped in prose"
       : "frame coordinates, not wrapped in prose";
     lines.push(
-      `Note: this overview frame is downscaled (~${scaleTag}×) from a higher-resolution display, so tiny toolbar/sidebar/status-bar icons or small labels may be blurred. Before concluding a requested target is absent (goal_met: true with 0 actions), inspect the most likely UI region at 1:1 detail by setting next_plan to ONLY \`roi_zoom X Y W H\` (${coordHint}); if the 1:1 crop confirms the target truly does not exist, then finish cleanly as absent without clicking.`,
+      `Note: this overview frame is downscaled (~${scaleTag}×). Tiny icons and labels may be blurred. If detail is missing, set goal_met=false, keep_running=true and next_plan to only \`roi_zoom X Y W H\` (${coordHint}) for a 1:1 inspection. If the target remains unlocated, stop without clicking and set goal_met=false, reason="target_not_found".`,
     );
   }
   const note = landingNote(input);
@@ -696,6 +715,11 @@ export function slowReflectTurn(
   ) {
     lines.push(
       `Stall budget: ${String(input.stalledBursts)}/${String(input.maxStalledBursts)} consecutive stalled bursts without verified progress. Pivot to a genuinely different approach if viable; if foreground GUI cannot reliably complete this step, set "stuck": true and "keep_running": false.`,
+    );
+  }
+  if (input.singleTarget || needsLocationProtocol(input.goal)) {
+    lines.push(
+      'Use goal_met=false and optional JSON field reason="target_not_found" for an unseen control. Continue only with a useful search plan. For ambiguity set reason="needs_clarification", keep_running=false and ask in user_reply unless already asked. For clarification, include candidate_labels as an array of exact control names offered to the user, or [] if unknown. Respect no-click instructions. A spoken answer alone does not verify a click.',
     );
   }
   if (input.singleTarget) {

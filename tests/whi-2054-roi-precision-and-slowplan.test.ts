@@ -254,8 +254,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
   });
 
   it("distinguishes direct single-target SlowPlans from multi-step prerequisite SlowPlans and restores Turn-2 1:1 ROI zoom", async () => {
-    const groundingGoal =
-      "Open contacts of the android machine";
+    const groundingGoal = "Open contacts of the android machine";
 
     // Direct single-target SlowPlans MUST allow Stage-2 1:1 ROI zoom when SlowGear did not run roi_zoom.
     for (const plan of [
@@ -518,19 +517,22 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         isSpeculative: false,
         hasPriorTaskActions: false,
         hasActivePlan: false,
-        targetGoal:
-          "Drag the white right margin marker to the right",
+        targetGoal: "Drag the white right margin marker to the right",
       }),
     ).toBe(true);
     // Free-text drag goals MUST NOT trigger click-oriented 2x2 Quadrant Rescue!
     expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+      shouldTriggerHighResQuadrantRescue(frame4k, {
+        issue: "target_not_found",
+        shouldContinue: true,
         mode: "drive",
         taskGoal: "Drag the Saturation slider to the right",
       }),
     ).toBe(false);
     expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+      shouldTriggerHighResQuadrantRescue(frame4k, {
+        issue: "target_not_found",
+        shouldContinue: true,
         mode: "drive",
         taskGoal: "拖动滑块到右边",
       }),
@@ -618,9 +620,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         },
       });
 
-      await loop.submitTask(
-        "Drag the white right margin marker to the right",
-      );
+      await loop.submitTask("Drag the white right margin marker to the right");
       return { prompts, dispatched, inspectCalls };
     };
 
@@ -960,9 +960,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         reflectMode: "smart",
       },
     });
-    const vetoRes = await vetoLoop.submitTask(
-      "change python interpreter",
-    );
+    const vetoRes = await vetoLoop.submitTask("change python interpreter");
     expect(vetoRes.status).toBe("completed");
     expect(slowInputs[0]).toContain("explicitly returned noop");
     expect(slowInputs[0]).toContain("(905, 925)");
@@ -972,6 +970,8 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     expect(slowInputs[0]).not.toContain(
       "Fast gear replied without executing any click",
     );
+    // Each proposal has two crop checks. A direct correction needs no quadrant scan.
+    expect(fastIdx).toBe(6);
     expect(dispatchedVeto).toHaveLength(1);
     expect(dispatchedVeto[0]?.args.x).toBeCloseTo(570, 0);
     expect(dispatchedVeto[0]?.args.y).toBeCloseTo(500, 0);
@@ -1154,7 +1154,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     // 5) Even after a tight 1080p SlowGear `roi_zoom` (192x54 strip), Stage-2 exact-float
     //    snapping MUST still run on the next Fast click so LLM mental-arithmetic drift
     //    (e.g. snapping to 50% crop midpoint y=975) is corrected to sub-grid precision, AND
-    //    if Stage-2 returns `noop` post-SlowGear it falls back cleanly without veto bounce.
+    //    a double `noop` after Slow review must still withhold the click.
     const frame1080 = makeFrame({
       width: 1280,
       height: 720,
@@ -1261,15 +1261,13 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     expect(snappedGui[0]?.args.x).toBeCloseTo(968, 2);
     expect(snappedGui[0]?.args.y).toBeCloseTo(988.62, 2);
 
-    // If Stage-2 says `noop` post-SlowGear, allowStage2NoopVeto is false so it
-    // falls back safely to SlowGear's verified (978, 975) rather than veto-looping.
+    // A Slow crop alone cannot override a failed precision check.
     const fallbackPostSlow = await runPostSlowSnap(["noop\n", "noop\n"]);
     const fallbackGui = fallbackPostSlow.execCmds.filter(
       (c) => c.kind === "gui",
     );
-    expect(fallbackGui).toHaveLength(1);
-    expect(fallbackGui[0]?.args.x).toBe(978);
-    expect(fallbackGui[0]?.args.y).toBe(975);
+    expect(fallbackGui).toHaveLength(0);
+    expect(fallbackPostSlow.slowRounds).toBe(3);
   });
 
   it("enforces PR #89 review invariants: read-only prohibitions, user-confirmation pause, comma-less conditionals, drag reply validation, trailing inline-roi conditions, speech-only quadrant rescue, and post-guard drag logging", async () => {
@@ -1290,13 +1288,17 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     //    negative-answer Q&A ("Check if the build passed") MUST NOT wake Slow, run
     //    quadrant rescue, or emit a rescue click plan.
     expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "没找到", "", {
+      shouldTriggerHighResQuadrantRescue(frame4k, {
+        issue: "target_not_found",
+        shouldContinue: true,
         mode: "drive",
         taskGoal: "只告诉我删除按钮在哪里，不要点击。",
       }),
     ).toBe(false);
     expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "not found", "", {
+      shouldTriggerHighResQuadrantRescue(frame4k, {
+        issue: "target_not_found",
+        shouldContinue: true,
         mode: "drive",
         taskGoal: "Check if the build passed",
       }),
@@ -1601,8 +1603,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
       ),
     ).toMatchObject({ x: 0, y: 0, width: 300, height: 150 });
 
-    // 6) P2 — Absence expressed solely in Fast `say` + neutral `done "answered"` on an explicit
-    //    click goal (`Click the Save icon`) on a 3x downscaled frame MUST reach quadrant rescue.
+    // Speech alone cannot trigger a scan. Slow must explicitly continue.
     let speechQuadFast = 0;
     let speechQuadInspect = 0;
     const speechQuadDispatched: LiveCommand[] = [];
@@ -1618,11 +1619,24 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
             yield "noop\n";
           } else if (speechQuadFast === 6) {
             yield "click 505 500\n";
-          } else {
+          } else if (speechQuadFast === 7) {
             yield 'click 277 275\ndone "clicked"\n';
+          } else {
+            yield "click 500 500\n";
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
+          if (speechQuadFast === 1) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: true,
+                reason: "target_not_found",
+                next_plan: "Verify the icon",
+              }),
+              elapsedMs: 1,
+            };
+          }
           return {
             content: JSON.stringify({
               goal_met: true,
@@ -1668,7 +1682,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
       },
     });
     await speechQuadLoop.submitTask("Click the Save icon");
-    expect(speechQuadInspect).toBeGreaterThanOrEqual(5);
+    expect(speechQuadInspect).toBe(7);
     expect(speechQuadDispatched.filter((c) => c.kind === "gui")).toHaveLength(
       1,
     );

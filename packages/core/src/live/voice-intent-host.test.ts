@@ -8,6 +8,7 @@ import type {
 } from "../voice/jev-intent.js";
 import { LiveSkydiveHost } from "./host.js";
 import type { LiveSkydiveHostOptions } from "./host/types.js";
+import { askForControl, goalRequirement } from "./task-policy.js";
 import { VoiceProgress } from "./voice-progress.js";
 
 const score = (choice: VoiceIntent): IntentScore => ({
@@ -621,5 +622,359 @@ describe("automatic voice routing", () => {
       expect(submit).toHaveBeenCalledWith("现在呢？", "voice"),
     );
     expect(fetchFn).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Paused click clarification", () => {
+  async function setup(
+    voiceIntent: VoiceIntentClassifier | false = false,
+    nowMs = Date.now,
+    labels?: readonly string[],
+    question = "你是指 Login 吗？",
+    goal = "点击页面上loin。",
+  ) {
+    const pair = createInMemoryCompanionTransportPair();
+    const issued: string[] = [];
+    const decisions: unknown[] = [];
+    const prompts: string[] = [];
+    let fast = 0;
+    let slow = 0;
+    const host = (cleanup = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      nowMs,
+      settings: { mode: "drive", spokenRepliesEnabled: false },
+      storagePath: ":memory:",
+      logger: {
+        info(event, data) {
+          if (event === "skydive.voice.triage") decisions.push(data);
+        },
+        warn() {},
+        error() {},
+      },
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      voiceIntent,
+      params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 1 },
+      liveModel: {
+        async *streamFast(messages) {
+          const content = messages.at(-1)?.content;
+          const text =
+            typeof content === "string"
+              ? content
+              : (content
+                  ?.map((p) => (p.type === "text" ? p.text : ""))
+                  .join(" ") ?? "");
+          prompts.push(text);
+          fast++;
+          if (fast === 1)
+            yield `say ${JSON.stringify(question)}\ndone "asked for clarification"\n`;
+          else if (text.includes("Live user updates:"))
+            yield 'click 40 40\ndone "clicked"\n';
+          else yield 'say "answer"\ndone "answered"\n';
+        },
+        async completeSlow() {
+          slow++;
+          return {
+            content: JSON.stringify(
+              slow === 1
+                ? {
+                    goal_met: false,
+                    keep_running: false,
+                    reason: "needs_clarification",
+                    user_reply: question,
+                    candidate_labels: labels,
+                  }
+                : { goal_met: true, keep_running: false },
+            ),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 16000;
+        },
+      },
+    }));
+    const frame = (seq: number) =>
+      host.frameStore.ingestCompanionFrame(
+        {
+          seq,
+          frame_gen: 1,
+          display_id: 1,
+          width: 1280,
+          height: 720,
+          scale: 1,
+          active_display_rect: [0, 0, 1280, 720],
+          displays: [],
+          cursor: { x: 1, y: 2 },
+          capture_monotonic_ms: seq * 10,
+        },
+        new Uint8Array([255, 216, seq, 255, 217]),
+      );
+    await host.start();
+    const client = pair.createCompanionClient();
+    // Use the real executor so replies populate the host's echo state.
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "say" && msg.data.text === question) issued.push("say");
+      if (msg.type !== "computer.commands") return;
+      issued.push(...msg.data.cmds.map((cmd) => cmd.verb));
+      queueMicrotask(() => {
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
+      });
+    });
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "test",
+      pid: 1234,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    client.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    frame(1);
+    const result = await host.runTurn(goal, {
+      fromSpeech: !!voiceIntent,
+    });
+    expect(result).toMatchObject({
+      status: "paused",
+      reason: "needs_clarification",
+      ok: false,
+    });
+    expect(issued).toEqual(["say"]);
+    return { host, frame, issued, prompts, client, decisions };
+  }
+
+  it.each([
+    [false, "Login", 500],
+    [true, "Login", 500],
+    [false, "OK", 9500],
+    [false, "X", 9500],
+    ["fallback", "OK", 9500],
+  ] as const)(
+    "accepts a spoken label after a real reply (classifier=%s, %s after %d ms)",
+    async (intent, label, delay) => {
+      let now = Date.now();
+      const { frame, client, issued, prompts } = await setup(
+        intent
+          ? async () => {
+              if (intent === "fallback") throw new Error("intent unavailable");
+              return score("CORRECT");
+            }
+          : false,
+        () => now,
+        [label],
+        "Did you mean " + label + "?",
+      );
+      now += delay;
+      frame(2);
+      client.sendEnvelope("input.text", { source: "voice", text: label });
+      await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+      expect(prompts[1]).toContain(
+        "Live user updates: " + JSON.stringify(label),
+      );
+    },
+  );
+
+  it.each([
+    ["Did you mean Login?", 500, "tts_echo"],
+    ["Logi", 500, "tts_echo"],
+    ["OK", 30001, "ambient_backchannel"],
+  ] as const)(
+    "keeps the voice filter for %s after %d ms",
+    async (text, delay, reason) => {
+      let now = Date.now();
+      const { frame, client, issued, decisions } = await setup(
+        false,
+        () => now,
+        ["Login", "OK"],
+        "Did you mean Login?",
+      );
+      now += delay;
+      frame(2);
+      client.sendEnvelope("input.text", { source: "voice", text });
+      await vi.waitFor(() =>
+        expect(decisions).toContainEqual({ decision: "drop", reason }),
+      );
+      expect(issued).toEqual(["say"]);
+    },
+  );
+
+  it("accepts a single-letter name after an open question but filters filler and echo", async () => {
+    let now = Date.now();
+    const { frame, client, issued, decisions } = await setup(
+      false,
+      () => now,
+      [],
+      askForControl.en,
+    );
+    now += 500;
+    frame(2);
+    for (const [text, reason] of [
+      ["Please", "tts_echo"],
+      ["um", "ambient_backchannel"],
+    ] as const) {
+      client.sendEnvelope("input.text", { source: "voice", text });
+      await vi.waitFor(() =>
+        expect(decisions).toContainEqual({ decision: "drop", reason }),
+      );
+    }
+    client.sendEnvelope("input.text", { source: "voice", text: "X" });
+    await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+  });
+
+  it("resumes the confirmed control while preserving a separate exclusion", async () => {
+    const goal = "Click Sav, do not click Cancel";
+    const { host, frame, issued, prompts } = await setup(
+      false,
+      Date.now,
+      ["Save"],
+      "Did you mean Save?",
+      goal,
+    );
+    frame(2);
+    expect((await host.runTurn("Save", { fromSpeech: true })).status).toBe(
+      "completed",
+    );
+    expect(prompts[1]).toContain(goal + ' | Live user updates: "Save"');
+    expect(issued).toEqual(["say", "click"]);
+  });
+
+  it.each([
+    "Read-Only Mode",
+    "Check for Updates",
+    "Highlight",
+    "Save Changes",
+    "Close Tab",
+    "Open Settings",
+    "保存草稿",
+  ])(
+    "keeps the click requirement when the confirmed label is %s",
+    async (label) => {
+      const goal = "Click Sav, do not click Cancel";
+      const { host, frame, issued, prompts } = await setup(
+        false,
+        Date.now,
+        [label],
+        "Did you mean " + label + "?",
+        goal,
+      );
+      frame(2);
+      const answer = await host.runTurn(label, { fromSpeech: true });
+      const resumed = goal + " | Live user updates: " + JSON.stringify(label);
+      expect(prompts[1]).toContain(resumed);
+      expect(goalRequirement(resumed)).toBe("click");
+      expect(answer.status).toBe("completed");
+      expect(issued).toEqual(["say", "click"]);
+    },
+  );
+
+  it("routes a spoken correction through intent triage while the task is waiting", async () => {
+    const classify = vi
+      .fn<VoiceIntentClassifier>()
+      .mockResolvedValue(score("CORRECT"));
+    const { frame, issued, client } = await setup(classify);
+    frame(2);
+    client.sendEnvelope("input.text", {
+      source: "voice",
+      text: "对，就是 Login",
+    });
+    await vi.waitFor(() => expect(classify).toHaveBeenCalled());
+    expect(classify.mock.calls[0]?.[0]).toMatchObject({ status: "waiting" });
+    await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+  });
+  it.each([false, true])(
+    "resumes a named correction only against a newer frame (speech=%s)",
+    async (fromSpeech) => {
+      const { host, issued, prompts, frame } = await setup();
+      frame(2);
+      const result = await host.runTurn("对，就是 Login", { fromSpeech });
+      expect(prompts[1]).toContain(
+        '点击页面上loin。 | Live user updates: "对，就是 Login"',
+      );
+      expect(result.status).toBe("completed");
+      expect(issued).toEqual(["say", "click"]);
+    },
+  );
+  it("does not act on a named confirmation after the question expires", async () => {
+    let now = Date.now();
+    const { host, issued, frame, prompts } = await setup(false, () => now);
+    now += 30_001;
+    frame(2);
+    await host.runTurn("对，就是 Login");
+    expect(prompts.at(-1)).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
+  });
+  it("does not treat yes as permission, and cancellation clears the question", async () => {
+    const { host, issued, frame, prompts } = await setup();
+    frame(2);
+    expect((await host.runTurn("对")).status).toBe("paused");
+    expect((await host.runTurn("算了")).status).toBe("cancelled");
+    await host.runTurn("对，就是 Login");
+    expect(prompts.at(-1)).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
+  });
+  it("requests a fresh frame for an immediate reply and matches the supplied control label", async () => {
+    const { host, client, frame, issued } = await setup(false, Date.now, [
+      "Save",
+    ]);
+    let requests = 0;
+    client.on("message", (msg) => {
+      if (msg.type === "computer.inspect.request") {
+        requests++;
+        frame(2);
+      }
+    });
+    expect((await host.runTurn("Save")).status).toBe("completed");
+    expect(requests).toBe(1);
+    expect(issued).toEqual(["say", "click"]);
+  });
+
+  it("clears waiting progress and appends the cancellation notice", async () => {
+    const spy = vi.spyOn(VoiceProgress.prototype, "observe");
+    try {
+      const { host } = await setup(
+        vi.fn<VoiceIntentClassifier>().mockResolvedValue(score("CORRECT")),
+      );
+      const tracker = spy.mock.contexts.at(-1);
+      if (!(tracker instanceof VoiceProgress))
+        throw new Error("Expected voice progress");
+      expect(tracker?.status).toBe("waiting");
+      expect((await host.runTurn("取消")).status).toBe("cancelled");
+      expect(tracker?.status).toBe("idle");
+      expect(host.loop.ledger.turns.at(-1)?.tag).toBe("cancel_ack");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps the pending question on a capture timeout without reusing the pre-question image", async () => {
+    const { host, issued, frame } = await setup();
+    expect(await host.runTurn("对，就是 Login")).toMatchObject({
+      status: "paused",
+      reason: "stale_context",
+    });
+    expect(issued).toEqual(["say"]);
+    frame(2);
+    expect((await host.runTurn("Login")).status).toBe("completed");
+    expect(issued).toEqual(["say", "click"]);
+  });
+  it("does not bind an unrelated request to the previous goal", async () => {
+    const { host, issued, prompts, frame } = await setup();
+    frame(2);
+    await host.runTurn("今天天气如何？");
+    await host.runTurn("对，就是 Login");
+    expect(prompts.slice(1).join(" ")).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
   });
 });

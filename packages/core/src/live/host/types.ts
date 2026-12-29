@@ -123,6 +123,7 @@ export interface LiveHostTurnResult {
   readonly turnId: string;
   readonly ok: boolean;
   readonly status?: LiveTaskStatus;
+  readonly reason?: string;
   readonly doneSummary?: string;
   readonly cancelledReason?: string;
   readonly errorCode?: string;

@@ -300,13 +300,16 @@ describe("Round 4: vision_shm + pipelined /v1/vision/preencode + RGBA decode cac
         if (sysText.includes("quadrant")) {
           yield "noop\n";
         } else {
-          yield 'done "absent"\n';
+          yield 'escalate "target_not_found"\n';
         }
         events.push(`llm_end:${String(idx)}`);
       },
       completeSlow: async () => ({
-        content:
-          '{"task_completed": true, "should_continue": false, "next_action_plan": "", "user_reply": "absent"}',
+        content: JSON.stringify({
+          goal_met: false,
+          keep_running: callIdx === 1,
+          next_plan: callIdx === 1 ? "inspect the icon" : "",
+        }),
         elapsedMs: 10,
       }),
       prefill: async () => undefined,
@@ -331,8 +334,11 @@ describe("Round 4: vision_shm + pipelined /v1/vision/preencode + RGBA decode cac
 
     await loop.submitTask("Click the tiny absent icon");
     await loop.close();
-    // Stage 1 emitted done "absent" -> 4 quadrants ran (Q0..Q3) -> preencode fired 3 times (Q1, Q2, Q3).
-    expect(quadPreencodeSignals, JSON.stringify({ events, callIdx })).toHaveLength(3);
+    // Slow continued the target search -> 4 quadrants ran (Q0..Q3) -> preencode fired 3 times (Q1, Q2, Q3).
+    expect(
+      quadPreencodeSignals,
+      JSON.stringify({ events, callIdx }),
+    ).toHaveLength(3);
     expect(quadPreencodeSignals.every((s) => s.aborted)).toBe(true);
     // Q0 foreground streamFast MUST start BEFORE background preencode(Q1) dispatches (no Vision.lock inversion).
     const firstQuadStartIdx = events.indexOf("llm_start:2");

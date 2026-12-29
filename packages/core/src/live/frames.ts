@@ -3,6 +3,13 @@
  * grayscale diff, idle persistent-motion filter, motion sampling, and pointer
  * crosshair overlay helper (spec §8 & §15).
  */
+import {
+  goalRequirement,
+  READ_ONLY_QUERY_INTENT_RE,
+  analyzeGoal,
+  SINGLE_CLICK_INTENT_RE,
+  SINGLE_DRAG_INTENT_RE,
+} from "./task-policy.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -616,14 +623,6 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
 const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
-const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?=\s+[\p{L}\p{N}])|point\s+to|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
-
-const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
-
-const READ_ONLY_QUERY_INTENT_RE =
-  /(?:只|只需|仅|仅仅)(?:告诉我|说明|查看|检查|确认|回答|报告|回复|标出|指出|看一眼|看看)|^\s*(?:请)?(?:帮我)?(?:告诉我|查看|查一下|看看|确认一下|检查一下|问一下)|^\s*(?:tell\s+me\s+(?:only|where|what|if|whether)|just\s+(?:tell|show|check|report|answer|look)|only\s+(?:tell|check|report|answer|inspect|show)|check\s+(?:if|whether|what|where|how|why|the\s+status|for\b)|is\s+|are\s+|does\s+|do\s+you\s+see|can\s+you\s+(?:see|tell)|what\s+|where\s+|which\s+|how\s+many|who\s+)/iu;
-
 const SLOW_PLAN_STEP_MARKER_RE =
   /(?:^|(?<=[\s.;!?—–。！？]))(?:step\s+\d+\s*:|[1-9][)）、]\s+|[1-9]\.\s+(?=[A-Za-z"'`\u4e00-\u9fff]))/giu;
 
@@ -639,7 +638,7 @@ const SLOW_PLAN_CONDITIONAL_LEAD_RE =
   /^(?:if|otherwise|else)\b|(?:如果|否则|若)/iu;
 
 const SLOW_PLAN_CLICK_FAILURE_CONDITION_RE =
-  /\b(?:intercept\w*|miss\w*|fail\w*|unchanged|absent|not\s+where\s+expected|not\s+visible|not\s+found|not\s+present|no\s+(?:\w+\s+){0,2}(?:control|button|icon|target|dialog|menu|share)\s+(?:exists|appears|is\s+visible)|didn't|did\s+not\s+(?:open|change|work|respond|trigger)|unsuccessful|wrong)\b|(?:被拦截|未生效|没生效|没有变化|不存在|找不到|失败)/iu;
+  /\b(?:intercept\w*|miss\w*|fail\w*|unchanged|not\s+where\s+expected|not\s+visible|not\s+found|not\s+present|no\s+(?:\w+\s+){0,2}(?:control|button|icon|target|dialog|menu|share)\s+(?:exists|appears|is\s+visible)|didn't|did\s+not\s+(?:open|change|work|respond|trigger)|unsuccessful|wrong)\b|(?:被拦截|未生效|没生效|没有变化|不存在|找不到|失败)/iu;
 
 const SLOW_PLAN_INTERACTIVE_CHECK_CONFIRM_RE =
   /^(?:(?:and\s+)?(?:then\s+)?|(?:after|once)\s+[^,;:.!?。！？]{1,90}[,;，；]\s*(?:then\s+)?)?(?:check|confirm)\b/iu;
@@ -842,7 +841,7 @@ function isInteractiveCheckOrConfirmClause(clause: string): boolean {
  * Validates one conditional sub-clause (`if ...`, `otherwise ...`, `else ...`,
  * `如果...`, `否则...`) inside a post-action step: rejects any imperative GUI
  * action unless the condition itself explicitly describes a click failure,
- * interception, or absent-target fallback.
+ * interception, or a failed lookup.
  */
 function isPurelyPostActionConditionalBranch(branch: string): boolean {
   const trimmed = branch.trim();
@@ -1037,26 +1036,6 @@ export function isSingleTargetSlowGroundingPlan(
   return true;
 }
 
-// Only a point already proposed by Fast may use an affirmative request with
-// a trailing exclusion. The full restriction remains in the crop prompt.
-function guardedClickProposal(goal: string): boolean {
-  if (goal.includes(" | Live user updates:") || /[\r\n?？]/u.test(goal))
-    return false;
-  const match =
-    /(?:^|[:：]\s*)(?:please\s+)?(?:click|tap)\s+([^.,;—]+?)\s*[.,;—]\s*(?:if\s+[^,]+,\s*)?(?:do\s+not|don't|never)\s+(?:click|tap)\s+([^.,;—]+)[.]?$/iu.exec(
-      goal,
-    );
-  if (!match || !match[1] || !match[2]) return false;
-  if (NEGATIVE_CLICK_INTENT_RE.test(goal.slice(0, match.index))) return false;
-  const requested = match[1].trim().toLowerCase();
-  const excluded = match[2].trim().toLowerCase();
-  return (
-    requested !== excluded &&
-    (!/^(?:it|anything|anywhere|any button)$/iu.test(excluded) ||
-      /\bif\b/iu.test(match[0]))
-  );
-}
-
 /**
  * Global-goal refinement needs a single click request. A heading cannot
  * establish intent or discard instructions elsewhere in the user's text.
@@ -1069,7 +1048,7 @@ export function isSingleTargetClickGoal(
   },
 ): boolean {
   if (!rawGoal?.trim()) return false;
-  const goal = rawGoal.trim().replaceAll("’", "'");
+  const { primary: goal, restricted, requirement } = analyzeGoal(rawGoal);
   if (
     goal
       .split(/[\r\n:：]/u)
@@ -1077,9 +1056,7 @@ export function isSingleTargetClickGoal(
     MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
   )
     return false;
-  if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
-    return options?.hasPointProposal === true && guardedClickProposal(goal);
-  }
+  if (requirement === "read_only") return false;
   if (
     /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
       goal,
@@ -1089,6 +1066,8 @@ export function isSingleTargetClickGoal(
   const [initial] = goal.split(" | Live user updates:", 1);
   if (!initial?.trim()) return false;
   if (SINGLE_DRAG_INTENT_RE.test(initial)) return options?.allowDrag === true;
+  // A distinct exclusion may refine a proposed point, never start a search.
+  if (restricted && !options?.hasPointProposal) return false;
   if (SINGLE_CLICK_INTENT_RE.test(initial)) return true;
 
   // A noun phrase or a goal that may require navigation can describe an
@@ -1104,7 +1083,7 @@ export function isSingleTargetClickGoal(
   );
 }
 
-const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
+const ROI_NOOP_RE = /^noop$/i;
 const ROI_POINT_FALLBACK_RE =
   /^(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)$/i;
 
@@ -1164,19 +1143,6 @@ export function parseRoiRefinementFallback(
   return { kind: "point", x, y };
 }
 
-const ABSENT_CLAIM_RE =
-  /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+(?:find|see)|can't\s+(?:find|see)|couldn't\s+(?:find|see)|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b|(?:找不到|没找到|看不见|看不到|不存在|未找到|无法找到)/iu;
-
-/**
- * Returns `true` when a Fast `done` summary or `say` reply claims the requested
- * UI target is absent / not visible on screen.
- */
-export function isAbsentClaimText(text: string | undefined): boolean {
-  if (!text) return false;
-  return ABSENT_CLAIM_RE.test(text);
-}
-const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {
@@ -1192,19 +1158,27 @@ export function isSingleTargetReviewGoal(goal: string): boolean {
   );
 }
 
-/** Recheck a missing target on a heavily downscaled display in drive mode. */
+/** Only an explicitly continued localization request may search the screen.
+ * Summary or reply prose is never an instruction to search or click. */
 export function shouldTriggerHighResQuadrantRescue(
   frame: LiveFrame | undefined,
-  doneSummary?: string,
-  userReply?: string,
-  options?: {
-    readonly mode?: string;
-    readonly taskGoal?: string;
+  request: {
+    mode: string;
+    taskGoal: string;
+    issue: unknown;
+    shouldContinue: boolean;
   },
 ): boolean {
-  if (!frame || frame.secureInput === true) return false;
-  if (options?.mode !== undefined && options.mode !== "drive") return false;
-  if (!isSingleTargetClickGoal(options?.taskGoal)) return false;
+  if (
+    !frame ||
+    frame.secureInput ||
+    request.mode !== "drive" ||
+    !request.shouldContinue ||
+    request.issue !== "target_not_found" ||
+    goalRequirement(request.taskGoal) === "read_only" ||
+    !isSingleTargetClickGoal(request.taskGoal)
+  )
+    return false;
   const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
   const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
   if (Math.max(srcW, srcH) < DEFAULT_4K_ROI_MIN_SOURCE_EDGE) return false;
@@ -1215,9 +1189,7 @@ export function shouldTriggerHighResQuadrantRescue(
   const profile = selectRoiZoomProfile(frame);
   if (profile.downscaleRatio < DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO)
     return false;
-  const combined = `${doneSummary ?? ""} ${userReply ?? ""}`.trim();
-  if (!combined) return false;
-  return ABSENT_CLAIM_RE.test(combined);
+  return true;
 }
 
 export interface Conditional4KRoiGateInput {
@@ -1235,11 +1207,7 @@ export interface Conditional4KRoiGateInput {
   readonly minDownscaleRatio?: number;
 }
 
-const ROI_POINT_CLICK_VERBS = new Set([
-  "click",
-  "double_click",
-  "right_click",
-]);
+const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 const ROI_REFINABLE_VERBS = new Set([
   "click",
   "double_click",
@@ -3376,13 +3344,20 @@ export class LiveFrameStore implements LiveFrameSource {
     return this.waitFresh(afterTs, timeoutMs);
   }
 
-  async capture(): Promise<LiveFrame | undefined> {
+  async capture(options?: {
+    forceFresh?: boolean;
+  }): Promise<LiveFrame | undefined> {
     if (this.#captureFrame) {
       return this.#captureFrame();
     }
-    if (this.#requestCompanionCapture) {
+    // A named answer needs a new observation even if the last image
+    // is recent. This must also work after a preflight probe timed out.
+    const request = options?.forceFresh
+      ? (this.#requestPreflightCapture ?? this.#requestCompanionCapture)
+      : this.#requestCompanionCapture;
+    if (request) {
       const { promise, cancel } = this.#waitNextArrival(this.#captureTimeoutMs);
-      const requested = await this.#requestCompanionCapture();
+      const requested = await request();
       if (requested === false) {
         cancel();
         if (this.#latestFrame) return this.#latestFrame;

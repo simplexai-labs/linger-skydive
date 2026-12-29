@@ -46,7 +46,7 @@ export interface UtteranceTriageResult {
   readonly reason: UtteranceTriageReason;
 }
 
-function normalizeCompactForEcho(raw: string): string {
+export function normalizeCompactForEcho(raw: string): string {
   return raw
     .normalize("NFKC")
     .toLowerCase()

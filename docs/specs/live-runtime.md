@@ -382,9 +382,39 @@ step ≥ 36. Otherwise continue fast with the post frame + drained live frames
 
 ### 9.7 Reflect policy (`smart`)
 
-Call Slow gear if any GUI action was executed in the task, escalate, fast gave
-up with `noop` on a direct request, any error, repeat/cycle, burst cap, or empty
-stop. Skip for overlay-only successful tasks and for pure Q&A `say`+`done`.
+In drive mode, `done` is a request to end the burst. For an explicit click,
+require a successful, dispatched click receipt for the current goal, including
+any user corrections. A reply, annotation, pointer move or scroll cannot supply
+that receipt. Review missing evidence even after `say` plus `done`. A Slow
+success without the required receipt pauses the task. State goals and
+conditional skips can still be verified without a click. Verified local
+controls retain their own completion checks.
+
+Review GUI work, escalation, an empty stop, errors, cycle or burst limits and
+direct requests ending in `noop` or a bare `done` with a frame. Pure Q&A and
+successful overlay-only requests normally finish in Fast. Read-only location
+requests cannot dispatch a click. After an unknown click effect, stop the
+batch and permit only read-only verification in this task. A single-click
+request suppresses duplicates within the batch. After a successful receipt,
+Slow can request a corrective click on the reviewed screen. An uncertain
+receipt still blocks replay.
+
+A first-turn `target_not_found` escalation for a single control uses focused
+visual review, including the guard against repeated crops. High-resolution
+search results are hints separate from the plan. Fast still verifies the
+final point. After two failed automatic refinements for one goal, a request
+to keep trying pauses with `roi_unverified`. No coarse click is sent.
+
+Use `escalate "target_not_found"` for an unlocated target or
+`escalate "needs_clarification"` for ambiguity. A clarification pauses with
+voice status `waiting`. For up to 30 seconds a named answer can resume a
+pending click request with a new capture. A bare affirmative cannot resume
+it. Match candidate labels in full. An open question can accept a new
+control name. If there is no newer image, request an immediate companion
+capture even on a static display. A capture timeout keeps the original
+deadline. Cancellation clears waiting progress and records the cancel
+notice. A new task clears the question.
+
 Proactive `say`-only alerts: skip slow; if the session has user requests, run a
 low-think **watch cleanup** call returning
 `{resolved_items, remaining_active_watches, should_keep_watching}` and update the
@@ -399,6 +429,11 @@ leading `say` from the plan if present, finish; `!should_continue` ⇒ paused;
 else `active_plan = next_action_plan`, reset burst counters, next fast step
 attaches the think-recorded frames (motion-sampled).
 
+A failed local refinement withholds the coarse click. An explicitly continued
+search for an unlocated single target may scan a high-resolution image once.
+Return a candidate to Fast for verification against the latest frame. A
+terminal decision cannot trigger a scan, a tool round or a new click.
+
 ### 9.9 Task end
 
 Emit `task.completed {status, steps, ttftMs, totalMs, cacheHitRatio}`;
@@ -411,7 +446,14 @@ idle rollover/prefill (§4); queued speculative partial re-submitted.
 ### 10.1 Decision
 
 JSON with aliases accepted (`need_continue`→`should_continue`,
-`next_step`→`next_action_plan`); fences stripped; first `{…}` block parsed.
+`next_step`→`next_action_plan`); fences stripped; first valid decision parsed.
+Optional `reason` values are `target_not_found` and `needs_clarification`.
+The latter always stops. The optional `candidate_labels` array carries the
+exact control names offered in the question. Adapter-backed reviews use
+`purpose: "slow_json"` for both visual and text-only decisions. The adapter
+forwards raw JSON to the same parser as HTTP. Retry invalid Slow output once,
+then pause with
+`invalid_slow_decision`. A Fast DSL line is not a Slow decision.
 
 ### 10.2 Tool rounds (≤ 12)
 

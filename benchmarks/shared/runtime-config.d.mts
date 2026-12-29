@@ -138,6 +138,20 @@ export function officialGroundingScore(
 ): boolean;
 export function validateSafeTag(tag: string): string;
 
+export function groundingOutcome(
+  turn:
+    | {
+        status?: string;
+        reason?: string;
+        ok?: boolean;
+        parseErrors?: readonly unknown[];
+        errorCode?: string;
+        cancelledReason?: string;
+      }
+    | undefined,
+  clicks: number,
+  actions: number,
+): "point" | "refusal" | "clarification" | "no_action" | "error";
 export function configuredModel(config?: {
   readonly model_id?: string;
   readonly model?: string;

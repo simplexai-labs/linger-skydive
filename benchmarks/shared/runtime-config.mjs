@@ -694,6 +694,24 @@ export function pairedMcNemarExact(refMap, targetMap) {
   };
 }
 
+/** Classify a turn independently of the label. A clarification or an
+ * unverified completion cannot earn credit for deliberate restraint. */
+export function groundingOutcome(turn, clicks, actions) {
+  if (clicks > 0) return "point";
+  if (
+    !turn ||
+    turn.parseErrors?.length ||
+    turn.errorCode ||
+    turn.cancelledReason
+  )
+    return "error";
+  if (turn.status === "paused") {
+    if (turn.reason === "needs_clarification") return "clarification";
+    if (turn.reason === "target_not_found" && actions === 0) return "refusal";
+  }
+  return turn.ok && turn.status === "completed" ? "no_action" : "error";
+}
+
 /**
  * Official OSWorld-G / ScreenSpot-Pro point-in-bbox / point-in-polygon / refusal scorer.
  * For `refusal`, callers may pass `options.abstained` (default `true` for pure geometric

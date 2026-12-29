@@ -97,6 +97,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     crop: string | readonly string[] | (() => AsyncIterable<string>),
     space: "norm1000" | "pixels" = "norm1000",
     goal = "Click the tiny Extensions icon.",
+    plan = "Verify the icon.",
   ) {
     const cropPrompts: string[] = [];
     const frame: LiveFrame = {
@@ -150,14 +151,24 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           else yield* typeof crop === "function" ? crop() : crop;
           return;
         }
-        yield overview.startsWith("done")
+        // Only Fast can choose a click after inspecting the candidate.
+        yield JSON.stringify(messages.at(-1)).includes("Candidate location")
           ? 'click 276 274\ndone "clicked"\n'
           : 'done "clicked"\n';
       },
       async completeSlow() {
+        const search = fastCalls === 1 && overview.startsWith("escalate");
         return {
-          content:
-            '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"not found"}',
+          content: JSON.stringify(
+            search
+              ? {
+                  goal_met: false,
+                  keep_running: true,
+                  reason: "target_not_found",
+                  next_plan: plan,
+                }
+              : { goal_met: true, keep_running: false },
+          ),
           elapsedMs: 12,
         };
       },
@@ -198,8 +209,10 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     });
 
     try {
-      await loop.submitTask(goal);
+      const result = await loop.submitTask(goal);
       return {
+        status: result.status,
+        fastCalls,
         cropPrompts,
         inspectCalls,
         clicks: dispatched.filter((c) => c.verb === "click"),
@@ -209,21 +222,64 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     }
   }
 
-  it.each([
-    "Click the tiny Extensions icon in the top toolbar.",
-    "Click the tiny Extensions icon.\nTarget: the one in the top toolbar.",
-  ])("keeps the full request in quadrant and zoom prompts for %s", async (goal) => {
+  it("does not reopen a stopped task based on the summary", async () => {
     const result = await runGrounding(
       'done "not found"',
       "click 500 500",
       "click 505 495",
-      "norm1000",
-      goal,
     );
-    expect(result.cropPrompts).toEqual(Array(5).fill("Locate: " + goal));
-    expect(result.inspectCalls).toBe(5);
-    expect(result.clicks).toHaveLength(1);
+    expect(result).toMatchObject({
+      status: "paused",
+      fastCalls: 1,
+      inspectCalls: 0,
+      clicks: [],
+    });
   });
+  it.each([
+    "Click the tiny Extensions icon in the top toolbar.",
+    "Click the tiny Extensions icon.\nTarget: the one in the top toolbar.",
+  ])(
+    "keeps the full request in quadrant and zoom prompts for %s",
+    async (goal) => {
+      const result = await runGrounding(
+        'escalate "target_not_found"',
+        "click 500 500",
+        "click 505 495",
+        "norm1000",
+        goal,
+      );
+      expect(result.cropPrompts).toEqual(Array(7).fill("Locate: " + goal));
+      expect(result.inspectCalls).toBe(7);
+      expect(result.status).toBe("completed");
+      expect(result.clicks).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    "Verify the icon.",
+    "Verify the icon!",
+    "Verify it?",
+    "查看图标。",
+    "Check the icon.\nConfirm its identity.",
+  ])(
+    "withholds a search candidate when the final point fails verification after %s",
+    async (plan) => {
+      let crops = 0;
+      const result = await runGrounding(
+        'escalate "target_not_found"',
+        "click 500 500",
+        async function* () {
+          yield ++crops === 1 ? "click 505 495\n" : "noop\n";
+        },
+        "norm1000",
+        "Click the tiny Extensions icon.",
+        plan,
+      );
+      expect(result.inspectCalls).toBe(7);
+      expect(result.clicks).toHaveLength(0);
+      expect(result.status).toBe("paused");
+    },
+  );
 
   it.each([
     ["move 500 500", "click 505 495", 4],
@@ -231,21 +287,24 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
   ] as const)(
     "rejects a non-click rescue proposal (%s, %s)",
     async (quadrant, crop, inspections) => {
-      const result = await runGrounding('done "absent"', quadrant, crop);
+      const result = await runGrounding(
+        'escalate "target_not_found"',
+        quadrant,
+        crop,
+      );
       expect(result.clicks).toHaveLength(0);
       expect(result.inspectCalls).toBe(inspections);
     },
   );
 
-  it("keeps the original point without retrying a non-click crop response", async () => {
+  it("withholds the original point without retrying a non-click crop response", async () => {
     const result = await runGrounding(
       "click 400 600",
       "noop",
       "mouse_down 540 580",
     );
-    expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
-      [400, 600],
-    ]);
+    expect(result.clicks).toHaveLength(0);
+    expect(result.status).toBe("paused");
     expect(result.inspectCalls).toBe(1);
   });
 
@@ -261,21 +320,21 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     "ignores incompatible or multiple crop commands without a retry: $reply",
     async ({ reply }) => {
       const result = await runGrounding("click 400 600", "noop", reply);
-      expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
-        [400, 600],
-      ]);
+      expect(result.clicks).toHaveLength(0);
+      expect(result.status).toBe("paused");
       expect(result.inspectCalls).toBe(1);
     },
   );
 
-  it("keeps the original pixel point when the crop returns ambiguous fractions", async () => {
+  it("withholds the original pixel point when the crop returns ambiguous fractions", async () => {
     const result = await runGrounding(
       "click 40 40",
       "noop",
       "click 0.54 0.58",
       "pixels",
     );
-    expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([[40, 40]]);
+    expect(result.clicks).toHaveLength(0);
+    expect(result.status).toBe("paused");
     expect(result.inspectCalls).toBe(1);
   });
 
@@ -290,7 +349,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
   });
 
   it.each(["timeout", "error"])(
-    "keeps the original point on an incomplete crop stream (%s)",
+    "withholds the original point on an incomplete crop stream (%s)",
     async (stop) => {
       async function* partialReply() {
         yield "click 540 580\n";
@@ -299,9 +358,8 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
         yield "click 300 400\n";
       }
       const result = await runGrounding("click 400 600", "noop", partialReply);
-      expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
-        [400, 600],
-      ]);
+      expect(result.clicks).toHaveLength(0);
+      expect(result.status).toBe("paused");
       expect(result.inspectCalls).toBe(1);
     },
   );

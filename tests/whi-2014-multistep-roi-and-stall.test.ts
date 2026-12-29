@@ -46,10 +46,7 @@ function makeSolidJpeg(fill: number): Uint8Array {
   );
 }
 
-function makeDownscaledRetinaFrame(
-  seq: number,
-  lumaFill: number,
-): LiveFrame {
+function makeDownscaledRetinaFrame(seq: number, lumaFill: number): LiveFrame {
   return {
     seq,
     companionSeq: seq,
@@ -88,6 +85,20 @@ class SequenceFrameSource implements LiveFrameSource {
 }
 
 describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and progress-aware stall Slow", () => {
+  it("refines a drag start even with a separate excluded control", () => {
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: parseLiveCommand("drag 100 100 500 500")!,
+        frame: makeDownscaledRetinaFrame(1, 100),
+        hasHighConfidenceAxHit: false,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+        targetGoal: "Drag the slider without clicking Reset",
+      }),
+    ).toBe(true);
+  });
+
   it("does not grant ROI zoom or rescue based on a task label", () => {
     const frame = makeDownscaledRetinaFrame(1, 100);
     const command = parseLiveCommand("click 487 429")!;
@@ -111,7 +122,21 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       ["点击搜索框然后输入天气", false],
       ["Do not click the button", false],
       ["Click Save — do NOT click Cancel", false, true],
-      ["Click Save. If it is not on screen, do NOT click anything.", false, true],
+      ["Click Save, do not click Save As", false, true],
+      ["Toggle Dark Mode, do not click Reset", false, true],
+      ["Click Submit twice, do not click Cancel", false],
+      ['Type "do not click" into the search box', false],
+      ["Type 'do not click' into the search box", false],
+      ["Click Save, do not click Cancel or Delete", false, true],
+      ["Click Save, do not click Cancel or Save", false],
+      ["Open Settings and click Save, do not click Reset", false],
+      ["Click Submit if valid; otherwise do not click.", false],
+      ["Drag the slider without clicking Reset", false],
+      [
+        "Click Save. If it is not on screen, do NOT click anything.",
+        false,
+        true,
+      ],
       ["Click Save. Do NOT click anything.", false],
       ["Click Save. Do not click Save.", false],
       ["Do not click anything.\nTarget request: Click Save", false],
@@ -141,7 +166,9 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
           goal,
         ).toBe(refine);
         expect(
-          shouldTriggerHighResQuadrantRescue(frame, "not found", undefined, {
+          shouldTriggerHighResQuadrantRescue(frame, {
+            issue: "target_not_found",
+            shouldContinue: true,
             mode: "drive",
             taskGoal: goal,
           }),
@@ -155,6 +182,17 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
     const frameRetina = makeDownscaledRetinaFrame(1, 100);
     const clickCmd = parseLiveCommand("click 487 429")!;
 
+    for (const prefix of [
+      "Target request:",
+      "Target:",
+      "Locate:",
+      "Objective:",
+    ]) {
+      expect(
+        isSingleTargetClickGoal(prefix + " Click Save then click Close"),
+      ).toBe(false);
+      expect(isSingleTargetClickGoal(prefix + " Export icon")).toBe(false);
+    }
     // Direct single-click free-text goals stay enabled on Step 1 (including buttons named "Next").
     expect(isSingleTargetClickGoal("Click tiny hidden 4K icon")).toBe(true);
     expect(isSingleTargetClickGoal("Click the 'Next' button")).toBe(true);
@@ -190,7 +228,9 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
         }),
       ).toBe(false);
       expect(
-        shouldTriggerHighResQuadrantRescue(frameRetina, "absent", undefined, {
+        shouldTriggerHighResQuadrantRescue(frameRetina, {
+          issue: "target_not_found",
+          shouldContinue: true,
           mode: "drive",
           taskGoal: goal,
         }),
@@ -325,7 +365,12 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       width: 1280,
       height: 831,
       scale: 2,
-      active_display_rect: [0, 0, 1512, 982] as [number, number, number, number],
+      active_display_rect: [0, 0, 1512, 982] as [
+        number,
+        number,
+        number,
+        number,
+      ],
       displays: [
         {
           display_id: 1,
@@ -374,7 +419,13 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       table_id: "tbl-calc-1",
       target_pid: 4242,
       target_bundle_id: "com.apple.calculator",
-      scan: { id: 2, generation: 1, revision: 1, started_ms: 10, finished_ms: 12 },
+      scan: {
+        id: 2,
+        generation: 1,
+        revision: 1,
+        started_ms: 10,
+        finished_ms: 12,
+      },
     });
     expect(executor.hasHighConfidenceAxHit(clickAc, frame2)).toBe(true);
 
@@ -471,7 +522,8 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
     const jitterLoop = new LiveLoop({
       model: {
         async *streamFast() {
-          const pt = jitterCoords[Math.min(jitterIdx, jitterCoords.length - 1)]!;
+          const pt =
+            jitterCoords[Math.min(jitterIdx, jitterCoords.length - 1)]!;
           jitterIdx += 1;
           yield `click ${String(pt[0])} ${String(pt[1])}\n`;
         },

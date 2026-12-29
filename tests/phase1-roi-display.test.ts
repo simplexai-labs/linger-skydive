@@ -411,7 +411,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(pixels[0]).toBeCloseTo(704 / 1.5, 8);
   });
 
-  it("runs a hint-free multi-hop Zoom Consistency Router (768->512 on 4K, 512->512 on downscaled 1080p) and falls back safely on divergence or refusal", async () => {
+  it("runs a hint-free multi-hop Zoom Consistency Router (768->512 on 4K, 512->512 on downscaled 1080p) and withholds the click on divergence or refusal", async () => {
     const frame1280 = make4KOr1080pFrame({
       width: 1280,
       height: 720,
@@ -559,6 +559,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const runWithStage2Lines = async (
       stage2Lines: readonly string[],
       frame: LiveFrame = frame4k,
+      retry: boolean | "unavailable" = false,
     ) => {
       const fastPrompts: ChatMessage[][] = [];
       const inspectRects: Array<readonly [number, number, number, number]> = [];
@@ -568,7 +569,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         model: {
           async *streamFast(msgs) {
             fastPrompts.push(msgs);
-            if (fastPrompts.length === 1) {
+            if (fastPrompts.length === 1 || retry === "unavailable") {
               yield 'click 500 500\ndone "coarse"\n';
             } else {
               const line =
@@ -578,6 +579,17 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
             }
           },
           async completeSlow(): Promise<LiveSlowCompletion> {
+            if (retry) {
+              if (retry !== "unavailable") retry = false;
+              return {
+                content: JSON.stringify({
+                  goal_met: false,
+                  keep_running: true,
+                  next_plan: "Recheck this control",
+                }),
+                elapsedMs: 1,
+              };
+            }
             return {
               content: JSON.stringify({
                 goal_met: true,
@@ -607,6 +619,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         hasHighConfidenceAxHit: () => false,
         inspectRoi: async (params) => {
           inspectRects.push(params.rect);
+          if (retry === "unavailable") return undefined;
           return {
             jpeg: createTestJpeg(512, 512, 44),
             width: 512,
@@ -620,8 +633,10 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           reflectMode: "smart",
         },
       });
-      await loop.submitTask("Click tiny 4K canvas icon");
+      const outcome = await loop.submitTask("Click tiny 4K canvas icon");
+      await loop.close();
       return {
+        outcome,
         fastCalls: fastPrompts.length,
         fastPrompts,
         inspectCalls: inspectRects.length,
@@ -668,22 +683,20 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(zoomOutRun.dispatched[0]?.args.x).toBeGreaterThan(500);
 
     // 4) Persistent extreme corner divergence OR distractor lock-in (`c2=0.00` far outside hop-1 0.45 radius)
-    //    -> falls back safely to coarse (500, 500).
+    //    -> withhold the unverified click.
     const divergedRun = await runWithStage2Lines([
       "click 990 990\n",
       "click 990 990\n",
     ]);
     expect(divergedRun.fastCalls).toBe(3);
-    expect(divergedRun.dispatched[0]?.args.x).toBe(500);
-    expect(divergedRun.dispatched[0]?.args.y).toBe(500);
+    expect(divergedRun.dispatched).toHaveLength(0);
 
     const distractorLockRun = await runWithStage2Lines([
       "click 990 990\n",
       "click 500 500\n",
     ]);
     expect(distractorLockRun.fastCalls).toBe(3);
-    expect(distractorLockRun.dispatched[0]?.args.x).toBe(500);
-    expect(distractorLockRun.dispatched[0]?.args.y).toBe(500);
+    expect(distractorLockRun.dispatched).toHaveLength(0);
 
     // 4b) Explicit 1:1 512px `noop` after zoom-out overrides the coarser zoom-out guess.
     const zoomOutTightNoop = await runWithStage2Lines([
@@ -692,15 +705,38 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       "noop\n",
     ]);
     expect(zoomOutTightNoop.fastCalls).toBe(4);
-    expect(zoomOutTightNoop.dispatched[0]?.args.x).toBe(500);
-    expect(zoomOutTightNoop.dispatched[0]?.args.y).toBe(500);
+    expect(zoomOutTightNoop.dispatched).toHaveLength(0);
 
-    // 5) Persistent explicit Stage-2 refusal (`noop` on both initial crop and zoom-out) ->
-    //    vetoes the unverified coarse click on Turn 1 and hands off to SlowGear (which concludes
-    //    absent cleanly with 0 clicks rather than blindly clicking an unverified coordinate).
+    // 5) Persistent Stage-2 refusal (`noop` on both initial crop and zoom-out) -> no click.
     const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
     expect(refusedRun.fastCalls).toBe(3);
     expect(refusedRun.dispatched).toHaveLength(0);
+
+    const unavailable = await runWithStage2Lines([], frame4k, "unavailable");
+    expect(unavailable.outcome).toMatchObject({
+      status: "paused",
+      reason: "roi_unverified",
+    });
+    expect(unavailable.inspectCalls).toBe(2);
+    expect(unavailable.dispatched).toHaveLength(0);
+
+    const invalid = await runWithStage2Lines(["garbage\n", "garbage\n"]);
+    expect(invalid.dispatched).toHaveLength(0);
+    for (const line of [
+      "move 500 500\n",
+      "click 500 500\nclick 500 500\n",
+      "click 2000 2000\n",
+    ]) {
+      expect((await runWithStage2Lines([line])).dispatched).toHaveLength(0);
+    }
+    const retried = await runWithStage2Lines(
+      ["garbage\n", 'click 500 500\ndone "retry"\n', "noop\n"],
+      frame4k,
+      true,
+    );
+    expect(retried.inspectCalls).toBe(3);
+    expect(retried.dispatched).toHaveLength(0);
+    expect(parseRoiRefinementFallback("absent", 1000, 1000)).toBeUndefined();
 
     // 6) Step immediately after SlowGear ran `roi_zoom` STILL chains into Stage-2
     //    exact-float coordinate snapping (SlowGear does semantic region lookup via
@@ -795,84 +831,37 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(afterSlowDispatched[0]?.args.x).toBeGreaterThan(420);
     expect(afterSlowDispatched[0]?.args.y).toBeCloseTo(310, 0);
 
-    // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p).
-    expect(shouldTriggerHighResQuadrantRescue(frame1280, "absent")).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame1080Downscaled, "absent"),
-    ).toBe(false);
-    // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p, guide mode, or "do not click").
-    expect(shouldTriggerHighResQuadrantRescue(frameThumb, "absent")).toBe(
-      false,
-    );
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "guide",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal: "Check if button exists; do NOT click anything",
-      }),
-    ).toBe(false);
-    // A label cannot hide restrictions from any part of the request.
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the Extensions icon',
-      }),
-    ).toBe(false);
-    // Inner negative-click target, multi-line read-only directives, or live user amendment must still block quadrant rescue.
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          "Single-screen desktop grounding check: click once.\nTarget request: Inspect status bar; do NOT click anything",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
+    // 7) 2x2 Quadrant Rescue gate & recovery on explicit continued searches (never on 1080p/1280p).
+    const request = {
+      mode: "drive",
+      taskGoal: "Click Export",
+      issue: "target_not_found",
+      shouldContinue: true,
+    };
+    for (const frame of [frame1280, frame1080Downscaled, frameThumb]) {
+      expect(shouldTriggerHighResQuadrantRescue(frame, request)).toBe(false);
+    }
+    expect(shouldTriggerHighResQuadrantRescue(frame4k, request)).toBe(true);
+    for (const delta of [
+      { mode: "guide" },
+      { shouldContinue: false },
+      { issue: "absent" },
+      { issue: "not found" },
+      { taskGoal: "Check if button exists; do NOT click anything" },
+      {
         taskGoal:
           "Read-only audit: do NOT click anything.\nTarget: Delete Production Database button",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          "Target: Delete Account button\nDo NOT click anything — only check whether it is visible.",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          "Objective: Inspect only; do not click any button\nTarget: Export icon",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          "Single-screen desktop grounding check: click once. If absent, do NOT click anything.\nTarget request: Inspect status bar\nDo NOT click anything",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal:
-          "Single-screen desktop grounding check: click once.\nTarget request: click the Extensions icon | Live user updates: never click it",
-      }),
-    ).toBe(false);
-    expect(
-      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
-        mode: "drive",
-        taskGoal: "Click tiny hidden 4K icon",
-      }),
-    ).toBe(true);
-    expect(shouldTriggerHighResQuadrantRescue(frame4k, "done")).toBe(false);
+      },
+      { taskGoal: "Target: Click Save then click Delete" },
+      { taskGoal: "Click Export | Live user updates: never click it" },
+      { taskGoal: "不要点击导出按钮，只告诉我位置" },
+      { taskGoal: "Locate the icon" },
+      { taskGoal: "Point to Export" },
+    ]) {
+      expect(
+        shouldTriggerHighResQuadrantRescue(frame4k, { ...request, ...delta }),
+      ).toBe(false);
+    }
 
     let qFastCalls = 0;
     let qInspectCalls = 0;
@@ -882,7 +871,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         async *streamFast() {
           qFastCalls += 1;
           if (qFastCalls === 1) {
-            yield 'done "absent"\n';
+            yield 'escalate "target_not_found"\n';
           } else if (qFastCalls === 2) {
             // Quadrant 0 finds candidate
             yield "click 500 500\n";
@@ -892,19 +881,20 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
             // 512px Zoom Consistency confirms candidate near center (c=0.01)
             yield "click 510 500\n";
           } else if (qFastCalls === 7) {
-            // Routed back into Fast gear with activePlan `click X Y`!
+            // Fast verifies the candidate after Slow explicitly continues.
             yield 'click 277 275\ndone "clicked"\n';
           } else {
-            yield 'done "clicked"\n';
+            // The final Fast point still has to pass both precision crops.
+            yield "click 500 500\n";
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
           return {
             content: JSON.stringify({
-              goal_met: true,
-              keep_running: false,
-              next_plan: "",
-              user_reply: qDispatched.length === 0 ? "target is absent" : "",
+              goal_met: qDispatched.length > 0,
+              keep_running: qDispatched.length === 0,
+              next_plan: qDispatched.length === 0 ? "Verify the icon" : "",
+              user_reply: "",
             }),
             elapsedMs: 1,
           };
@@ -942,7 +932,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       },
     });
     await qLoop.submitTask("Click tiny hidden 4K icon");
-    expect(qInspectCalls).toBe(5);
+    expect(qInspectCalls).toBe(7);
     expect(qDispatched.filter((c) => c.verb === "click")).toHaveLength(1);
     expect(qDispatched.some((c) => c.verb === "say")).toBe(false);
 
@@ -1346,7 +1336,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           if (turnStep++ === 0) {
             yield 'click 200 150 left\ndone "clicked"\n';
           } else {
-            yield 'done "done"\n';
+            yield '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"ok"}\n';
           }
         },
         async plan() {

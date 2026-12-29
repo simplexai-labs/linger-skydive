@@ -2,6 +2,7 @@
  * Slow gear verifier/planner, JSON decision parser, bounded read-only tool
  * loop, and proactive watch cleanup (spec §9.7, §10.1–§10.2).
  */
+import { locationIssue, candidateLabels } from "./task-policy.js";
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
@@ -447,6 +448,16 @@ export function parseSlowDecisionJson(
       obj.plan;
     const rawReply = obj.user_reply ?? obj.userReply;
 
+    if (
+      (rawCompleted !== undefined &&
+        coerceBoolean(rawCompleted) === undefined) ||
+      (rawContinue !== undefined && coerceBoolean(rawContinue) === undefined) ||
+      (rawCompleted === undefined &&
+        rawContinue === undefined &&
+        typeof rawPlan !== "string")
+    ) {
+      continue;
+    }
     const taskCompleted = coerceBoolean(rawCompleted) ?? false;
     const shouldContinue =
       coerceBoolean(rawContinue) ?? (taskCompleted ? false : Boolean(rawPlan));
@@ -455,12 +466,16 @@ export function parseSlowDecisionJson(
       typeof rawReply === "string" && rawReply.trim().length > 0
         ? rawReply.trim()
         : undefined;
+    const reason = locationIssue(obj.reason);
+    const labels = candidateLabels(obj.candidate_labels);
     const progressMade = coerceBoolean(obj.progress_made ?? obj.progressMade);
     const stuck = coerceBoolean(obj.stuck ?? obj.is_stuck ?? obj.isStuck);
 
     return {
-      taskCompleted,
-      shouldContinue,
+      taskCompleted: reason ? false : taskCompleted,
+      shouldContinue: reason === "needs_clarification" ? false : shouldContinue,
+      ...(reason ? { reason } : {}),
+      ...(labels.length ? { candidateLabels: labels } : {}),
       nextActionPlan,
       ...(userReply !== undefined ? { userReply } : {}),
       ...(progressMade !== undefined ? { progressMade } : {}),
@@ -906,6 +921,10 @@ function formatDecisionWireText(
     keep_running: decision.shouldContinue,
     next_plan: decision.nextActionPlan,
     user_reply: decision.userReply ?? "",
+    ...(decision.reason ? { reason: decision.reason } : {}),
+    ...(decision.candidateLabels
+      ? { candidate_labels: decision.candidateLabels }
+      : {}),
     ...(decision.progressMade !== undefined
       ? { progress_made: decision.progressMade }
       : {}),
@@ -1103,7 +1122,7 @@ export class SlowGear {
 
     while (!input.signal.aborted) {
       const plan = decision.nextActionPlan.trim();
-      if (!plan || decision.taskCompleted) break;
+      if (!plan || decision.taskCompleted || !decision.shouldContinue) break;
 
       const roiDirective = parseRoiZoomDirective(plan);
       if (
@@ -1488,6 +1507,7 @@ export class SlowGear {
     signal.throwIfAborted();
     decision = parseSlowDecisionJson(rescue.content) ??
       parseSlowDecisionJson(rescue.reasoning) ?? {
+        reason: "invalid_slow_decision",
         taskCompleted: false,
         shouldContinue: false,
         nextActionPlan: "",

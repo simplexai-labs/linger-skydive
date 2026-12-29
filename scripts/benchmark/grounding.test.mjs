@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ground } from "./grounding.mjs";
 import { pairedModel } from "./paired-model.mjs";
+import { LiveModelClient } from "../../packages/core/dist/live/model-client.js";
 
 const sample = {
   instruction: "Choose a row in the table.",
@@ -149,4 +150,72 @@ test("an empty refined instruction cannot create a prediction or a refusal", asy
     );
   }
   assert.equal(called, false);
+});
+
+test("paired Slow reviews keep the verifier JSON contract with and without a frame", async () => {
+  const decision = JSON.stringify({
+    goal_met: false,
+    keep_running: true,
+    next_plan: "click 42 56",
+  });
+  const prompts = [];
+  const endpoint = {
+    baseUrl: "http://127.0.0.1",
+    model: "mock",
+    async fetchFn(_, init) {
+      const request = JSON.parse(init.body);
+      prompts.push(request.messages[0].content);
+      assert.equal(request.chat_template_kwargs.enable_thinking, false);
+      return new Response(
+        "data: " +
+          JSON.stringify({
+            choices: [{ delta: { content: decision }, finish_reason: "stop" }],
+          }) +
+          "\n\ndata: [DONE]\n\n",
+      );
+    },
+  };
+  const server = {
+    async startThread(params, noTools) {
+      assert.equal(noTools, true);
+      prompts.push(params.instructions);
+      return "review";
+    },
+    releaseThread() {},
+    async *runTurn() {
+      yield decision;
+    },
+  };
+  for (const [backend, transport] of [
+    ["qwen4", endpoint],
+    ["terra", server],
+  ]) {
+    const model = new LiveModelClient({
+      adapter: pairedModel("", backend, () => {}, transport),
+      settings: { coordinateSpace: "norm1000" },
+    });
+    for (const withFrame of [true, false]) {
+      const content = withFrame
+        ? [
+            {
+              type: "image_url",
+              image_url: { url: "data:image/jpeg;base64," + sample.jpeg },
+            },
+            { type: "text", text: "verify" },
+          ]
+        : "verify";
+      const result = await model.completeSlow(
+        [
+          { role: "system", content: "Verify the result" },
+          { role: "user", content },
+        ],
+        new AbortController().signal,
+      );
+      assert.equal(result.content, decision);
+    }
+  }
+  assert.equal(prompts.length, 4);
+  assert.equal(new Set(prompts).size, 1);
+  assert.match(prompts[0], /requested JSON object/);
+  assert.doesNotMatch(prompts[0], /done "the answer"/);
 });

@@ -22,7 +22,7 @@ it("executes switch_display over UDS as an active-display 1:1 peek and projects 
     },
     modelAdapter: new FakeModelAdapter({
       scriptedLines(input) {
-        if (input.purpose === "answer_only") {
+        if (input.purpose === "slow_json") {
           return ['{"goal_met":true,"keep_running":false,"next_plan":""}'];
         }
         step += 1;
