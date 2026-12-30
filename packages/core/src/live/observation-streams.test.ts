@@ -103,9 +103,22 @@ describe("admitted observations", () => {
     ac.abort();
     expect(await cancelled).toEqual({ fresh: false });
   });
-  it.each(["fresh", "old", "app changed", "secure"])(
-    "probes once without replay when movement outlasts the screen stream (%s)",
+  it.each([
+    "fresh",
+    "old",
+    "app changed",
+    "secure",
+    "reward click",
+    "reward key",
+    "ordinary click",
+  ])(
+    "limits the post-action probe to gameplay and never replays input (%s)",
     async (scenario) => {
+      const action = scenario.endsWith("click")
+        ? "click 500 468"
+        : scenario === "reward key"
+          ? "press 1"
+          : "hold_key d 500";
       const clock = () => 1100;
       const observations = new ObservationStore(clock);
       let current = frame(1);
@@ -152,7 +165,7 @@ describe("admitted observations", () => {
         },
         model: {
           async *streamFast() {
-            yield sent.length ? 'done "arrived"\n' : "hold_key d 500\n";
+            yield sent.length ? 'done "arrived"\n' : action + "\n";
           },
           completeSlow: async () => ({
             content: '{"goal_met":true,"keep_running":false}',
@@ -163,10 +176,14 @@ describe("admitted observations", () => {
         },
       });
       try {
-        const result = await loop.submitTask("Dodge obstacles");
-        expect(sent).toEqual(["hold_key"]);
-        expect(probes).toBe(1);
-        if (scenario === "fresh") expect(result.status).toBe("completed");
+        const ordinary = scenario === "ordinary click";
+        const result = await loop.submitTask(
+          ordinary ? "Select the item" : "Dodge obstacles",
+        );
+        expect(sent).toEqual([action.split(" ")[0]]);
+        expect(probes).toBe(ordinary ? 0 : 1);
+        if (scenario === "fresh" || scenario.startsWith("reward"))
+          expect(result.status).toBe("completed");
         else
           expect(result).toMatchObject({
             status: "paused",

@@ -4083,11 +4083,18 @@ export class LiveLoop {
             if (latest && latest !== freshRes.frame && isPostAction(latest))
               postFrame = latest;
           }
-          // A reward dialog or pause can stop a motion stream just before
-          // the keystroke. Probe once for a new capture without replaying it.
+          // Opening or selecting a reward can pause the motion stream.
+          // Probe once for a new capture without replaying the input.
+          const gameSelection =
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !repeatRequested &&
+            (lastGui.command.verb === "click" ||
+              lastGui.command.verb === "press") &&
+            GAME_MOVEMENT_GOAL_RE.test(effectiveGoal);
           if (
             !postFrame &&
-            movement &&
+            (movement || gameSelection) &&
             executionFrame &&
             this.#observations?.contains(executionFrame) &&
             this.#frames.captureForPreflight &&
