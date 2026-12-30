@@ -4491,6 +4491,9 @@ export class LiveSkydiveHost extends EventEmitter {
           ): AsyncIterable<string> | LiveModelStreamHandle;
         }
       ).streamFast(messages, stepAbort.signal, {
+        ...(options?.pointGrounding
+          ? { pointGrounding: options.pointGrounding }
+          : {}),
         priority: options?.priority ?? "foreground",
         sessionId: options?.sessionId ?? this.#sessionId,
         ...(options?.maxTokens !== undefined
@@ -4633,6 +4636,9 @@ export class LiveSkydiveHost extends EventEmitter {
         const effOpts: LiveModelCallOptions = {
           priority,
           sessionId,
+          ...(options?.pointGrounding
+            ? { pointGrounding: options.pointGrounding }
+            : {}),
           ...(options?.maxTokens !== undefined
             ? { maxTokens: options.maxTokens }
             : {}),

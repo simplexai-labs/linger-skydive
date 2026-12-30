@@ -5,7 +5,7 @@ import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { resolveLiveParams } from "./params.js";
-import { ContextOverflowError } from "./model-client.js";
+import { ContextOverflowError, LiveModelClient } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
@@ -468,6 +468,88 @@ describe("Slow plan handoff", () => {
         );
         expect(plans).toEqual(executed ? [initial, adopted] : [adopted]);
         expect(JSON.stringify(recall)).not.toContain(rejected);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
+describe("Qwen4 single-click grounding", () => {
+  it.each([
+    { sourceWidth: 2199, cropX: 600, expected: 400 },
+    { sourceWidth: 2200, cropX: 600, expected: 427 },
+    { sourceWidth: 3840, cropX: 600, expected: 427 },
+    { sourceWidth: 3840, cropX: -2, expected: null },
+  ])(
+    "checks source edge $sourceWidth and maps or vetoes crop $cropX",
+    async ({ sourceWidth, cropX, expected }) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const frame = {
+        ...makeFrame(1, clock.now),
+        sourceWidth,
+        sourceHeight: 1440,
+      };
+      const frames = new FakeFrameSource(clock, frame);
+      frames.capture = async () => frame;
+      const requests: unknown[] = [];
+      const rects: unknown[] = [];
+      const model = new LiveModelClient({
+        model: "qwen4-35b-a3b",
+        baseUrl: "https://example.com/v1",
+        apiKey: "test",
+        fetchFn: async (_url, init) => {
+          if (typeof init?.body !== "string") throw new Error("Missing body");
+          const body = JSON.parse(init.body);
+          const schema = body.response_format?.type === "json_schema";
+          if (schema) requests.push(body);
+          const content = schema
+            ? JSON.stringify(
+                requests.length === 1
+                  ? { x: 400, y: 500 }
+                  : { x: cropX, y: cropX === -2 ? -2 : 500 },
+              )
+            : 'done "finished"';
+          const event = JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          });
+          return new Response("data: " + event + "\n\ndata: [DONE]\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: 1, reflectMode: "smart" },
+        getCoordinateSpace: () => "norm1000",
+        inspectRoi: async ({ rect }) => {
+          rects.push(rect);
+          return {
+            jpeg: frame.jpeg,
+            width: Math.round(sourceWidth * 0.26),
+            height: 374,
+            actualRect: [271, 370, 260, 260],
+            source: "companion_inspect",
+          };
+        },
+      });
+      try {
+        await loop.submitTask("Click the Save button.");
+        const zoom = sourceWidth >= 2200;
+        expect(requests).toHaveLength(zoom ? 2 : 1);
+        expect(rects).toEqual(zoom ? [[270, 370, 260, 260]] : []);
+        expect(
+          executor.calls.map((c) => [
+            c.command.verb,
+            c.command.args.x,
+            c.command.args.y,
+          ]),
+        ).toEqual(expected === null ? [] : [["click", expected, 500]]);
       } finally {
         await loop.close();
       }

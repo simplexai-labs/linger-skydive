@@ -39,6 +39,12 @@ import {
   isValidVisionShmDescriptor,
   type VisionShmDescriptor,
 } from "../protocol/types.js";
+import {
+  pointCommand,
+  pointFormat,
+  pointMessages,
+  type PointGrounding,
+} from "./qwen-point.js";
 import { parseLiveText } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -226,6 +232,7 @@ export interface LiveModelCallMetrics {
 }
 
 export interface LiveModelCallOptions extends SlowCallOptions {
+  readonly pointGrounding?: PointGrounding;
   readonly priority?: SkydivePriority;
   readonly sessionId?: string;
   readonly maxTokens?: number;
@@ -344,6 +351,7 @@ interface ModelsListResponse {
 }
 
 interface CallMetricsState {
+  point?: PointGrounding | undefined;
   ttftMs?: number;
   usage?: Usage;
   finishReason?: string;
@@ -1463,6 +1471,7 @@ export class LiveModelClient implements LiveModel {
   readonly #unsupportedLoadsOrigins = new Set<string>();
   readonly #unsupportedFastReasoningNoneEndpoints = new Set<string>();
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
+  readonly #unsupportedPointSchemas = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
   readonly #unsupportedPreserveThinkingEndpoints = new Set<string>();
@@ -1556,6 +1565,7 @@ export class LiveModelClient implements LiveModel {
       this.#detectedMaxModelLen = undefined;
       this.#unsupportedFastReasoningNoneEndpoints.clear();
       this.#unsupportedSlowReasoningEffortEndpoints.clear();
+      this.#unsupportedPointSchemas.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
       this.#unsupportedPreserveThinkingEndpoints.clear();
@@ -1659,10 +1669,21 @@ export class LiveModelClient implements LiveModel {
           callState.finishReason = undefined;
           const thinkStripper = new StreamingThinkStripper();
           let yieldedAny = false;
+          const point = options?.pointGrounding;
+          const grounding =
+            point &&
+            cfg.transport === "http" &&
+            cfg.wireProtocol === "openai-chat" &&
+            /(?:^|[^a-z0-9])qwen[-_]?4(?!\d)/i.test(cfg.model) &&
+            !client.#unsupportedPointSchemas.has(client.#endpointKey(cfg))
+              ? pointMessages(messages, point)
+              : undefined;
+          callState.point = grounding ? point : undefined;
+          let rawPoint = "";
           try {
             for await (const chunk of client.#streamEndpoint(
               cfg,
-              messages,
+              grounding ?? messages,
               "fast",
               signal,
               options?.maxTokens,
@@ -1681,12 +1702,32 @@ export class LiveModelClient implements LiveModel {
                     );
                     recordedVisibleTtft = true;
                   }
+                  if (grounding) {
+                    rawPoint += visible;
+                    continue;
+                  }
                   yieldedAny = true;
                   yield visible;
                 }
               }
             }
             const tail = thinkStripper.flush();
+            if (grounding && point) {
+              signal.throwIfAborted();
+              const command =
+                callState.finishReason === "stop"
+                  ? pointCommand(rawPoint + tail, point)
+                  : undefined;
+              if (!command)
+                throw new SkydiveModelError(
+                  "MODEL_REQUEST_FAILED",
+                  "Invalid or incomplete point response",
+                );
+              point.onStructuredResponse?.();
+              yieldedAny = true;
+              yield command + "\n";
+              return;
+            }
             if (tail.length > 0) {
               if (!recordedVisibleTtft && tail.trim().length > 0) {
                 client.#recordCallTtft(
@@ -1703,6 +1744,18 @@ export class LiveModelClient implements LiveModel {
             }
             return;
           } catch (err: unknown) {
+            if (
+              grounding &&
+              !yieldedAny &&
+              !signal.aborted &&
+              err instanceof LiveHttpStatusError &&
+              (err.status === 400 || err.status === 422) &&
+              /response_format|json_schema/i.test(err.responseBody)
+            ) {
+              // Retry the original Fast prompt, never a schema-less point prompt.
+              client.#unsupportedPointSchemas.add(client.#endpointKey(cfg));
+              continue;
+            }
             if (
               yieldedAny ||
               signal.aborted ||
@@ -4396,19 +4449,26 @@ export class LiveModelClient implements LiveModel {
         return nextHeaders;
       };
 
-      let currentBody = this.#buildRequestBody(
-        cfg,
-        wireMessages,
-        gear,
-        omitReasoningEffort,
-        omitStreamOptions,
-        omitResponseFormat,
-        omitChatTemplateKwargs,
-        forceUnitTemperature,
-        maxTokensOverride,
-        omitPreserveThinking,
-        callState.temperatureOverride,
-      );
+      const buildBody = () => {
+        const body = this.#buildRequestBody(
+          cfg,
+          wireMessages,
+          gear,
+          omitReasoningEffort,
+          omitStreamOptions,
+          omitResponseFormat,
+          omitChatTemplateKwargs,
+          forceUnitTemperature,
+          callState.point ? 64 : maxTokensOverride,
+          omitPreserveThinking,
+          callState.point ? 0 : callState.temperatureOverride,
+        );
+        if (callState.point) {
+          body.response_format = pointFormat(callState.point.crop === true);
+        }
+        return body;
+      };
+      let currentBody = buildBody();
 
       resetIdleTimer();
       let response = await fetchFn(url, {
@@ -4445,19 +4505,7 @@ export class LiveModelClient implements LiveModel {
           shmActive = false;
           wireMessages = fallbackShmWireMessages;
           uploadedKeys = fallbackUploadedKeys;
-          currentBody = this.#buildRequestBody(
-            cfg,
-            wireMessages,
-            gear,
-            omitReasoningEffort,
-            omitStreamOptions,
-            omitResponseFormat,
-            omitChatTemplateKwargs,
-            forceUnitTemperature,
-            maxTokensOverride,
-            omitPreserveThinking,
-            callState.temperatureOverride,
-          );
+          currentBody = buildBody();
           resetIdleTimer();
           response = await fetchFn(url, {
             method: "POST",
@@ -4513,19 +4561,7 @@ export class LiveModelClient implements LiveModel {
           fallbackShmWireMessages = rawFallback;
           shmActive = false;
         }
-        currentBody = this.#buildRequestBody(
-          cfg,
-          wireMessages,
-          gear,
-          omitReasoningEffort,
-          omitStreamOptions,
-          omitResponseFormat,
-          omitChatTemplateKwargs,
-          forceUnitTemperature,
-          maxTokensOverride,
-          omitPreserveThinking,
-          callState.temperatureOverride,
-        );
+        currentBody = buildBody();
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",
@@ -4546,10 +4582,17 @@ export class LiveModelClient implements LiveModel {
         attempt += 1
       ) {
         const errText = await response.text().catch(() => "");
+        if (callState.point && /response_format|json_schema/i.test(errText)) {
+          throw new LiveHttpStatusError(
+            response.status,
+            "Point schema rejected",
+            errText,
+          );
+        }
         if (isContextOverflowErrorMessage(errText)) {
           const overflowHandler =
             callState.onContextOverflow ?? this.#onContextOverflow;
-          if (!didContextOverflowRetry && overflowHandler) {
+          if (!callState.point && !didContextOverflowRetry && overflowHandler) {
             const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
@@ -4578,19 +4621,7 @@ export class LiveModelClient implements LiveModel {
               uploadedKeys = nextDedup.uploadedKeys;
               dedupActive = nextDedup.enabled;
               shmActive = false;
-              currentBody = this.#buildRequestBody(
-                cfg,
-                wireMessages,
-                gear,
-                omitReasoningEffort,
-                omitStreamOptions,
-                omitResponseFormat,
-                omitChatTemplateKwargs,
-                forceUnitTemperature,
-                maxTokensOverride,
-                omitPreserveThinking,
-                callState.temperatureOverride,
-              );
+              currentBody = buildBody();
               resetIdleTimer();
               response = await fetchFn(url, {
                 method: "POST",
@@ -4710,19 +4741,7 @@ export class LiveModelClient implements LiveModel {
         omitReasoningEffort = nextOmitEffort;
         forceUnitTemperature = nextForceUnitTemp;
 
-        currentBody = this.#buildRequestBody(
-          cfg,
-          wireMessages,
-          gear,
-          omitReasoningEffort,
-          omitStreamOptions,
-          omitResponseFormat,
-          omitChatTemplateKwargs,
-          forceUnitTemperature,
-          maxTokensOverride,
-          omitPreserveThinking,
-          callState.temperatureOverride,
-        );
+        currentBody = buildBody();
         resetIdleTimer();
         response = await fetchFn(url, {
           method: "POST",

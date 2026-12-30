@@ -1137,6 +1137,20 @@ export function isSingleTargetClickGoal(
   );
 }
 
+/** A two-coordinate output cannot express modifiers, plans, or a different verb. */
+export function isDirectLeftClick(goal: string): boolean {
+  return (
+    /^(?:(?:please\s+)?(?:left[ -]?)?(?:click|tap)\s+|(?:请)?(?:帮我)?(?:左键)?(?:点击|点一下|点选)\s*)\S/iu.test(
+      goal.trim(),
+    ) &&
+    !/[\r\n]|(?:双击|右键|中键|连点|两次|多次|长按|按住|按下|不要|别点)|\b(?:double|right[- ]click|middle[- ]click|twice|times|hold|holding|shift|ctrl|alt|cmd|command|control\s*\+)\b/iu.test(
+      goal,
+    ) &&
+    isSingleTargetClickGoal(goal) &&
+    isRoiEligibleGoal(goal)
+  );
+}
+
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
 const ROI_NOT_IN_CROP_RE = /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
 const ROI_MISMATCH_RE = /^mismatch(?:$|\s*[:=]\s*|\s+)(.*)$/i;
@@ -1286,6 +1300,7 @@ export interface Conditional4KRoiGateInput {
   readonly hasPriorTaskActions?: boolean;
   readonly hasActivePlan?: boolean;
   readonly targetGoal?: string;
+  readonly pointCrop?: boolean;
   readonly minSourceEdge?: number;
   readonly minDownscaleRatio?: number;
 }
@@ -1370,6 +1385,8 @@ export function conditionalRoiSkipReason(
   const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
   const srcW = frame.sourceWidth ?? frame.width;
   const srcH = frame.sourceHeight ?? frame.height;
+  if (input.pointCrop)
+    return Math.max(srcW, srcH) >= 2200 ? undefined : "source_edge";
   if (Math.max(srcW, srcH) > minEdge) return undefined;
   if (
     input.minSourceEdge !== undefined &&
