@@ -5934,11 +5934,14 @@ export class LiveLoop {
               streamFinishedWaiters.push(resolve);
             });
           }
+          const hasPriorGuiResult = results.some((r) =>
+            isLiveGuiCommand(r.command),
+          );
           if (
             !signal.aborted &&
             !stopStepCommands &&
             !queue.some((c) => c.kind === "gui") &&
-            results.length === 0 &&
+            !hasPriorGuiResult &&
             this.#liveFrames.length === 0
           ) {
             roiZoomUsedInStep = true;
@@ -5955,7 +5958,7 @@ export class LiveLoop {
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
               input.allowStage2NoopVeto === true &&
-              results.length === 0;
+              !hasPriorGuiResult;
             this.#diagnostic?.("roi.choice", {
               step,
               before: cmd.raw,

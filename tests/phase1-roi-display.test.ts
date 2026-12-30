@@ -559,6 +559,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const runWithStage2Lines = async (
       stage2Lines: readonly string[],
       frame: LiveFrame = frame4k,
+      firstTurnOutput = 'click 500 500\ndone "coarse"\n',
     ) => {
       const fastPrompts: ChatMessage[][] = [];
       const inspectRects: Array<readonly [number, number, number, number]> = [];
@@ -569,7 +570,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           async *streamFast(msgs) {
             fastPrompts.push(msgs);
             if (fastPrompts.length === 1) {
-              yield 'click 500 500\ndone "coarse"\n';
+              yield firstTurnOutput;
             } else {
               const line =
                 stage2Lines[Math.min(stage2Idx, stage2Lines.length - 1)]!;
@@ -701,6 +702,27 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
     expect(refusedRun.fastCalls).toBe(3);
     expect(refusedRun.dispatched).toHaveLength(0);
+
+    // 5b) A preceding `say` in the same turn must not cancel ROI refinement or veto.
+    const narratedRefined = await runWithStage2Lines(
+      ["click 550 500\n", "click 505 500\n"],
+      frame4k,
+      'say "Clicking the icon."\nclick 500 500\n',
+    );
+    expect(narratedRefined.inspectCalls).toBe(2);
+    expect(
+      narratedRefined.dispatched.find((c) => c.verb === "click")?.args.x,
+    ).toBeGreaterThan(500);
+
+    const narratedRefused = await runWithStage2Lines(
+      ["noop\n", "noop\n"],
+      frame4k,
+      'say "Clicking the icon."\nclick 500 500\n',
+    );
+    expect(narratedRefused.inspectCalls).toBe(2);
+    expect(
+      narratedRefused.dispatched.filter((c) => c.kind === "gui"),
+    ).toHaveLength(0);
 
     // 6) Step immediately after SlowGear ran `roi_zoom` STILL chains into Stage-2
     //    exact-float coordinate snapping (SlowGear does semantic region lookup via
