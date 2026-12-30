@@ -30,7 +30,9 @@ export class ChromiumAx {
     mode: string,
   ): void;
   checkDelivery(policy: string, mode: string): void;
-  verify(item: ComputerCommandItem): Promise<void>;
+  verify(
+    item: ComputerCommandItem,
+  ): Promise<NonNullable<ComputerCommandItem["target"]>>;
   report(snapshot?: FullDuplexRuntimeSnapshot): {
     readonly delivery: "demand" | "frame";
     readonly requests: number;
@@ -42,6 +44,7 @@ export class ChromiumAx {
     readonly stale: number;
     readonly bound: number;
     readonly rejected: number;
+    readonly recentered: number;
     readonly scanMs: number;
     readonly maxScanMs: number;
     readonly accepted: number;

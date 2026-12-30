@@ -65,6 +65,7 @@ async function browser() {
     },
     { ...button, backendDOMNodeId: 6, nodeId: "e", name: { value: "covered" } },
   ];
+  const bounds = [10, 20, 60, 40];
   let hits = 0;
   const cdp = {
     async send(
@@ -88,7 +89,7 @@ async function browser() {
         case "Runtime.callFunctionOn":
           return {
             result: {
-              value: params.objectId === "6" ? undefined : [10, 20, 60, 40],
+              value: params.objectId === "6" ? undefined : [...bounds],
             },
           };
         case "Runtime.releaseObjectGroup":
@@ -106,7 +107,7 @@ async function browser() {
       newCDPSession: () => cdp,
     }),
   });
-  return { ax, button, reads: () => hits };
+  return { ax, button, bounds, reads: () => hits };
 }
 
 describe("Chromium AX companion", () => {
@@ -139,9 +140,9 @@ describe("Chromium AX companion", () => {
     expect(await ax.request({ ...request, ax_frame_seq: 2 })).toBeUndefined();
     expect(reads()).toBe(0);
     expect(() =>
-      ax.checkDelivery("chromium-v1/frame/hints-auto", "drive"),
+      ax.checkDelivery("chromium-v2/frame/hints-auto", "drive"),
     ).toThrow(/negotiation/);
-    ax.checkDelivery("chromium-v1/demand/hints-auto", "drive");
+    ax.checkDelivery("chromium-v2/demand/hints-auto", "drive");
     const table = await ax.request(request);
     expect(table).toMatchObject({
       target_pid: 123,
@@ -173,6 +174,29 @@ describe("Chromium AX companion", () => {
       scans: 2,
       stale: 2,
     });
+  });
+
+  it("matches macOS center drift and honors preserved positions", async () => {
+    const { ax, bounds } = await browser();
+    const table = await ax.frame(frame);
+    const click = {
+      line: "click #3 left",
+      verb: "click",
+      args: ["#3", "left"],
+      element: { table_id: table!.table_id, index: 3 },
+      target: { x: 40, y: 40 },
+    };
+    bounds[0] = 26;
+    expect(await ax.verify(click)).toEqual({ x: 56, y: 40 });
+    expect(
+      await ax.verify({
+        ...click,
+        element: { ...click.element, preserve_point: true },
+      }),
+    ).toEqual(click.target);
+    bounds[1] = 21;
+    await expect(ax.verify(click)).rejects.toThrow(/no longer verified/);
+    expect(ax.report()).toMatchObject({ bound: 3, recentered: 1, rejected: 1 });
   });
 
   it("delivers tables for Guide and unnegotiated Drive, rechecking a bound click", async () => {
@@ -216,7 +240,11 @@ it.runIf(process.env.PLAYWRIGHT_MODULE_PATH)(
     })) as {
       newPage(options: {
         viewport: { width: number; height: number };
-      }): Promise<{ setContent(html: string): Promise<void> }>;
+      }): Promise<{
+        setContent(html: string): Promise<void>;
+        focus(selector: string): Promise<void>;
+        evaluate(expr: string): Promise<unknown>;
+      }>;
       close(): Promise<void>;
     };
     try {
@@ -229,8 +257,13 @@ it.runIf(process.env.PLAYWRIGHT_MODULE_PATH)(
         <div style="position:absolute;left:0;top:0;width:120px;height:100px;background:black"></div>
         <button style="opacity:0">Invisible</button>
         <input type="password" aria-label="Password" value="private">
+        <input id="text" style="position:absolute;left:350px;top:20px" aria-label="Name" value="private">
         <iframe style="position:absolute;left:200px;top:150px" srcdoc="<button><span>Nested</span></button>"></iframe>`);
+      await page.focus("#text");
       const table = await ax.frame({ ...frame, capture_pid: ax.pid });
+      expect(
+        table?.elements.find((e) => e.name === "Name")?.is_focused_editable,
+      ).toBe(true);
       const nested = table?.elements.find((e) => e.name === "Nested");
       expect(nested?.bounds[0]).toBeGreaterThan(200);
       expect(nested?.bounds[1]).toBeGreaterThan(150);
@@ -249,6 +282,14 @@ it.runIf(process.env.PLAYWRIGHT_MODULE_PATH)(
       await expect(
         ax.verify({ ...click, target: { x: 20, y: 20 } }),
       ).rejects.toThrow(/no longer verified/);
+      await page.evaluate(
+        'document.querySelector("iframe").style.left = "208px"',
+      );
+      expect((await ax.verify(click)).x).toBeCloseTo(click.target.x + 8);
+      await page.evaluate(
+        'document.querySelector("iframe").style.left = "218px"',
+      );
+      await expect(ax.verify(click)).rejects.toThrow(/no longer verified/);
       await page.setContent("<button>Replacement</button>");
       await expect(ax.verify(click)).rejects.toThrow(/no longer verified/);
     } finally {

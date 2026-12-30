@@ -218,8 +218,8 @@ async function execBatchOnPage(page, batch, heldState, actionLog, ax) {
   const cmds = batch.cmds || [];
   try {
     for (let i = 0; i < cmds.length; i += 1) {
-      const item = cmds[i];
-      if (item.element && ax) await ax.verify(item);
+      let item = cmds[i];
+      if (item.element && ax) item = { ...item, target: await ax.verify(item) };
       const next = cmds[i + 1];
       if (
         item.verb === "move" &&

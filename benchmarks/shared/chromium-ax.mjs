@@ -9,7 +9,7 @@ export function parseAx(value) {
 export function axPolicy(mode, os, params) {
   if (mode === "off") return "off";
   const drive = os === "macos" && params.macosAxOnDemand ? "demand" : "frame";
-  return "chromium-v1/" + drive + "/hints-" + params.fastAxHints;
+  return "chromium-v2/" + drive + "/hints-" + params.fastAxHints;
 }
 
 export class AxSetupError extends Error {}
@@ -112,7 +112,9 @@ function visibleBox(point) {
     x += dx;
     y += dy;
   }
-  let [px, py] = point ?? [x + width / 2, y + height / 2];
+  const center = [x + width / 2, y + height / 2];
+  let [px, py] =
+    point === "center" ? center.map(Math.round) : (point ?? center);
   if (px < x || px >= x + width || py < y || py >= y + height) return;
   const hit = (node) =>
     node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
@@ -189,6 +191,11 @@ async function readControls(cdp) {
           bounds: box.value,
           enabled,
           ...(value !== undefined ? { value } : {}),
+          ...(prop(node, "focused") &&
+          prop(node, "editable") &&
+          ["AXTextField", "AXSearchField"].includes(role)
+            ? { is_focused_editable: true }
+            : {}),
           actions:
             enabled &&
             ![
@@ -248,6 +255,7 @@ export class ChromiumAx {
     stale: 0,
     bound: 0,
     rejected: 0,
+    recentered: 0,
     scanMs: 0,
     maxScanMs: 0,
   };
@@ -265,7 +273,7 @@ export class ChromiumAx {
 
   checkDelivery(policy, mode) {
     const expected =
-      mode === "drive" && policy.startsWith("chromium-v1/demand/");
+      mode === "drive" && policy.startsWith("chromium-v2/demand/");
     if (this.demand !== expected)
       throw new AxSetupError(
         "Chromium AX negotiation does not match the benchmark policy",
@@ -374,6 +382,7 @@ export class ChromiumAx {
       if (
         !row ||
         !row.entry.enabled ||
+        item.element.cue_index !== undefined ||
         !item.target ||
         !Number.isFinite(item.target.x) ||
         !Number.isFinite(item.target.y) ||
@@ -394,12 +403,33 @@ export class ChromiumAx {
         roles.get(node.role.value) !== row.entry.role
       )
         throw new Error("Changed AX target");
-      const box = await geometry(this.cdp, node, "skydive-check", [
-        Math.round(item.target.x),
-        Math.round(item.target.y),
-      ]);
-      if (!box || !box.every((v, i) => Math.abs(v - row.entry.bounds[i]) < 1))
+      // Match the macOS foreground executor: AXSnapshotBuilder.staleReason
+      // checks Euclidean center drift in points. The web viewport is 1:1.
+      // A positional binding keeps the requested point, all other bindings
+      // use the freshly validated center. Hit-test the actual rounded pixel.
+      const [x, y, w, h] = row.entry.bounds;
+      const { x: tx, y: ty } = item.target;
+      if (tx < x || tx >= x + w || ty < y || ty >= y + h)
+        throw new Error("Target outside original AX control");
+      const preserve = item.element.preserve_point === true;
+      const box = await geometry(
+        this.cdp,
+        node,
+        "skydive-check",
+        preserve ? [Math.round(tx), Math.round(ty)] : "center",
+      );
+      if (!box) throw new Error("AX target not visible");
+      const cx = box[0] + box[2] / 2;
+      const cy = box[1] + box[3] / 2;
+      if (Math.hypot(cx - (x + w / 2), cy - (y + h / 2)) > 16)
         throw new Error("Moved AX target");
+      if (preserve) return item.target;
+      if (
+        Math.round(cx) !== Math.round(tx) ||
+        Math.round(cy) !== Math.round(ty)
+      )
+        this.#stats.recentered++;
+      return { ...item.target, x: cx, y: cy };
     } catch {
       this.#stats.rejected++;
       throw new Error("AX target no longer verified");
