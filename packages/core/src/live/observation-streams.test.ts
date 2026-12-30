@@ -103,6 +103,80 @@ describe("admitted observations", () => {
     ac.abort();
     expect(await cancelled).toEqual({ fresh: false });
   });
+  it.each(["fresh", "old", "app changed", "secure"])(
+    "probes once without replay when movement outlasts the screen stream (%s)",
+    async (scenario) => {
+      const clock = () => 1100;
+      const observations = new ObservationStore(clock);
+      let current = frame(1);
+      observations.record(current, meta(1));
+      const sent: string[] = [];
+      let probes = 0;
+      const loop = new LiveLoop({
+        clock,
+        observations,
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => ({ fresh: false }),
+          captureForPreflight: async () => {
+            probes++;
+            current = {
+              ...frame(3),
+              secureInput: scenario === "secure",
+              captureMonotonicMs: scenario === "old" ? 105 : 120,
+            };
+            observations.record(current, {
+              ...meta(3),
+              capture_pid: scenario === "app changed" ? 22 : 21,
+            });
+            return current;
+          },
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(command) {
+            sent.push(command.verb);
+            current = frame(2);
+            observations.record(current, meta(2));
+            return {
+              command,
+              ok: true,
+              startedAt: 1100,
+              finishedAt: 1100,
+              completedMonotonicMs: 110,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            yield sent.length ? 'done "arrived"\n' : "hold_key d 500\n";
+          },
+          completeSlow: async () => ({
+            content: '{"goal_met":true,"keep_running":false}',
+            elapsedMs: 0,
+          }),
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const result = await loop.submitTask("Dodge obstacles");
+        expect(sent).toEqual(["hold_key"]);
+        expect(probes).toBe(1);
+        if (scenario === "fresh") expect(result.status).toBe("completed");
+        else
+          expect(result).toMatchObject({
+            status: "paused",
+            reason: "stale_context",
+          });
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it.each([
     "same target",
     "other app",
