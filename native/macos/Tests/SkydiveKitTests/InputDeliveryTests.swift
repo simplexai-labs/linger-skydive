@@ -573,6 +573,102 @@ final class InputDeliveryTests: XCTestCase {
         XCTAssertNil(NativeGuardian.activationKey(.init(line: "release space", verb: "release", args: [.string("space")])))
     }
 
+    func testFeishuPlaceholderAndExactReadback() throws {
+        let suffix = "\u{200B}\n\u{200B}\n\u{200B}"
+        let hint = "Send to Alice"
+        let empty = hint + "\n" + suffix
+        let text = "Skydive 中文输入复测，无需回复。"
+        var value = empty
+        var active = true
+        let target = AXSnapshotBuilder.feishuKeyboardTarget(
+            text: text, current: { active }, read: { value },
+            selection: { CFRange(location: 0, length: 0) }, placeholder: { hint }
+        )
+        XCTAssertTrue(target.useProcessUnicode)
+        XCTAssertTrue(target.requiresReadback)
+        let verify = try XCTUnwrap(target.verify)
+        XCTAssertFalse(verify(), "Never acknowledge an unchanged placeholder")
+        for damaged in ["SSkykyddiivvee.", text.replacingOccurrences(of: " ", with: ""), "\u{200B}\n" + text] {
+            value = damaged + suffix
+            XCTAssertFalse(verify())
+        }
+        value = text + suffix
+        XCTAssertTrue(verify())
+        active = false
+        XCTAssertFalse(verify(), "The same text in another editor is not a receipt")
+    }
+
+    func testFeishuChecksSelectionAndPreservesDraft() throws {
+        let suffix = "\u{200B}\n\u{200B}\n\u{200B}"
+        let draft = "old 🪂"
+        let text = "测试"
+        var value = draft + suffix
+        let target = AXSnapshotBuilder.feishuKeyboardTarget(
+            text: text, current: { true }, read: { value },
+            selection: { CFRange(location: draft.utf16.count, length: 0) }, placeholder: { nil }
+        )
+        let verify = try XCTUnwrap(target.verify)
+        value = text + suffix
+        XCTAssertFalse(verify(), "Existing content must not disappear")
+        value = draft + text + suffix
+        XCTAssertTrue(verify())
+    }
+
+    func testFeishuDeclinesUnverifiableEditsBeforePosting() {
+        let empty = "hint\n\u{200B}\n\u{200B}\n\u{200B}"
+        func check(_ text: String, before: String = empty, caret: Int = 0, changed: Bool = false) {
+            var value = before
+            let target = AXSnapshotBuilder.feishuKeyboardTarget(
+                text: text, current: { true }, read: { value },
+                selection: { CFRange(location: caret, length: 0) },
+                placeholder: {
+                    if changed { value = "user edit" }
+                    return "hint"
+                }
+            )
+            XCTAssertTrue(target.requiresReadback)
+            XCTAssertNil(target.verify)
+        }
+        check("test", before: "hint")
+        check("test", before: "user draft" + empty)
+        check("test", caret: 1)
+        check("test", changed: true)
+        for text in ["", "a\nb", "a\r\nb", "a\tb"] { check(text) }
+        var caret = 0
+        let moved = AXSnapshotBuilder.feishuKeyboardTarget(
+            text: "test", current: { true }, read: { empty },
+            selection: { CFRange(location: caret, length: 0) },
+            placeholder: { caret = 1; return "hint" }
+        )
+        XCTAssertNil(moved.verify)
+    }
+
+    func testProcessUnicodePreservesMixedTextAndStopsOnFocusChange() {
+        let exec = executor()
+        let gen = exec.currentCancellationGeneration()
+        let text = "Skydive 中文输入复测，无需回复。"
+        var chunks: [String] = []
+        let delivery = exec.postUnicodeText(text, targetPID: 42, inputPID: 42, generation: gen,
+                                           unicodeOnly: true, send: { event, pid in
+            XCTAssertEqual(pid, 42)
+            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(CommandExecutor.unicodeInjectionVirtualKey))
+            guard event.type == .keyDown else { return }
+            var units = [UniChar](repeating: 0, count: 20)
+            var count = 0
+            event.keyboardGetUnicodeString(maxStringLength: 20, actualStringLength: &count, unicodeString: &units)
+            chunks.append(String(decoding: units.prefix(count), as: UTF16.self))
+        })
+        XCTAssertEqual(delivery, .complete)
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks.joined(), text)
+
+        var events: [CGEventType] = []
+        let interrupted = exec.postUnicodeText(text, targetPID: 42, inputPID: 42, generation: gen, unicodeOnly: true,
+                                             validate: { events.isEmpty }, send: { event, _ in events.append(event.type) })
+        XCTAssertEqual(events, [.keyDown, .keyUp])
+        XCTAssertEqual(interrupted, .partial)
+    }
+
     func testPrintableASCIICalculatorAndMixedCJKDeliverRealANSIKeyCodesAndFlags() throws {
         XCTAssertEqual(KeyboardLayout.shared.resolveStroke(" "), ResolvedKeyStroke(code: CGKeyCode(kVK_Space)))
         XCTAssertEqual(KeyboardLayout.shared.resolveStroke("\t"), ResolvedKeyStroke(code: CGKeyCode(kVK_Tab)))
