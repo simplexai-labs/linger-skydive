@@ -4,6 +4,7 @@ const include = ["packages/*/src/**/*.test.ts", "tests/**/*.test.ts"];
 const latencyTests = [
   "packages/core/src/live/perception-model.test.ts",
   "packages/core/src/live/track7-perception-memory.test.ts",
+  "tests/arena-live-eval.test.ts",
 ];
 const macCI =
   process.platform === "darwin" && process.env.GITHUB_ACTIONS === "true";
