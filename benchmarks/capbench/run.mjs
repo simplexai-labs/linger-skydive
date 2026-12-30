@@ -8,6 +8,12 @@
  */
 
 import {
+  ChromiumAx,
+  webCapabilities,
+  parseAx,
+  axPolicy,
+} from "../shared/chromium-ax.mjs";
+import {
   existsSync,
   mkdirSync,
   readFileSync,
@@ -94,6 +100,7 @@ Options:
   --chromium-executable <path>  Explicit Chrome/Chromium/Edge binary (or PLAYWRIGHT_CHROMIUM_EXECUTABLE)
   --target-os <macos|windows|linux>  Override LiveSkydiveHost targetOs
   --headed                      Launch headed browser instead of headless
+  --ax <on|off>                 Chromium AX on interactive suites (default: on)
   --trace                       Write a private per-attempt trace alongside the JSON report
   -h, --help                    Show this help
 `);
@@ -113,6 +120,7 @@ function parseCliArgs(argv) {
     chromiumExecutable: "",
     targetOs: defaultTargetOs(),
     headless: true,
+    ax: "on",
     trace: false,
     help: false,
   };
@@ -126,6 +134,10 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
+      case "--ax":
+        opts.ax = parseAx(requireVal(arg, i));
+        i += 1;
+        break;
       case "--trace":
         opts.trace = true;
         break;
@@ -201,12 +213,13 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-async function execBatchOnPage(page, batch, heldState, actionLog) {
+async function execBatchOnPage(page, batch, heldState, actionLog, ax) {
   let executed = 0;
   const cmds = batch.cmds || [];
   try {
     for (let i = 0; i < cmds.length; i += 1) {
       const item = cmds[i];
+      if (item.element && ax) await ax.verify(item);
       const next = cmds[i + 1];
       if (
         item.verb === "move" &&
@@ -485,6 +498,7 @@ export async function runSingleTask(browser, task, ctx) {
   let page;
   let host;
   let companion;
+  let ax;
   let passed = false;
   let reason = "timeout";
   let finished = false;
@@ -551,13 +565,16 @@ export async function runSingleTask(browser, task, ctx) {
       ],
       cursor: { x: heldState.cursorX, y: heldState.cursorY },
       capture_monotonic_ms: mono,
+      ...(ax ? { capture_pid: ax.pid } : {}),
       frontmost_app: "Chromium",
       frontmost_bundle_id: "org.chromium.Chromium",
       ...(requestId ? { request_id: requestId } : {}),
     };
     if (companion.isConnected) {
+      const table = ax && (await ax.frame(meta));
       companion.sendJson("media.frame.meta", meta);
       companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, jpegBytes);
+      if (table) companion.sendJson("ax.elements", table);
     }
   };
 
@@ -649,6 +666,8 @@ export async function runSingleTask(browser, task, ctx) {
     socketDir = makeSocketTempDir("scb-");
     activeTempDirs.add(socketDir);
     page = await browser.newPage({ viewport: VIEWPORT });
+    if (ctx.ax === "on" || (ctx.ax === undefined && page.context))
+      ax = await ChromiumAx.connect(page);
     await page.setContent(task.html, { waitUntil: "load" });
     await page.waitForTimeout(150);
 
@@ -694,7 +713,7 @@ export async function runSingleTask(browser, task, ctx) {
         "ink",
         "settings",
         "permissions",
-        ...DEFAULT_HOST_CAPABILITIES.filter((cap) => !cap.startsWith("ax")),
+        ...webCapabilities(DEFAULT_HOST_CAPABILITIES, ax),
       ],
     });
 
@@ -706,6 +725,7 @@ export async function runSingleTask(browser, task, ctx) {
     companion.on("message", (msg) => {
       if (msg.type === "session.created") {
         exclusionEpoch = msg.data?.exclusion_epoch ?? 0;
+        ax?.negotiate(msg.data, mode);
         resolveSessionCreated?.();
         return;
       }
@@ -745,6 +765,12 @@ export async function runSingleTask(browser, task, ctx) {
           }
 
           if (msg.type === "computer.inspect.request") {
+            if (msg.data.ax_frame_seq !== undefined) {
+              const table = await ax?.request(msg.data);
+              if (table && companion.isConnected)
+                companion.sendJson("ax.elements", table);
+              return;
+            }
             ctx.trace?.add("device.inspect", { rect: msg.data?.rect });
             const roi = msg.data?.rect;
             if (Array.isArray(roi) && roi.length === 4) {
@@ -794,6 +820,7 @@ export async function runSingleTask(browser, task, ctx) {
                 msg.data,
                 heldState,
                 actionLog,
+                ax,
               );
               actionsExecuted += batchRes.executed;
               if (batchRes.executed > 0 && ttfaMs === null) {
@@ -839,6 +866,7 @@ export async function runSingleTask(browser, task, ctx) {
       new Promise((r) => setTimeout(r, 1500)),
     ]);
 
+    if (ctx.profile.axPolicy) ax?.checkDelivery(ctx.profile.axPolicy, mode);
     companion.sendJson("permissions.status", {
       screen_recording: "granted",
       accessibility: "granted",
@@ -1005,6 +1033,8 @@ export async function runSingleTask(browser, task, ctx) {
         ? { fast_stages_p50_ms: fastStagesP50 }
         : {}),
       ttfa_ms: ttfaMs,
+      slow_calls: snap?.slowGearCalls ?? 0,
+      ...(ax ? { ax: ax.report(snap) } : {}),
       clicks: finalCap?.clicks ?? 0,
       actions_executed: actionsExecuted,
       parse_errors: parseErrors,
@@ -1077,7 +1107,10 @@ async function main() {
   }
 
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
-  const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
+  const profile = {
+    ...desktopPromptProfile(core, opts.targetOs, endpoint),
+    axPolicy: axPolicy(opts.ax, opts.targetOs, core.resolveLiveParams()),
+  };
   const traces = opts.trace
     ? createTraceWriter(
         opts.outPath,
@@ -1117,6 +1150,7 @@ async function main() {
         profile,
         endpoint,
         targetOs: opts.targetOs,
+        ax: opts.ax,
       }).catch((error) => {
         trace?.finish({
           status: "exception",

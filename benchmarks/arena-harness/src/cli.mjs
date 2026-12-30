@@ -13,6 +13,7 @@
  *     --out <report.json>
  */
 
+import { parseAx } from "../../shared/chromium-ax.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -116,6 +117,7 @@ function printHelp() {
     "  --out-md <report.md>           Write Markdown summary table to path (must be outside --arena-root)",
     "  --headless                     Force headless Chromium launch",
     "  --headed                       Force headed Chromium window",
+    "  --ax <on|off>                  Chromium AX in live-eval (default: on)",
     "  --trace                        Save per-task diagnostics (live-eval with JSON output)",
     "  -h, --help                     Show this help message",
     "",
@@ -156,6 +158,7 @@ function parseArgs(argv, env) {
     outJson: "",
     outMd: "",
     headless: undefined,
+    ax: "on",
     trace: false,
     help: false,
   };
@@ -181,6 +184,10 @@ function parseArgs(argv, env) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
+      case "--ax":
+        options.ax = parseAx(requireValue(arg, i));
+        i += 1;
+        break;
       case "--trace":
         options.trace = true;
         break;
@@ -797,6 +804,7 @@ async function main() {
     });
 
     const report = await runArenaLiveEval({
+      ax: options.ax,
       ...(options.trace ? { traceReportPath: jsonOutputPath } : {}),
       arenaRoot: arenaDir,
       vlm,

@@ -1,0 +1,258 @@
+import { describe, expect, it } from "vitest";
+import { parseBenchArgs } from "../benchmarks/run-all.mjs";
+import {
+  ChromiumAx,
+  axPolicy,
+  webCapabilities,
+} from "../benchmarks/shared/chromium-ax.mjs";
+
+const frame = {
+  seq: 4,
+  frame_gen: 1,
+  display_id: 1,
+  width: 800,
+  height: 600,
+  scale: 1,
+  active_display_rect: [0, 0, 800, 600],
+  displays: [],
+  cursor: { x: 0, y: 0 },
+  capture_pid: 123,
+  frontmost_bundle_id: "org.chromium.Chromium",
+  capture_monotonic_ms: 100,
+} as const;
+const request = {
+  request_id: "scan",
+  tier: "standard",
+  ax_frame_seq: frame.seq,
+} as const;
+const demand = {
+  negotiated_capabilities: ["ax_revision_v1", "ax_on_demand_v1"],
+};
+
+async function browser() {
+  const properties = [{ name: "checked", value: { value: false } }];
+  const button = {
+    nodeId: "a",
+    backendDOMNodeId: 2,
+    role: { value: "checkbox" },
+    name: { value: "Setting" },
+    properties,
+  };
+  const nodes = [
+    button,
+    {
+      ...button,
+      backendDOMNodeId: 3,
+      nodeId: "b",
+      ignored: true,
+      name: { value: "private" },
+    },
+    {
+      ...button,
+      backendDOMNodeId: 4,
+      nodeId: "c",
+      role: { value: "textbox" },
+      name: { value: "Field" },
+      value: { value: "private" },
+    },
+    {
+      ...button,
+      backendDOMNodeId: 5,
+      nodeId: "d",
+      parentId: "c",
+      role: { value: "StaticText" },
+      name: { value: "private" },
+    },
+    { ...button, backendDOMNodeId: 6, nodeId: "e", name: { value: "covered" } },
+  ];
+  let hits = 0;
+  const cdp = {
+    async send(
+      method: string,
+      params: { backendNodeId?: number; objectId?: string } = {},
+    ) {
+      switch (method) {
+        case "SystemInfo.getProcessInfo":
+          return { processInfo: [{ id: 123, type: "browser" }] };
+        case "Browser.getWindowForTarget":
+          return { windowId: 44 };
+        case "Page.getFrameTree":
+          return { frameTree: { frame: { id: "top" } } };
+        case "Accessibility.getFullAXTree":
+          hits++;
+          return { nodes };
+        case "Accessibility.getPartialAXTree":
+          return { nodes: [button] };
+        case "DOM.resolveNode":
+          return { object: { objectId: String(params.backendNodeId) } };
+        case "Runtime.callFunctionOn":
+          return {
+            result: {
+              value: params.objectId === "6" ? undefined : [10, 20, 60, 40],
+            },
+          };
+        case "Runtime.releaseObjectGroup":
+        case "Accessibility.enable":
+          return {};
+        default:
+          throw new Error(method);
+      }
+    },
+    detach() {},
+  };
+  const ax = await ChromiumAx.connect({
+    context: () => ({
+      browser: () => ({ newBrowserCDPSession: () => cdp }),
+      newCDPSession: () => cdp,
+    }),
+  });
+  return { ax, button, reads: () => hits };
+}
+
+describe("Chromium AX companion", () => {
+  it("defaults interactive CLI runs to AX and isolates cache policies", () => {
+    const params = { macosAxOnDemand: true, fastAxHints: "auto" } as const;
+    expect(parseBenchArgs([], {}).ax).toBe("on");
+    expect(parseBenchArgs(["--ax", "off"], {}).ax).toBe("off");
+    expect(() => parseBenchArgs(["--ax", "maybe"], {})).toThrow(/--ax/);
+    expect(axPolicy("on", "macos", params)).not.toBe(
+      axPolicy("on", "macos", { ...params, macosAxOnDemand: false }),
+    );
+    expect(axPolicy("on", "macos", params)).not.toBe(
+      axPolicy("on", "macos", { ...params, fastAxHints: true }),
+    );
+    expect(axPolicy("off", "macos", params)).toBe("off");
+    expect(webCapabilities(["ax", "ax_revision_v1", "vision"])).toEqual([
+      "vision",
+    ]);
+  });
+
+  it("correlates demand scans and drops stale replies without advancing a frame", async () => {
+    const { ax, reads } = await browser();
+    ax.negotiate(demand, "drive");
+    expect(webCapabilities(["ax.unchanged_v1"], ax)).toEqual([
+      "ax",
+      "ax_revision_v1",
+      "ax_on_demand_v1",
+    ]);
+    expect(await ax.frame(frame)).toBeUndefined();
+    expect(await ax.request({ ...request, ax_frame_seq: 2 })).toBeUndefined();
+    expect(reads()).toBe(0);
+    expect(() =>
+      ax.checkDelivery("chromium-v1/frame/hints-auto", "drive"),
+    ).toThrow(/negotiation/);
+    ax.checkDelivery("chromium-v1/demand/hints-auto", "drive");
+    const table = await ax.request(request);
+    expect(table).toMatchObject({
+      target_pid: 123,
+      frame_seq: 4,
+      request_id: "scan",
+      target_bundle_id: frame.frontmost_bundle_id,
+      truncated: false,
+    });
+    expect(table?.elements.map((e) => e.role)).toEqual([
+      "AXWindow",
+      "AXWebArea",
+      "AXCheckBox",
+      "AXTextField",
+    ]);
+    expect(table?.elements[2]).toMatchObject({
+      name: "Setting",
+      value: "false",
+      window_id: 44,
+      actions: ["AXPress"],
+      bounds: [10, 20, 60, 40],
+    });
+    expect(JSON.stringify(table)).not.toMatch(/private|covered/);
+    const old = ax.request(request);
+    await ax.frame({ ...frame, seq: 5 });
+    expect(await old).toBeUndefined();
+    expect(ax.report()).toMatchObject({
+      delivery: "demand",
+      requests: 3,
+      scans: 2,
+      stale: 2,
+    });
+  });
+
+  it("delivers tables for Guide and unnegotiated Drive, rechecking a bound click", async () => {
+    const { ax, button } = await browser();
+    ax.negotiate(demand, "guide");
+    const table = await ax.frame(frame);
+    expect(table?.elements[2]?.n).toBe(3);
+    const click = {
+      line: "click #3 left",
+      verb: "click",
+      args: ["#3", "left"],
+      element: { table_id: table!.table_id, index: 3 },
+      target: { x: 40, y: 40 },
+    };
+    await ax.verify(click);
+    button.name.value = "Replaced";
+    await expect(ax.verify(click)).rejects.toThrow(/no longer verified/);
+    ax.negotiate({}, "drive");
+    expect((await ax.frame({ ...frame, seq: 5 }))?.table_id).not.toBe(
+      table?.table_id,
+    );
+    expect(ax.report()).toMatchObject({
+      delivery: "frame",
+      bound: 2,
+      rejected: 1,
+    });
+  });
+});
+
+it.runIf(process.env.PLAYWRIGHT_MODULE_PATH)(
+  "checks live hit targets in Chromium, including children of an iframe",
+  async () => {
+    const { loadPlaywright } =
+      await import("../benchmarks/shared/runtime-config.mjs");
+    const { playwright } = await loadPlaywright(
+      process.env.PLAYWRIGHT_MODULE_PATH,
+    );
+    const browser = (await playwright.chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    })) as {
+      newPage(options: {
+        viewport: { width: number; height: number };
+      }): Promise<{ setContent(html: string): Promise<void> }>;
+      close(): Promise<void>;
+    };
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 800, height: 600 },
+      });
+      const ax = await ChromiumAx.connect(page);
+      await page.setContent(`
+        <button style="position:absolute;left:10px;top:14px;">Covered</button>
+        <div style="position:absolute;left:0;top:0;width:120px;height:100px;background:black"></div>
+        <button style="opacity:0">Invisible</button>
+        <input type="password" aria-label="Password" value="private">
+        <iframe style="position:absolute;left:200px;top:150px" srcdoc="<button><span>Nested</span></button>"></iframe>`);
+      const table = await ax.frame({ ...frame, capture_pid: ax.pid });
+      const nested = table?.elements.find((e) => e.name === "Nested");
+      expect(nested?.bounds[0]).toBeGreaterThan(200);
+      expect(nested?.bounds[1]).toBeGreaterThan(150);
+      expect(JSON.stringify(table)).not.toMatch(
+        /Covered|Invisible|Password|private/,
+      );
+      const [x, y, w, h] = nested!.bounds;
+      const click = {
+        line: "click",
+        verb: "click",
+        args: [],
+        element: { table_id: table!.table_id, index: nested!.n },
+        target: { x: x + w / 2, y: y + h / 2 },
+      };
+      await ax.verify(click);
+      await expect(
+        ax.verify({ ...click, target: { x: 20, y: 20 } }),
+      ).rejects.toThrow(/no longer verified/);
+      await page.setContent("<button>Replacement</button>");
+      await expect(ax.verify(click)).rejects.toThrow(/no longer verified/);
+    } finally {
+      await browser.close();
+    }
+  },
+);

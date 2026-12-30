@@ -9,6 +9,12 @@
  * reports including `FullDuplexRuntimeSnapshot` telemetry.
  */
 
+import {
+  ChromiumAx,
+  AxSetupError,
+  webCapabilities,
+  axPolicy,
+} from "../../shared/chromium-ax.mjs";
 import { createTraceWriter } from "../../shared/trace.mjs";
 import { installRenderedAudioCapture } from "./rendered-audio.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -29,6 +35,7 @@ import {
   BINARY_KIND_JPEG,
   DEFAULT_HOST_CAPABILITIES,
   LIVE_PARAMS,
+  resolveLiveParams,
   LiveSkydiveHost,
   MODE_SLOW,
   OpenAiCompatibleSttAdapter,
@@ -171,6 +178,7 @@ export interface ArenaCompletionSignal {
 }
 
 export interface LiveEvalPage {
+  openAx?(): Promise<ChromiumAx>;
   goto(url: string): Promise<void>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   enterTaskStageIfLobby(
@@ -218,6 +226,7 @@ export interface LiveEvalPage {
 }
 
 export interface LiveEvalBrowserFactory {
+  readonly supportsChromiumAx?: boolean;
   createPage(allowedOrigin: string): Promise<LiveEvalPage>;
   close?(): Promise<void>;
 }
@@ -251,6 +260,7 @@ export interface LiveEvalTaskResult {
     readonly dropped: number;
   };
   readonly runtimeSnapshot?: FullDuplexRuntimeSnapshot;
+  readonly ax?: ReturnType<ChromiumAx["report"]>;
 }
 
 export interface LiveEvalDimensionSummary {
@@ -314,6 +324,7 @@ export interface LiveEvalSummary {
 }
 
 export interface LiveEvalReport extends Partial<DesktopPromptProfile> {
+  readonly axPolicy?: string;
   readonly schemaVersion: "1.0.0";
   readonly mode: "live-eval";
   readonly summary: LiveEvalSummary;
@@ -324,6 +335,7 @@ export interface LiveEvalReport extends Partial<DesktopPromptProfile> {
 }
 
 export interface LiveEvalOptions {
+  readonly ax?: "on" | "off";
   readonly traceReportPath?: string;
   readonly arenaRoot: string;
   readonly vlm: ResolvedVlmConfig;
@@ -1980,6 +1992,7 @@ export function formatLiveEvalReportMarkdown(
     "# Skydive-Arena Live VLM Evaluation Report",
     "",
     `- **Model**: \`${summary.model}\``,
+    `- **Web AX**: ${report.axPolicy ?? "off"}`,
     ...(summary.activeProviderProfile
       ? [`- **Provider Profile**: \`${summary.activeProviderProfile}\``]
       : []),
@@ -2130,6 +2143,7 @@ async function executeCompanionBatchOnPage(
   batch: ComputerCommandsData,
   allowedOrigin: string,
   heldState: CompanionHeldState,
+  ax?: ChromiumAx,
 ): Promise<{
   readonly ok: boolean;
   readonly executed: number;
@@ -2141,6 +2155,7 @@ async function executeCompanionBatchOnPage(
   try {
     for (let i = 0; i < cmds.length; i += 1) {
       const item = cmds[i]!;
+      if (item.element && ax) await ax.verify(item);
       const next = cmds[i + 1];
 
       // Combine paired `[move X Y, hold/release mouse btn]` emitted by
@@ -3219,6 +3234,8 @@ export async function runArenaLiveEval(
     );
   }
 
+  const axMode =
+    options.ax ?? (options.browserFactory.supportsChromiumAx ? "on" : "off");
   const profile = {
     ...desktopPromptProfile(
       { resolveEffectiveCoordinateSpace, buildLiveSystemPrompt, LIVE_PARAMS },
@@ -3226,6 +3243,7 @@ export async function runArenaLiveEval(
       options.vlm,
     ),
     fastMaxTokens: maxTokensPerStep,
+    axPolicy: axPolicy(axMode, defaultTargetOs(), resolveLiveParams()),
   };
   const effectiveCoordinateSpace = profile.coordinateSpace;
 
@@ -3317,12 +3335,17 @@ export async function runArenaLiveEval(
       );
       let host: LiveSkydiveHost | undefined;
       let companion: SkydiveControlClient | undefined;
+      let ax: ChromiumAx | undefined;
       let motionPollTimer: ReturnType<typeof setInterval> | undefined;
       let cuePollTimer: ReturnType<typeof setInterval> | undefined;
       let activeCueDrain: Promise<void> | undefined;
       let cueDrainNeedsFollowUp = false;
 
       try {
+        if (axMode === "on") {
+          if (!page.openAx) throw new AxSetupError("Chromium AX unavailable");
+          ax = await page.openAx();
+        }
         await page.setViewportSize({
           width: LIVE_EVAL_VIEWPORT.width,
           height: LIVE_EVAL_VIEWPORT.height,
@@ -3431,9 +3454,7 @@ export async function runArenaLiveEval(
               "ink",
               "settings",
               "permissions",
-              ...DEFAULT_HOST_CAPABILITIES.filter(
-                (cap) => !cap.startsWith("ax"),
-              ),
+              ...webCapabilities(DEFAULT_HOST_CAPABILITIES, ax),
             ],
           });
 
@@ -3534,11 +3555,13 @@ export async function runArenaLiveEval(
               // does not draw a crosshair; omitting it lets LiveSkydiveHost
               // stamp the real red crosshair on post-action frames.
               capture_monotonic_ms: captureMonotonicMs,
+              ...(ax ? { capture_pid: ax.pid } : {}),
               frontmost_app: "Chromium",
               frontmost_bundle_id: "org.chromium.Chromium",
               ...(opts?.requestId ? { request_id: opts.requestId } : {}),
             };
             if (companion.isConnected) {
+              const table = ax && (await ax.frame(meta));
               const frameTimestamp = now();
               recentCompanionFrames.push({
                 seq: companionSeq,
@@ -3557,6 +3580,7 @@ export async function runArenaLiveEval(
                 companionSeq,
                 jpegBytes,
               );
+              if (table) companion.sendJson("ax.elements", table);
             }
             return decision;
           };
@@ -3721,6 +3745,7 @@ export async function runArenaLiveEval(
           companion.on("message", (msg: HostToCompanionMessage) => {
             if (msg.type === "session.created") {
               exclusionEpoch = msg.data.exclusion_epoch ?? 0;
+              ax?.negotiate(msg.data, "drive");
               resolveSessionCreated?.();
               return;
             }
@@ -3734,6 +3759,12 @@ export async function runArenaLiveEval(
                 if (!companion?.isConnected) return;
 
                 if (msg.type === "computer.inspect.request") {
+                  if (msg.data.ax_frame_seq !== undefined) {
+                    const table = await ax?.request(msg.data);
+                    if (table && companion.isConnected)
+                      companion.sendJson("ax.elements", table);
+                    return;
+                  }
                   trace?.add("device.inspect", { rect: msg.data.rect });
                   await pushCompanionViewportFrame({
                     requestId: msg.data.request_id,
@@ -3751,6 +3782,7 @@ export async function runArenaLiveEval(
                       msg.data,
                       staticServer.baseUrl,
                       heldState,
+                      ax,
                     );
                     actionsExecuted += batchRes.executed;
                     if (batchRes.executed > 0 && firstActionMs === null) {
@@ -3839,6 +3871,7 @@ export async function runArenaLiveEval(
             new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
           ]);
 
+          ax?.checkDelivery(profile.axPolicy, "drive");
           companion.sendJson("permissions.status", {
             screen_recording: "granted",
             accessibility: "granted",
@@ -4112,6 +4145,7 @@ export async function runArenaLiveEval(
           }
         }
       } catch (err) {
+        if (err instanceof AxSetupError) throw err;
         if (err instanceof DesktopPromptMismatchError) {
           trace?.finish({
             status: "exception",
@@ -4191,6 +4225,7 @@ export async function runArenaLiveEval(
               }
             : {}),
           ...(runtimeSnapshot ? { runtimeSnapshot } : {}),
+          ...(ax ? { ax: ax.report(runtimeSnapshot) } : {}),
         },
         secrets,
       );
@@ -4567,6 +4602,7 @@ export async function createPlaywrightLiveEvalBrowser(
   });
 
   return {
+    supportsChromiumAx: true,
     async createPage(allowedOrigin: string): Promise<LiveEvalPage> {
       const context = await browser.newContext({
         viewport: {
@@ -5378,6 +5414,7 @@ export async function createPlaywrightLiveEvalBrowser(
       };
 
       return {
+        openAx: () => ChromiumAx.connect(page),
         async goto(url: string): Promise<void> {
           await page.goto(url, {
             waitUntil: "domcontentloaded",

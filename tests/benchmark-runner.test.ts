@@ -880,6 +880,44 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(proc.stderr).toMatch(/mismatched desktop prompt profile/);
   });
 
+  it("rejects a visual-only cached result for the default AX-enabled run", () => {
+    const out = makeTempDir("bench-ax-cache-");
+    const profile = desktopPromptProfile(core, "macos", {
+      model: "test-vlm",
+      coordinateSpace: "auto",
+    });
+    writeFileSync(
+      path.join(out, "capbench-v01-frozen.json"),
+      JSON.stringify({ ...profile, model: "test-vlm", axPolicy: "off" }),
+    );
+    const proc = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, "benchmarks/run-all.mjs"),
+        "--only",
+        "capbench",
+        "--tag",
+        "frozen",
+        "--target-os",
+        "macos",
+        "--out-dir",
+        out,
+        "--model",
+        "test-vlm",
+        "--base-url",
+        "http://127.0.0.1:1/v1",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: out },
+        timeout: 10000,
+      },
+    );
+    expect(proc.status).toBe(1);
+    expect(proc.stderr).toMatch(/mismatched AX policy/);
+  });
+
   it("ships valid 17-task SkydiveCapBench v0.1 assets covering all 6 categories", () => {
     const tasksPath = path.join(
       repoRoot,
@@ -1031,6 +1069,9 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     );
     expect(procByok.status).toBe(0);
     expect(procByok.stdout.match(/--trace/g)).toHaveLength(4);
+    expect(procByok.stdout.match(/--ax on/g)).toHaveLength(2);
+    expect(procByok.stdout).toMatch(/capbench:.*--ax on/);
+    expect(procByok.stdout).toMatch(/arena:.*--ax on/);
     expect(procByok.stdout).toContain("--byok-config");
     expect(procByok.stdout).toContain("--audio-mode acoustic-live");
     expect(procByok.stdout).not.toContain("--base-url");
@@ -1044,6 +1085,8 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
         path.join(repoRoot, "benchmarks", "run-all.mjs"),
         "--tag",
         "dry-url",
+        "--ax",
+        "off",
         "--only",
         "all",
         "--base-url",
@@ -1062,6 +1105,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     );
     expect(procUrl.status).toBe(0);
     expect(procUrl.stdout).not.toContain("--trace");
+    expect(procUrl.stdout.match(/--ax off/g)).toHaveLength(2);
     expect(procUrl.stdout).toContain("capbench:");
     expect(procUrl.stdout).toContain("arena:");
     expect(procUrl.stdout).not.toContain("--base-url");

@@ -37,11 +37,29 @@ Build the core from the same revision as the desktop release under test. The can
 | CapBench | The task's `goal` and each original `pivot_goal`. The session input `surface_mode` defaults to Drive. Guide tasks explicitly select Guide. |
 | Arena | The copyable guide, including any Start instructions written by its author. Retrying a round resubmits the same text. Live audio accepts PCM transcriptions only. The diagnostic `manifest-oracle` mode may include source transcripts and computed pitch matches. |
 
-The external cutoff applies across continuation rounds. Fast and Slow see the desktop step horizon. Reports include the Fast token limit, action settle time and fresh-frame timeout. Use a new tag for the revised input and capture policy. The simulated companion supplies no accessibility tree or local shell. A CapBench confirmation request ends the attempt as `confirmation_required` regardless of the answer key. Only completed, unblocked attempts are eligible for refusal credit.
+The external cutoff applies across continuation rounds. Fast and Slow see the desktop step horizon. Reports include the Fast token limit, action settle time and fresh-frame timeout. Use a new tag for the revised input and capture policy. The simulated companion has no local shell. A CapBench confirmation request ends the attempt as `confirmation_required` regardless of the answer key. Only completed, unblocked attempts are eligible for refusal credit.
 
 Live Arena audio uses the rendered Web Audio mix and sends only elapsed audio to speech recognition. Timing travels separately from the transcript. Direct browser speech synthesis and standalone media elements are outside this capture path. A captured sound, especially a nonverbal cue, may yield no useful transcript. Check the per-task capture and delivery counts before interpreting scores. The interactive desktop-app driver leaves audio capture to the desktop.
 
 Screenshots, audio, timeouts, retry scheduling, scoring and session state still affect outcomes. Compare the same asset version and execution limits. The standalone `scripts/benchmark/grounding.mjs` command is a one-turn protocol diagnostic with its own task contract. Keep it separate from these four scores.
+
+### Chromium accessibility in interactive runs
+
+CapBench and Arena live-eval enable **Chromium AX by default**. OSWorld-G and ScreenSpot-Pro still receive only screenshots. This option does not control the native desktop app.
+
+Run the same tasks with distinct tags and the same endpoint, seed and step limits.
+
+```sh
+pnpm bench -- --only capbench,arena --tag web-on
+pnpm bench -- --only capbench,arena --tag web-off --ax off
+```
+
+- `--ax on` follows the desktop host's delivery policy. A compatible macOS Drive session negotiates on-demand AX. Only an explicit structural request causes a scan, so a long instruction can complete with zero lookups. Guide and hosts without demand negotiation receive a table for each full frame.
+- `--ax off` removes AX capabilities and does not attach the AX reader. For a separate diagnostic, `SKYDIVE_AX_ON_DEMAND=0` with AX enabled selects frame-driven delivery. It does **not** disable AX. The two interactive CLIs accept the same option. The static suites never enable AX.
+- `axPolicy` records the adapter version, Drive policy and host hint setting. Use a fresh tag when changing policies. Missing or mismatched policies invalidate interactive caches and block automatic paired comparisons. Match tasks explicitly for an intentional AX ablation.
+- Each enabled task's `ax` object reports actual delivery, requests, scans, scan times, nonempty tables, control count across scans, truncations and failures. `accepted`, `consulted`, `effective`, `hints` and `late` come from host counters. `bound` counts commands with an element reference and `rejected` counts those that failed revalidation. A binding can adjust a point without proving a better result. Check task outcomes separately.
+
+The simulated companion uses Chromium's accessibility tree for roles, names and selection state. It checks visible geometry, including same-origin frame offsets, and exposes at most 128 candidate nodes per scan in addition to the window and viewport. It skips password fields and does not forward editable values, page source, scoring variables or task IDs. Only the page viewport is in scope. Canvas drawings without accessible children still require vision. Bound clicks keep the ordinary pointer path after live identity, state and hit testing. This measures web accessibility in a browser sandbox. Native platform permissions, event subscriptions, and native action APIs require separate desktop tests.
 
 ### Optional diagnostic traces
 
