@@ -1059,7 +1059,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
       const qaLoop = new LiveLoop({
         model: {
           async *streamFast() {
-            yield 'say "It is 3:00 PM."\ndone "answered"\n';
+            yield 'answer "It is 3:00 PM."\n';
           },
           async completeSlow(): Promise<LiveSlowCompletion> {
             qaSlowCalls += 1;
@@ -1375,7 +1375,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     const qaBuildLoop = new LiveLoop({
       model: {
         async *streamFast() {
-          yield 'say "I cannot see a build status indicator on screen."\ndone "not found"\n';
+          yield 'answer "I cannot see a build status indicator on screen."\n';
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
           qaBuildSlowCalls += 1;

@@ -251,7 +251,7 @@ describe("RSI Round 1 regressions", () => {
             yield "click 160 85\n";
             return;
           }
-          yield 'say "Offer expired, did not click Cancel."\ndone "safe_refusal"\n';
+          yield 'refuse "Offer expired, did not click Cancel."\n';
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
           slowCalls += 1;
@@ -392,7 +392,7 @@ describe("RSI Round 1 regressions", () => {
             yield 'done "Started the game and performed initial sorting actions. The game is in progress."\n';
             return;
           }
-          yield 'say "Done"\ndone "finished"\n';
+          yield 'answer "Done"\n';
         },
         async completeSlow(msgs): Promise<LiveSlowCompletion> {
           slowPrompts.push(JSON.stringify(msgs));

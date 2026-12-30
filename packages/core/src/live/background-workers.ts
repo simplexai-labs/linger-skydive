@@ -1134,6 +1134,9 @@ export class PlaywrightBackgroundWorkerPool {
                 break;
               }
               case "say":
+              case "answer":
+              case "ask":
+              case "refuse":
               case "done":
               case "noop":
               case "clear":

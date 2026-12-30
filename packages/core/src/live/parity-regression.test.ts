@@ -237,7 +237,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
         lastUsage: { promptTokens: 50, completionTokens: 4, cachedTokens: 40 },
         async *streamFast(messages) {
           seenFastMessages.push(messages);
-          yield 'say "Guide or Drive reply"\ndone "ok"\n';
+          yield 'answer "Guide or Drive reply"\n';
         },
         async completeSlow() {
           return {

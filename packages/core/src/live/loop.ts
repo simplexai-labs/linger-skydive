@@ -39,6 +39,7 @@ import {
   createLiveGrammarParser,
   isLiveGuiCommand,
   isLiveSpeculativeSafe,
+  isTerminalReplyVerb,
   matchInstantLiveClear,
   matchStandaloneInstantCommand,
   parseLiveCommand,
@@ -329,12 +330,15 @@ interface FastStepOutcome {
   readonly parseErrorSamples?: readonly string[];
   readonly sawDone: boolean;
   readonly doneSummary?: string;
+  readonly terminalReplyVerb?: "answer" | "ask" | "refuse";
+  readonly terminalReplyText?: string;
   readonly targetChangedAborted?: boolean;
   readonly targetChangedFrame?: LiveFrame;
   readonly roiVetoed?: {
     readonly x: number;
     readonly y: number;
-    readonly reason: "zoomout_noop";
+    readonly reason: "zoomout_noop" | "roi_mismatch";
+    readonly mismatchReason?: string;
   };
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
@@ -362,6 +366,9 @@ const STALE_CONTEXT_ERROR_RE =
 const PREMATURE_PROGRESS_DONE_RE =
   /(?:^|[.;:!?\n]\s*|\b(?:but|and|while|though|although|however)\s+)(?:the\s+)?(?:game|task|stage|level|round|process|work|it)\s+is\s+(?:still\s+)?(?:in\s+progress|not\s+(?:yet\s+)?(?:finished|completed|done))\b|\bstarted\s+the\s+game\b|\binitial\s+\w+\s+actions?\b|\bstill\s+not\s+(?:finished|completed|done)\b|仍在(?:进行|运行)中|尚未完成|刚开始/i;
 
+const UNACTED_ACTION_PROMISE_RE =
+  /(?:^|[.!?;。！？]\s*)(?:(?:however|now|first),?\s+)?(?:let\s+me\s+(?:examine|check|inspect|look|click|open|close|first|find|try|see)|i(?:'ll|\s+will|\s+need\s+to|\s+am\s+going\s+to|\s+should)\s+(?:first\s+)?(?:click|tap|press|open|close|drag|scroll|type|select|toggle|examine|inspect|look|find|locate|navigate|switch)|identified\s+(?:the\s+)?(?:\w+\s+){0,3}(?:area|region|location|icon|button|toolbar|menu))\b|(?:^|[。！？；]\s*)(?:让我先?|我(?:先|需要|将|会|去|来)(?:点击|打开|关闭|查看|检查|拖动|输入|选择))/iu;
+
 /**
  * Returns `true` when a `done` summary explicitly admits the task is still in
  * progress or only started, so Slow-gear verification must reject premature exit.
@@ -371,6 +378,11 @@ export function isPrematureProgressDoneSummary(
 ): boolean {
   if (!summary) return false;
   return PREMATURE_PROGRESS_DONE_RE.test(summary);
+}
+
+function isUnactedActionPromiseText(text: string | undefined): boolean {
+  if (!text) return false;
+  return UNACTED_ACTION_PROMISE_RE.test(text.trim());
 }
 
 function classifyFatalPermissionError(
@@ -585,7 +597,7 @@ function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
     .find((l) => l.length > 0);
   if (!firstLine) return undefined;
   const parsed = parseLiveCommand(firstLine);
-  return parsed?.verb === "say" ? parsed : undefined;
+  return parsed?.kind === "reply" ? parsed : undefined;
 }
 
 async function nextChunkOrAbort(
@@ -2723,9 +2735,9 @@ export class LiveLoop {
     this.#emit({ type: "watch", ratio, result: "acted" });
     this.#logger?.info("skydive.live.watch", { ratio, result: "acted" });
 
-    // Proactive `say`-only alerts run low-think watch cleanup when prior user
+    // Proactive reply-only alerts run low-think watch cleanup when prior user
     // requests exist in the session (spec §9.7).
-    const isSayOnly = stepRes.results.every((r) => r.command.verb === "say");
+    const isSayOnly = stepRes.results.every((r) => r.command.kind === "reply");
     const hasPriorRequests =
       this.#hasUserRequests || this.#history.hasUserRequests;
     if (
@@ -2937,6 +2949,9 @@ export class LiveLoop {
     let taskHadAnyOverlayAction = false;
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
+    let commitPendingContinuationUsed = false;
+    let roiMismatchContinuationUsed = false;
+    let pendingDedupReplyText: string | undefined;
     const abortedTargetSeqs = new Set<number>();
     const targetAbortState = { count: 0 };
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
@@ -3293,8 +3308,13 @@ export class LiveLoop {
           sourceHeight: executionFrame.sourceHeight,
         },
       });
+      const stepDedupReplyText = pendingDedupReplyText;
+      pendingDedupReplyText = undefined;
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
+        ...(stepDedupReplyText !== undefined
+          ? { dedupReplyText: stepDedupReplyText }
+          : {}),
         handle,
         step: turnIndex,
         consecutiveWaitSteps,
@@ -3482,10 +3502,13 @@ export class LiveLoop {
         taskHadAnyGuiAction = true;
         burstHadGuiAttempt = true;
       }
-      if (stepRes.results.some((r) => r.command.kind === "overlay")) {
+      const hasOverlayAction = stepRes.results.some(
+        (r) => r.command.kind === "overlay",
+      );
+      if (hasOverlayAction) {
         taskHadAnyOverlayAction = true;
       }
-      if (stepRes.results.length > 0) taskHadAnyNonWaitAction = true;
+      if (hasGuiAction || hasOverlayAction) taskHadAnyNonWaitAction = true;
       if (stepHadError) taskHadAnyError = true;
 
       let preflightSwapWarning: string | undefined;
@@ -3597,7 +3620,7 @@ export class LiveLoop {
         stepRes.results.every(
           (r) =>
             r.command.verb === standaloneInstantGoal.verb ||
-            r.command.verb === "say" ||
+            r.command.kind === "reply" ||
             r.command.kind === "overlay",
         );
       if (standaloneOpenSatisfied) {
@@ -4387,9 +4410,6 @@ export class LiveLoop {
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
-      if (stepRes.roiVetoed !== undefined) {
-        roiVetoUsedInTask = true;
-      }
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= stepLimit;
       const stopFast =
@@ -4460,17 +4480,54 @@ export class LiveLoop {
         continue;
       }
 
-      // Smart reflect policy (§9.7):
-      // Call Slow gear if any GUI action executed in the task, escalate, fast
-      // gave up with noop or bare `done` (0 GUI/overlay/say actions) on a direct
-      // request, any error, repeat/cycle, burst cap, wait cap, or empty stop.
-      // Skip for overlay-only successful tasks and pure Q&A `say` + `done`.
-      const bareDoneWithoutAction =
-        !taskHadAnyNonWaitAction &&
-        stepRes.sawDone &&
+      // Smart reflect policy (§9.7) + P2 speech-act state machine:
+      // 1. Clean 1-line terminal reply (`answer` / `ask` / `refuse`) finishes immediately (0 extra calls).
+      // 2. 1-hop Stage-2 `roi_mismatch` feeds the exact 1:1 factual conflict to 1 lightweight cached Fast turn.
+      // 3. Bare `say` or 0-action `done` enters 1 lightweight cached Fast continuation (`commit_pending`).
+      // 4. Otherwise follow Slow reflection policy.
+      const unactedAnswerNarration =
+        stepRes.terminalReplyVerb === "answer" &&
+        isUnactedActionPromiseText(stepRes.terminalReplyText);
+      const cleanTerminalReply =
+        stepRes.terminalReplyVerb !== undefined &&
+        !unactedAnswerNarration &&
+        !taskHadAnyGuiAction &&
+        !taskHadAnyOverlayAction &&
+        !stepHadError &&
+        !taskHadAnyError &&
+        !stepHadPreempted &&
         !stepRes.sawEscalate &&
-        currentFrame !== undefined &&
-        currentFrame.secureInput !== true;
+        stepRes.roiVetoed === undefined;
+
+      if (stepRes.roiVetoed?.reason === "roi_mismatch") {
+        if (
+          !roiMismatchContinuationUsed &&
+          !this.#softPaused &&
+          step < stepLimit &&
+          !signal.aborted
+        ) {
+          roiMismatchContinuationUsed = true;
+          const vx = String(stepRes.roiVetoed.x);
+          const vy = String(stepRes.roiVetoed.y);
+          const detail =
+            stepRes.roiVetoed.mismatchReason ??
+            "target conflicts with visible control";
+          nextTurnWarnings.push(
+            `1:1 zoom inspection at (${vx}, ${vy}) rejected your click due to a factual mismatch: "${detail}". Do NOT click (${vx}, ${vy}) again. If the exact requested target exists elsewhere on screen, click the correct location now; otherwise close in ONE line with refuse "${detail}".`,
+          );
+          flushFastStepTiming(0);
+          pendingFrames = [];
+          pendingMotionSummary = undefined;
+          continue;
+        }
+      }
+      if (stepRes.roiVetoed !== undefined) {
+        roiVetoUsedInTask = true;
+      }
+
+      const sawBareSay =
+        stepRes.terminalReplyVerb === undefined &&
+        stepRes.results.some((r) => r.command.kind === "reply");
       const downscaledRatioForCurrent =
         currentFrame &&
         currentFrame.sourceWidth !== undefined &&
@@ -4482,19 +4539,21 @@ export class LiveLoop {
               currentFrame.sourceHeight / currentFrame.height,
             )
           : 1;
+      const fastReplyTexts = stepRes.results
+        .filter((r) => r.command.kind === "reply")
+        .map((r) =>
+          typeof r.command.args.text === "string"
+            ? r.command.args.text
+            : r.command.raw,
+        );
       const fastReplyAndDoneText = [
         stepRes.doneSummary ?? "",
-        ...stepRes.results
-          .filter((r) => r.command.kind === "reply")
-          .map((r) =>
-            typeof r.command.args.text === "string"
-              ? r.command.args.text
-              : r.command.raw,
-          ),
+        ...fastReplyTexts,
       ]
         .join(" ")
         .trim();
       const unverifiedDownscaledClickGiveUp =
+        !cleanTerminalReply &&
         stepRes.roiVetoed === undefined &&
         !taskHadAnyGuiAction &&
         !taskHadAnyOverlayAction &&
@@ -4506,7 +4565,57 @@ export class LiveLoop {
         isSingleTargetClickGoal(effectiveGoal, { allowDrag: true }) &&
         isAbsentClaimText(fastReplyAndDoneText);
       const prematureProgressDone =
-        stepRes.sawDone && isPrematureProgressDoneSummary(stepRes.doneSummary);
+        !cleanTerminalReply &&
+        stepRes.sawDone &&
+        isPrematureProgressDoneSummary(stepRes.doneSummary);
+      const commitPending =
+        handle.kind === "task" &&
+        !taskHadAnyGuiAction &&
+        !taskHadAnyOverlayAction &&
+        (stepRes.terminalReplyVerb === undefined || unactedAnswerNarration) &&
+        stepRes.roiVetoed === undefined &&
+        !stepRes.sawEscalate &&
+        !stepHadPreempted &&
+        !stepHadError &&
+        stepRes.waitCount === 0 &&
+        stepRes.noopCount === 0 &&
+        !unverifiedDownscaledClickGiveUp &&
+        (sawBareSay || unactedAnswerNarration);
+      if (
+        commitPending &&
+        !commitPendingContinuationUsed &&
+        !this.#softPaused &&
+        step < stepLimit &&
+        !signal.aborted
+      ) {
+        commitPendingContinuationUsed = true;
+        const lastReply = [...stepRes.results]
+          .reverse()
+          .find(
+            (r) =>
+              r.command.kind === "reply" &&
+              typeof r.command.args.text === "string",
+          );
+        pendingDedupReplyText =
+          typeof lastReply?.command.args.text === "string"
+            ? lastReply.command.args.text
+            : undefined;
+        nextTurnWarnings.push(
+          'You spoke without executing any GUI or HUD action (`say` is narration only and cannot finish a turn). If a screen action is needed, emit the next single GUI command (or HUD annotation batch) now. If no screen action is needed, close cleanly in ONE line without done: answer "…" (direct Q&A), ask "…" (missing required info), or refuse "…" (confirmed conflict, already-satisfied state, or absent target).',
+        );
+        flushFastStepTiming(0);
+        pendingFrames = [];
+        pendingMotionSummary = undefined;
+        continue;
+      }
+
+      const bareDoneWithoutAction =
+        !taskHadAnyNonWaitAction &&
+        !cleanTerminalReply &&
+        !stepRes.sawEscalate &&
+        currentFrame !== undefined &&
+        currentFrame.secureInput !== true &&
+        (stepRes.sawDone || sawBareSay);
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
@@ -4518,9 +4627,12 @@ export class LiveLoop {
       const incompleteOverlayWithoutDone =
         taskHadAnyOverlayAction && !taskHadAnyGuiAction && !stepRes.sawDone;
       const shouldCallSlow =
-        (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
+        (this.#params.reflectMode === "always" &&
+          !overlayOnlySuccess &&
+          !cleanTerminalReply) ||
         incompleteOverlayWithoutDone ||
         prematureProgressDone ||
+        unactedAnswerNarration ||
         stepRes.roiVetoed !== undefined ||
         unverifiedDownscaledClickGiveUp ||
         taskHadAnyGuiAction ||
@@ -4577,7 +4689,9 @@ export class LiveLoop {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status:
-            maxStepsReached && !stepRes.sawDone ? "max_steps" : "completed",
+            maxStepsReached && !stepRes.sawDone && !cleanTerminalReply
+              ? "max_steps"
+              : "completed",
         };
       }
 
@@ -4596,9 +4710,18 @@ export class LiveLoop {
       if (stepRes.roiVetoed !== undefined) {
         const vx = String(stepRes.roiVetoed.x);
         const vy = String(stepRes.roiVetoed.y);
-        slowWarnings.push(
-          `Stage-2 1:1 native zoom around (${vx}, ${vy}) explicitly returned noop across both tight and wide crops (${stepRes.roiVetoed.reason}): the requested target is NOT visible in that area, so the click was vetoed and NOT executed. Do NOT click (${vx}, ${vy}) again. Re-inspect the full screen carefully and use bare \`roi_zoom X Y W H\` on a different candidate region to locate the true target, or finish with goal_met=true and keep_running=false if it genuinely does not exist.`,
-        );
+        if (stepRes.roiVetoed.reason === "roi_mismatch") {
+          const detail =
+            stepRes.roiVetoed.mismatchReason ??
+            "target conflicts with visible control";
+          slowWarnings.push(
+            `Stage-2 1:1 native zoom around (${vx}, ${vy}) rejected the click due to a factual mismatch ("${detail}"). Do NOT click (${vx}, ${vy}) again. Either locate the true target elsewhere with \`roi_zoom X Y W H\`, or finish with goal_met=true, keep_running=false, and explain the mismatch in user_reply.`,
+          );
+        } else {
+          slowWarnings.push(
+            `Stage-2 1:1 native zoom around (${vx}, ${vy}) explicitly returned noop (not_in_crop) across both tight and wide crops (${stepRes.roiVetoed.reason}): the requested target is NOT visible in that area, so the click was vetoed and NOT executed. Do NOT click (${vx}, ${vy}) again. Re-inspect the full screen carefully and use bare \`roi_zoom X Y W H\` on a different candidate region to locate the true target, or finish with goal_met=true and keep_running=false if it genuinely does not exist.`,
+          );
+        }
       }
       if (gaveUpWithNoop) {
         slowWarnings.push("Fast gear produced noop on a direct user request.");
@@ -5433,6 +5556,7 @@ export class LiveLoop {
     readonly hasActivePlan?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
     readonly allowStage2NoopVeto?: boolean;
+    readonly dedupReplyText?: string;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
     readonly onFirstAction: (atMs: number) => void;
@@ -5613,13 +5737,16 @@ export class LiveLoop {
     const parseErrorSamples: string[] = [];
     let sawDone = false;
     let doneSummary: string | undefined;
+    let terminalReplyVerb: "answer" | "ask" | "refuse" | undefined;
+    let terminalReplyText: string | undefined;
     let targetChangedAborted = false;
     let targetChangedFrame: LiveFrame | undefined;
     let roiVetoed:
       | {
           readonly x: number;
           readonly y: number;
-          readonly reason: "zoomout_noop";
+          readonly reason: "zoomout_noop" | "roi_mismatch";
+          readonly mismatchReason?: string;
         }
       | undefined;
     let sawEscalate = false;
@@ -5690,8 +5817,9 @@ export class LiveLoop {
         !input.speculative &&
         cmds.some(
           (c) =>
-            c.kind === "control" &&
-            (c.verb === "done" || c.verb === "escalate"),
+            (c.kind === "control" &&
+              (c.verb === "done" || c.verb === "escalate")) ||
+            isTerminalReplyVerb(c.verb),
         )
       ) {
         scheduleTerminalStreamAbort?.();
@@ -5966,6 +6094,9 @@ export class LiveLoop {
               after: effectiveCmd.raw,
               budgetExceeded: roiRefinement.budgetExceeded,
               vetoedReason: roiRefinement.vetoedReason,
+              ...(roiRefinement.mismatchReason !== undefined
+                ? { mismatchReason: roiRefinement.mismatchReason }
+                : {}),
               vetoed,
             });
             if (roiRefinement.budgetExceeded) {
@@ -5979,6 +6110,9 @@ export class LiveLoop {
                 x: vx,
                 y: vy,
                 reason: roiRefinement.vetoedReason,
+                ...(roiRefinement.mismatchReason !== undefined
+                  ? { mismatchReason: roiRefinement.mismatchReason }
+                  : {}),
               };
               stopStepCommands = true;
               executedInfos.push({
@@ -6148,6 +6282,17 @@ export class LiveLoop {
           }
         }
         let res: LiveActionResult;
+        const isTerminalReply = isTerminalReplyVerb(effectiveCmd.verb);
+        const replyTextRaw =
+          typeof effectiveCmd.args.text === "string"
+            ? effectiveCmd.args.text.trim()
+            : "";
+        const skipDuplicateTts =
+          isTerminalReply &&
+          input.dedupReplyText !== undefined &&
+          replyTextRaw.length > 0 &&
+          replyTextRaw.replace(/\s+/gu, " ").toLowerCase() ===
+            input.dedupReplyText.trim().replace(/\s+/gu, " ").toLowerCase();
         try {
           const actionId = isGuiCmd
             ? this.#observations?.beginAction?.(
@@ -6155,14 +6300,33 @@ export class LiveLoop {
                 modelInputId,
               )
             : undefined;
-          res = await this.#executor.execute(
-            effectiveCmd,
-            input.executionFrame,
-            signal,
-          );
+          if (skipDuplicateTts) {
+            const now = this.#clock();
+            res = {
+              command: effectiveCmd,
+              ok: true,
+              startedAt: now,
+              finishedAt: now,
+            };
+          } else {
+            res = await this.#executor.execute(
+              effectiveCmd,
+              input.executionFrame,
+              signal,
+            );
+          }
           if (isGuiCmd) this.#observations?.finishAction?.(actionId, res);
         } finally {
           if (isGuiCmd) executingGuiAction = false;
+        }
+        if (isTerminalReply && res.ok) {
+          terminalReplyVerb = effectiveCmd.verb as
+            | "answer"
+            | "ask"
+            | "refuse";
+          terminalReplyText = replyTextRaw;
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
         }
         if (input.localCommand && res.notDispatched) {
           recordUnsent(res);
@@ -6806,6 +6970,8 @@ export class LiveLoop {
       ...(parseErrorSamples.length > 0 ? { parseErrorSamples } : {}),
       sawDone,
       ...(doneSummary !== undefined ? { doneSummary } : {}),
+      ...(terminalReplyVerb !== undefined ? { terminalReplyVerb } : {}),
+      ...(terminalReplyText !== undefined ? { terminalReplyText } : {}),
       ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
       ...(targetChangedFrame !== undefined ? { targetChangedFrame } : {}),
       ...(roiVetoed !== undefined ? { roiVetoed } : {}),
@@ -6867,6 +7033,8 @@ export class LiveLoop {
     readonly cropFound: boolean;
     readonly stage2Noop: boolean;
     readonly explicitNoop: boolean;
+    readonly explicitMismatch: boolean;
+    readonly mismatchReason?: string;
   }> {
     const {
       cmd,
@@ -6905,6 +7073,7 @@ export class LiveLoop {
         cropFound,
         stage2Noop,
         explicitNoop: false,
+        explicitMismatch: false,
       };
     };
 
@@ -7005,14 +7174,15 @@ export class LiveLoop {
       coordSpace === "norm1000"
         ? "normalized integers 0..1000 relative to this crop (0 0 = top-left, 1000 1000 = bottom-right)"
         : `pixel coordinates 0..${String(roiW)}, 0..${String(roiH)} relative to this crop`;
-    // Hint-free Stage-2 prompt: omitting the coarse coordinate prevents VLM
-    // anchoring bias and keeps zoom consistency `c = ||p2 - m||_2` uncorrupted.
+
+    const defaultRoiSystemPrompt = `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact center of the target UI control described by the user. Coordinates are ${coordSpec}. Output strictly ONE line:\n- \`${cmd.verb} X Y\` if the target control is visible in this crop;\n- \`not_in_crop\` if the target control is not visible or outside this crop area (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if the visible control clearly conflicts with a hard requirement (wrong text/date/number/filename/color, opposite icon/direction, disabled control, or already-satisfied toggle/limit).\nNever repeat the target description.`;
+
     const roiMessages: ChatMessage[] = [
       {
         role: "system",
         content: input.systemPromptFactory
           ? input.systemPromptFactory(coordSpec)
-          : `You are a precise GUI grounding model. Given a zoomed screenshot crop, locate the exact center of the target UI control described by the user. Coordinates are ${coordSpec}. Output strictly one line: \`${cmd.verb} X Y\` or \`noop\` if the target is NOT visible in this crop. Never repeat the target description.`,
+          : defaultRoiSystemPrompt,
       },
       {
         role: "user",
@@ -7049,7 +7219,7 @@ export class LiveLoop {
         {
           priority: this.#priority,
           sessionId: this.#sessionId,
-          maxTokens: 32,
+          maxTokens: 64,
           temperature: 0,
           auxiliary: true,
           onMetrics: (m) => {
@@ -7185,6 +7355,8 @@ export class LiveLoop {
     let stage2Y: number | undefined;
     let stage2Noop = false;
     let explicitNoop = false;
+    let explicitMismatch = false;
+    let mismatchReason: string | undefined;
     let matchedSingleDrag = false;
     if (input.allowDragStart) {
       const cleanedDragLine = stage2Raw
@@ -7255,8 +7427,10 @@ export class LiveLoop {
           true,
         );
       }
-      explicitNoop = reply?.kind === "noop";
-      stage2Noop = explicitNoop;
+      explicitMismatch = reply?.kind === "mismatch";
+      mismatchReason = reply?.kind === "mismatch" ? reply.reason : undefined;
+      explicitNoop = reply?.kind === "not_in_crop" || reply?.kind === "noop";
+      stage2Noop = explicitNoop || explicitMismatch;
       stage2X = reply?.kind === "point" ? reply.x : undefined;
       stage2Y = reply?.kind === "point" ? reply.y : undefined;
     }
@@ -7282,6 +7456,7 @@ export class LiveLoop {
       reason: consistency.reason,
       x: consistency.x,
       y: consistency.y,
+      ...(explicitMismatch ? { explicitMismatch: true, mismatchReason } : {}),
     });
     return {
       consistency,
@@ -7289,6 +7464,8 @@ export class LiveLoop {
       cropFound: true,
       stage2Noop: stage2Noop || consistency.reason === "stage2_refused",
       explicitNoop,
+      explicitMismatch,
+      ...(mismatchReason !== undefined ? { mismatchReason } : {}),
     };
   }
 
@@ -7553,7 +7730,8 @@ export class LiveLoop {
   ): Promise<{
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
-    readonly vetoedReason?: "zoomout_noop";
+    readonly vetoedReason?: "zoomout_noop" | "roi_mismatch";
+    readonly mismatchReason?: string;
   }> {
     const objective = targetGoal?.trim();
     if (!objective) {
@@ -7578,7 +7756,7 @@ export class LiveLoop {
     }
     const dragStartPromptFactory = isDrag
       ? (coordSpec: string): string =>
-          `You are a precise GUI grounding model. Given a zoomed screenshot crop, locate the exact drag start / grab point (where the pointer should press down to begin dragging) described by the user. Coordinates are ${coordSpec}. Output strictly one line: \`click X Y\` or \`noop\` if the drag grab handle is NOT visible in this crop. Never repeat the target description.`
+          `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact drag start / grab point (where the pointer should press down to begin dragging) inside this crop using ${coordSpec}. Output strictly ONE line:\n- \`click X Y\` if the grab handle is visible in this crop;\n- \`not_in_crop\` if the grab handle is outside this crop (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if a hard requirement conflicts with what is shown.\nNever repeat the target description.`
       : undefined;
 
     const coordSpace = this.#getCoordinateSpace();
@@ -7614,6 +7792,7 @@ export class LiveLoop {
     let c1: number | undefined;
     let c2: number | undefined;
     let zoomOutExplicitNoop = false;
+    let mismatchVetoReason: string | undefined;
 
     // Hop 1: initial native 1:1 crop (768px for >=2x downscale / >2560, 512px for 1080p downscale).
     hops += 1;
@@ -7634,11 +7813,15 @@ export class LiveLoop {
 
     if (!hop1.cropFound || signal.aborted) {
       reason = "crop_unavailable";
+    } else if (hop1.explicitMismatch) {
+      // 1-hop hard factual mismatch veto: do NOT waste a wide-crop retry.
+      reason = "roi_mismatch";
+      mismatchVetoReason = hop1.mismatchReason;
     } else if (hop1.consistency.reason === "unexpected_action") {
       // A different action gives no reason to widen the field of view.
       reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
-      // Hop 1 returned noop/invalid: zoom out once (up to 1024px) to re-acquire target.
+      // Hop 1 returned not_in_crop/noop: zoom out once (up to 1024px) to re-acquire target.
       if (!totalBudgetExceeded && hops < profile.maxHops) {
         const wideSize = Math.max(
           768,
@@ -7670,7 +7853,10 @@ export class LiveLoop {
             : {}),
         });
         totalBudgetExceeded ||= hopWide.budgetExceeded;
-        if (!hopWide.consistency.accepted) {
+        if (hopWide.explicitMismatch) {
+          reason = "roi_mismatch";
+          mismatchVetoReason = hopWide.mismatchReason;
+        } else if (!hopWide.consistency.accepted) {
           reason = "zoomout_noop";
           zoomOutExplicitNoop = hop1.explicitNoop && hopWide.explicitNoop;
         } else {
@@ -7701,7 +7887,10 @@ export class LiveLoop {
                 : {}),
             });
             totalBudgetExceeded ||= hopTight.budgetExceeded;
-            if (hopTight.consistency.accepted) {
+            if (hopTight.explicitMismatch) {
+              reason = "roi_mismatch";
+              mismatchVetoReason = hopTight.mismatchReason;
+            } else if (hopTight.consistency.accepted) {
               c2 = hopTight.consistency.centerConsistencyNorm;
               if (
                 withinTotalDrift(
@@ -7778,7 +7967,10 @@ export class LiveLoop {
             : {}),
         });
         totalBudgetExceeded ||= hop2.budgetExceeded;
-        if (!hop2.consistency.accepted) {
+        if (hop2.explicitMismatch) {
+          reason = "roi_mismatch";
+          mismatchVetoReason = hop2.mismatchReason;
+        } else if (!hop2.consistency.accepted) {
           if (hop2.stage2Noop || hop2.consistency.reason === "diverged") {
             reason = "recenter_rejected_noop";
           } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
@@ -7810,13 +8002,38 @@ export class LiveLoop {
             finalY = hop2.consistency.y;
             accepted = true;
             reason = "recenter_accepted";
-          } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
-            finalX = p1X;
-            finalY = p1Y;
-            accepted = true;
-            reason = "recenter_keep_p1";
           } else {
-            reason = "diverged";
+            const p1Src = toSrcPx(p1X, p1Y);
+            const p2Src = toSrcPx(hop2.consistency.x, hop2.consistency.y);
+            const d1FromCoarse = Math.hypot(
+              p1Src[0] - coarseSrc[0],
+              p1Src[1] - coarseSrc[1],
+            );
+            const d2FromCoarse = Math.hypot(
+              p2Src[0] - coarseSrc[0],
+              p2Src[1] - coarseSrc[1],
+            );
+            if (
+              d2FromCoarse < d1FromCoarse * 0.7 &&
+              withinTotalDrift(
+                hop2.consistency.x,
+                hop2.consistency.y,
+                profile.initialCropSize,
+              )
+            ) {
+              // Coarse + Hop-2 agree 2-to-1 while Hop-1 jumped away as an outlier.
+              finalX = hop2.consistency.x;
+              finalY = hop2.consistency.y;
+              accepted = true;
+              reason = "recenter_prefer_p2_near_coarse";
+            } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
+              finalX = p1X;
+              finalY = p1Y;
+              accepted = true;
+              reason = "recenter_keep_p1";
+            } else {
+              reason = "diverged";
+            }
           }
         }
       } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
@@ -7872,9 +8089,16 @@ export class LiveLoop {
       return {
         command: cmd,
         budgetExceeded: totalBudgetExceeded,
-        ...(reason === "zoomout_noop" && zoomOutExplicitNoop
-          ? { vetoedReason: "zoomout_noop" as const }
-          : {}),
+        ...(reason === "roi_mismatch"
+          ? {
+              vetoedReason: "roi_mismatch" as const,
+              ...(mismatchVetoReason !== undefined
+                ? { mismatchReason: mismatchVetoReason }
+                : {}),
+            }
+          : reason === "zoomout_noop" && zoomOutExplicitNoop
+            ? { vetoedReason: "zoomout_noop" as const }
+            : {}),
       };
     }
 

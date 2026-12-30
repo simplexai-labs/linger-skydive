@@ -629,7 +629,10 @@ const SINGLE_CLICK_INTENT_RE =
 const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
 const READ_ONLY_QUERY_INTENT_RE =
-  /(?:只|只需|仅|仅仅)(?:告诉我|说明|查看|检查|确认|回答|报告|回复|标出|指出|看一眼|看看)|^\s*(?:请)?(?:帮我)?(?:告诉我|查看|查一下|看看|确认一下|检查一下|问一下)|^\s*(?:tell\s+me\s+(?:only|where|what|if|whether)|just\s+(?:tell|show|check|report|answer|look)|only\s+(?:tell|check|report|answer|inspect|show)|check\s+(?:if|whether|what|where|how|why|the\s+status|for\b)|is\s+|are\s+|does\s+|do\s+you\s+see|can\s+you\s+(?:see|tell)|what\s+|where\s+|which\s+|how\s+many|who\s+)/iu;
+  /(?:只|只需|仅|仅仅)(?:告诉我|说明|查看|检查|确认|回答|报告|回复|标出|指出|看一眼|看看)|^\s*(?:请)?(?:帮我)?(?:告诉我|查看|查一下|看看|确认一下|检查一下|问一下)|^\s*(?:tell\s+me\s+(?:only|where|what|if|whether)|just\s+(?:tell|show|check|report|answer|look)|only\s+(?:tell|check|report|answer|inspect|show)|check\s+(?:if|whether|what|where|how|why|the\s+status|for\s+(?!updates?\b))|is\s+|are\s+|does\s+|do\s+you\s+see|can\s+you\s+(?:see|tell)|what\s+|where\s+|which\s+|how\s+many|who\s+)/iu;
+
+const MULTI_STEP_ARITHMETIC_OR_MSG_RE =
+  /(?:^|[:：]\s*)(?:请)?(?:帮我)?(?:计算|算一下?)\s*\d|(?:在.+里)?给.+发(?:消息|信息|微信|飞书|邮件)/iu;
 
 const SLOW_PLAN_STEP_MARKER_RE =
   /(?:^|(?<=[\s.;!?—–。！？]))(?:step\s+\d+\s*:|[1-9][)）、]\s+|[1-9]\.\s+(?=[A-Za-z"'`\u4e00-\u9fff]))/giu;
@@ -963,13 +966,7 @@ export function isSingleTargetSlowGroundingPlan(
   activePlan: string | undefined,
   targetGoal: string | undefined,
 ): boolean {
-  if (
-    !isSingleTargetClickGoal(targetGoal, {
-      allowDrag: true,
-      hasPointProposal: true,
-    })
-  )
-    return false;
+  if (!isRoiEligibleGoal(targetGoal)) return false;
   const trimmed = activePlan?.trim() ?? "";
   if (!trimmed) return true;
   if (trimmed.length > 2_000) return false;
@@ -1065,6 +1062,33 @@ function guardedClickProposal(goal: string): boolean {
 }
 
 /**
+ * Negative-only ROI eligibility guard for an already-proposed Fast pointer
+ * command. Rejects read-only queries, explicit click prohibitions, and
+ * multi-step workflows without requiring a positive click-verb whitelist or
+ * falsely rejecting words like `before`/`after`/`if` in UI descriptions.
+ */
+export function isRoiEligibleGoal(rawGoal: string | undefined): boolean {
+  if (!rawGoal?.trim()) return false;
+  const goal = rawGoal.trim().replaceAll("’", "'");
+  if (
+    /[?？]/u.test(goal.replace(/"[^"]*"|'[^']*'/g, " ")) ||
+    goal
+      .split(/[\r\n:：]/u)
+      .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
+    MULTI_STEP_WORKFLOW_RE.test(
+      goal.replace(/\s+/gu, " ").replace(ADVERBIAL_COMMA_CLICK_RE, "$1 "),
+    ) ||
+    MULTI_STEP_ARITHMETIC_OR_MSG_RE.test(goal)
+  ) {
+    return false;
+  }
+  if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
+    return guardedClickProposal(goal);
+  }
+  return true;
+}
+
+/**
  * Global-goal refinement needs a single click request. A heading cannot
  * establish intent or discard instructions elsewhere in the user's text.
  */
@@ -1114,13 +1138,18 @@ export function isSingleTargetClickGoal(
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
+const ROI_NOT_IN_CROP_RE = /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
+const ROI_MISMATCH_RE = /^mismatch(?:$|\s*[:=]\s*|\s+)(.*)$/i;
+const ROI_MISMATCH_CROP_SCOPE_RE =
+  /(?:(?:not\s+(?:visible|shown|present|found|included)|outside|missing|cut\s+off|beyond)\b.{0,45}\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?|zoomed\s+(?:crop|region|area))|\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?)\b.{0,30}\b(?:does\s+not\s+(?:show|contain|include)|only\s+shows|missing)\b)/i;
 const ROI_POINT_FALLBACK_RE =
   /^(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)$/i;
 
 /**
  * Validate the complete crop reply before the general GUI grammar can round
- * decimals or reinterpret a 0..1 pair. A bare pair inherits the requested
- * action. An explicit verb or button may only repeat it.
+ * decimals or reinterpret a 0..1 pair. Supports the 3-state Stage-2 contract:
+ * `click X Y` (point), `mismatch "<hard-fact reason>"`, `not_in_crop` (and
+ * legacy `noop` for backward compatibility).
  */
 export function parseRoiRefinementFallback(
   raw: string,
@@ -1130,6 +1159,8 @@ export function parseRoiRefinementFallback(
   coordinateSpace: ResolvedCoordinateSpace = "norm1000",
 ):
   | { readonly kind: "point"; readonly x: number; readonly y: number }
+  | { readonly kind: "mismatch"; readonly reason: string }
+  | { readonly kind: "not_in_crop" }
   | { readonly kind: "noop" }
   | undefined {
   const line = raw
@@ -1138,6 +1169,21 @@ export function parseRoiRefinementFallback(
     .trim();
   if (!line || /[\r\n]/.test(line)) return undefined;
   if (ROI_NOOP_RE.test(line)) return { kind: "noop" };
+  if (ROI_NOT_IN_CROP_RE.test(line)) return { kind: "not_in_crop" };
+  const mismatchMatch = ROI_MISMATCH_RE.exec(line);
+  if (mismatchMatch) {
+    const rawReason = (mismatchMatch[1] ?? "")
+      .trim()
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+      .trim();
+    if (rawReason && ROI_MISMATCH_CROP_SCOPE_RE.test(rawReason)) {
+      return { kind: "not_in_crop" };
+    }
+    return {
+      kind: "mismatch",
+      reason: rawReason || "target conflicts with visible control",
+    };
+  }
 
   const head = /^(click|double_click|right_click)\s+/i.exec(line);
   if (head && expected && head[1]!.toLowerCase() !== expected.verb)
@@ -1273,24 +1319,18 @@ export function shouldTriggerConditional4KRoiZoom(
   return conditionalRoiSkipReason(input) === undefined;
 }
 
-/** One source of truth for the gate and its diagnostic reason. */
+/** One source of truth for the execution-fact ROI gate and its diagnostic reason. */
 export function conditionalRoiSkipReason(
   input: Conditional4KRoiGateInput,
 ): string | undefined {
   if (!input.isTaskKind || input.isSpeculative)
     return "not_task_or_speculative";
   if (input.hasQueuedGuiFollowup) return "queued_gui";
-  if (input.hasPriorTaskActions) return "prior_action";
+  if (input.hasPriorTaskActions) return "prior_task_actions";
   if (input.hasActivePlan) return "active_plan";
   const isDrag = input.command.verb === "drag";
-  if (
-    input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal, {
-      allowDrag: isDrag,
-      hasPointProposal: !isDrag,
-    })
-  ) {
-    return "goal_not_single_target";
+  if (input.targetGoal !== undefined && !isRoiEligibleGoal(input.targetGoal)) {
+    return "non_single_target_goal";
   }
   if (input.hasHighConfidenceAxHit) return "ax_hit";
   if (input.isMotionTurn) return "motion";

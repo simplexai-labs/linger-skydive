@@ -184,7 +184,8 @@ Options are `key=value` tokens.
 
 | Command                                                                      | Args              | Kind                                   |
 | ---------------------------------------------------------------------------- | ----------------- | -------------------------------------- |
-| `say "text"`                                                                 | text              | reply (floating bubble + optional TTS) |
+| `say "text"`                                                                 | text              | reply (non-terminal narration paired with action)    |
+| `answer "text"` / `ask "text"` / `refuse "text"`                             | text              | reply (1-line terminal exit, no `done` needed)       |
 | `open_app "Name"`                                                            | app               | gui                                    |
 | `open_url "https://…"`                                                       | url               | gui                                    |
 | `move X Y`                                                                   |                   | gui                                    |
@@ -233,15 +234,20 @@ violet, white, ink.
    - `[GEAR: REFLEX]` — output **only** command lines of §5 (no prose,
      no fences). Grammar list with one-line semantics. OS tips (use
      `open_app` / `open_url` directly; keep waits 300–1500 ms). Don't guess
-     unverified URLs/paths. Questions answerable from the screen → `say` +
-     `done`. Tasks needing local files/repos/shell/long history → `escalate`.
+     unverified URLs/paths. Direct Q&A, missing-parameter clarifications, and
+     confirmed factual refusals close in one line without `done` via
+     `answer "…"`, `ask "…"`, or `refuse "…"` (never refuse merely because a
+     high-res screen is downscaled/blurry; emit a coarse `click` for 1:1 ROI
+     verification). `say "…"` is strictly non-terminal narration paired with an
+     action. Tasks needing local files/repos/shell/long history → `escalate`.
      Destructive/irreversible actions (delete, send, pay, purchase, submit
-     forms with personal data) require a `say` asking for confirmation first
-     unless the user explicitly asked for that exact action.
+     forms with personal data) require an `ask "…"` confirmation first unless
+     the user explicitly asked for that exact action.
    - `[GEAR: ARBITER]` — think briefly, output **only** a JSON object
      `{ "goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string }`.
      `next_plan` may be a concrete plan for the next reflex burst, may
-     start with a `say "…"` line for the user, or may be a probe directive:
+     start with a reply line (`say`/`answer`/`ask`/`refuse`) for the user, or
+     may be a probe directive:
      `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` |
      `recall_history turns A-B` | `recall_history seq A-B` | `run_shell <cmd>`.
 6. Proactive mode: when a turn is triggered by a screen change, report only if
@@ -380,15 +386,32 @@ No commands, `done`, `escalate`, no GUI action, repeat/cycle, burst ≥ 12, or
 step ≥ 36. Otherwise continue fast with the post frame + drained live frames
 (chronological, motion-sampled).
 
-### 9.7 Reflect policy (`smart`)
+### 9.7 Reflect policy (`smart`), reply continuation, and Stage-2 ROI
 
-Call Slow gear if any GUI action was executed in the task, escalate, fast gave
-up with `noop` on a direct request, any error, repeat/cycle, burst cap, or empty
-stop. Skip for overlay-only successful tasks and for pure Q&A `say`+`done`.
-Proactive `say`-only alerts: skip slow; if the session has user requests, run a
-low-think **watch cleanup** call returning
-`{resolved_items, remaining_active_watches, should_keep_watching}` and update the
-watch list.
+- Single-line terminal replies (`answer` / `ask` / `refuse`) with zero GUI/HUD
+  actions and no errors complete immediately (0 extra calls) and record
+  `doneSummary` (never misclassified as `max_steps` on the final allowed step).
+- Any 0-GUI/0-HUD turn emitting `say` (with or without `done`) or wrapping an
+  unacted action narration inside `answer` enters **one lightweight cached Fast
+  continuation** (`pendingFrames = []`, deduplicating repeated TTS) to emit an
+  action or close via `answer`/`ask`/`refuse`, escalating to Slow gear if still
+  unresolved.
+- Downscaled single-target pointer proposals without a high-confidence AX hit
+  (gated by `isRoiEligibleGoal`) run single-crop Stage-2 1:1 ROI verification
+  with 3-state output: `click X Y`, `not_in_crop` (2-hop wide-crop recovery;
+  crop-visibility `mismatch` reasons also downgrade to `not_in_crop`), or
+  1-hop `mismatch "<reason>"` (immediate veto into one cached Fast retry; a
+  second `mismatch` vetoes to Slow gear). On 2-hop recentering, if Hop-2 snaps
+  back near the coarse proposal (2-to-1 agreement against a Hop-1 outlier),
+  Hop-2 is preferred over `recenter_keep_p1`.
+- Call Slow gear if any GUI action was executed in the task, escalate, fast gave
+  up with `noop` or bare `done` on a direct request, any error, repeat/cycle,
+  burst cap, or empty stop. Skip for overlay-only successful tasks and clean
+  terminal `answer`/`ask`/`refuse` turns.
+- Proactive reply-only alerts: skip slow; if the session has user requests, run
+  a low-think **watch cleanup** call returning
+  `{resolved_items, remaining_active_watches, should_keep_watching}` and update
+  the watch list.
 
 ### 9.8 Slow phase
 
@@ -486,13 +509,14 @@ For every ingested frame compute ratio vs previous ingested frame.
   snapshot, attach `element` / `target` refs (via `ax-candidate-selector`) so the
   companion clicks the element centre. Never a separate execution path.
 - Overlay verbs → `ink.draw` / `ink.clear` payloads in pixel space; `caption` →
-  capsule subtitle; `say` → `say` message + TTS through voice session.
+  capsule subtitle; `say` / `answer` / `ask` / `refuse` → reply message + TTS
+  through voice session.
 - `finally` on task end/cancel/error: send `release all` cleanup (target-free,
   allowed without lease) if any input may be held.
 - Privacy: while `secure_input` is active the executor refuses `type` and
   frames are not attached; it does not pause the loop otherwise. No extra
   confirmation dialogs; destructive-action confirmation is handled by the model
-  via `say` (prompt rule §6.5).
+  via `ask` (prompt rule §6.5).
 
 ---
 
@@ -601,8 +625,8 @@ results). Required cases:
    640 px) in the next turn.
 6. Fresh frame: post-action turn attaches a frame captured after the action;
    when none arrives in 400 ms the stale warning text is present.
-7. Smart reflect: GUI task ⇒ slow called; `say`+`done` Q&A ⇒ slow not called;
-   overlay-only ⇒ not called.
+7. Smart reflect: GUI task ⇒ slow called; `answer` / `ask` / `refuse` Q&A ⇒
+   slow not called; overlay-only ⇒ not called.
 8. Slow tool loop: `recall_history last 5m` and `run_shell echo hi` rounds,
    capped at 12.
 9. Cancel mid-stream: assistant commit contains executed lines +

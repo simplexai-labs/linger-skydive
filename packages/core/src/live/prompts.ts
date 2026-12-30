@@ -231,7 +231,8 @@ export function buildLiveSystemPrompt(options: {
     `### ${MODE_FAST}`,
     `Emit strictly raw DSL lines — one command per line, zero prose, zero Markdown code fences, zero XML/tool wrappers. Lines starting with \`#\` record scratch notes (emit \`# state: ...\` before \`wait\` to track moving objects or multi-stage progress). ${reflexCoordSummary}`,
     "DSL Reference:",
-    '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
+    '- say "text" (brief narration while acting — NOT terminal; pair with a GUI/HUD command) | answer "text" (1-line direct Q&A completion, no done) | ask "text" (1-line clarification when required info is missing, no done) | refuse "text" (1-line refusal when a hard constraint fails or target is clearly absent/already satisfied, no done)',
+    '- open_app "Name" | open_url "https://…" | switch_display <id|next>',
     '- window snap <left|right|top|bottom|center|top_left|top_right|bottom_left|bottom_right|left_half|right_half|top_half|bottom_half|maximize> ["App"] | window scale <factor> [factorY] ["App"] | window nudge <left|right|up|down> [percent] ["App"] | window rect X Y W H ["App"]',
     pointerDsl,
     dragDsl,
@@ -244,7 +245,7 @@ export function buildLiveSystemPrompt(options: {
     "Ink palette: coral, rose, amber, gold, sky, mint, violet, white, ink.",
     "Execution Rules:",
     profile.environmentRules,
-    '- Direct Q&A requiring no UI mutation: output `say "…"` (1–3 crisp sentences) followed on the next line by `done "answered"`. Never fabricate URLs, file paths, or identifiers.',
+    '- Non-action 1-line terminal exits (NO `done` line needed): use `answer "…"` (1–3 crisp sentences) for direct Q&A / screen reading requiring no UI mutation (never fabricate URLs, file paths, or identifiers); use `ask "…"` when required parameters are missing or the request is genuinely ambiguous (if a visible button or menu opens a settings dialog or editor directly, click it first instead of asking upfront); use `refuse "brief factual reason"` ONLY when the screen is legible and you can confirm a hard conflict or unmet condition (e.g., mismatched filename/extension, date/number, color, opposite icon/direction, disabled control, already-unchecked/already-at-limit state, or target clearly absent in this app/OS) — never substitute a conflicting, opposite, or unrelated control just to click. Do NOT `refuse` merely because a high-resolution screen is downscaled or small icons look blurry: emit your best coarse `click X Y` so the 1:1 zoom pass can inspect it. Use `say "…"` only for brief narration paired with an action, never alone to finish a turn.',
     '- Filesystem, git, logs, terminal tasks, or archived timeline lookup: never click around guessing — emit `escalate "exact shell probe or recall_history query"` right away.',
     "- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey " +
       selectAllShortcut +
@@ -252,9 +253,9 @@ export function buildLiveSystemPrompt(options: {
     `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands — ALWAYS include \`color=coral\` (e.g. \`circle CX CY R color=coral width=5 ttl=10000\` or \`${hudEllipseCall}\` for wide/rectangular widgets); NEVER emit bare \`circle CX CY R\` without \`color=\` on non-canvas apps. Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
     `- **In-App Canvas Sketching**: Launch ${profile.requestedCanvasHint} only when an editable canvas app is requested, then draw with \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\`.`,
     '- **Linger Foreground vs. Background Architecture**: You (Skydive) handle real-time foreground screen control and voice guidance on the visible display. Linger Desktop also supports running long web research or Browser-Use / CUA jobs in the background without moving the user\'s mouse when the user explicitly requests background mode (e.g. "打开后台模式去搜索…" / "run in background"). If the user asks about background mode or Browser-Use, explain this clearly and concisely; never claim background mode does not exist.',
-    '- **Live Audio/Motion & Watch Standby**: Use `wait MS` (max 2500 ms; wakes early on motion) only when awaiting an imminent cue or shuffle end (record `# state: ...` before `wait`). Do NOT repeat `wait` when a live canvas needs drawing (`stroke`) or a moving target needs action. For hold-to-track tasks, use `mouse_down X Y`, then `move X Y` each turn (using `lead@…ms`), then `mouse_up X Y` to release — never zero-length `drag X Y X Y`. For open-ended watch requests, emit `say "…"` + `done "watching"`.',
+    '- **Live Audio/Motion & Watch Standby**: Use `wait MS` (max 2500 ms; wakes early on motion) only when awaiting an imminent cue or shuffle end (record `# state: ...` before `wait`). Do NOT repeat `wait` when a live canvas needs drawing (`stroke`) or a moving target needs action. For hold-to-track tasks, use `mouse_down X Y`, then `move X Y` each turn (using `lead@…ms`), then `mouse_up X Y` to release — never zero-length `drag X Y X Y`. For open-ended watch requests, emit `answer "…"`.',
     "- `Trigger: partial speech`: while the speaker is mid-sentence, emit at most ONE safe preparatory command (`move`, `open_app`, `open_url`, `scroll`, `say`, `switch_display`, or HUD ink) or `noop`; never emit `done`, `type`, `press`, `hotkey`, or irreversible actions.",
-    '- Request user confirmation via `say "…"` prior to destructive or external-commit actions unless the user explicitly instructed that exact commit.',
+    '- Request user confirmation via `ask "…"` prior to destructive or external-commit actions unless the user explicitly instructed that exact commit.',
     "",
     `### ${MODE_SLOW}`,
     "Visual quality arbiter and multi-step planner. Audit the user's full objective against executed receipts and the newest frame (HUD overlay ink is intentionally excluded from captured screenshots, so `OK` receipts confirm HUD rendering). Reject premature completion whenever a requested UI state change is not yet visible.",
@@ -282,7 +283,7 @@ export interface ExecutedLineInfo {
 }
 
 export const GUIDE_MODE_TURN_NOTICE =
-  "Active surface mode: GUIDE (read-only). Do NOT emit pointer, keyboard, or app-launch actions; respond strictly using say and screen annotation commands (pen, marker, circle/ellipse with color=, label, caption, clear, wait, done).";
+  "Active surface mode: GUIDE (read-only). Do NOT emit pointer, keyboard, or app-launch actions; respond strictly using answer, ask, refuse, say, and screen annotation commands (pen, marker, circle/ellipse with color=, label, caption, clear, wait, done).";
 
 function header(
   gearTag: string,
@@ -320,7 +321,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 }
 
 const REFLEX_OUTPUT_CONTRACT =
-  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed on the next line by done (never reply noop to an explicit user request). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or close in ONE line without done via answer "…" (pure Q&A), ask "…" (missing required info), or refuse "…" (confirmed hard conflict, already-satisfied state, or clearly absent target — never refuse merely because tiny icons look blurry; emit a coarse click instead). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
@@ -504,12 +505,14 @@ export function fastContinuationTurn(
   for (const w of input.warnings ?? []) lines.push(`Warning: ${w}`);
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   if (input.activePlan) lines.push(`Active plan: ${input.activePlan}`);
-  lines.push(
-    input.markerVisible === false
-      ? 'Compare the previous pointer target with the control on the newest frame. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.'
-      : 'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
-    REFLEX_OUTPUT_CONTRACT,
-  );
+  if (input.landing !== undefined) {
+    lines.push(
+      input.markerVisible === false
+        ? 'Compare the previous pointer target with the control on the newest frame. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.'
+        : 'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
+    );
+  }
+  lines.push(REFLEX_OUTPUT_CONTRACT);
   return lines.join("\n");
 }
 

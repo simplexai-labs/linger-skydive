@@ -92,6 +92,9 @@ export const LIVE_HOLD_KEY_MAX_MS = 10_000;
 
 export const LIVE_GRAMMAR_VERBS = [
   "say",
+  "answer",
+  "ask",
+  "refuse",
   "open_app",
   "open_url",
   "switch_display",
@@ -199,7 +202,6 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   typetext: "type",
   sleep: "wait",
   reply: "say",
-  answer: "say",
   popup: "say",
   speak: "say",
   plan: "escalate",
@@ -230,6 +232,13 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
 
 export function isLiveGuiCommand(cmd: LiveCommand): boolean {
   return cmd.kind === "gui";
+}
+
+/** Single-line non-action terminal speech verbs (`answer` / `ask` / `refuse`). */
+export function isTerminalReplyVerb(
+  verb: string,
+): verb is "answer" | "ask" | "refuse" {
+  return verb === "answer" || verb === "ask" || verb === "refuse";
 }
 
 /** GUI command other than a pure wait (spec §9.5 post-action fresh frame). */
@@ -320,7 +329,7 @@ const FUNC_CALL_VERB_RE = /^([A-Za-z_][A-Za-z0-9_-]*)\((.*)\)$/;
 const TOOL_CALL_JSON_RE = /^\{.*\}$/;
 
 const STRING_ARG_VERBS: ReadonlySet<LiveGrammarVerb> = new Set<LiveGrammarVerb>(
-  ["type", "say", "done", "escalate"],
+  ["type", "say", "answer", "ask", "refuse", "done", "escalate"],
 );
 
 function isContractionWordChar(ch: string | undefined): boolean {
@@ -1122,7 +1131,10 @@ function parseVerbArgs(
   const optMap = optionMap(options);
   const args: Record<string, LiveCommandArgValue> = {};
   switch (verb) {
-    case "say": {
+    case "say":
+    case "answer":
+    case "ask":
+    case "refuse": {
       const rawSay =
         positionalRaw.length > 0
           ? positionalRaw[0]!.quoted &&
@@ -1133,6 +1145,7 @@ function parseVerbArgs(
             : requiredTextArg(allRest, 0, "text")
           : (optMap.get("text")?.text ??
             optMap.get("message")?.text ??
+            optMap.get("reason")?.text ??
             requiredTextArg(allRest, 0, "text"));
       args.text = rawSay
         .replace(
@@ -1930,6 +1943,9 @@ function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
       }
     } else if (
       verb === "say" ||
+      verb === "answer" ||
+      verb === "ask" ||
+      verb === "refuse" ||
       verb === "type" ||
       verb === "open_app" ||
       verb === "open_url" ||
@@ -2100,6 +2116,9 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
   if (
     v === "type" ||
     v === "say" ||
+    v === "answer" ||
+    v === "ask" ||
+    v === "refuse" ||
     v === "open_app" ||
     v === "open_url" ||
     v === "done" ||

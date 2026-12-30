@@ -702,8 +702,10 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       maxBurst: 2,
       previous: [],
     });
-    expect(prompt).toMatch(/say .*next line.*done/);
-    expect(footer).toContain("followed on the next line by done");
+    expect(prompt).toContain('answer "…"');
+    expect(prompt).toContain('ask "…"');
+    expect(prompt).toContain('refuse "brief factual reason"');
+    expect(footer).toContain('close in ONE line without done via answer "…"');
     expect(footer).not.toContain('say "…" followed by done');
 
     for (const [line, expectedText, expectedSummary] of [

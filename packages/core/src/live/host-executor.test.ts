@@ -2277,7 +2277,7 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       },
     };
 
-    let scriptedReply = 'say "hello"\ndone "greeting complete"\n';
+    let scriptedReply = 'answer "hello"\n';
     const fakeLiveModel: LiveModel = {
       async *streamFast(): AsyncIterable<string> {
         yield scriptedReply;
@@ -2571,7 +2571,7 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       });
       host.updateSetting("spokenReplies", "true");
       const framesBeforeLocal = ttsBinaryFrames.length;
-      scriptedReply = 'say "hello aloud"\ndone "spoken"\n';
+      scriptedReply = 'answer "hello aloud"\n';
       await host.runTurn("speak locally", { fromSpeech: true });
       await vi.waitFor(() => {
         expect(ttsSynthesizeCalls).toBe(1);
@@ -2586,7 +2586,7 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         ttsAdapter: localTtsAdapter,
       });
       const framesBeforeText = ttsBinaryFrames.length;
-      scriptedReply = 'say "text turn spoken"\ndone "done"\n';
+      scriptedReply = 'answer "text turn spoken"\n';
       await host.runTurn("check screen via text");
       await vi.waitFor(() => {
         expect(ttsSynthesizeCalls).toBe(2);

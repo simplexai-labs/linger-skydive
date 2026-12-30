@@ -377,7 +377,7 @@ describe("Phase 2 M2-1: Client AOT Idle-Slice Frame Compaction (640x352)", () =>
     const model: LiveModel = {
       async *streamFast(_m, _s): AsyncIterable<string> {
         fastCalls += 1;
-        yield 'say "ok"\ndone "done"\n';
+        yield 'answer "ok"\n';
       },
       async completeSlow(): Promise<LiveSlowCompletion> {
         return {

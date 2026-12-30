@@ -1192,7 +1192,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       await hostCheck.runTurn("Click non-AX 1080p target", { mode: "drive" });
       expect(seenOpts.length).toBeGreaterThanOrEqual(2);
       expect(seenOpts[1]).toEqual({
-        maxTokens: 32,
+        maxTokens: 64,
         temperature: 0,
         auxiliary: true,
       });
