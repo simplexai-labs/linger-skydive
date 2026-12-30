@@ -31,9 +31,15 @@ import {
 } from "./model-client.js";
 import {
   NearPointClickWindow,
+  REJECTED_CLICK_USER_CORRECTION_WINDOW_MS,
+  RejectedClickMemory,
   SignatureWindow,
   commandSignature,
   isExplicitRepeatRequest,
+  isUserCorrectionUtterance,
+  type ClickPointRecord,
+  type PointerClickVerb,
+  type RejectedClickReason,
 } from "./cycle.js";
 import {
   createLiveGrammarParser,
@@ -317,6 +323,52 @@ interface WaitWakeSignal {
   readonly reason: "speech" | "frame";
 }
 
+type Stage2RoiVetoReason =
+  | "zoomout_noop"
+  | "zoomout_tight_rejected"
+  | "recenter_rejected_noop"
+  | "roi_mismatch";
+
+function parsePointerClickAction(cmd: LiveCommand):
+  | {
+      readonly x: number;
+      readonly y: number;
+      readonly verb: PointerClickVerb;
+      readonly button?: string;
+    }
+  | undefined {
+  if (
+    cmd.kind !== "gui" ||
+    (cmd.verb !== "click" &&
+      cmd.verb !== "double_click" &&
+      cmd.verb !== "right_click") ||
+    typeof cmd.args.x !== "number" ||
+    !Number.isFinite(cmd.args.x) ||
+    typeof cmd.args.y !== "number" ||
+    !Number.isFinite(cmd.args.y)
+  ) {
+    return undefined;
+  }
+  const button =
+    cmd.verb === "click" && typeof cmd.args.button === "string"
+      ? cmd.args.button
+      : undefined;
+  return {
+    x: cmd.args.x,
+    y: cmd.args.y,
+    verb: cmd.verb,
+    ...(button !== undefined ? { button } : {}),
+  };
+}
+
+function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
+  return (
+    cmd.kind === "gui" &&
+    cmd.verb === "press" &&
+    /^(?:escape|esc)$/i.test(String(cmd.args.key ?? ""))
+  );
+}
+
 interface FastStepOutcome {
   readonly interrupted: boolean;
   readonly error?: unknown;
@@ -337,8 +389,15 @@ interface FastStepOutcome {
   readonly roiVetoed?: {
     readonly x: number;
     readonly y: number;
-    readonly reason: "zoomout_noop" | "roi_mismatch";
+    readonly reason: Stage2RoiVetoReason;
     readonly mismatchReason?: string;
+  };
+  readonly rejectedClickBlocked?: {
+    readonly x: number;
+    readonly y: number;
+    readonly matchedX: number;
+    readonly matchedY: number;
+    readonly reason: RejectedClickReason;
   };
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
@@ -707,6 +766,8 @@ export class LiveLoop {
       }) => void)
     | undefined;
   #currentTaskStep = 0;
+  readonly #rejectedClicks = new RejectedClickMemory();
+  #lastClickRecord: ClickPointRecord | undefined;
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
@@ -1508,6 +1569,26 @@ export class LiveLoop {
     if (this.#goalAmendments.length > 6) {
       this.#goalAmendments.splice(0, this.#goalAmendments.length - 6);
     }
+    if (
+      isUserCorrectionUtterance(trimmed) &&
+      this.#lastClickRecord !== undefined &&
+      ts - this.#lastClickRecord.ts <= REJECTED_CLICK_USER_CORRECTION_WINDOW_MS
+    ) {
+      const latestFrame = this.#frames.latest();
+      if (
+        (this.#lastClickRecord.app ?? "") ===
+          (latestFrame?.frontmostApp ?? "") &&
+        (this.#lastClickRecord.displayId ?? -1) ===
+          (latestFrame?.activeDisplayId ?? -1)
+      ) {
+        this.#rejectedClicks.record(
+          this.#lastClickRecord,
+          "user_correction",
+          ts,
+        );
+        this.#lastClickRecord = undefined;
+      }
+    }
     this.#history.recordUserInput(trimmed, "voice", ts);
     this.pushLive({
       speech: formatUnverifiedLiveMicNote(trimmed),
@@ -1866,6 +1947,25 @@ export class LiveLoop {
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
     this.#recentInstantCommands.clear();
+    this.#rejectedClicks.clear();
+    this.#lastClickRecord = undefined;
+  }
+
+  #rejectedClickScope(
+    frame: LiveFrame | undefined,
+    coordSpace: ResolvedCoordinateSpace,
+  ): {
+    readonly coordSpace: ResolvedCoordinateSpace;
+    readonly app?: string;
+    readonly displayId?: number;
+  } {
+    return {
+      coordSpace,
+      ...(frame?.frontmostApp !== undefined ? { app: frame.frontmostApp } : {}),
+      ...(frame?.activeDisplayId !== undefined
+        ? { displayId: frame.activeDisplayId }
+        : {}),
+    };
   }
 
   async close(): Promise<void> {
@@ -2897,7 +2997,10 @@ export class LiveLoop {
     let justReflected = false;
     let skipNext4KRoiZoom = false;
     let quadrantRescueAttempted = false;
-    let roiVetoUsedInTask = false;
+    let roiVetoCountInTask = 0;
+    let allowRecoveryRoi = false;
+    let consecutiveRejectedClickBlocks = 0;
+    let lastStepSingleClick: ClickPointRecord | undefined;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
@@ -2957,6 +3060,24 @@ export class LiveLoop {
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
 
     const evictionsAtTaskStart = this.#ledger.evictions;
+
+    if (
+      isUserCorrectionUtterance(goal) &&
+      this.#lastClickRecord !== undefined &&
+      taskStartedAt - this.#lastClickRecord.ts <=
+        REJECTED_CLICK_USER_CORRECTION_WINDOW_MS &&
+      (this.#lastClickRecord.app ?? "") ===
+        (initialFrame?.frontmostApp ?? "") &&
+      (this.#lastClickRecord.displayId ?? -1) ===
+        (initialFrame?.activeDisplayId ?? -1)
+    ) {
+      this.#rejectedClicks.record(
+        this.#lastClickRecord,
+        "user_correction",
+        taskStartedAt,
+      );
+      this.#lastClickRecord = undefined;
+    }
 
     const resolveEffectiveGoal = (): string =>
       this.#goalAmendments.length === 0
@@ -3069,8 +3190,11 @@ export class LiveLoop {
               ) === true);
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
+      const hadLiveNotes = drainedNotes.length > 0;
       const effectiveGoal = resolveEffectiveGoal();
       const continuationGoal = resolveContinuationGoal();
+      const allowRejectedClickRepeat =
+        explicitRepeat || isExplicitRepeatRequest(effectiveGoal);
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
         pendingFrames.length > 0
@@ -3117,12 +3241,23 @@ export class LiveLoop {
           : undefined);
       pendingMotionSummary = undefined;
 
+      const rejectedClickWarning = allowRejectedClickRepeat
+        ? undefined
+        : this.#rejectedClicks.formatWarning(
+            this.#rejectedClickScope(currentFrame, coordSpace),
+            stepTs,
+          );
+      const turn1Notes =
+        rejectedClickWarning !== undefined
+          ? [...drainedNotes, rejectedClickWarning]
+          : drainedNotes;
+
       if (turnIndex === 1) {
         const surfaceMode = this.#getMode();
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
             ts: stepTs,
-            notes: drainedNotes,
+            notes: turn1Notes,
             request: goal,
             source,
             frame: promptFrameDims,
@@ -3142,7 +3277,7 @@ export class LiveLoop {
             step: 1,
             maxSteps,
             ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
-            notes: drainedNotes,
+            notes: turn1Notes,
             coordinateSpace: coordSpace,
             surfaceMode,
           });
@@ -3173,7 +3308,7 @@ export class LiveLoop {
             : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
-          liveNotes: drainedNotes,
+          liveNotes: turn1Notes,
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
             : {}),
@@ -3193,6 +3328,11 @@ export class LiveLoop {
           drainedNotes,
           motionSummary?.includes("Track:") === true,
         );
+        const continuationWarnings =
+          rejectedClickWarning !== undefined &&
+          !nextTurnWarnings.some((w) => w.includes("previously rejected"))
+            ? [...nextTurnWarnings, rejectedClickWarning]
+            : nextTurnWarnings;
         userText = fastContinuationTurn({
           ts: stepTs,
           goal: continuationGoal,
@@ -3217,8 +3357,8 @@ export class LiveLoop {
           ...(prevStale ? { stale: true } : {}),
           liveNotes: drainedNotes,
           ...(activePlan !== undefined ? { activePlan } : {}),
-          ...(nextTurnWarnings.length > 0
-            ? { warnings: nextTurnWarnings }
+          ...(continuationWarnings.length > 0
+            ? { warnings: continuationWarnings }
             : {}),
           coordinateSpace: coordSpace,
           surfaceMode: this.#getMode(),
@@ -3241,7 +3381,7 @@ export class LiveLoop {
         !this.#goalAmendments.length;
       const mayPropose =
         turnIndex === 1 &&
-        !drainedNotes.length &&
+        !hadLiveNotes &&
         this.#params.reflectMode === "smart" &&
         permitted();
       if (
@@ -3274,7 +3414,7 @@ export class LiveLoop {
             )
           : undefined;
       // A miss goes straight to the regular Fast / Slow path.
-      const control =
+      let control =
         !scroll &&
         mayPropose &&
         permitted() &&
@@ -3287,6 +3427,25 @@ export class LiveLoop {
               permitted,
             )
           : undefined;
+      if (control && !allowRejectedClickRepeat) {
+        const controlClick = parsePointerClickAction(control.command);
+        if (
+          controlClick &&
+          this.#rejectedClicks.findMatch(
+            {
+              ...controlClick,
+              ...this.#rejectedClickScope(executionFrame, coordSpace),
+              ...(executionFrame?.width !== undefined
+                ? { frameWidth: executionFrame.width }
+                : {}),
+            },
+            stepTs,
+          )
+        ) {
+          this.#executor.discardLocalCommand?.(control.command);
+          control = undefined;
+        }
+      }
       const proposal = scroll ?? control;
       const localCommand = proposal?.command;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
@@ -3310,6 +3469,9 @@ export class LiveLoop {
       });
       const stepDedupReplyText = pendingDedupReplyText;
       pendingDedupReplyText = undefined;
+      const singleTargetActivePlan =
+        activePlan !== undefined &&
+        isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal);
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
         ...(stepDedupReplyText !== undefined
@@ -3327,16 +3489,16 @@ export class LiveLoop {
         ephemeral: false,
         speculative: false,
         targetGoal: effectiveGoal,
-        hasPriorTaskActions: taskHadAnyGuiAction,
-        hasActivePlan:
-          activePlan !== undefined &&
-          !isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal),
+        hasPriorTaskActions: taskHadAnyGuiAction && !allowRecoveryRoi,
+        hasActivePlan: activePlan !== undefined && !singleTargetActivePlan,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         allowStage2NoopVeto:
-          !roiVetoUsedInTask &&
-          !taskHadAnyGuiAction &&
-          activePlan === undefined &&
+          roiVetoCountInTask < (allowRecoveryRoi ? 2 : 1) &&
+          (!taskHadAnyGuiAction || allowRecoveryRoi) &&
+          (activePlan === undefined ||
+            (allowRecoveryRoi && singleTargetActivePlan)) &&
           step < stepLimit,
+        allowRejectedClickRepeat,
         abortedTargetSeqs,
         targetAbortState,
         onFirstAction,
@@ -3653,6 +3815,7 @@ export class LiveLoop {
       const noCommands =
         !stepRes.targetChangedAborted &&
         stepRes.roiVetoed === undefined &&
+        stepRes.rejectedClickBlocked === undefined &&
         stepRes.results.length === 0 &&
         stepRes.waitCount === 0 &&
         stepRes.noopCount === 0 &&
@@ -4035,20 +4198,55 @@ export class LiveLoop {
           postRoiZoomMisses = 0;
         }
 
+        const isSingleEscapePress =
+          guiResults.length === 1 &&
+          isSingleEscapePressCommand(guiResults[0]!.command);
+        const singleClickAction =
+          guiResults.length === 1
+            ? parsePointerClickAction(guiResults[0]!.command)
+            : undefined;
+        const isSinglePointerClick = singleClickAction !== undefined;
+
+        if (singleClickAction !== undefined) {
+          if (guiResults[0]!.ok) {
+            lastStepSingleClick = {
+              ...singleClickAction,
+              ...this.#rejectedClickScope(executionFrame, coordSpace),
+              ...(executionFrame?.width !== undefined
+                ? { frameWidth: executionFrame.width }
+                : {}),
+              ts: this.#clock(),
+            };
+            this.#lastClickRecord = lastStepSingleClick;
+          } else {
+            lastStepSingleClick = undefined;
+          }
+          consecutiveRejectedClickBlocks = 0;
+          allowRecoveryRoi = false;
+        } else if (isSingleEscapePress) {
+          // Pressing Escape dismisses a popup/dialog; unlock one-shot 1:1 ROI
+          // for the recovery click and remember any immediately preceding click.
+          allowRecoveryRoi = true;
+          if (lastStepSingleClick !== undefined) {
+            this.#rejectedClicks.record(
+              lastStepSingleClick,
+              "escape_rollback",
+              this.#clock(),
+            );
+            lastStepSingleClick = undefined;
+          }
+        } else {
+          lastStepSingleClick = undefined;
+          allowRecoveryRoi = false;
+        }
+
         if (!explicitRepeat) {
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
             .join(" | ");
           cyclePeriod = cycleWindow.push(stepSig);
 
-          if (
-            guiResults.length === 1 &&
-            (guiResults[0]!.command.verb === "click" ||
-              guiResults[0]!.command.verb === "double_click" ||
-              guiResults[0]!.command.verb === "right_click") &&
-            typeof guiResults[0]!.command.args.x === "number" &&
-            typeof guiResults[0]!.command.args.y === "number"
-          ) {
+          if (isSinglePointerClick) {
             const clickRadius =
               coordSpace === "norm1000"
                 ? 12
@@ -4072,11 +4270,21 @@ export class LiveLoop {
             if (cyclePeriod === 0 && nearPeriod > 0) {
               cyclePeriod = nearPeriod;
             }
-          } else {
+          } else if (!isSingleEscapePress) {
             nearClickWindow.clear();
           }
         }
+      } else if (stepRes.rejectedClickBlocked !== undefined) {
+        lastStepSingleClick = undefined;
+        consecutiveRejectedClickBlocks += 1;
+        allowRecoveryRoi = true;
+        if (!allowRejectedClickRepeat && consecutiveRejectedClickBlocks >= 2) {
+          cyclePeriod = Math.max(cyclePeriod, 1);
+        }
+      } else if (stepRes.roiVetoed !== undefined) {
+        lastStepSingleClick = undefined;
       } else if (!stepRes.sawDone) {
+        lastStepSingleClick = undefined;
         lastLanding = undefined;
         prevDragStart = undefined;
         consecutiveStaticNoProgressGuiSteps = 0;
@@ -4350,6 +4558,7 @@ export class LiveLoop {
       }
       const effectiveCyclePeriod = canSuppressCycle ? 0 : cyclePeriod;
       if (effectiveCyclePeriod > 0) {
+        allowRecoveryRoi = true;
         const msg = `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
@@ -4415,6 +4624,7 @@ export class LiveLoop {
       const stopFast =
         uncertainType ||
         stepRes.roiVetoed !== undefined ||
+        stepRes.rejectedClickBlocked !== undefined ||
         noCommands ||
         (stepRes.sawDone && !suppressRealtimeHeldDone) ||
         stepRes.sawEscalate ||
@@ -4497,7 +4707,26 @@ export class LiveLoop {
         !taskHadAnyError &&
         !stepHadPreempted &&
         !stepRes.sawEscalate &&
-        stepRes.roiVetoed === undefined;
+        stepRes.roiVetoed === undefined &&
+        stepRes.rejectedClickBlocked === undefined;
+
+      if (stepRes.roiVetoed !== undefined) {
+        roiVetoCountInTask += 1;
+        allowRecoveryRoi = true;
+        this.#rejectedClicks.record(
+          {
+            x: stepRes.roiVetoed.x,
+            y: stepRes.roiVetoed.y,
+            verb: "click",
+            ...this.#rejectedClickScope(executionFrame, coordSpace),
+            ...(executionFrame?.width !== undefined
+              ? { frameWidth: executionFrame.width }
+              : {}),
+          },
+          "roi_veto",
+          this.#clock(),
+        );
+      }
 
       if (stepRes.roiVetoed?.reason === "roi_mismatch") {
         if (
@@ -4520,9 +4749,6 @@ export class LiveLoop {
           pendingMotionSummary = undefined;
           continue;
         }
-      }
-      if (stepRes.roiVetoed !== undefined) {
-        roiVetoUsedInTask = true;
       }
 
       const sawBareSay =
@@ -4555,6 +4781,7 @@ export class LiveLoop {
       const unverifiedDownscaledClickGiveUp =
         !cleanTerminalReply &&
         stepRes.roiVetoed === undefined &&
+        stepRes.rejectedClickBlocked === undefined &&
         !taskHadAnyGuiAction &&
         !taskHadAnyOverlayAction &&
         !stepRes.sawEscalate &&
@@ -4574,6 +4801,7 @@ export class LiveLoop {
         !taskHadAnyOverlayAction &&
         (stepRes.terminalReplyVerb === undefined || unactedAnswerNarration) &&
         stepRes.roiVetoed === undefined &&
+        stepRes.rejectedClickBlocked === undefined &&
         !stepRes.sawEscalate &&
         !stepHadPreempted &&
         !stepHadError &&
@@ -4634,6 +4862,7 @@ export class LiveLoop {
         prematureProgressDone ||
         unactedAnswerNarration ||
         stepRes.roiVetoed !== undefined ||
+        stepRes.rejectedClickBlocked !== undefined ||
         unverifiedDownscaledClickGiveUp ||
         taskHadAnyGuiAction ||
         stepHadPreempted ||
@@ -4719,8 +4948,25 @@ export class LiveLoop {
           );
         } else {
           slowWarnings.push(
-            `Stage-2 1:1 native zoom around (${vx}, ${vy}) explicitly returned noop (not_in_crop) across both tight and wide crops (${stepRes.roiVetoed.reason}): the requested target is NOT visible in that area, so the click was vetoed and NOT executed. Do NOT click (${vx}, ${vy}) again. Re-inspect the full screen carefully and use bare \`roi_zoom X Y W H\` on a different candidate region to locate the true target, or finish with goal_met=true and keep_running=false if it genuinely does not exist.`,
+            `Stage-2 1:1 native zoom around (${vx}, ${vy}) explicitly returned noop (${stepRes.roiVetoed.reason}): the requested target was NOT confirmed in that crop, so the click was vetoed and NOT executed. Do NOT click (${vx}, ${vy}) again. Re-inspect the full screen carefully and use bare \`roi_zoom X Y W H\` on a different candidate region to locate the true target, or finish with goal_met=true and keep_running=false if it genuinely does not exist.`,
           );
+        }
+      }
+      if (stepRes.rejectedClickBlocked !== undefined) {
+        const bx = String(stepRes.rejectedClickBlocked.x);
+        const by = String(stepRes.rejectedClickBlocked.y);
+        const mx = String(stepRes.rejectedClickBlocked.matchedX);
+        const my = String(stepRes.rejectedClickBlocked.matchedY);
+        slowWarnings.push(
+          `Blocked repeat click at (${bx}, ${by}) before OS dispatch because (${mx}, ${my}) was previously rejected/reverted (${stepRes.rejectedClickBlocked.reason}). Do NOT propose (${bx}, ${by}) again. Inspect a different region with \`roi_zoom X Y W H\` or report stuck if the target cannot be found.`,
+        );
+      } else if (stepRes.roiVetoed === undefined && !allowRejectedClickRepeat) {
+        const activeRejectWarning = this.#rejectedClicks.formatWarning(
+          this.#rejectedClickScope(currentFrame, coordSpace),
+          this.#clock(),
+        );
+        if (activeRejectWarning !== undefined) {
+          slowWarnings.push(activeRejectWarning);
         }
       }
       if (gaveUpWithNoop) {
@@ -5138,6 +5384,17 @@ export class LiveLoop {
         slowRes.decision.stuck !== true;
       const effectiveBurstStallSignal: LiveStuckSignal | undefined =
         verifiedCycleProgress ? undefined : burstStallSignal;
+      if (
+        hasGuiAction &&
+        effectiveBurstStallSignal === "action_cycle" &&
+        lastStepSingleClick !== undefined
+      ) {
+        this.#rejectedClicks.record(
+          lastStepSingleClick,
+          "action_cycle",
+          this.#clock(),
+        );
+      }
       const realtimeStallExcluded =
         effectiveExplicitRepeat ||
         realtimeStreamActive ||
@@ -5371,6 +5628,7 @@ export class LiveLoop {
         !realtimeStallExcluded &&
         !slowPlannedWaitWithProgress &&
         (effectiveBurstStallSignal !== undefined ||
+          stepRes.rejectedClickBlocked !== undefined ||
           slowRes.decision.stuck === true ||
           slowRes.decision.progressMade === false ||
           noCommands ||
@@ -5556,6 +5814,7 @@ export class LiveLoop {
     readonly hasActivePlan?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
     readonly allowStage2NoopVeto?: boolean;
+    readonly allowRejectedClickRepeat?: boolean;
     readonly dedupReplyText?: string;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
@@ -5745,8 +6004,17 @@ export class LiveLoop {
       | {
           readonly x: number;
           readonly y: number;
-          readonly reason: "zoomout_noop" | "roi_mismatch";
+          readonly reason: Stage2RoiVetoReason;
           readonly mismatchReason?: string;
+        }
+      | undefined;
+    let rejectedClickBlocked:
+      | {
+          readonly x: number;
+          readonly y: number;
+          readonly matchedX: number;
+          readonly matchedY: number;
+          readonly reason: RejectedClickReason;
         }
       | undefined;
     let sawEscalate = false;
@@ -6015,6 +6283,58 @@ export class LiveLoop {
           input.executionFrame?.frontmostApp,
           input.targetGoal,
         );
+        const blockRejectedClickIfMatched = (
+          candidate: LiveCommand,
+        ): boolean => {
+          if (
+            handle.kind !== "task" ||
+            input.speculative ||
+            input.allowRejectedClickRepeat === true
+          ) {
+            return false;
+          }
+          const clickAction = parsePointerClickAction(candidate);
+          if (!clickAction) return false;
+          const matched = this.#rejectedClicks.findMatch(
+            {
+              ...clickAction,
+              ...this.#rejectedClickScope(
+                input.executionFrame,
+                this.#getCoordinateSpace(),
+              ),
+              ...(input.executionFrame?.width !== undefined
+                ? { frameWidth: input.executionFrame.width }
+                : {}),
+            },
+            this.#clock(),
+          );
+          if (!matched) return false;
+          rejectedClickBlocked = {
+            x: clickAction.x,
+            y: clickAction.y,
+            matchedX: matched.x,
+            matchedY: matched.y,
+            reason: matched.reason,
+          };
+          stopStepCommands = true;
+          executedInfos.push({
+            raw: candidate.raw,
+            ok: false,
+            error: "rejected_click_avoidance",
+            at: this.#clock(),
+          });
+          this.#logger?.info("skydive.live.rejected_click_blocked", {
+            taskId: handle.taskId,
+            step,
+            raw: candidate.raw,
+            point: [clickAction.x, clickAction.y],
+            matched: [matched.x, matched.y],
+            reason: matched.reason,
+          });
+          scheduleTerminalStreamAbort?.();
+          return true;
+        };
+        if (blockRejectedClickIfMatched(effectiveCmd)) break;
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
         const hasMotionContext =
@@ -6142,6 +6462,7 @@ export class LiveLoop {
           }
         }
         if (signal.aborted || stopStepCommands) break;
+        if (blockRejectedClickIfMatched(effectiveCmd)) break;
 
         if (
           handle.kind === "task" &&
@@ -6320,10 +6641,7 @@ export class LiveLoop {
           if (isGuiCmd) executingGuiAction = false;
         }
         if (isTerminalReply && res.ok) {
-          terminalReplyVerb = effectiveCmd.verb as
-            | "answer"
-            | "ask"
-            | "refuse";
+          terminalReplyVerb = effectiveCmd.verb as "answer" | "ask" | "refuse";
           terminalReplyText = replyTextRaw;
           stopStepCommands = true;
           scheduleTerminalStreamAbort?.();
@@ -6975,6 +7293,7 @@ export class LiveLoop {
       ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
       ...(targetChangedFrame !== undefined ? { targetChangedFrame } : {}),
       ...(roiVetoed !== undefined ? { roiVetoed } : {}),
+      ...(rejectedClickBlocked !== undefined ? { rejectedClickBlocked } : {}),
       sawEscalate,
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
@@ -7730,7 +8049,7 @@ export class LiveLoop {
   ): Promise<{
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
-    readonly vetoedReason?: "zoomout_noop" | "roi_mismatch";
+    readonly vetoedReason?: Stage2RoiVetoReason;
     readonly mismatchReason?: string;
   }> {
     const objective = targetGoal?.trim();
@@ -7792,6 +8111,8 @@ export class LiveLoop {
     let c1: number | undefined;
     let c2: number | undefined;
     let zoomOutExplicitNoop = false;
+    let zoomOutTightRejectedVeto = false;
+    let recenterRejectedVeto = false;
     let mismatchVetoReason: string | undefined;
 
     // Hop 1: initial native 1:1 crop (768px for >=2x downscale / >2560, 512px for 1080p downscale).
@@ -7911,8 +8232,10 @@ export class LiveLoop {
               hopTight.consistency.reason === "diverged"
             ) {
               // Respect explicit 1:1 512px refusal/divergence rather than
-              // accepting the coarser zoom-out guess.
+              // accepting the coarser zoom-out guess or fail-open clicking a
+              // coarse point that Hop 1 already rejected.
               reason = "zoomout_tight_rejected";
+              zoomOutTightRejectedVeto = hop1.explicitNoop;
             } else if (withinTotalDrift(pwX, pwY, wideSize)) {
               finalX = pwX;
               finalY = pwY;
@@ -7973,6 +8296,11 @@ export class LiveLoop {
         } else if (!hop2.consistency.accepted) {
           if (hop2.stage2Noop || hop2.consistency.reason === "diverged") {
             reason = "recenter_rejected_noop";
+            // Keep safe coarse fallback when Hop 1 strongly agreed dead-center
+            // (e.g. wide blank chat input boxes), but veto when Hop 1 had
+            // already drifted off coarse AND Hop 2 explicitly returned noop.
+            recenterRejectedVeto =
+              hop2.explicitNoop && (c1 === undefined || c1 > profile.tauAgree);
           } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
             finalX = p1X;
             finalY = p1Y;
@@ -8098,7 +8426,11 @@ export class LiveLoop {
             }
           : reason === "zoomout_noop" && zoomOutExplicitNoop
             ? { vetoedReason: "zoomout_noop" as const }
-            : {}),
+            : reason === "zoomout_tight_rejected" && zoomOutTightRejectedVeto
+              ? { vetoedReason: "zoomout_tight_rejected" as const }
+              : reason === "recenter_rejected_noop" && recenterRejectedVeto
+                ? { vetoedReason: "recenter_rejected_noop" as const }
+                : {}),
       };
     }
 

@@ -1,5 +1,7 @@
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
+
 /**
- * Repetition detection for live loop action signatures (spec §9.5).
+ * Repetition detection and failed-click avoidance for live loop (spec §9.5).
  */
 
 /**
@@ -133,5 +135,231 @@ export class NearPointClickWindow {
 
   clear(): void {
     this.#items = [];
+  }
+}
+
+export type PointerClickVerb = "click" | "double_click" | "right_click";
+
+export type RejectedClickReason =
+  | "roi_veto"
+  | "escape_rollback"
+  | "action_cycle"
+  | "user_correction";
+
+export interface ClickPointRecord {
+  readonly x: number;
+  readonly y: number;
+  readonly verb: PointerClickVerb;
+  readonly button?: string;
+  readonly coordSpace: ResolvedCoordinateSpace;
+  readonly app?: string;
+  readonly displayId?: number;
+  readonly frameWidth?: number;
+  readonly ts: number;
+}
+
+export interface RejectedClickEntry {
+  readonly x: number;
+  readonly y: number;
+  readonly verb: PointerClickVerb;
+  readonly button?: string;
+  readonly coordSpace: ResolvedCoordinateSpace;
+  readonly app?: string;
+  readonly displayId?: number;
+  readonly reason: RejectedClickReason;
+  readonly recordedAt: number;
+}
+
+export interface RejectedClickLookup {
+  readonly x: number;
+  readonly y: number;
+  readonly verb: PointerClickVerb;
+  readonly button?: string;
+  readonly coordSpace: ResolvedCoordinateSpace;
+  readonly app?: string;
+  readonly displayId?: number;
+  readonly frameWidth?: number;
+}
+
+export const REJECTED_CLICK_MEMORY_TTL_MS = 90_000;
+export const REJECTED_CLICK_MEMORY_MAX_ENTRIES = 6;
+export const REJECTED_CLICK_USER_CORRECTION_WINDOW_MS = 20_000;
+
+const USER_CORRECTION_UTTERANCE_RE =
+  /(?:^|[\s\uff0c,\u3002\uff01!\uff1f?])(?:\u4e0d\u662f(?:\u8fd9|\u90a3|\u8bf4|\u8ba9\u4f60|\u53eb\u4f60|\u8981|\u554a|\u5427|\u561b|\u5566)?|\u4e0d\u5bf9|\u9519\u4e86|\u70b9\u9519|\u6309\u9519|\u641e\u9519|\u522b\u70b9(?:\u8fd9|\u90a3)|\u4e0d\u8981\u70b9(?:\u8fd9|\u90a3)|\u6211\u8bf4\u7684\u662f)|\b(?:not\s+(?:that|this|there|here)|wrong\s+(?:one|button|icon|spot|place|folder|tab)|that(?:'s|\s+is)\s+wrong|don'?t\s+click\s+(?:that|there)|i\s+meant)\b/iu;
+
+/** Returns true when a user utterance explicitly corrects a prior misclick. */
+export function isUserCorrectionUtterance(text: string): boolean {
+  return USER_CORRECTION_UTTERANCE_RE.test(text);
+}
+
+/** Single radius helper shared by rejected-click deduplication and lookup. */
+export function rejectedClickRadius(
+  coordSpace: ResolvedCoordinateSpace,
+  frameWidth?: number,
+): number {
+  return coordSpace === "norm1000"
+    ? 14
+    : Math.max(14, Math.round((frameWidth ?? 1280) * 0.014));
+}
+
+function normalizeClickButton(
+  verb: PointerClickVerb,
+  button: string | undefined,
+): string {
+  if (verb === "right_click") return "right";
+  const cleaned = button?.trim().toLowerCase();
+  return cleaned && cleaned.length > 0 ? cleaned : "left";
+}
+
+function matchesClickAction(
+  entry: RejectedClickEntry,
+  verb: PointerClickVerb,
+  button: string | undefined,
+): boolean {
+  // ROI veto proved the requested target is absent/mismatched at this spot,
+  // so block any pointer click verb there; other reasons match verb + button
+  // so e.g. switching from `click` to `double_click` / `right_click` still works.
+  if (entry.reason === "roi_veto") return true;
+  return (
+    entry.verb === verb &&
+    normalizeClickButton(entry.verb, entry.button) ===
+      normalizeClickButton(verb, button)
+  );
+}
+
+/**
+ * Bounded, app/display-scoped short-term avoidance memory for coordinates that
+ * were vetoed by 1:1 ROI, reverted via Escape, stuck in a non-progress cycle,
+ * or corrected by the user.
+ */
+export class RejectedClickMemory {
+  readonly #ttlMs: number;
+  readonly #maxEntries: number;
+  #entries: RejectedClickEntry[] = [];
+
+  constructor(
+    ttlMs = REJECTED_CLICK_MEMORY_TTL_MS,
+    maxEntries = REJECTED_CLICK_MEMORY_MAX_ENTRIES,
+  ) {
+    this.#ttlMs = ttlMs;
+    this.#maxEntries = Math.max(1, maxEntries);
+  }
+
+  clear(): void {
+    this.#entries = [];
+  }
+
+  #prune(now: number): void {
+    if (this.#entries.length === 0) return;
+    this.#entries = this.#entries.filter(
+      (entry) => now - entry.recordedAt <= this.#ttlMs,
+    );
+  }
+
+  record(
+    point: {
+      readonly x: number;
+      readonly y: number;
+      readonly verb: PointerClickVerb;
+      readonly button?: string;
+      readonly coordSpace: ResolvedCoordinateSpace;
+      readonly app?: string;
+      readonly displayId?: number;
+      readonly frameWidth?: number;
+    },
+    reason: RejectedClickReason,
+    now: number,
+  ): void {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    this.#prune(now);
+    const radius = rejectedClickRadius(point.coordSpace, point.frameWidth);
+    const appKey = point.app ?? "";
+    const displayKey = point.displayId ?? -1;
+    const normButton = normalizeClickButton(point.verb, point.button);
+    const existingIdx = this.#entries.findIndex(
+      (entry) =>
+        entry.coordSpace === point.coordSpace &&
+        (entry.app ?? "") === appKey &&
+        (entry.displayId ?? -1) === displayKey &&
+        (reason === "roi_veto" ||
+          (entry.verb === point.verb &&
+            normalizeClickButton(entry.verb, entry.button) === normButton)) &&
+        Math.hypot(entry.x - point.x, entry.y - point.y) <= radius,
+    );
+    const nextEntry: RejectedClickEntry = {
+      x: Math.round(point.x),
+      y: Math.round(point.y),
+      verb: point.verb,
+      ...(point.verb === "click" && normButton !== "left"
+        ? { button: normButton }
+        : {}),
+      coordSpace: point.coordSpace,
+      ...(point.app !== undefined ? { app: point.app } : {}),
+      ...(point.displayId !== undefined ? { displayId: point.displayId } : {}),
+      reason,
+      recordedAt: now,
+    };
+    if (existingIdx >= 0) {
+      this.#entries.splice(existingIdx, 1);
+    }
+    this.#entries.push(nextEntry);
+    if (this.#entries.length > this.#maxEntries) {
+      this.#entries.splice(0, this.#entries.length - this.#maxEntries);
+    }
+  }
+
+  active(
+    scope: {
+      readonly coordSpace: ResolvedCoordinateSpace;
+      readonly app?: string;
+      readonly displayId?: number;
+    },
+    now: number,
+  ): readonly RejectedClickEntry[] {
+    this.#prune(now);
+    const appKey = scope.app ?? "";
+    const displayKey = scope.displayId ?? -1;
+    return this.#entries.filter(
+      (entry) =>
+        entry.coordSpace === scope.coordSpace &&
+        (entry.app ?? "") === appKey &&
+        (entry.displayId ?? -1) === displayKey,
+    );
+  }
+
+  findMatch(
+    lookup: RejectedClickLookup,
+    now: number,
+  ): RejectedClickEntry | undefined {
+    const radius = rejectedClickRadius(lookup.coordSpace, lookup.frameWidth);
+    return this.active(lookup, now).find(
+      (entry) =>
+        matchesClickAction(entry, lookup.verb, lookup.button) &&
+        Math.hypot(lookup.x - entry.x, lookup.y - entry.y) <= radius,
+    );
+  }
+
+  formatWarning(
+    scope: {
+      readonly coordSpace: ResolvedCoordinateSpace;
+      readonly app?: string;
+      readonly displayId?: number;
+    },
+    now: number,
+  ): string | undefined {
+    const entries = this.active(scope, now);
+    if (entries.length === 0) return undefined;
+    const coords = entries
+      .slice(-3)
+      .map((entry) => {
+        const verbLabel =
+          entry.reason === "roi_veto"
+            ? entry.reason
+            : `${entry.verb}/${entry.reason}`;
+        return `(${String(entry.x)}, ${String(entry.y)}) [${verbLabel}]`;
+      })
+      .join(", ");
+    return `Avoid previously rejected/reverted click coordinates in this window — do NOT repeat: ${coords}. Pick a genuinely different coordinate or inspect another region.`;
   }
 }

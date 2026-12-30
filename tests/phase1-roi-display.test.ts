@@ -705,15 +705,15 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(tightRecenterBeyond045.fastCalls).toBe(3);
     expect(tightRecenterBeyond045.dispatched[0]?.args.y).toBeGreaterThan(350);
 
-    // 4b) Explicit 1:1 512px `noop` after zoom-out overrides the coarser zoom-out guess.
+    // 4b) Explicit 1:1 512px `noop` after zoom-out overrides the coarser zoom-out guess
+    //     AND vetoes fail-open clicking the coarse coordinate that Hop 1 already rejected.
     const zoomOutTightNoop = await runWithStage2Lines([
       "noop\n",
       "click 700 500\n",
       "noop\n",
     ]);
     expect(zoomOutTightNoop.fastCalls).toBe(4);
-    expect(zoomOutTightNoop.dispatched[0]?.args.x).toBe(500);
-    expect(zoomOutTightNoop.dispatched[0]?.args.y).toBe(500);
+    expect(zoomOutTightNoop.dispatched).toHaveLength(0);
 
     // 5) Persistent explicit Stage-2 refusal (`noop` on both initial crop and zoom-out) ->
     //    vetoes the unverified coarse click on Turn 1 and hands off to SlowGear (which concludes
