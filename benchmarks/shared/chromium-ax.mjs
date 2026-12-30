@@ -6,10 +6,11 @@ export function parseAx(value) {
   return value;
 }
 
+const axVersion = "chromium-v3";
 export function axPolicy(mode, os, params) {
   if (mode === "off") return "off";
   const drive = os === "macos" && params.macosAxOnDemand ? "demand" : "frame";
-  return "chromium-v2/" + drive + "/hints-" + params.fastAxHints;
+  return axVersion + "/" + drive + "/hints-" + params.fastAxHints;
 }
 
 export class AxSetupError extends Error {}
@@ -57,14 +58,14 @@ const label = (node) => String(node.name?.value ?? "").slice(0, 256);
 function candidates(nodes) {
   const parents = new Map(nodes.map((n) => [n.nodeId, n]));
   return nodes.filter((n) => {
-    if (n.ignored || !n.backendDOMNodeId || !roles.has(n.role.value))
+    if (n.ignored || !n.backendDOMNodeId || !roles.has(n.role?.value))
       return false;
-    if (n.role.value !== "StaticText") return true;
+    if (n.role?.value !== "StaticText") return true;
     if (!label(n).trim()) return false;
     // Text inside a control duplicates its name or contains an editable value.
     for (let p = parents.get(n.parentId); p; p = parents.get(p.parentId)) {
       if (
-        (roles.has(p.role.value) && roles.get(p.role.value) !== "AXDialog") ||
+        (roles.has(p.role?.value) && roles.get(p.role?.value) !== "AXDialog") ||
         prop(p, "editable")
       )
         return false;
@@ -145,7 +146,7 @@ async function geometry(cdp, node, group, point) {
   return result.value;
 }
 
-async function readControls(cdp) {
+async function readControls(cdp, id) {
   const { frameTree } = await cdp.send("Page.getFrameTree");
   const frames = [frameTree];
   for (const f of frames) frames.push(...(f.childFrames ?? []));
@@ -161,10 +162,11 @@ async function readControls(cdp) {
     .flat()
     .sort(
       (a, b) =>
-        Number(a.role.value === "StaticText") -
-        Number(b.role.value === "StaticText"),
+        Number(a.role?.value === "StaticText") -
+        Number(b.role?.value === "StaticText"),
     );
-  const group = "skydive-ax";
+  // A stale scan may finish while a newer one still uses its own handles.
+  const group = "skydive-ax-" + id;
   const rows = [];
   try {
     const boxes = await Promise.allSettled(
@@ -178,7 +180,7 @@ async function readControls(cdp) {
       }
       if (!box.value) continue;
       const node = controls[i];
-      const role = roles.get(node.role.value);
+      const role = roles.get(node.role?.value);
       const value = controlState(node);
       const enabled = !prop(node, "disabled");
       rows.push({
@@ -212,7 +214,9 @@ async function readControls(cdp) {
     }
     return { truncated, rows };
   } finally {
-    await cdp.send("Runtime.releaseObjectGroup", { objectGroup: group });
+    await cdp
+      .send("Runtime.releaseObjectGroup", { objectGroup: group })
+      .catch(() => {});
   }
 }
 
@@ -273,7 +277,7 @@ export class ChromiumAx {
 
   checkDelivery(policy, mode) {
     const expected =
-      mode === "drive" && policy.startsWith("chromium-v2/demand/");
+      mode === "drive" && policy.startsWith(axVersion + "/demand/");
     if (this.demand !== expected)
       throw new AxSetupError(
         "Chromium AX negotiation does not match the benchmark policy",
@@ -314,7 +318,7 @@ export class ChromiumAx {
     const start = performance.now();
     const id = ++this.#stats.scans;
     try {
-      const { rows, truncated } = await readControls(this.cdp);
+      const { rows, truncated } = await readControls(this.cdp, id);
       if (frame !== this.latest) {
         this.#stats.stale++;
         return;
@@ -377,7 +381,7 @@ export class ChromiumAx {
   async verify(item) {
     const { table_id, index } = item.element;
     const row = this.#history.get(table_id)?.find((r) => r.entry.n === index);
-    this.#stats.bound++;
+    const group = "skydive-check-" + ++this.#stats.bound;
     try {
       if (
         !row ||
@@ -400,7 +404,7 @@ export class ChromiumAx {
         prop(node, "disabled") ||
         label(node) !== row.entry.name ||
         controlState(node) !== row.entry.value ||
-        roles.get(node.role.value) !== row.entry.role
+        roles.get(node.role?.value) !== row.entry.role
       )
         throw new Error("Changed AX target");
       // Match the macOS foreground executor: AXSnapshotBuilder.staleReason
@@ -415,7 +419,7 @@ export class ChromiumAx {
       const box = await geometry(
         this.cdp,
         node,
-        "skydive-check",
+        group,
         preserve ? [Math.round(tx), Math.round(ty)] : "center",
       );
       if (!box) throw new Error("AX target not visible");
@@ -435,7 +439,7 @@ export class ChromiumAx {
       throw new Error("AX target no longer verified");
     } finally {
       await this.cdp
-        .send("Runtime.releaseObjectGroup", { objectGroup: "skydive-check" })
+        .send("Runtime.releaseObjectGroup", { objectGroup: group })
         .catch(() => {});
     }
   }

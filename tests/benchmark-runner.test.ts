@@ -19,7 +19,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChromiumAx } from "../benchmarks/shared/chromium-ax.mjs";
 import {
   expandSuites,
   formatSummaryMarkdown,
@@ -697,6 +698,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
         this.emit("message", { type: "session.created" });
       }
       sendJson(type: string, data: unknown) {
+        if (!this.isConnected) throw new Error("send after disconnect");
         if (type === "confirm.response") replies.push(data);
       }
       sendBinary() {
@@ -846,6 +848,25 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       /system prompt/,
     );
     expect(turns).toHaveLength(2);
+
+    // A scan that finishes after teardown must not publish a partial frame.
+    const frame = vi.fn(async () => {
+      transport.companion!.isConnected = false;
+    });
+    const reader = vi.spyOn(ChromiumAx, "connect").mockResolvedValue({
+      pid: 123,
+      negotiate() {},
+      frame,
+      report() {
+        return {};
+      },
+    } as unknown as ChromiumAx);
+    try {
+      await runSingleTask(browser, task, { ...ctx, ax: "on" });
+      expect(frame).toHaveBeenCalledOnce();
+    } finally {
+      reader.mockRestore();
+    }
   });
 
   it("blocks old cached results before starting a suite, even for the same model", () => {

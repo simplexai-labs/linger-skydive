@@ -14,6 +14,7 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { installRenderedAudioCapture } from "../benchmarks/arena-harness/src/rendered-audio.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChromiumAx } from "../benchmarks/shared/chromium-ax.mjs";
 import {
   ARENA_PASS_SCORE_THRESHOLD,
   DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS,
@@ -1194,9 +1195,38 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         coordinateSpace: "pixels",
       });
 
+      // Hold one real motion poll inside frame() until the continuation is
+      // ready. A continuation outside the companion queue overlaps this scan.
+      let settling = false;
+      let sawPoll!: () => void;
+      const polling = new Promise<void>((resolve) => {
+        sawPoll = resolve;
+      });
+      let busy = 0;
+      let peak = 0;
+      let polls = 0;
+      const ax = {
+        pid: 123,
+        negotiate() {},
+        checkDelivery() {},
+        report() {
+          return {};
+        },
+        async frame() {
+          peak = Math.max(peak, ++busy);
+          if (settling && polls++ === 0) {
+            sawPoll();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          busy--;
+        },
+      } as unknown as ChromiumAx;
       const browserFactory: LiveEvalBrowserFactory = {
         async createPage(): Promise<LiveEvalPage> {
           return {
+            async openAx() {
+              return ax;
+            },
             async goto(): Promise<void> {},
             async setViewportSize(): Promise<void> {},
             async enterTaskStageIfLobby(): Promise<void> {},
@@ -1236,7 +1266,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
               return new Uint8Array([
                 0xff,
                 0xd8,
-                clickedStart ? 99 : 11,
+                settling ? 98 : clickedStart ? 99 : 11,
                 clickedStopButton ? 88 : 22,
                 0xff,
                 0xd9,
@@ -1266,7 +1296,12 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
             async drainSpokenCues(): Promise<readonly string[]> {
               return queuedSpokenCues.splice(0, queuedSpokenCues.length);
             },
-            async waitForTimeout(): Promise<void> {},
+            async waitForTimeout(ms): Promise<void> {
+              if (ms === 350) {
+                settling = true;
+                await polling;
+              }
+            },
             getExternalNetworkViolations(): readonly string[] {
               return [];
             },
@@ -1280,6 +1315,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         arenaRoot: arenaDir,
         vlm,
         browserFactory,
+        ax: "on",
         sttAdapter: new FakeSttAdapter(() => "停！"),
         taskCodes: ["C1"],
         maxSteps: 8,
@@ -1289,6 +1325,8 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       });
 
       const c1 = report.tasks[0]!;
+      expect(polls).toBeGreaterThanOrEqual(2);
+      expect(peak).toBe(1);
       expect(c1.error).toBeNull();
       expect(c1.passed).toBe(true);
       expect(c1.score).toBe(940);

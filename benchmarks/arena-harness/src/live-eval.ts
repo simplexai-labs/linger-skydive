@@ -3494,13 +3494,16 @@ export async function runArenaLiveEval(
             return recentCompanionFrames[0]?.seq;
           };
 
+          const framesStopped = () =>
+            timedOut || arenaFinishedEarly || !!usageAcc.budgetError;
           const pushCompanionViewportFrame = async (opts?: {
             readonly requestId?: string;
             readonly observeDedup?: boolean;
             readonly skipIfUnchanged?: boolean;
           }): Promise<FrameDedupDecision | null> => {
-            if (!companion?.isConnected) return null;
+            if (!companion?.isConnected || framesStopped()) return null;
             const jpegBytes = await page.screenshotJpeg(jpegQuality);
+            if (!companion.isConnected || framesStopped()) return null;
             if (
               opts?.skipIfUnchanged &&
               bytesIdentical(lastPushedBytes, jpegBytes)
@@ -3560,28 +3563,27 @@ export async function runArenaLiveEval(
               frontmost_bundle_id: "org.chromium.Chromium",
               ...(opts?.requestId ? { request_id: opts.requestId } : {}),
             };
-            if (companion.isConnected) {
-              const table = ax && (await ax.frame(meta));
-              const frameTimestamp = now();
-              recentCompanionFrames.push({
-                seq: companionSeq,
-                pushedAtMs: frameTimestamp,
-              });
-              if (recentCompanionFrames.length > 24) {
-                recentCompanionFrames.splice(
-                  0,
-                  recentCompanionFrames.length - 24,
-                );
-              }
-              companion.sendJson("media.frame.meta", meta);
-              companion.sendBinary(
-                BINARY_KIND_JPEG,
-                frameTimestamp,
-                companionSeq,
-                jpegBytes,
+            const table = ax && (await ax.frame(meta));
+            if (!companion.isConnected || framesStopped()) return null;
+            const frameTimestamp = now();
+            recentCompanionFrames.push({
+              seq: meta.seq,
+              pushedAtMs: frameTimestamp,
+            });
+            if (recentCompanionFrames.length > 24) {
+              recentCompanionFrames.splice(
+                0,
+                recentCompanionFrames.length - 24,
               );
-              if (table) companion.sendJson("ax.elements", table);
             }
+            companion.sendJson("media.frame.meta", meta);
+            companion.sendBinary(
+              BINARY_KIND_JPEG,
+              frameTimestamp,
+              meta.seq,
+              jpegBytes,
+            );
+            if (table) companion.sendJson("ax.elements", table);
             return decision;
           };
 
@@ -3742,6 +3744,14 @@ export async function runArenaLiveEval(
           };
 
           let messageQueue: Promise<void> = Promise.resolve();
+          // The turn loop runs outside the companion handlers. Serialize its
+          // captures with motion polls, inspect requests and post-action frames.
+          const queueTurnFrame = () => {
+            messageQueue = messageQueue.then(async () => {
+              await pushCompanionViewportFrame({ observeDedup: true });
+            });
+            return messageQueue;
+          };
           companion.on("message", (msg: HostToCompanionMessage) => {
             if (msg.type === "session.created") {
               exclusionEpoch = msg.data.exclusion_epoch ?? 0;
@@ -3761,7 +3771,7 @@ export async function runArenaLiveEval(
                 if (msg.type === "computer.inspect.request") {
                   if (msg.data.ax_frame_seq !== undefined) {
                     const table = await ax?.request(msg.data);
-                    if (table && companion.isConnected)
+                    if (table && companion.isConnected && !framesStopped())
                       companion.sendJson("ax.elements", table);
                     return;
                   }
@@ -3884,7 +3894,7 @@ export async function runArenaLiveEval(
           const initialFrameIngested = new Promise<void>((resolve) => {
             host!.once("frame", () => resolve());
           });
-          await pushCompanionViewportFrame({ observeDedup: true });
+          await queueTurnFrame();
           await Promise.race([
             initialFrameIngested,
             new Promise<void>((resolve) => setTimeout(resolve, 500)),
@@ -4060,7 +4070,7 @@ export async function runArenaLiveEval(
               // the live KV prefix cache is preserved.
               await page.waitForTimeout(350);
               await drainAndForwardSpokenCues();
-              await pushCompanionViewportFrame({ observeDedup: true });
+              await queueTurnFrame();
 
               const settleCheck = await page.inspectCompletion();
               trace?.add("arena.checked", {

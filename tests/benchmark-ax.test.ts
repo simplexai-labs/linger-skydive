@@ -29,7 +29,21 @@ const demand = {
   negotiated_capabilities: ["ax_revision_v1", "ax_on_demand_v1"],
 };
 
-async function browser() {
+function barrier() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { ready, release };
+}
+
+async function browser(
+  options: {
+    extra?: unknown[];
+    beforeLookup?: () => Promise<void>;
+    cleanupFails?: boolean;
+  } = {},
+) {
   const properties = [{ name: "checked", value: { value: false } }];
   const button = {
     nodeId: "a",
@@ -67,10 +81,16 @@ async function browser() {
   ];
   const bounds = [10, 20, 60, 40];
   let hits = 0;
+  const objects = new Map<string, { group: string; backend: number }>();
+  let handle = 0;
   const cdp = {
     async send(
       method: string,
-      params: { backendNodeId?: number; objectId?: string } = {},
+      params: {
+        backendNodeId?: number;
+        objectId?: string;
+        objectGroup?: string;
+      } = {},
     ) {
       switch (method) {
         case "SystemInfo.getProcessInfo":
@@ -81,18 +101,30 @@ async function browser() {
           return { frameTree: { frame: { id: "top" } } };
         case "Accessibility.getFullAXTree":
           hits++;
-          return { nodes };
+          return { nodes: [...nodes, ...(options.extra ?? [])] };
         case "Accessibility.getPartialAXTree":
           return { nodes: [button] };
-        case "DOM.resolveNode":
-          return { object: { objectId: String(params.backendNodeId) } };
-        case "Runtime.callFunctionOn":
+        case "DOM.resolveNode": {
+          const objectId = String(++handle);
+          objects.set(objectId, {
+            group: params.objectGroup!,
+            backend: params.backendNodeId!,
+          });
+          return { object: { objectId } };
+        }
+        case "Runtime.callFunctionOn": {
+          await options.beforeLookup?.();
+          const object = objects.get(params.objectId!);
+          if (!object) throw new Error("Handle released during lookup");
           return {
-            result: {
-              value: params.objectId === "6" ? undefined : [...bounds],
-            },
+            result: { value: object.backend === 6 ? undefined : [...bounds] },
           };
+        }
         case "Runtime.releaseObjectGroup":
+          for (const [id, obj] of objects)
+            if (obj.group === params.objectGroup) objects.delete(id);
+          if (options.cleanupFails) throw new Error("Session detached");
+          return {};
         case "Accessibility.enable":
           return {};
         default:
@@ -107,7 +139,7 @@ async function browser() {
       newCDPSession: () => cdp,
     }),
   });
-  return { ax, button, bounds, reads: () => hits };
+  return { ax, button, bounds, objects, reads: () => hits };
 }
 
 describe("Chromium AX companion", () => {
@@ -140,9 +172,9 @@ describe("Chromium AX companion", () => {
     expect(await ax.request({ ...request, ax_frame_seq: 2 })).toBeUndefined();
     expect(reads()).toBe(0);
     expect(() =>
-      ax.checkDelivery("chromium-v2/frame/hints-auto", "drive"),
+      ax.checkDelivery("chromium-v3/frame/hints-auto", "drive"),
     ).toThrow(/negotiation/);
-    ax.checkDelivery("chromium-v2/demand/hints-auto", "drive");
+    ax.checkDelivery("chromium-v3/demand/hints-auto", "drive");
     const table = await ax.request(request);
     expect(table).toMatchObject({
       target_pid: 123,
@@ -174,6 +206,63 @@ describe("Chromium AX companion", () => {
       scans: 2,
       stale: 2,
     });
+  });
+
+  it("keeps the newer scan's handles alive when a stale scan releases its group", async () => {
+    const started = [barrier(), barrier()];
+    const finish = [barrier(), barrier()];
+    let active = 0;
+    const { ax, objects } = await browser({
+      beforeLookup: async () => {
+        started[active]!.release();
+        await finish[active]!.ready;
+      },
+    });
+    const old = ax.frame(frame);
+    await started[0]!.ready;
+    active = 1;
+    const current = ax.frame({ ...frame, seq: frame.seq + 1 });
+    await started[1]!.ready;
+    finish[0]!.release();
+    expect(await old).toBeUndefined();
+    finish[1]!.release();
+    const table = await current;
+    expect(table?.truncated).toBe(false);
+    expect(table?.elements.map((el) => el.name)).toContain("Setting");
+    expect(objects.size).toBe(0);
+    expect(ax.report()).toMatchObject({ stale: 1, failures: 0 });
+  });
+
+  it("ignores roleless ancestors and nodes without losing eligible controls", async () => {
+    const { ax } = await browser({
+      extra: [
+        { nodeId: "u", ignored: true },
+        {
+          nodeId: "v",
+          parentId: "u",
+          backendDOMNodeId: 8,
+          role: { value: "StaticText" },
+          name: { value: "Visible" },
+        },
+        { nodeId: "w", backendDOMNodeId: 9, name: { value: "Roleless" } },
+      ],
+    });
+    const table = await ax.frame(frame);
+    expect(table?.elements.map((el) => el.name)).toEqual([
+      "",
+      "",
+      "Setting",
+      "Field",
+      "Visible",
+    ]);
+    expect(ax.report().failures).toBe(0);
+  });
+
+  it("keeps completed geometry if the CDP session detaches during cleanup", async () => {
+    const { ax } = await browser({ cleanupFails: true });
+    const table = await ax.frame(frame);
+    expect(table?.truncated).toBe(false);
+    expect(ax.report().failures).toBe(0);
   });
 
   it("matches macOS center drift and honors preserved positions", async () => {

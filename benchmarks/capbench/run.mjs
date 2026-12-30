@@ -538,6 +538,7 @@ export async function runSingleTask(browser, task, ctx) {
     } catch {
       return;
     }
+    if (!companion.isConnected || finished) return;
     seq += 1;
     const mono = nextCaptureMono();
     // Omit last_pointer_marker so LiveSkydiveHost stamps its real red crosshair.
@@ -570,12 +571,11 @@ export async function runSingleTask(browser, task, ctx) {
       frontmost_bundle_id: "org.chromium.Chromium",
       ...(requestId ? { request_id: requestId } : {}),
     };
-    if (companion.isConnected) {
-      const table = ax && (await ax.frame(meta));
-      companion.sendJson("media.frame.meta", meta);
-      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, jpegBytes);
-      if (table) companion.sendJson("ax.elements", table);
-    }
+    const table = ax && (await ax.frame(meta));
+    if (!companion.isConnected || finished) return;
+    companion.sendJson("media.frame.meta", meta);
+    companion.sendBinary(BINARY_KIND_JPEG, Date.now(), meta.seq, jpegBytes);
+    if (table) companion.sendJson("ax.elements", table);
   };
 
   const pushRoiFrame = async (roi, requestId) => {
@@ -767,7 +767,7 @@ export async function runSingleTask(browser, task, ctx) {
           if (msg.type === "computer.inspect.request") {
             if (msg.data.ax_frame_seq !== undefined) {
               const table = await ax?.request(msg.data);
-              if (table && companion.isConnected)
+              if (table && companion.isConnected && !finished)
                 companion.sendJson("ax.elements", table);
               return;
             }
@@ -877,7 +877,8 @@ export async function runSingleTask(browser, task, ctx) {
     const initialFramePromise = new Promise((r) =>
       host.once("frame", () => r()),
     );
-    await pushFrame();
+    messageQueue = messageQueue.then(() => pushFrame());
+    await messageQueue;
     await Promise.race([
       initialFramePromise,
       new Promise((r) => setTimeout(r, 500)),
