@@ -402,6 +402,9 @@ function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
 
 const GAME_MOVEMENT_GOAL_RE =
   /\b(?:wasd|dodge|gameplay|platformer)\b|走位|躲避|打怪|闯关/iu;
+// Board games can stop pushing frames between moves. A tap there is a
+// discrete selection, so it must not trigger a continuous movement hint.
+const GAME_SELECTION_GOAL_RE = /\b(?:game|puzzle)\b|游戏|棋盘/iu;
 
 /** Ordinary taps can type text or navigate menus. Only treat them as
  * movement for game controls, and never fold a key release into a hold. */
@@ -3917,6 +3920,16 @@ export class LiveLoop {
           ? movementKey(lastGui.command, effectiveGoal)
           : undefined;
       const pairedMovement = movement?.includes("+") === true;
+      const boardTap =
+        guiResults.length === 1 &&
+        lastGui?.ok &&
+        !repeatRequested &&
+        lastGui.command.verb === "press" &&
+        /^(?:arrow)?(?:up|down|left|right)$/i.test(
+          String(lastGui.command.args.key ?? ""),
+        ) &&
+        !movement &&
+        GAME_SELECTION_GOAL_RE.test(effectiveGoal);
       const direction =
         !pairedMovement &&
         (lastGui?.command.verb === "hold_key" ||
@@ -4008,7 +4021,11 @@ export class LiveLoop {
           slowWarnings.push(
             "The latest text input may already have taken effect. Do not retype it. Verify the field on the fresh screen before proceeding. If the result is unclear, pause and tell the user.",
           );
-        } else if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
+        } else if (
+          companionAlreadyDeliveredFreshFrame &&
+          latestBeforeWait &&
+          !boardTap
+        ) {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
           // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
@@ -4040,7 +4057,10 @@ export class LiveLoop {
             consecutiveStaleContextSteps = 0;
           }
         } else {
-          if (!nativeSettled) {
+          // Key delivery can settle before the tiles finish sliding. Give
+          // discrete board taps the normal GUI settle interval, then read
+          // the latest board instead of planning from an intermediate tile.
+          if (!nativeSettled || boardTap) {
             await this.#sleep(this.#params.postActionSettleMs, signal);
             if (signal.aborted) {
               return {
@@ -4083,7 +4103,7 @@ export class LiveLoop {
             if (latest && latest !== freshRes.frame && isPostAction(latest))
               postFrame = latest;
           }
-          // Opening or selecting a reward can pause the motion stream.
+          // A stationary board or a reward screen can pause the stream.
           // Probe once for a new capture without replaying the input.
           const gameSelection =
             guiResults.length === 1 &&
@@ -4091,7 +4111,8 @@ export class LiveLoop {
             !repeatRequested &&
             (lastGui.command.verb === "click" ||
               lastGui.command.verb === "press") &&
-            GAME_MOVEMENT_GOAL_RE.test(effectiveGoal);
+            (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
+              GAME_SELECTION_GOAL_RE.test(effectiveGoal));
           if (
             !postFrame &&
             (movement || gameSelection) &&
@@ -4674,7 +4695,7 @@ export class LiveLoop {
       // Keep full motion analysis but only send the newest view after movement.
       // Older views increase prefill latency and can show stale targets.
       const nextMotionFrames =
-        movement && hasActiveMotionAtLatest
+        boardTap || (movement && hasActiveMotionAtLatest)
           ? candidateFrames.slice(-1)
           : candidateFrames.length > 1
             ? await this.#sampleMotionFrames(candidateFrames)

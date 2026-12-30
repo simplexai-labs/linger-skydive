@@ -104,34 +104,41 @@ describe("admitted observations", () => {
     expect(await cancelled).toEqual({ fresh: false });
   });
   it.each([
-    "fresh",
-    "old",
-    "app changed",
-    "secure",
-    "reward click",
-    "reward key",
-    "ordinary click",
-  ])(
+    ["fresh", "Dodge obstacles", "hold_key d 500", 1, "completed"],
+    ["old", "Dodge obstacles", "hold_key d 500", 1, "paused"],
+    ["app changed", "Dodge obstacles", "hold_key d 500", 1, "paused"],
+    ["secure", "Dodge obstacles", "hold_key d 500", 1, "paused"],
+    ["reward click", "Dodge obstacles", "click 500 468", 1, "completed"],
+    ["reward key", "Dodge obstacles", "press 1", 1, "completed"],
+    ["board tap", "用方向键玩合并游戏", "press left", 1, "completed"],
+    ["sliding tiles", "Play a puzzle", "press ArrowDown", 0, "completed"],
+    ["board click", "Play a board game", "click 500 468", 1, "completed"],
+    ["ordinary click", "Select the item", "click 500 468", 0, "paused"],
+    ["ordinary tap", "Move the cursor", "press left", 0, "paused"],
+  ] as const)(
     "limits the post-action probe to gameplay and never replays input (%s)",
-    async (scenario) => {
-      const action = scenario.endsWith("click")
-        ? "click 500 468"
-        : scenario === "reward key"
-          ? "press 1"
-          : "hold_key d 500";
+    async (scenario, goal, action, expectedProbes, status) => {
       const clock = () => 1100;
       const observations = new ObservationStore(clock);
       let current = frame(1);
       observations.record(current, meta(1));
       const sent: string[] = [];
       let probes = 0;
+      let settled = false;
       const loop = new LiveLoop({
         clock,
         observations,
+        sleep: async () => {
+          if (scenario !== "sliding tiles" || sent.length !== 1) return;
+          settled = true;
+          current = frame(13);
+          observations.record(current, meta(13));
+        },
         frames: {
           latest: () => current,
           capture: async () => current,
-          waitFresh: async () => ({ fresh: false }),
+          waitFresh: async () =>
+            settled ? { frame: current, fresh: true } : { fresh: false },
           captureForPreflight: async () => {
             probes++;
             current = {
@@ -152,8 +159,8 @@ describe("admitted observations", () => {
           async releaseAll() {},
           async execute(command) {
             sent.push(command.verb);
-            current = frame(2);
-            observations.record(current, meta(2));
+            current = frame(scenario === "sliding tiles" ? 12 : 2);
+            observations.record(current, meta(current.companionSeq));
             return {
               command,
               ok: true,
@@ -176,19 +183,12 @@ describe("admitted observations", () => {
         },
       });
       try {
-        const ordinary = scenario === "ordinary click";
-        const result = await loop.submitTask(
-          ordinary ? "Select the item" : "Dodge obstacles",
-        );
+        const result = await loop.submitTask(goal);
         expect(sent).toEqual([action.split(" ")[0]]);
-        expect(probes).toBe(ordinary ? 0 : 1);
-        if (scenario === "fresh" || scenario.startsWith("reward"))
-          expect(result.status).toBe("completed");
-        else
-          expect(result).toMatchObject({
-            status: "paused",
-            reason: "stale_context",
-          });
+        expect(probes).toBe(expectedProbes);
+        expect(result.status).toBe(status);
+        if (scenario === "sliding tiles") expect(settled).toBe(true);
+        if (status === "paused") expect(result.reason).toBe("stale_context");
       } finally {
         await loop.close();
       }
