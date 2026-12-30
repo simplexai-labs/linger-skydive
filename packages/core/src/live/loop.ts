@@ -37,6 +37,7 @@ import {
   commandSignature,
   isExplicitRepeatRequest,
   isUserCorrectionUtterance,
+  rejectedClickRadius,
   type ClickPointRecord,
   type PointerClickVerb,
   type RejectedClickReason,
@@ -361,6 +362,35 @@ function parsePointerClickAction(cmd: LiveCommand):
   };
 }
 
+type MenuClick = ClickPointRecord & {
+  readonly reason: "menu_opened" | "menu_selection";
+  readonly expiresAt: number;
+};
+
+function nextMenuClick(
+  point: ClickPointRecord,
+  opened: boolean,
+  previous?: MenuClick,
+): MenuClick | undefined {
+  if (opened)
+    return { ...point, reason: "menu_opened", expiresAt: point.ts + 10_000 };
+  if (!previous || point.ts > previous.expiresAt) return;
+  // A submenu can appear on hover, with no menu-open event on the next
+  // click. Cover that short chain without extending it on every new click.
+  return {
+    ...point,
+    reason: "menu_selection",
+    expiresAt: Math.min(previous.expiresAt, point.ts + 2_500),
+  };
+}
+
+function menuClickNote(trigger: Pick<MenuClick, "x" | "y" | "reason">): string {
+  if (trigger.reason === "menu_selection") {
+    return `Clicked a possible menu item at (${Math.round(trigger.x)}, ${Math.round(trigger.y)}). The menu can linger while the destination loads. Inspect a fresh frame before acting and avoid clicking that position again.`;
+  }
+  return `A menu opened at (${Math.round(trigger.x)}, ${Math.round(trigger.y)}). Clicking its trigger again can close it. Check the new menu against the goal. For a nested item, move to its parent row and inspect the submenu. If opening this menu was the entire goal, verify it and finish.`;
+}
+
 function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
   return (
     cmd.kind === "gui" &&
@@ -397,7 +427,7 @@ interface FastStepOutcome {
     readonly y: number;
     readonly matchedX: number;
     readonly matchedY: number;
-    readonly reason: RejectedClickReason;
+    readonly reason: RejectedClickReason | MenuClick["reason"];
   };
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
@@ -3001,6 +3031,8 @@ export class LiveLoop {
     let allowRecoveryRoi = false;
     let consecutiveRejectedClickBlocks = 0;
     let lastStepSingleClick: ClickPointRecord | undefined;
+    // Successful toggles are transient, never part of cross-task rejection memory.
+    let recentMenuClick: MenuClick | undefined;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
@@ -3247,10 +3279,25 @@ export class LiveLoop {
             this.#rejectedClickScope(currentFrame, coordSpace),
             stepTs,
           );
+      if (recentMenuClick) {
+        const scope = this.#rejectedClickScope(currentFrame, coordSpace);
+        if (
+          allowRejectedClickRepeat ||
+          recentMenuClick.app !== scope.app ||
+          recentMenuClick.displayId !== scope.displayId ||
+          recentMenuClick.coordSpace !== coordSpace ||
+          stepTs > recentMenuClick.expiresAt
+        ) {
+          recentMenuClick = undefined;
+        }
+      }
+      const stepNotes = recentMenuClick
+        ? [...drainedNotes, menuClickNote(recentMenuClick)]
+        : drainedNotes;
       const turn1Notes =
         rejectedClickWarning !== undefined
-          ? [...drainedNotes, rejectedClickWarning]
-          : drainedNotes;
+          ? [...stepNotes, rejectedClickWarning]
+          : stepNotes;
 
       if (turnIndex === 1) {
         const surfaceMode = this.#getMode();
@@ -3355,7 +3402,7 @@ export class LiveLoop {
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           ...(prevStale ? { stale: true } : {}),
-          liveNotes: drainedNotes,
+          liveNotes: stepNotes,
           ...(activePlan !== undefined ? { activePlan } : {}),
           ...(continuationWarnings.length > 0
             ? { warnings: continuationWarnings }
@@ -3499,6 +3546,7 @@ export class LiveLoop {
             (allowRecoveryRoi && singleTargetActivePlan)) &&
           step < stepLimit,
         allowRejectedClickRepeat,
+        recentMenuClick,
         abortedTargetSeqs,
         targetAbortState,
         onFirstAction,
@@ -4144,7 +4192,10 @@ export class LiveLoop {
           }
         }
 
-        if (
+        const menuOpened = lastGui.ok && lastGui.menuOpened === true;
+        if (menuOpened) {
+          consecutiveStaticNoProgressGuiSteps = 0;
+        } else if (
           !explicitRepeat &&
           !stepHadError &&
           executionFrame !== undefined &&
@@ -4173,7 +4224,10 @@ export class LiveLoop {
         const roiVerifiedStep =
           hasNonHoverGuiAction &&
           (stepRes.roiZoomUsed === true || awaitingSlowRoiVerification);
-        if (roiVerifiedStep) {
+        if (menuOpened) {
+          awaitingSlowRoiVerification = false;
+          postRoiZoomMisses = 0;
+        } else if (roiVerifiedStep) {
           awaitingSlowRoiVerification = false;
           const postRoiMissed =
             stepHadError ||
@@ -4207,6 +4261,8 @@ export class LiveLoop {
             : undefined;
         const isSinglePointerClick = singleClickAction !== undefined;
 
+        const previousMenuClick = recentMenuClick;
+        if (hasNonHoverGuiAction) recentMenuClick = undefined;
         if (singleClickAction !== undefined) {
           if (guiResults[0]!.ok) {
             lastStepSingleClick = {
@@ -4218,6 +4274,16 @@ export class LiveLoop {
               ts: this.#clock(),
             };
             this.#lastClickRecord = lastStepSingleClick;
+            if (!allowRejectedClickRepeat) {
+              recentMenuClick = nextMenuClick(
+                lastStepSingleClick,
+                menuOpened,
+                previousMenuClick,
+              );
+            }
+            if (recentMenuClick) {
+              slowWarnings.push(menuClickNote(recentMenuClick));
+            }
           } else {
             lastStepSingleClick = undefined;
           }
@@ -4277,7 +4343,9 @@ export class LiveLoop {
       } else if (stepRes.rejectedClickBlocked !== undefined) {
         lastStepSingleClick = undefined;
         consecutiveRejectedClickBlocks += 1;
-        allowRecoveryRoi = true;
+        allowRecoveryRoi =
+          stepRes.rejectedClickBlocked.reason !== "menu_opened" &&
+          stepRes.rejectedClickBlocked.reason !== "menu_selection";
         if (!allowRejectedClickRepeat && consecutiveRejectedClickBlocks >= 2) {
           cyclePeriod = Math.max(cyclePeriod, 1);
         }
@@ -4958,7 +5026,10 @@ export class LiveLoop {
         const mx = String(stepRes.rejectedClickBlocked.matchedX);
         const my = String(stepRes.rejectedClickBlocked.matchedY);
         slowWarnings.push(
-          `Blocked repeat click at (${bx}, ${by}) before OS dispatch because (${mx}, ${my}) was previously rejected/reverted (${stepRes.rejectedClickBlocked.reason}). Do NOT propose (${bx}, ${by}) again. Inspect a different region with \`roi_zoom X Y W H\` or report stuck if the target cannot be found.`,
+          stepRes.rejectedClickBlocked.reason === "menu_opened" ||
+            stepRes.rejectedClickBlocked.reason === "menu_selection"
+            ? `Blocked repeat click at (${bx}, ${by}). ${menuClickNote({ reason: stepRes.rejectedClickBlocked.reason, x: stepRes.rejectedClickBlocked.matchedX, y: stepRes.rejectedClickBlocked.matchedY })}`
+            : `Blocked repeat click at (${bx}, ${by}) before OS dispatch because (${mx}, ${my}) was previously rejected/reverted (${stepRes.rejectedClickBlocked.reason}). Do NOT propose (${bx}, ${by}) again. Inspect a different region with \`roi_zoom X Y W H\` or report stuck if the target cannot be found.`,
         );
       } else if (stepRes.roiVetoed === undefined && !allowRejectedClickRepeat) {
         const activeRejectWarning = this.#rejectedClicks.formatWarning(
@@ -5815,6 +5886,7 @@ export class LiveLoop {
     readonly skipAuto4KRoiZoom?: boolean;
     readonly allowStage2NoopVeto?: boolean;
     readonly allowRejectedClickRepeat?: boolean;
+    readonly recentMenuClick?: MenuClick | undefined;
     readonly dedupReplyText?: string;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
@@ -6008,15 +6080,7 @@ export class LiveLoop {
           readonly mismatchReason?: string;
         }
       | undefined;
-    let rejectedClickBlocked:
-      | {
-          readonly x: number;
-          readonly y: number;
-          readonly matchedX: number;
-          readonly matchedY: number;
-          readonly reason: RejectedClickReason;
-        }
-      | undefined;
+    let rejectedClickBlocked: FastStepOutcome["rejectedClickBlocked"];
     let sawEscalate = false;
     let escalateReason: string | undefined;
     let fatalErrorReason: string | undefined;
@@ -6295,19 +6359,28 @@ export class LiveLoop {
           }
           const clickAction = parsePointerClickAction(candidate);
           if (!clickAction) return false;
-          const matched = this.#rejectedClicks.findMatch(
-            {
-              ...clickAction,
-              ...this.#rejectedClickScope(
-                input.executionFrame,
-                this.#getCoordinateSpace(),
-              ),
-              ...(input.executionFrame?.width !== undefined
-                ? { frameWidth: input.executionFrame.width }
-                : {}),
-            },
-            this.#clock(),
-          );
+          const trigger = input.recentMenuClick;
+          const repeatedToggle =
+            trigger &&
+            trigger.verb === clickAction.verb &&
+            (trigger.button ?? "left") === (clickAction.button ?? "left") &&
+            Math.hypot(clickAction.x - trigger.x, clickAction.y - trigger.y) <=
+              rejectedClickRadius(trigger.coordSpace, trigger.frameWidth);
+          const matched = repeatedToggle
+            ? trigger
+            : this.#rejectedClicks.findMatch(
+                {
+                  ...clickAction,
+                  ...this.#rejectedClickScope(
+                    input.executionFrame,
+                    this.#getCoordinateSpace(),
+                  ),
+                  ...(input.executionFrame?.width !== undefined
+                    ? { frameWidth: input.executionFrame.width }
+                    : {}),
+                },
+                this.#clock(),
+              );
           if (!matched) return false;
           rejectedClickBlocked = {
             x: clickAction.x,
@@ -6639,6 +6712,17 @@ export class LiveLoop {
           if (isGuiCmd) this.#observations?.finishAction?.(actionId, res);
         } finally {
           if (isGuiCmd) executingGuiAction = false;
+        }
+        if (
+          res.ok &&
+          !input.allowRejectedClickRepeat &&
+          (res.menuOpened ||
+            (input.recentMenuClick && parsePointerClickAction(effectiveCmd)))
+        ) {
+          // Queued actions were planned before the menu changed.
+          stoppedTranscript = [...attemptedLines, effectiveCmd.raw].join("\n");
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
         }
         if (isTerminalReply && res.ok) {
           terminalReplyVerb = effectiveCmd.verb as "answer" | "ask" | "refuse";
@@ -7494,7 +7578,7 @@ export class LiveLoop {
         ? "normalized integers 0..1000 relative to this crop (0 0 = top-left, 1000 1000 = bottom-right)"
         : `pixel coordinates 0..${String(roiW)}, 0..${String(roiH)} relative to this crop`;
 
-    const defaultRoiSystemPrompt = `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact center of the target UI control described by the user. Coordinates are ${coordSpec}. Output strictly ONE line:\n- \`${cmd.verb} X Y\` if the target control is visible in this crop;\n- \`not_in_crop\` if the target control is not visible or outside this crop area (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if the visible control clearly conflicts with a hard requirement (wrong text/date/number/filename/color, opposite icon/direction, disabled control, or already-satisfied toggle/limit).\nNever repeat the target description.`;
+    const defaultRoiSystemPrompt = `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact center of the target UI control described by the user. For a nested menu or bookmark path, locate the visible parent that must be opened first. Hidden descendants need not be present in this crop. Coordinates are ${coordSpec}. Output strictly ONE line:\n- \`${cmd.verb} X Y\` if the target control is visible in this crop;\n- \`not_in_crop\` if the target control is not visible or outside this crop area (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if the visible control clearly conflicts with a hard requirement (wrong text/date/number/filename/color, opposite icon/direction, disabled control, or already-satisfied toggle/limit).\nNever repeat the target description.`;
 
     const roiMessages: ChatMessage[] = [
       {

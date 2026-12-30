@@ -3634,7 +3634,7 @@ export class CompanionExecutor implements LiveExecutor {
       const errorText = receipt.ok
         ? undefined
         : (receipt.error ?? receipt.code ?? "execution_failed");
-      return this.#finishResult(
+      const result = this.#finishResult(
         cmd,
         startedAt,
         receipt.ok,
@@ -3644,6 +3644,16 @@ export class CompanionExecutor implements LiveExecutor {
         receipt.completed_monotonic_ms,
         receipt.post_state?.settled_frame_seq,
       );
+      if (
+        receipt.ok &&
+        receipt.post_state?.menu_invoked === true &&
+        (cmd.verb === "click" ||
+          cmd.verb === "right_click" ||
+          cmd.verb === "double_click")
+      ) {
+        result.menuOpened = true;
+      }
+      return result;
     }
   }
 
