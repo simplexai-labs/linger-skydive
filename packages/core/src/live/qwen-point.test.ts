@@ -36,6 +36,7 @@ function setup(
   model = "qwen4-local",
 ) {
   const bodies: Record<string, unknown>[] = [];
+  const promptSelections: boolean[] = [];
   const client = new LiveModelClient({
     baseUrl: "https://example.com/v1",
     model,
@@ -49,9 +50,13 @@ function setup(
   });
   const call = (crop = false) =>
     client.collectFast(messages, new AbortController().signal, {
-      pointGrounding: { ...pointGrounding, crop },
+      pointGrounding: {
+        ...pointGrounding,
+        crop,
+        onPromptSelected: (structured) => promptSelections.push(structured),
+      },
     });
-  return { call, bodies };
+  return { call, bodies, promptSelections };
 }
 
 describe("Qwen4 point protocol", () => {
@@ -74,7 +79,7 @@ describe("Qwen4 point protocol", () => {
   it.each([400, 422])(
     "restores the original Fast request after HTTP %i schema rejection",
     async (status) => {
-      const { call, bodies } = setup((body) =>
+      const { call, bodies, promptSelections } = setup((body) =>
         body.response_format
           ? new Response("Unsupported response_format json_schema", { status })
           : response("click 12 34"),
@@ -82,6 +87,7 @@ describe("Qwen4 point protocol", () => {
       for (let n = 0; n < 2; n++)
         expect((await call()).content).toBe("click 12 34");
       expect(bodies).toHaveLength(3);
+      expect(promptSelections).toEqual([true, false, false]);
       expect(bodies[0]).toMatchObject({
         response_format: { type: "json_schema", json_schema: { strict: true } },
         temperature: 0,
@@ -121,9 +127,17 @@ describe("Qwen4 point protocol", () => {
       );
     },
   );
-  it("keeps full-frame refusal and both crop outcomes separate", async () => {
+  it("only describes the crop coordinate system in a crop request", async () => {
+    const { call, bodies } = setup(() => response('{"x":15,"y":50}'));
+    await call(true);
+    const prompt = (bodies[0]?.messages as ChatMessage[])[0]!.content;
+    expect(prompt).toContain("on the crop");
+    expect(prompt).not.toMatch(/full screenshot/i);
+  });
+
+  it("returns control to the planner on a full-frame miss and distinguishes both crop outcomes", async () => {
     const missing = setup(() => response('{"x":-1,"y":-1}'));
-    expect((await missing.call()).content).toMatch(/^refuse /);
+    expect((await missing.call()).content.trim()).toBe("noop");
     expect((await missing.call(true)).content.trim()).toBe("not_in_crop");
     const conflict = setup(() => response('{"x":-2,"y":-2}'));
     expect((await conflict.call(true)).content).toMatch(/^mismatch /);
