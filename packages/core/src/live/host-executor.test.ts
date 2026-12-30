@@ -3301,6 +3301,29 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await executor.endTask();
     expect(directLines).toContain("release all");
 
+    for (const cancel of [false, true]) {
+      directLines.length = 0;
+      executor.beginTask();
+      const ac = new AbortController();
+      const task = executor.execute(
+        parseLiveCommand(cancel ? "hold_key d+w 5000" : "hold_key d+w 60")!,
+        undefined,
+        ac.signal,
+      );
+      if (cancel) setTimeout(() => ac.abort(), 50);
+      const result = await task;
+      expect(result.ok, result.error).toBe(!cancel);
+      expect(result.command.args.key).toBe("d+w");
+      expect(directLines).toEqual([
+        "hold d",
+        "hold w",
+        "release w",
+        "release d",
+      ]);
+      expect(executor.hasActiveHeldInput).toBe(false);
+      await executor.endTask();
+    }
+
     // Unpaired `key_down shift` -> `endTask()` sends `release all`.
     directLines.length = 0;
     executor.beginTask();
@@ -3310,6 +3333,14 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       new AbortController().signal,
     );
     expect(kdRes.ok).toBe(true);
+    expect(directLines).toEqual(["hold shift"]);
+    const conflict = await executor.execute(
+      parseLiveCommand("hold_key right+up 250")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(conflict).toMatchObject({ ok: false, error: "input_already_held" });
+    expect(executor.hasActiveHeldInput).toBe(true);
     expect(directLines).toEqual(["hold shift"]);
     await executor.endTask();
     expect(directLines).toEqual(["hold shift", "release all"]);

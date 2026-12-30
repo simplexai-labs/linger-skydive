@@ -65,7 +65,7 @@ import {
   controlEvidence,
   isControlText,
 } from "./exact-control.js";
-import { parseLiveCommand } from "./grammar.js";
+import { movementPair, parseLiveCommand } from "./grammar.js";
 import {
   explicitScrollDirection,
   planExplicitScroll,
@@ -3231,6 +3231,19 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (cmd.verb === "hold_key") {
+      const pair = movementPair(String(cmd.args.key));
+      if (pair && mode === "drive" && !approvedGrant) {
+        if (this.hasActiveHeldInput)
+          return refuse("input_already_held", undefined, safetyVerdict);
+        const result = await this.#executeMovementPair(
+          cmd,
+          pair,
+          frame,
+          signal,
+          startedAt,
+        );
+        return { ...result, verdict: safetyVerdict };
+      }
       const holdRes = await this.#executeHoldKey(
         cmd,
         frame,
@@ -4061,6 +4074,48 @@ export class CompanionExecutor implements LiveExecutor {
       switched,
       switched ? undefined : "display_switch_timeout",
     );
+  }
+
+  // Run each edge through the normal safety and lease checks. The second key
+  // is a timed hold, so both releases run without another inference round.
+  async #executeMovementPair(
+    cmd: LiveCommand,
+    [first, second]: [string, string],
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveActionResult> {
+    const down = parseLiveCommand(`key_down ${first}`)!;
+    const hold = parseLiveCommand(`hold_key ${second} ${Number(cmd.args.ms)}`);
+    const up = parseLiveCommand(`key_up ${first}`)!;
+    if (!hold) return this.#finishResult(cmd, startedAt, false, "invalid_ms");
+    const target = this.#latestMeta;
+    const pressed = await this.execute(down, frame, signal);
+    if (!pressed.ok)
+      return this.#finishResult(cmd, startedAt, false, pressed.error);
+    let error: string | undefined;
+    try {
+      if (
+        this.#getMode() !== "drive" ||
+        target?.capture_pid !== this.#latestMeta?.capture_pid ||
+        target?.frontmost_bundle_id !== this.#latestMeta?.frontmost_bundle_id ||
+        target?.frame_gen !== this.#latestMeta?.frame_gen
+      ) {
+        error = "stale_context";
+      } else {
+        const held = await this.execute(hold, frame, signal);
+        if (!held.ok) error = held.error ?? "hold_failed";
+      }
+    } finally {
+      const released = await this.execute(
+        up,
+        frame,
+        new AbortController().signal,
+      );
+      if (!released.ok) error ??= released.error ?? "release_failed";
+      if (this.hasActiveHeldInput) await this.releaseAll();
+    }
+    return this.#finishResult(cmd, startedAt, !error, error);
   }
 
   async #executeHoldKey(

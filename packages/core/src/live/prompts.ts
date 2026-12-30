@@ -239,6 +239,7 @@ export function buildLiveSystemPrompt(options: {
     scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
+    "- For simultaneous movement in a foreground game, use one timed hold with a horizontal and a vertical key, e.g. hold_key d+w 550 or hold_key right+up 550 to jump forward. Both release automatically. Use only with no other key held.",
     canvasShapeDsl,
     hudInkDsl,
     '- escalate "reason" (hand off to Arbiter gear for shell probes or timeline recall) | noop | done "summary"',

@@ -49,6 +49,7 @@ import {
   isTerminalReplyVerb,
   matchInstantLiveClear,
   matchStandaloneInstantCommand,
+  movementPair,
   parseLiveCommand,
 } from "./grammar.js";
 import {
@@ -399,6 +400,9 @@ function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
   );
 }
 
+const GAME_MOVEMENT_GOAL_RE =
+  /\b(?:wasd|dodge|gameplay|platformer)\b|走位|躲避|打怪|闯关/iu;
+
 /** Ordinary taps can type text or navigate menus. Only treat them as
  * movement for game controls, and never fold a key release into a hold. */
 function movementKey(cmd: LiveCommand, goal: string): string | undefined {
@@ -409,12 +413,10 @@ function movementKey(cmd: LiveCommand, goal: string): string | undefined {
       cmd.verb !== "key_up"
     )
       return undefined;
-    if (
-      !/\b(?:wasd|dodge|gameplay|platformer)\b|走位|躲避|打怪|闯关/iu.test(goal)
-    )
-      return undefined;
+    if (!GAME_MOVEMENT_GOAL_RE.test(goal)) return undefined;
   }
   const key = String(cmd.args.key ?? "").toLowerCase();
+  if (cmd.verb === "hold_key" && movementPair(key)) return key;
   return /^(?:[wasd]|(?:arrow)?(?:up|down|left|right))$/.test(key)
     ? key.replace(/^arrow/, "")
     : undefined;
@@ -3914,9 +3916,11 @@ export class LiveLoop {
         guiResults.length === 1 && lastGui?.ok && !repeatRequested
           ? movementKey(lastGui.command, effectiveGoal)
           : undefined;
+      const pairedMovement = movement?.includes("+") === true;
       const direction =
-        lastGui?.command.verb === "hold_key" ||
-        lastGui?.command.verb === "press"
+        !pairedMovement &&
+        (lastGui?.command.verb === "hold_key" ||
+          lastGui?.command.verb === "press")
           ? movement
           : undefined;
       if (lastGui) {
@@ -4248,7 +4252,12 @@ export class LiveLoop {
             },
           );
           measuredActionLumaDiff = actionLumaDiff;
-          if (actionLumaDiff !== undefined && actionLumaDiff >= 0.012) {
+          // A small sprite on a stationary background can move farther than
+          // its width without triggering the global live-frame threshold.
+          if (
+            actionLumaDiff !== undefined &&
+            actionLumaDiff >= (pairedMovement ? 0.001 : 0.012)
+          ) {
             screenMovedDuringAction = true;
           }
         }
@@ -4373,7 +4382,12 @@ export class LiveLoop {
             : guiResults
                 .map((r) => commandSignature(r.command.raw))
                 .join(" | ");
-          cyclePeriod = cycleWindow.push(stepSig);
+          // A full loop around a square takes four moves. Never extend
+          // detection to four-step workflows involving clicks or typing.
+          const movementOnly =
+            direction &&
+            cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
+          cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
 
           if (isSinglePointerClick) {
             const clickRadius =
@@ -4676,14 +4690,17 @@ export class LiveLoop {
         (hasActiveMotionAtLatest || screenMovedDuringAction);
       const realtimeStreamActive =
         hasActiveMotionAtLatest ||
+        (pairedMovement && screenMovedDuringAction) ||
         liveAudioStreamActive ||
         heldWithActiveChange;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
+      const repeatedRoute = direction !== undefined && cyclePeriod === 4;
       const canSuppressCycle =
         cyclePeriod > 0 &&
         realtimeStreamActive &&
         screenMovedDuringAction &&
-        consecutiveSuppressedCycles < (repeatedDirection ? 1 : 4);
+        consecutiveSuppressedCycles <
+          (repeatedDirection || repeatedRoute ? 1 : 4);
       if (canSuppressCycle) {
         consecutiveSuppressedCycles += 1;
       } else if (cyclePeriod === 0) {
@@ -4707,7 +4724,9 @@ export class LiveLoop {
       }
       const directionWarning = repeatedDirection
         ? `Same direction (${direction}) repeated. Inspect the newest frame for a menu or obstacle. Choose a different clear route now unless the task specifically requires this direction.`
-        : undefined;
+        : repeatedRoute
+          ? "The same four moves repeated twice. Check progress on the latest frame. Break the loop by aiming for a visible target along a safe route, adjusting direction and duration to its distance."
+          : undefined;
       if (canSuppressCycle && directionWarning)
         nextTurnWarnings.push(directionWarning);
       if (effectiveCyclePeriod > 0) {
@@ -4840,6 +4859,16 @@ export class LiveLoop {
             "Pointer stayed at the same coordinates while targets are moving — re-locate the moving target on the latest frame and move to its new lead coordinates.",
           );
         }
+        // Use the existing local image budget between timed moves. Keeping
+        // dozens of obsolete scenes in the prompt delays the next input.
+        if (
+          movement &&
+          lastGui?.command.verb !== "key_down" &&
+          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) &&
+          !this.#isRemote() &&
+          this.#params.fastImageStripThreshold > 0
+        )
+          this.#ledger.pruneOldImages();
         pendingFrames = nextMotionFrames;
         pendingMotionSummary = nextMotionSummary;
         continue;

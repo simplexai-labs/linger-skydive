@@ -830,6 +830,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     ts: number,
     rectX: number,
     bgGray = 20,
+    [rectWidth, rectHeight] = [36, 50],
   ): LiveFrame => {
     const w = 160;
     const h = 90;
@@ -837,7 +838,8 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     for (let y = 0; y < h; y += 1) {
       for (let x = 0; x < w; x += 1) {
         const idx = (y * w + x) * 4;
-        const inside = x >= rectX && x < rectX + 36 && y >= 20 && y < 70;
+        const inside =
+          x >= rectX && x < rectX + rectWidth && y >= 20 && y < 20 + rectHeight;
         const v = inside ? 240 : bgGray;
         data[idx] = v;
         data[idx + 1] = v;
@@ -1053,6 +1055,64 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     }
   });
 
+  it.each([true, false])(
+    "bounds paired jumps with small on-screen motion (moving=%s)",
+    async (moving) => {
+      const clock = new FakeClock();
+      let seq = 1;
+      const next = () => {
+        const x = moving ? (seq % 2) * 50 : 0;
+        return makeRealJpegFrame(seq++, clock.advance(100), x, 20, [5, 5]);
+      };
+      let current = next();
+      let turns = 0;
+      const attached: number[] = [];
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast(messages) {
+            turns++;
+            attached.push(countMsgImages(messages));
+            yield "hold_key d+w 650\n";
+          },
+          async completeSlow() {
+            return {
+              content: '{"goal_met":true,"keep_running":false}',
+              elapsedMs: 5,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 131_072;
+          },
+        },
+        executor: new SimpleExecutor(clock),
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => {
+            current = next();
+            return { frame: current, fresh: true };
+          },
+        },
+        clock: clock.fn,
+        sleep: async () => {},
+        params: {
+          maxStepsPerTask: 10,
+          localImageStripThreshold: 3,
+          localImageKeepTurns: 1,
+          postActionSettleMs: 0,
+        },
+      });
+      try {
+        await loop.submitTask("Play a WASD platformer");
+        expect(turns).toBe(moving ? 6 : 2);
+        if (moving) expect(Math.max(...attached)).toBeLessThanOrEqual(4);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it.each([
     {
       goal: "Dodge obstacles",
@@ -1071,6 +1131,18 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
       ],
       reviewAt: 5,
       warnedAt: [3, 5],
+    },
+    {
+      goal: "Collect pickups",
+      actions: [..."dwasdwasd"].map((key) => `hold_key ${key} 500`),
+      reviewAt: 9,
+      warnedAt: [9],
+    },
+    {
+      goal: "Navigate the menu",
+      actions: [..."dwasdwasd"].map((key) => `press ${key}`),
+      reviewAt: 10,
+      warnedAt: [],
     },
     {
       goal: "一直按 W",
@@ -1155,7 +1227,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
         await loop.submitTask(goal);
         expect(reviews, goal).toEqual([reviewAt]);
         const warned = prompts
-          .map((p, i) => (p.includes("Same direction") ? i + 1 : 0))
+          .map((p, i) => (/Same direction|same four moves/.test(p) ? i + 1 : 0))
           .filter(Boolean);
         expect(warned, goal).toEqual(warnedAt);
         if (hint) expect(prompts[1]).toContain(hint);
