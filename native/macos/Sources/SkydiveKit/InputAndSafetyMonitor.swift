@@ -4206,9 +4206,14 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, emptyEditorOnly: true, canAct: canDeliver)
                 return backgroundAXOutcome(result, pid: owner, generation: generation) ?? staleInput()
             }
-            // A definitive AX "unsupported" is the only safe reason to fall back
-            // to key events after attempting an insertion via a live IME focus.
+            // Multi-line web/Electron rich-text editors (ProseMirror/Slate/Lark)
+            // frequently acknowledge kAXValueAttribute writes with .success while
+            // dropping the mutation. Send foreground Unicode key events directly.
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
+               Self.shouldUseAXInsertForForegroundType(
+                   role: focus.target.role,
+                   webEditor: axBuilder.isInWebArea(focus.target.element)
+               ),
                text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive() {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
@@ -5852,6 +5857,10 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    static func shouldUseAXInsertForForegroundType(role: String, webEditor: Bool) -> Bool {
+        !(webEditor && role == "AXTextArea")
     }
 
     public static func shouldTemporarilySwitchToASCIIInputSource(

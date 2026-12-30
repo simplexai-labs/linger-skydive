@@ -2810,23 +2810,48 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                   owner == pid, CFEqual(field, stored.element) else { return nil }
         }
         let current = focus.current
-        guard Self.needsValueReadback(role: role, webEditor: isInWebArea(field)) else {
+        let webEditor = isInWebArea(field)
+        guard Self.needsValueReadback(role: role, webEditor: webEditor) else {
             return KeyboardTarget(current: current, verify: nil)
         }
+        let allowRichTextNormalization = webEditor && role == "AXTextArea"
         let read = { [self] in copyStringAttribute(field, kAXValueAttribute as CFString) }
         guard let before = read(), let expected = Self.expectedInsertion(
-            before: before, selected: copySelectedTextRange(field), text: text
+            before: before,
+            selected: copySelectedTextRange(field),
+            text: text,
+            allowRichTextEmptyPlaceholder: allowRichTextNormalization
         ) else { return KeyboardTarget(current: current, verify: nil, requiresReadback: true) }
         return KeyboardTarget(current: current, verify: {
-            Self.awaitValue(expected, canAct: current, read: read)
+            Self.awaitValue(
+                expected,
+                canAct: current,
+                read: read,
+                allowRichTextNormalization: allowRichTextNormalization
+            )
         }, requiresReadback: true)
     }
 
-    static func expectedInsertion(before: String, selected: CFRange?, text: String) -> String? {
-        guard let selected else { return before.isEmpty ? text : nil }
+    static func expectedInsertion(
+        before: String,
+        selected: CFRange?,
+        text: String,
+        allowRichTextEmptyPlaceholder: Bool = false
+    ) -> String? {
+        let isEmptyParagraphPlaceholder = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n")
+        guard let selected else {
+            if before.isEmpty || isEmptyParagraphPlaceholder {
+                return text
+            }
+            return nil
+        }
         let length = before.utf16.count
         guard selected.location >= 0, selected.location <= length,
               selected.length >= 0, selected.length <= length - selected.location else { return nil }
+        if allowRichTextEmptyPlaceholder && isEmptyParagraphPlaceholder &&
+            selected.location == 0 && (selected.length == 0 || selected.length == length) {
+            return text
+        }
         // Foundation can widen a malformed UTF-16 selection to a whole
         // grapheme. Both offsets must already be exact character boundaries.
         let units = before.utf16
@@ -2837,13 +2862,44 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return before.replacingCharacters(in: lower..<upper, with: text)
     }
 
-    static func awaitValue(_ expected: String, canAct: () -> Bool, read: () -> String?) -> Bool {
-        for delay in [0, 12_000, 24_000, 48_000] {
+    static func matchesReadbackValue(
+        observed: String?,
+        expected: String,
+        allowRichTextNormalization: Bool = false
+    ) -> Bool {
+        guard let observed else { return false }
+        if observed == expected { return true }
+        guard allowRichTextNormalization else { return false }
+        let normalize: (String) -> String = { raw in
+            raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+        }
+        let normObserved = normalize(observed)
+        let normExpected = normalize(expected)
+        return normObserved == normExpected ||
+            (!normExpected.hasSuffix("\n") && normObserved == normExpected + "\n")
+    }
+
+    static func awaitValue(
+        _ expected: String,
+        canAct: () -> Bool,
+        read: () -> String?,
+        allowRichTextNormalization: Bool = false
+    ) -> Bool {
+        let delays = allowRichTextNormalization
+            ? [0, 12_000, 24_000, 48_000, 96_000]
+            : [0, 12_000, 24_000, 48_000]
+        for delay in delays {
             if delay > 0 { usleep(useconds_t(delay)) }
             guard canAct() else { return false }
             let observed = read()
             guard canAct() else { return false }
-            if observed == expected { return true }
+            if matchesReadbackValue(
+                observed: observed,
+                expected: expected,
+                allowRichTextNormalization: allowRichTextNormalization
+            ) { return true }
         }
         return false
     }
