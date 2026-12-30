@@ -368,6 +368,23 @@ function startsWithQuotedOrKeyedArg(rawRest: string): boolean {
 }
 
 /**
+ * Strips `# <note>` attached directly to a valid `wait <duration>` line before
+ * markup handling so notes never trigger `invalid_ms` or emit extra commands.
+ */
+function stripWaitNote(rawLine: string): string {
+  const line = rawLine.replace(/\r/g, "").replace(/\u00a0/g, " ").trim();
+  const hash = line.indexOf("#");
+  if (hash <= 0 || !/[ \t]/.test(line[hash + 1] ?? "")) return line;
+  const prefix = line.slice(0, hash).trim();
+  const match = /^([a-z_]+)[ \t]+(.+)$/i.exec(prefix);
+  return match &&
+    resolveVerb(match[1]!) === "wait" &&
+    parseWaitMs(match[2]!) !== undefined
+    ? prefix
+    : line;
+}
+
+/**
  * Strips trailing `# ...` inline comments outside single/double-quoted strings
  * while preserving `#RRGGBB` hex color literals and `#` inside unquoted
  * string-argument verbs (`type C# item #2`, `say Step #1 done`).
@@ -552,10 +569,7 @@ function unwrapNativePointTagsOutsideQuotes(src: string): string {
  * line carries nothing executable (blank, fence marker, bare tag).
  */
 export function normalizeLiveLine(rawLine: string): string | undefined {
-  let line = rawLine
-    .replace(/\r/g, "")
-    .replace(/\u00a0/g, " ")
-    .trim();
+  let line = stripWaitNote(rawLine);
   if (!line) return undefined;
   if (FENCE_RE.test(line) || HR_RE.test(line)) return undefined;
   line = stripStrayThinkCloseOutsideQuotes(line).trim();
@@ -1042,6 +1056,62 @@ function positionalOrNamedCoords(
   return out;
 }
 
+/**
+ * Matches strictly `[followed by] done ["<summary>"]` after a quoted `say`.
+ * Returns `""` for bare `done`, the quoted summary string, or `undefined`.
+ */
+function matchInlineDoneTail(tail: readonly Token[]): string | undefined {
+  const isBare = (t: Token | undefined, word: string): boolean =>
+    !!t && !t.quoted && t.key === undefined && t.text.toLowerCase() === word;
+  const doneIdx = isBare(tail[0], "done")
+    ? 0
+    : isBare(tail[0], "followed") &&
+        isBare(tail[1], "by") &&
+        isBare(tail[2], "done")
+      ? 2
+      : -1;
+  if (doneIdx === -1) return undefined;
+  const after = tail.slice(doneIdx + 1);
+  if (after.length === 0) return "";
+  if (after.length === 1 && after[0]!.quoted && after[0]!.key === undefined) {
+    return after[0]!.text;
+  }
+  return undefined;
+}
+
+/**
+ * Splits `say "<quoted>" [followed by] done ["<quoted>"]` into separate `say`
+ * and `done` lines so trailing completion is neither swallowed nor spoken aloud.
+ */
+function splitInlineSayDone(
+  rawLine: string,
+): readonly [string, string] | undefined {
+  const normalized = normalizeLiveLine(rawLine);
+  if (!normalized || normalized.startsWith("#")) return undefined;
+  const line = stripInlineComment(normalized);
+  if (!line || line.startsWith("#")) return undefined;
+  const { tokens, unterminatedQuote } = tokenize(line);
+  if (unterminatedQuote || tokens.length < 3) return undefined;
+  const [head, speech, ...tail] = tokens;
+  if (
+    !head ||
+    head.quoted ||
+    head.key !== undefined ||
+    resolveVerb(head.text) !== "say" ||
+    !speech?.quoted ||
+    speech.key !== undefined ||
+    speech.text.trim().length === 0
+  ) {
+    return undefined;
+  }
+  const doneSummary = matchInlineDoneTail(tail);
+  if (doneSummary === undefined) return undefined;
+  return [
+    `say ${JSON.stringify(speech.text)}`,
+    doneSummary ? `done ${JSON.stringify(doneSummary)}` : "done",
+  ];
+}
+
 function parseVerbArgs(
   verb: LiveGrammarVerb,
   allRest: readonly Token[],
@@ -1057,7 +1127,8 @@ function parseVerbArgs(
         positionalRaw.length > 0
           ? positionalRaw[0]!.quoted &&
             positionalRaw.length > 1 &&
-            /^(?:\+|;|&&|done)$/i.test(positionalRaw[1]!.text.trim())
+            (/^(?:\+|;|&&|done)$/i.test(positionalRaw[1]!.text.trim()) ||
+              matchInlineDoneTail(positionalRaw.slice(1)) !== undefined)
             ? positionalRaw[0]!.text
             : requiredTextArg(allRest, 0, "text")
           : (optMap.get("text")?.text ??
@@ -1537,9 +1608,11 @@ function parseVerbArgs(
     }
     case "wait": {
       const raw =
-        positionalRaw[0]?.text ??
-        optMap.get("ms")?.text ??
-        optMap.get("duration")?.text;
+        options.length === 0
+          ? positionalRaw.map((t) => t.text).join(" ")
+          : allRest.length === 1
+            ? (optMap.get("ms")?.text ?? optMap.get("duration")?.text)
+            : undefined;
       const requested = raw !== undefined ? parseWaitMs(raw) : undefined;
       if (requested === undefined) throw new ArgError("invalid_ms");
       args.requestedMs = Math.round(requested);
@@ -2178,6 +2251,19 @@ export class LiveLineParser implements LiveGrammarParser {
       this.#drainDsmlBuffer(out);
       if (/calls>\s*$/i.test(trimmed) && trimmed.includes("</")) {
         this.#dsmlBuffer = "";
+      }
+      return;
+    }
+    const split = splitInlineSayDone(line);
+    if (split) {
+      for (const part of split) {
+        const subOutcome = parseLiveLine(part);
+        if (subOutcome.type === "command") {
+          this.#commandCount += 1;
+          out.push(subOutcome.command);
+        } else if (subOutcome.type === "error") {
+          this.#reportError(subOutcome.error);
+        }
       }
       return;
     }

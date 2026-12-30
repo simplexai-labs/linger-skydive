@@ -1456,6 +1456,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       "move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
     );
     expect(normPrompt).toContain(
+      "replace X Y with integers; never emit literal X Y or append a quoted label/app name",
+    );
+    expect(normPrompt).toContain(
       "drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y",
     );
     expect(normPrompt).toContain("scroll X Y DX DY");

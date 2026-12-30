@@ -559,6 +559,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const runWithStage2Lines = async (
       stage2Lines: readonly string[],
       frame: LiveFrame = frame4k,
+      firstTurnOutput = 'click 500 500\ndone "coarse"\n',
     ) => {
       const fastPrompts: ChatMessage[][] = [];
       const inspectRects: Array<readonly [number, number, number, number]> = [];
@@ -569,7 +570,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           async *streamFast(msgs) {
             fastPrompts.push(msgs);
             if (fastPrompts.length === 1) {
-              yield 'click 500 500\ndone "coarse"\n';
+              yield firstTurnOutput;
             } else {
               const line =
                 stage2Lines[Math.min(stage2Idx, stage2Lines.length - 1)]!;
@@ -667,8 +668,8 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(zoomOutRun.inspectCalls).toBe(3);
     expect(zoomOutRun.dispatched[0]?.args.x).toBeGreaterThan(500);
 
-    // 4) Persistent extreme corner divergence OR distractor lock-in (`c2=0.00` far outside hop-1 0.45 radius)
-    //    -> falls back safely to coarse (500, 500).
+    // 4) Persistent extreme corner divergence, weak 2-hop convergence outside 0.45,
+    //    or extreme clamped-crop drift beyond 0.75 even at c2=0 -> falls back safely to coarse.
     const divergedRun = await runWithStage2Lines([
       "click 990 990\n",
       "click 990 990\n",
@@ -677,13 +678,32 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(divergedRun.dispatched[0]?.args.x).toBe(500);
     expect(divergedRun.dispatched[0]?.args.y).toBe(500);
 
-    const distractorLockRun = await runWithStage2Lines([
-      "click 990 990\n",
-      "click 500 500\n",
+    const weakConvergeOutsideRadius = await runWithStage2Lines([
+      "click 980 500\n", // c1 = 0.48 > 0.45
+      "click 800 500\n", // c2 = 0.30 > tauRecenter (0.25), even though c2 < c1 - 0.02
     ]);
-    expect(distractorLockRun.fastCalls).toBe(3);
-    expect(distractorLockRun.dispatched[0]?.args.x).toBe(500);
-    expect(distractorLockRun.dispatched[0]?.args.y).toBe(500);
+    expect(weakConvergeOutsideRadius.fastCalls).toBe(3);
+    expect(weakConvergeOutsideRadius.dispatched[0]?.args.x).toBe(500);
+    expect(weakConvergeOutsideRadius.dispatched[0]?.args.y).toBe(500);
+
+    const extremeDriftLockRun = await runWithStage2Lines(
+      ["click 280 280\n", "click 500 500\n"], // clamped near bottom-right -> c1 ~0.94 < 1.0, drift ~0.94 > 0.75 * crop
+      frame1080Downscaled,
+      'click 980 980\ndone "coarse"\n',
+    );
+    expect(extremeDriftLockRun.fastCalls).toBe(3);
+    expect(extremeDriftLockRun.dispatched[0]?.args.x).toBe(980);
+    expect(extremeDriftLockRun.dispatched[0]?.args.y).toBe(980);
+
+    // 4a) Tight 2-hop agreement (c2 <= tauRecenter) within 0.75 * initialCropSize
+    //     accepts edge-clamped / off-center targets that exceed the single-hop 0.45 cap.
+    const tightRecenterBeyond045 = await runWithStage2Lines(
+      ["click 500 880\n", "click 500 500\n"], // clamped top-edge crop -> drift ~0.66 * 512, c2 = 0
+      frame1080Downscaled,
+      'click 920 104\ndone "coarse"\n',
+    );
+    expect(tightRecenterBeyond045.fastCalls).toBe(3);
+    expect(tightRecenterBeyond045.dispatched[0]?.args.y).toBeGreaterThan(350);
 
     // 4b) Explicit 1:1 512px `noop` after zoom-out overrides the coarser zoom-out guess.
     const zoomOutTightNoop = await runWithStage2Lines([
@@ -701,6 +721,27 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
     expect(refusedRun.fastCalls).toBe(3);
     expect(refusedRun.dispatched).toHaveLength(0);
+
+    // 5b) A preceding `say` in the same turn must not cancel ROI refinement or veto.
+    const narratedRefined = await runWithStage2Lines(
+      ["click 550 500\n", "click 505 500\n"],
+      frame4k,
+      'say "Clicking the icon."\nclick 500 500\n',
+    );
+    expect(narratedRefined.inspectCalls).toBe(2);
+    expect(
+      narratedRefined.dispatched.find((c) => c.verb === "click")?.args.x,
+    ).toBeGreaterThan(500);
+
+    const narratedRefused = await runWithStage2Lines(
+      ["noop\n", "noop\n"],
+      frame4k,
+      'say "Clicking the icon."\nclick 500 500\n',
+    );
+    expect(narratedRefused.inspectCalls).toBe(2);
+    expect(
+      narratedRefused.dispatched.filter((c) => c.kind === "gui"),
+    ).toHaveLength(0);
 
     // 6) Step immediately after SlowGear ran `roi_zoom` STILL chains into Stage-2
     //    exact-float coordinate snapping (SlowGear does semantic region lookup via

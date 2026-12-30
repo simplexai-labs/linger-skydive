@@ -573,6 +573,7 @@ export const DEFAULT_ROI_CONSISTENCY_AGREE = 0.18;
 export const DEFAULT_ROI_CONSISTENCY_RECENTER = 0.25;
 export const DEFAULT_ROI_MAX_HOPS = 3;
 export const DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE = 0.45;
+export const DEFAULT_4K_ROI_RECENTER_MAX_DRIFT = 0.75;
 
 export interface RoiZoomProfile {
   readonly initialCropSize: number;
@@ -613,11 +614,17 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
   };
 }
 
+const ADVERBIAL_COMMA_CLICK_RE =
+  /(^(?:in|on|at|under|above|below|beside|next\s+to|to\s+the\s+(?:left|right)\s+of|near|inside|within|from)\s+(?:(?!\b(?:open|click|select|type|press|scroll|drag|close|switch|navigate|find|look|go|wait)\b)[^,;:.!?])+),\s*(?=(?:click|double[\s-]?click|right[\s-]?click|tap)\b)/giu;
+
+const SPATIAL_BEFORE_AFTER_RE =
+  /\b(?:before|after)\s+(?=(?:"[^"]*"|'[^']*'|(?:the\s+)?(?:capital|lowercase|uppercase)\s+(?:"[^"]*"|'[^']*')|(?:the\s+)?(?:(?:first|second|third|last|next|previous|capital|lowercase|uppercase|left|right|top|bottom|white|black|red|blue|green|orange|yellow|gray|grey|small|big|large|text)\s+)?(?:text\s*box|input\s+field|text\s+field|full\s+stop|plus\s+sign|minus\s+sign|text|word|letter|character|char|number|digit|symbol|period|dot|comma|colon|semicolon|space|input|field|button|icon|arrow|checkbox|toggle|switch|tab|link|heading|title|label|cursor)\b)(?!\s+(?:(?:box|field|input|bar|button|icon|text|label|menu|dialog|window)\s+)?(?:(?:"[^"]*"|'[^']*')\s+)?(?:is|are|was|were|has|have|had|will|would|can|could|appears?|opens?|closes?|loads?|finishes?|ends?|starts?|stops?|changes?|turns?|disappears?|shows?|hides?|pops?|completes?|updates?|saves?|submits?|exits?|runs?|plays?|reloads?|refreshes?|expires?|times\s+out|becomes?|gets?)\b))/giu;
+
 const MULTI_STEP_WORKFLOW_RE =
-  /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
+  /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go|place|position)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable|place|position)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|place|position)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?=\s+[\p{L}\p{N}])|point\s+to|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?=\s+[\p{L}\p{N}])|point\s+to|(?:place|position)\s+(?:the\s+)?(?:text\s+)?cursor|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
 
 const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
@@ -1074,7 +1081,9 @@ export function isSingleTargetClickGoal(
     goal
       .split(/[\r\n:：]/u)
       .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
-    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
+    MULTI_STEP_WORKFLOW_RE.test(
+      goal.replace(/\s+/gu, " ").replace(ADVERBIAL_COMMA_CLICK_RE, "$1 "),
+    )
   )
     return false;
   if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
@@ -1082,7 +1091,7 @@ export function isSingleTargetClickGoal(
   }
   if (
     /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
-      goal,
+      goal.replace(SPATIAL_BEFORE_AFTER_RE, " "),
     )
   )
     return false;
@@ -1176,7 +1185,7 @@ export function isAbsentClaimText(text: string | undefined): boolean {
   return ABSENT_CLAIM_RE.test(text);
 }
 const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize|place|placing|position|positioning)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {

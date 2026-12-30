@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isExplicitRepeatRequest } from "./cycle.js";
 import {
+  createLiveGrammarParser,
   isLiveSpeculativeSafe,
   isProtectedInstantAppTarget,
   matchInstantLiveClear,
@@ -14,6 +15,7 @@ import {
 } from "./grammar.js";
 import {
   SLOW_TOOLS_DESCRIPTION,
+  buildLiveSystemPrompt,
   fastContinuationTurn,
 } from "./prompts.js";
 
@@ -161,6 +163,64 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(parseLiveCommand("wait 400 # pause for animation")).toMatchObject({
       verb: "wait",
       args: { ms: 400 },
+    });
+    expect(
+      parseLiveCommand(
+        "wait 2500# state: L2 demo playing, 3rd dot lit, waiting for 7th note",
+      ),
+    ).toMatchObject({
+      verb: "wait",
+      args: { ms: 2500 },
+    });
+    expect(
+      parseLiveCommand("wait 2000# state: loading robot arm for L1"),
+    ).toMatchObject({
+      verb: "wait",
+      args: { ms: 2000 },
+    });
+    expect(parseLiveCommand("wait 1.5s# waiting for transition")).toMatchObject({
+      verb: "wait",
+      args: { ms: 1500 },
+    });
+    expect(parseLiveCommand("wait 500 ms # spaced unit")).toMatchObject({
+      verb: "wait",
+      args: { ms: 500 },
+    });
+    const waitNoteWithAction = parseLiveText(
+      "wait 2500# state: waiting | click 10 20\n",
+    );
+    expect(waitNoteWithAction.errors).toEqual([]);
+    expect(waitNoteWithAction.commands).toMatchObject([
+      { verb: "wait", args: { ms: 2500 } },
+    ]);
+    const waitStreamParser = createLiveGrammarParser();
+    const waitStreamOut = [
+      ...waitStreamParser.feed("wait 250"),
+      ...waitStreamParser.feed("0# state: "),
+      ...waitStreamParser.feed("waiting\n"),
+      ...waitStreamParser.flush(),
+    ];
+    expect(waitStreamParser.drainErrors()).toEqual([]);
+    expect(waitStreamOut).toMatchObject([{ verb: "wait", args: { ms: 2500 } }]);
+    for (const invalidWait of [
+      "wait 2500#state",
+      "wait 2500 click 10 20",
+      "wait 2500 500",
+      "wait 2500 foo",
+      "wait 2500 ms=100",
+    ]) {
+      expect(parseLiveLine(invalidWait), invalidWait).toMatchObject({
+        type: "error",
+        error: { reason: "invalid_ms" },
+      });
+    }
+    expect(parseLiveCommand('say "2500# state: literal"')).toMatchObject({
+      verb: "say",
+      args: { text: "2500# state: literal" },
+    });
+    expect(parseLiveCommand('type "2500# state: literal"')).toMatchObject({
+      verb: "type",
+      args: { text: "2500# state: literal" },
     });
     expect(
       parseLiveCommand('say "Channel #1 ready" # trailing note'),
@@ -628,5 +688,86 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       ).toBeUndefined();
     }
     expect(isProtectedInstantAppTarget("Calculator")).toBe(false);
+  });
+
+  it("splits inline quoted say/done forms without corrupting quoted literals or prose", () => {
+    const prompt = buildLiveSystemPrompt({ os: "macos" });
+    const footer = fastContinuationTurn({
+      ts: 0,
+      frame: undefined,
+      step: 2,
+      maxSteps: 3,
+      goal: "Describe the button",
+      burst: 1,
+      maxBurst: 2,
+      previous: [],
+    });
+    expect(prompt).toMatch(/say .*next line.*done/);
+    expect(footer).toContain("followed on the next line by done");
+    expect(footer).not.toContain('say "…" followed by done');
+
+    for (const [line, expectedText, expectedSummary] of [
+      [
+        'say "Which specific page would you like?" followed by done "asked for clarification"',
+        "Which specific page would you like?",
+        "asked for clarification",
+      ],
+      [
+        'say "The video is only 3:55 long." followed by done "exceeds duration"',
+        "The video is only 3:55 long.",
+        "exceeds duration",
+      ],
+      [
+        'say "Command + Option + C." done "answered"',
+        "Command + Option + C.",
+        "answered",
+      ],
+      [
+        'say "I\'m done looking." done "Located section"',
+        "I'm done looking.",
+        "Located section",
+      ],
+      [
+        'say "Done." followed by done "answered" # note',
+        "Done.",
+        "answered",
+      ],
+      ['say "Answered." followed by done', "Answered.", undefined],
+      ['say "Answered." done', "Answered.", undefined],
+    ] as const) {
+      const parsed = parseLiveText(`${line}\n`);
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.commands, line).toHaveLength(2);
+      expect(parsed.commands[0], line).toMatchObject({
+        verb: "say",
+        kind: "reply",
+        args: { text: expectedText },
+      });
+      expect(parsed.commands[1], line).toMatchObject({
+        verb: "done",
+        kind: "control",
+        args:
+          expectedSummary === undefined ? {} : { summary: expectedSummary },
+      });
+    }
+
+    expect(
+      parseLiveCommand('say "The label says followed by done"'),
+    ).toMatchObject({
+      verb: "say",
+      args: { text: "The label says followed by done" },
+    });
+    expect(
+      parseLiveText('say "Wait here" followed by done later\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" done later\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" followed by click 10 20\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" done "ok" extra\n').commands,
+    ).toHaveLength(1);
   });
 });
