@@ -368,6 +368,23 @@ function startsWithQuotedOrKeyedArg(rawRest: string): boolean {
 }
 
 /**
+ * Strips `# <note>` attached directly to a valid `wait <duration>` line before
+ * markup handling so notes never trigger `invalid_ms` or emit extra commands.
+ */
+function stripWaitNote(rawLine: string): string {
+  const line = rawLine.replace(/\r/g, "").replace(/\u00a0/g, " ").trim();
+  const hash = line.indexOf("#");
+  if (hash <= 0 || !/[ \t]/.test(line[hash + 1] ?? "")) return line;
+  const prefix = line.slice(0, hash).trim();
+  const match = /^([a-z_]+)[ \t]+(.+)$/i.exec(prefix);
+  return match &&
+    resolveVerb(match[1]!) === "wait" &&
+    parseWaitMs(match[2]!) !== undefined
+    ? prefix
+    : line;
+}
+
+/**
  * Strips trailing `# ...` inline comments outside single/double-quoted strings
  * while preserving `#RRGGBB` hex color literals and `#` inside unquoted
  * string-argument verbs (`type C# item #2`, `say Step #1 done`).
@@ -552,10 +569,7 @@ function unwrapNativePointTagsOutsideQuotes(src: string): string {
  * line carries nothing executable (blank, fence marker, bare tag).
  */
 export function normalizeLiveLine(rawLine: string): string | undefined {
-  let line = rawLine
-    .replace(/\r/g, "")
-    .replace(/\u00a0/g, " ")
-    .trim();
+  let line = stripWaitNote(rawLine);
   if (!line) return undefined;
   if (FENCE_RE.test(line) || HR_RE.test(line)) return undefined;
   line = stripStrayThinkCloseOutsideQuotes(line).trim();
@@ -1537,9 +1551,11 @@ function parseVerbArgs(
     }
     case "wait": {
       const raw =
-        positionalRaw[0]?.text ??
-        optMap.get("ms")?.text ??
-        optMap.get("duration")?.text;
+        options.length === 0
+          ? positionalRaw.map((t) => t.text).join(" ")
+          : allRest.length === 1
+            ? (optMap.get("ms")?.text ?? optMap.get("duration")?.text)
+            : undefined;
       const requested = raw !== undefined ? parseWaitMs(raw) : undefined;
       if (requested === undefined) throw new ArgError("invalid_ms");
       args.requestedMs = Math.round(requested);

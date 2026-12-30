@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isExplicitRepeatRequest } from "./cycle.js";
 import {
+  createLiveGrammarParser,
   isLiveSpeculativeSafe,
   isProtectedInstantAppTarget,
   matchInstantLiveClear,
@@ -161,6 +162,64 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(parseLiveCommand("wait 400 # pause for animation")).toMatchObject({
       verb: "wait",
       args: { ms: 400 },
+    });
+    expect(
+      parseLiveCommand(
+        "wait 2500# state: L2 demo playing, 3rd dot lit, waiting for 7th note",
+      ),
+    ).toMatchObject({
+      verb: "wait",
+      args: { ms: 2500 },
+    });
+    expect(
+      parseLiveCommand("wait 2000# state: loading robot arm for L1"),
+    ).toMatchObject({
+      verb: "wait",
+      args: { ms: 2000 },
+    });
+    expect(parseLiveCommand("wait 1.5s# waiting for transition")).toMatchObject({
+      verb: "wait",
+      args: { ms: 1500 },
+    });
+    expect(parseLiveCommand("wait 500 ms # spaced unit")).toMatchObject({
+      verb: "wait",
+      args: { ms: 500 },
+    });
+    const waitNoteWithAction = parseLiveText(
+      "wait 2500# state: waiting | click 10 20\n",
+    );
+    expect(waitNoteWithAction.errors).toEqual([]);
+    expect(waitNoteWithAction.commands).toMatchObject([
+      { verb: "wait", args: { ms: 2500 } },
+    ]);
+    const waitStreamParser = createLiveGrammarParser();
+    const waitStreamOut = [
+      ...waitStreamParser.feed("wait 250"),
+      ...waitStreamParser.feed("0# state: "),
+      ...waitStreamParser.feed("waiting\n"),
+      ...waitStreamParser.flush(),
+    ];
+    expect(waitStreamParser.drainErrors()).toEqual([]);
+    expect(waitStreamOut).toMatchObject([{ verb: "wait", args: { ms: 2500 } }]);
+    for (const invalidWait of [
+      "wait 2500#state",
+      "wait 2500 click 10 20",
+      "wait 2500 500",
+      "wait 2500 foo",
+      "wait 2500 ms=100",
+    ]) {
+      expect(parseLiveLine(invalidWait), invalidWait).toMatchObject({
+        type: "error",
+        error: { reason: "invalid_ms" },
+      });
+    }
+    expect(parseLiveCommand('say "2500# state: literal"')).toMatchObject({
+      verb: "say",
+      args: { text: "2500# state: literal" },
+    });
+    expect(parseLiveCommand('type "2500# state: literal"')).toMatchObject({
+      verb: "type",
+      args: { text: "2500# state: literal" },
     });
     expect(
       parseLiveCommand('say "Channel #1 ready" # trailing note'),
