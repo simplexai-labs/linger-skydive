@@ -466,7 +466,7 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       );
       expect(step1.ok).toBe(true);
 
-      // Advance 1_400 ms (remaining TTL = 600 ms < 40% of 2_000 ms = 800 ms) -> Step 2 heartbeats & re-sends session.lease!
+      // Refresh once on demand before the next timer tick.
       clockMs += 1_400;
       const step2 = await executor.execute(
         clickCmd,
@@ -481,6 +481,13 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       await vi.advanceTimersByTimeAsync(1_100);
       clockMs += 1_100;
       await vi.advanceTimersByTimeAsync(1_100);
+
+      // A local heartbeat alone cannot extend the companion's deadline.
+      // Check what was actually sent before dispatching another command.
+      expect(leaseMessages.at(-1)?.expires_at_ms).toBeGreaterThan(clockMs);
+      expect(leaseMessages.at(-1)?.expires_at_ms).toBe(
+        leaseManager.currentSnapshot()?.expiresAtWallMs,
+      );
 
       // Step 3 at t = 4_600 ms (3.6 s after initial 2.0 s lease was acquired!) still holds epoch 1 and succeeds!
       const step3 = await executor.execute(

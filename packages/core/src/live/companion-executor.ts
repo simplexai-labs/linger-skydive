@@ -5483,20 +5483,14 @@ export class CompanionExecutor implements LiveExecutor {
         return existing;
       }
 
-      const prevRemainingWallMs = existing.expiresAtWallMs - nowMs;
       const hb = this.#leaseManager.heartbeat(existing.leaseId, existing.epoch);
       if (hb.ok) {
         this.#taskLease = hb.lease;
         this.#lastLeaseRefreshClockMs = nowMs;
-        const renewThresholdMs = Math.min(
-          20_000,
-          Math.floor(this.#leaseTtlMs * 0.4),
-        );
-        const shouldResend =
-          approxRemainingMs < renewThresholdMs ||
-          (prevRemainingWallMs >= 0 && prevRemainingWallMs < renewThresholdMs);
+        // The timer refreshes at TTL / 3, so the local lease may never
+        // approach expiry. The companion only sees deadlines sent over IPC.
         if (
-          shouldResend &&
+          hb.lease.expiresAtWallMs > existing.expiresAtWallMs &&
           this.#transport.isClientConnected &&
           this.#shouldSendSessionLease()
         ) {
