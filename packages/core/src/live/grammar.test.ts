@@ -15,6 +15,7 @@ import {
 } from "./grammar.js";
 import {
   SLOW_TOOLS_DESCRIPTION,
+  buildLiveSystemPrompt,
   fastContinuationTurn,
 } from "./prompts.js";
 
@@ -687,5 +688,86 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       ).toBeUndefined();
     }
     expect(isProtectedInstantAppTarget("Calculator")).toBe(false);
+  });
+
+  it("splits inline quoted say/done forms without corrupting quoted literals or prose", () => {
+    const prompt = buildLiveSystemPrompt({ os: "macos" });
+    const footer = fastContinuationTurn({
+      ts: 0,
+      frame: undefined,
+      step: 2,
+      maxSteps: 3,
+      goal: "Describe the button",
+      burst: 1,
+      maxBurst: 2,
+      previous: [],
+    });
+    expect(prompt).toMatch(/say .*next line.*done/);
+    expect(footer).toContain("followed on the next line by done");
+    expect(footer).not.toContain('say "…" followed by done');
+
+    for (const [line, expectedText, expectedSummary] of [
+      [
+        'say "Which specific page would you like?" followed by done "asked for clarification"',
+        "Which specific page would you like?",
+        "asked for clarification",
+      ],
+      [
+        'say "The video is only 3:55 long." followed by done "exceeds duration"',
+        "The video is only 3:55 long.",
+        "exceeds duration",
+      ],
+      [
+        'say "Command + Option + C." done "answered"',
+        "Command + Option + C.",
+        "answered",
+      ],
+      [
+        'say "I\'m done looking." done "Located section"',
+        "I'm done looking.",
+        "Located section",
+      ],
+      [
+        'say "Done." followed by done "answered" # note',
+        "Done.",
+        "answered",
+      ],
+      ['say "Answered." followed by done', "Answered.", undefined],
+      ['say "Answered." done', "Answered.", undefined],
+    ] as const) {
+      const parsed = parseLiveText(`${line}\n`);
+      expect(parsed.errors, line).toEqual([]);
+      expect(parsed.commands, line).toHaveLength(2);
+      expect(parsed.commands[0], line).toMatchObject({
+        verb: "say",
+        kind: "reply",
+        args: { text: expectedText },
+      });
+      expect(parsed.commands[1], line).toMatchObject({
+        verb: "done",
+        kind: "control",
+        args:
+          expectedSummary === undefined ? {} : { summary: expectedSummary },
+      });
+    }
+
+    expect(
+      parseLiveCommand('say "The label says followed by done"'),
+    ).toMatchObject({
+      verb: "say",
+      args: { text: "The label says followed by done" },
+    });
+    expect(
+      parseLiveText('say "Wait here" followed by done later\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" done later\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" followed by click 10 20\n').commands,
+    ).toHaveLength(1);
+    expect(
+      parseLiveText('say "Wait here" done "ok" extra\n').commands,
+    ).toHaveLength(1);
   });
 });

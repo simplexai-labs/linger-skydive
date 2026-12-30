@@ -320,7 +320,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 }
 
 const REFLEX_OUTPUT_CONTRACT =
-  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed by done (never reply noop to an explicit user request). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed on the next line by done (never reply noop to an explicit user request). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
