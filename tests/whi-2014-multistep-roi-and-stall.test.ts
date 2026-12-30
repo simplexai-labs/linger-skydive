@@ -171,6 +171,10 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       "Click the downward arrow after the textbox of Presets before the plus sign in the bottom-left window",
       'Click the place right after "06:53:30" before the comma in the middle of the document',
       'Click on the full stop "." after the text "Best viewed zoomed in" on the bottom of the figure',
+      "Place the cursor before the capital 'A' in the paragraph that begins with 'A novel may have any number of climaxes' in the LibreOffice Writer document.",
+      'Place the text cursor immediately after the colon in the heading "Question Two: Geography and Magical Realism" in the LibreOffice Writer document.',
+      "Position the cursor immediately after the period following 'Latin America's borders' in the middle paragraph of the document in LibreOffice Writer.",
+      'Place the cursor immediately after the number "1" in the JSON file opened in the text editor window.',
     ]) {
       expect(isSingleTargetClickGoal(goal), goal).toBe(true);
     }
@@ -186,6 +190,19 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       "In the dialog, open File, click Save",
       "In the toolbar, click File, click Save",
       "Click the icon after the page loads",
+      "Place the cursor before closing the window",
+      "Place the cursor and type hello",
+      "Do not place the cursor there",
+      "Never position the cursor here",
+      "Click Save after the text box closes",
+      "Click Save after the input field is filled",
+      'Click Save after the text "Upload" finishes',
+      'Click Save before the tab "Settings" closes',
+      'Click Save after the input field "Email" closes',
+      "Open Settings. In the sidebar, click Bluetooth.",
+      "Click File. In the dropdown menu, click Save.",
+      "Open the document and place the cursor before 'A'",
+      "Click the editor, place the cursor after the colon",
     ]) {
       expect(isSingleTargetClickGoal(goal), goal).toBe(false);
     }
