@@ -1138,7 +1138,8 @@ export function isSingleTargetClickGoal(
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
-const ROI_NOT_IN_CROP_RE = /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
+const ROI_NOT_IN_CROP_RE =
+  /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
 const ROI_MISMATCH_RE = /^mismatch(?:$|\s*[:=]\s*|\s+)(.*)$/i;
 const ROI_MISMATCH_CROP_SCOPE_RE =
   /(?:(?:not\s+(?:visible|shown|present|found|included)|outside|missing|cut\s+off|beyond)\b.{0,45}\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?|zoomed\s+(?:crop|region|area))|\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?)\b.{0,30}\b(?:does\s+not\s+(?:show|contain|include)|only\s+shows|missing)\b)/i;
@@ -1466,6 +1467,137 @@ export function computeRoi512Plan(input: {
     coordRect,
     coarseSourcePx: [coarseSrcX, coarseSrcY],
   };
+}
+
+type RoiPoint = readonly [number, number];
+
+export interface MeasuredRoiCrop {
+  readonly jpeg: Uint8Array;
+  readonly actualRect: RoiRect;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** Look for a second copy of the refined glyph around the coarse proposal.
+ * Both patches must be in the same measured native crop. The comparison runs
+ * locally, never sends marks to the model and never proposes an action. */
+export function hasRoiLookalike(
+  crop: MeasuredRoiCrop,
+  coarse: RoiPoint,
+  refined: RoiPoint,
+) {
+  const {
+    width,
+    height,
+    actualRect: [x, y, w, h],
+  } = crop;
+  if (!(w > 0 && h > 0)) return false;
+  const project = ([u, v]: RoiPoint) =>
+    [
+      Math.round(((u - x) * width) / w),
+      Math.round(((v - y) * height) / h),
+    ] as const;
+  const [ax, ay] = project(coarse);
+  const [bx, by] = project(refined);
+  // Use disjoint windows, including the translation search. Bound work to
+  // 33x33 pixels per patch and avoid comparing patches smaller than 7x7.
+  const r = Math.min(
+    16,
+    Math.floor(Math.max(Math.abs(ax - bx), Math.abs(ay - by)) / 4),
+  );
+  const inside = (cx: number, cy: number) =>
+    cx >= r && cx < width - r && cy >= r && cy < height - r;
+  if (!(r >= 3) || !inside(ax, ay) || !inside(bx, by)) return false;
+  const img = decodeJpegSafe(crop.jpeg, false);
+  if (!img || width !== img.width || height !== img.height) return false;
+  const luma = (px: number, py: number) => {
+    const i = 4 * (py * width + px);
+    return (img.data[i]! + 2 * img.data[i + 1]! + img.data[i + 2]!) / 4;
+  };
+  const n = (2 * r + 1) ** 2;
+  const template = new Float32Array(n);
+  let sum = 0,
+    index = 0;
+  for (let j = -r; j <= r; j++)
+    for (let i = -r; i <= r; i++) {
+      const v = luma(bx + i, by + j);
+      template[index++] = v;
+      sum += v;
+    }
+  let energy = 0;
+  for (let i = 0; i < n; i++) {
+    const v = template[i]! - sum / n;
+    template[i] = v;
+    energy += v * v;
+  }
+  // Flat regions and JPEG noise do not establish a repeated feature.
+  const noiseFloor = n * 8 ** 2;
+  if (energy < noiseFloor) return false;
+  for (let cy = ay - r; cy <= ay + r; cy++)
+    for (let cx = ax - r; cx <= ax + r; cx++) {
+      if (!inside(cx, cy)) continue;
+      let total = 0,
+        squares = 0,
+        dot = 0,
+        k = 0;
+      for (let j = -r; j <= r; j++)
+        for (let i = -r; i <= r; i++) {
+          const value = luma(cx + i, cy + j);
+          total += value;
+          squares += value * value;
+          dot += template[k++]! * value;
+        }
+      const variance = squares - (total * total) / n;
+      // Positive normalized correlation explaining a majority of the variance.
+      if (
+        variance >= noiseFloor &&
+        dot > 0 &&
+        2 * dot * dot > energy * variance
+      )
+        return true;
+    }
+  return false;
+}
+
+/** Use the original frame for layout only. No new screen capture or coordinate hints. */
+export function roiContextCrop(
+  frame: LiveFrame,
+  space: ResolvedCoordinateSpace,
+  coarse: RoiPoint,
+  refined: RoiPoint,
+  contextSize: number,
+) {
+  if (frame.secureInput) return;
+  const dimensions = readJpegDimensions(frame.jpeg);
+  if (dimensions?.width !== frame.width || dimensions.height !== frame.height)
+    return;
+  const { coordRect } = computeRoi512Plan({
+    frame,
+    coordinateSpace: space,
+    cropSize: contextSize,
+    coarseX: (coarse[0] + refined[0]) / 2,
+    coarseY: (coarse[1] + refined[1]) / 2,
+  });
+  const crop = cropJpegRegion(frame.jpeg, coordRect, space);
+  if (crop) return { ...crop, actualRect: localRoiRect(crop, space, frame) };
+}
+
+/** Use the spread of each proposed pair as its uncertainty radius in source
+ * pixels. Both members must be separated from the alternative by more than
+ * two radii. A weak nearest-neighbor vote cannot undo a native correction. */
+export function resolveRoiContext(
+  coarse: RoiPoint,
+  refined: RoiPoint,
+  context: RoiPoint,
+) {
+  const distance = (a: RoiPoint, b: RoiPoint) =>
+    Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const gap = distance(coarse, refined);
+  const dc = distance(coarse, context);
+  const dr = distance(refined, context);
+  if (2 * dr < Math.min(dc, gap)) return "refined";
+  if (2 * dc < Math.min(dr, gap)) return "coarse";
+  return "inconclusive";
 }
 
 export interface RoiConsistencyResult {

@@ -62,8 +62,12 @@ import {
   isSingleTargetSlowGroundingPlan,
   localRoiRect,
   type RoiRect,
+  type MeasuredRoiCrop,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
+  resolveRoiContext,
+  roiContextCrop,
+  hasRoiLookalike,
   selectRoiZoomProfile,
   conditionalRoiSkipReason,
   shouldTriggerHighResQuadrantRescue,
@@ -6320,10 +6324,7 @@ export class LiveLoop {
           if (isGuiCmd) executingGuiAction = false;
         }
         if (isTerminalReply && res.ok) {
-          terminalReplyVerb = effectiveCmd.verb as
-            | "answer"
-            | "ask"
-            | "refuse";
+          terminalReplyVerb = effectiveCmd.verb as "answer" | "ask" | "refuse";
           terminalReplyText = replyTextRaw;
           stopStepCommands = true;
           scheduleTerminalStreamAbort?.();
@@ -7021,16 +7022,13 @@ export class LiveLoop {
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
     readonly allowDragStart?: boolean;
-    readonly precropped?: {
-      readonly actualRect: RoiRect;
-      readonly jpeg: Uint8Array;
-      readonly width: number;
-      readonly height: number;
-    };
+    readonly contextReview?: boolean;
+    readonly precropped?: MeasuredRoiCrop;
   }): Promise<{
     readonly consistency: RoiConsistencyResult;
     readonly budgetExceeded: boolean;
     readonly cropFound: boolean;
+    readonly measuredCrop?: MeasuredRoiCrop;
     readonly stage2Noop: boolean;
     readonly explicitNoop: boolean;
     readonly explicitMismatch: boolean;
@@ -7334,6 +7332,7 @@ export class LiveLoop {
       stage2CallMetrics?.finishReason ??
       stage2StreamHandle?.metrics.finishReason;
     this.#diagnostic?.("roi.output", {
+      ...(input.contextReview ? { contextReview: true } : {}),
       frameSeq: frame.seq,
       coordSpace,
       requested: roiRect,
@@ -7462,6 +7461,16 @@ export class LiveLoop {
       consistency,
       budgetExceeded: stage2BudgetExceeded,
       cropFound: true,
+      ...(actualRect
+        ? {
+            measuredCrop: {
+              actualRect,
+              jpeg: roiJpeg,
+              width: roiW,
+              height: roiH,
+            },
+          }
+        : {}),
       stage2Noop: stage2Noop || consistency.reason === "stage2_refused",
       explicitNoop,
       explicitMismatch,
@@ -8046,6 +8055,76 @@ export class LiveLoop {
       }
     }
 
+    // A nearby point can be a different control. Check the original layout
+    // independently, within the existing hop budget, before replacing a click.
+    if (
+      accepted &&
+      !isDrag &&
+      hop1.consistency.accepted &&
+      !signal.aborted &&
+      !totalBudgetExceeded &&
+      hops < profile.maxHops &&
+      !frame.secureInput &&
+      !this.#frames.latest()?.secureInput &&
+      this.#tokenBudgetGuard.checkBudget().allowed &&
+      hop1.measuredCrop &&
+      hasRoiLookalike(hop1.measuredCrop, [coarseX, coarseY], [finalX, finalY])
+    ) {
+      const context = roiContextCrop(
+        frame,
+        coordSpace,
+        [coarseX, coarseY],
+        [finalX, finalY],
+        profile.zoomOutMaxSize,
+      );
+      if (context) {
+        hops++;
+        const check = await this.#runSingleRoiCropPass({
+          cmd,
+          frame,
+          centerX: coarseX,
+          centerY: coarseY,
+          cropSize: profile.zoomOutMaxSize,
+          objective,
+          coordSpace,
+          signal,
+          contextReview: true,
+          precropped: context,
+          rectOverride: context.actualRect,
+        });
+        totalBudgetExceeded ||= check.budgetExceeded;
+        const point = check.consistency;
+        // The context crop is lower resolution. Failure to see a control here
+        // cannot invalidate a native observation. A factual conflict still can.
+        const decision = check.explicitMismatch
+          ? "mismatch"
+          : point.accepted
+            ? resolveRoiContext(
+                coarseSrc,
+                toSrcPx(finalX, finalY),
+                toSrcPx(point.x, point.y),
+              )
+            : "inconclusive";
+        this.#diagnostic?.("roi.context", {
+          frameSeq: frame.seq,
+          coarse: [coarseX, coarseY],
+          refined: [finalX, finalY],
+          decision,
+          reason,
+          ...(point.accepted ? { context: [point.x, point.y] } : {}),
+        });
+        if (decision === "mismatch") {
+          accepted = false;
+          reason = "roi_mismatch";
+          mismatchVetoReason = check.mismatchReason;
+        } else if (decision === "coarse") {
+          accepted = false;
+          finalX = coarseX;
+          finalY = coarseY;
+          reason = "context_prefers_coarse";
+        }
+      }
+    }
     let rejectedCandidate: readonly [number, number] | undefined;
     if (
       accepted &&

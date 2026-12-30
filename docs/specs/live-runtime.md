@@ -404,6 +404,16 @@ step ≥ 36. Otherwise continue fast with the post frame + drained live frames
   second `mismatch` vetoes to Slow gear). On 2-hop recentering, if Hop-2 snaps
   back near the coarse proposal (2-to-1 agreement against a Hop-1 outlier),
   Hop-2 is preferred over `recenter_keep_p1`.
+- When the measured native crop contains visually similar patterns around
+  both the coarse and refined clicks (local normalized cross-correlation),
+  use at most one remaining ROI hop to check a wider crop of that same frame.
+  This adds no capture or coordinate hints. The context point can corroborate
+  an existing candidate but cannot be dispatched. Keep the coarse proposal
+  only if both it and the context point are more than twice as far from the
+  native candidate as they are from each other, measured in source pixels.
+  An inconclusive or missing context result leaves the native refinement intact.
+  Explicit factual conflicts use the existing mismatch path. Skip this check
+  for drags and for recovery paths that already zoomed out.
 - Call Slow gear if any GUI action was executed in the task, escalate, fast gave
   up with `noop` or bare `done` on a direct request, any error, repeat/cycle,
   burst cap, or empty stop. Skip for overlay-only successful tasks and clean
