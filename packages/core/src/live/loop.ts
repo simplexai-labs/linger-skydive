@@ -327,6 +327,7 @@ interface FastStepOutcome {
   readonly deferredCount: number;
   readonly waitCount: number;
   readonly noopCount: number;
+  readonly pointMissing?: boolean;
   readonly parseErrorCount: number;
   readonly parseErrorSamples?: readonly string[];
   readonly sawDone: boolean;
@@ -3325,8 +3326,14 @@ export class LiveLoop {
         taskStartedAt,
         userText,
         attachFrames: pendingFrames,
+        // A standalone point prompt cannot carry history, instructions or display switching.
         allowPointGrounding:
-          turnIndex === 1 &&
+          appendOptions.tag === "first_task" &&
+          !this.#customInstructions &&
+          !this.#hasExplicitSystemPrompt &&
+          !executionFrame?.displays?.some(
+            (display) => display.display_id !== executionFrame.activeDisplayId,
+          ) &&
           !drainedNotes.length &&
           !activePlan &&
           !prevStale &&
@@ -4574,7 +4581,8 @@ export class LiveLoop {
         downscaledRatioForCurrent > DEFAULT_ROI_MIN_DOWNSCALE_RATIO &&
         this.#getMode() === "drive" &&
         isSingleTargetClickGoal(effectiveGoal, { allowDrag: true }) &&
-        isAbsentClaimText(fastReplyAndDoneText);
+        (stepRes.pointMissing === true ||
+          isAbsentClaimText(fastReplyAndDoneText));
       const prematureProgressDone =
         !cleanTerminalReply &&
         stepRes.sawDone &&
@@ -5577,7 +5585,7 @@ export class LiveLoop {
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
-    let pointCrop = false;
+    let usedPointPrompt = false;
     const pointGrounding =
       input.allowPointGrounding &&
       handle.kind === "task" &&
@@ -5594,8 +5602,8 @@ export class LiveLoop {
             goal: input.targetGoal,
             width: input.executionFrame.width,
             height: input.executionFrame.height,
-            onStructuredResponse: () => {
-              pointCrop = true;
+            onPromptSelected: (structured: boolean) => {
+              usedPointPrompt = structured;
             },
           }
         : undefined;
@@ -6073,7 +6081,7 @@ export class LiveLoop {
           : roiZoomUsedInStep
             ? "already_used"
             : conditionalRoiSkipReason({
-                pointCrop,
+                pointCrop: usedPointPrompt,
                 command: cmd,
                 frame: input.executionFrame,
                 hasHighConfidenceAxHit: axHit,
@@ -6115,7 +6123,7 @@ export class LiveLoop {
               input.executionFrame!,
               input.targetGoal,
               signal,
-              pointCrop,
+              usedPointPrompt,
             );
             roiZoomMs += Math.max(0, this.#clock() - roiStart);
             effectiveCmd = roiRefinement.command;
@@ -6123,7 +6131,8 @@ export class LiveLoop {
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
               (input.allowStage2NoopVeto === true ||
-                (pointCrop && roiRefinement.vetoedReason === "roi_mismatch")) &&
+                (usedPointPrompt &&
+                  roiRefinement.vetoedReason === "roi_mismatch")) &&
               !hasPriorGuiResult;
             this.#diagnostic?.("roi.choice", {
               step,
@@ -6804,7 +6813,7 @@ export class LiveLoop {
     if (!input.localCommand) {
       this.#ledger.recordUsage(usage);
       // A single-image point request did not send the full ledger.
-      if (!input.ephemeral && !pointCrop && usage) {
+      if (!input.ephemeral && !usedPointPrompt && usage) {
         this.#ledger.recordPromptCalibration(
           sentLedgerEstimate,
           sentLedgerEpoch,
@@ -7005,6 +7014,7 @@ export class LiveLoop {
       deferredCount,
       waitCount,
       noopCount,
+      ...(usedPointPrompt && noopCount > 0 ? { pointMissing: true } : {}),
       parseErrorCount,
       ...(parseErrorSamples.length > 0 ? { parseErrorSamples } : {}),
       sawDone,

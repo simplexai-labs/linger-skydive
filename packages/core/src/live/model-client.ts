@@ -1679,6 +1679,8 @@ export class LiveModelClient implements LiveModel {
               ? pointMessages(messages, point)
               : undefined;
           callState.point = grounding ? point : undefined;
+          // Select per attempt, including a retry with the full ledger after schema rejection.
+          point?.onPromptSelected?.(grounding !== undefined);
           let rawPoint = "";
           try {
             for await (const chunk of client.#streamEndpoint(
@@ -1723,7 +1725,6 @@ export class LiveModelClient implements LiveModel {
                   "MODEL_REQUEST_FAILED",
                   "Invalid or incomplete point response",
                 );
-              point.onStructuredResponse?.();
               yieldedAny = true;
               yield command + "\n";
               return;
