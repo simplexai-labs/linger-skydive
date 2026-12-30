@@ -613,6 +613,12 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
   };
 }
 
+const ADVERBIAL_COMMA_CLICK_RE =
+  /((?:^|[.!?]\s+)(?:in|on|at|under|above|below|beside|next\s+to|to\s+the\s+(?:left|right)\s+of|near|inside|within|from)\s+(?:(?!\b(?:open|click|select|type|press|scroll|drag|close|switch|navigate|find|look|go|wait)\b)[^,;:.!?])+),\s*(?=(?:click|double[\s-]?click|right[\s-]?click|tap)\b)/giu;
+
+const SPATIAL_BEFORE_AFTER_RE =
+  /\b(?:before|after)\s+(?=(?:"[^"]*"|'[^']*'|(?:the\s+)?(?:capital|lowercase|uppercase)\s+(?:"[^"]*"|'[^']*')|(?:the\s+)?(?:(?:first|second|third|last|next|previous|capital|lowercase|uppercase|left|right|top|bottom|white|black|red|blue|green|orange|yellow|gray|grey|small|big|large|text)\s+)?(?:text|word|letter|character|char|number|digit|symbol|period|dot|full\s+stop|comma|colon|semicolon|space|textbox|text\s*box|input|field|button|icon|arrow|plus\s+sign|minus\s+sign|checkbox|toggle|switch|tab|link|heading|title|label|cursor)\b)(?!\s+(?:is|are|was|were|has|have|had|will|would|can|could|appears?|opens?|closes?|loads?|finishes?|ends?|starts?|stops?|changes?|turns?|disappears?|shows?|hides?|pops?|completes?|updates?|saves?|submits?|exits?|runs?|plays?|reloads?|refreshes?|expires?|times\s+out|becomes?|gets?)\b))/giu;
+
 const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
@@ -1074,7 +1080,9 @@ export function isSingleTargetClickGoal(
     goal
       .split(/[\r\n:：]/u)
       .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
-    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
+    MULTI_STEP_WORKFLOW_RE.test(
+      goal.replace(/\s+/gu, " ").replace(ADVERBIAL_COMMA_CLICK_RE, "$1 "),
+    )
   )
     return false;
   if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
@@ -1082,7 +1090,7 @@ export function isSingleTargetClickGoal(
   }
   if (
     /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
-      goal,
+      goal.replace(SPATIAL_BEFORE_AFTER_RE, " "),
     )
   )
     return false;

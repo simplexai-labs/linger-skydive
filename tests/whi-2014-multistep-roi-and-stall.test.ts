@@ -163,6 +163,33 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
     );
     expect(isSingleTargetClickGoal("帮我点一下右上角设置图标")).toBe(true);
 
+    // Spatial/textual before/after modifiers and leading locative commas stay eligible.
+    for (const goal of [
+      'In the dropdown menu of characters in the top toolbar, click on the /sigma character under "Favorites"',
+      "On the right side of the screen, click on the purple icon above 'Gallery'.",
+      "In Visual Studio Code, click on 'Color Theme'.",
+      "Click the downward arrow after the textbox of Presets before the plus sign in the bottom-left window",
+      'Click the place right after "06:53:30" before the comma in the middle of the document',
+      'Click on the full stop "." after the text "Best viewed zoomed in" on the bottom of the figure',
+    ]) {
+      expect(isSingleTargetClickGoal(goal), goal).toBe(true);
+    }
+
+    // Temporal before/after clauses and chained comma actions remain excluded.
+    for (const goal of [
+      "Click Save after clicking File",
+      "Click Save before closing the window",
+      'Click Save after "Upload" finishes',
+      "Click the button before the dialog closes",
+      "Click Save after 5 seconds",
+      "Open Settings, click Bluetooth",
+      "In the dialog, open File, click Save",
+      "In the toolbar, click File, click Save",
+      "Click the icon after the page loads",
+    ]) {
+      expect(isSingleTargetClickGoal(goal), goal).toBe(false);
+    }
+
     // Multi-step / workflow / arithmetic goals MUST be rejected even on Step 1 (`hasPriorTaskActions = false`).
     for (const goal of [
       "计算 12×12",
