@@ -1055,9 +1055,14 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     }
   });
 
-  it.each([true, false])(
-    "bounds paired jumps with small on-screen motion (moving=%s)",
-    async (moving) => {
+  it.each([
+    ["d+w", true, 6],
+    ["d+w", false, 2],
+    ["d", true, 3],
+    ["d", false, 2],
+  ] as const)(
+    "bounds repeated platformer moves (%s, moving=%s)",
+    async (keys, moving, reviewAt) => {
       const clock = new FakeClock();
       let seq = 1;
       const next = () => {
@@ -1072,7 +1077,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
           async *streamFast(messages) {
             turns++;
             attached.push(countMsgImages(messages));
-            yield "hold_key d+w 650\n";
+            yield `hold_key ${keys} 650\n`;
           },
           async completeSlow() {
             return {
@@ -1105,7 +1110,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
       });
       try {
         await loop.submitTask("Play a WASD platformer");
-        expect(turns).toBe(moving ? 6 : 2);
+        expect(turns).toBe(reviewAt);
         if (moving) expect(Math.max(...attached)).toBeLessThanOrEqual(4);
       } finally {
         await loop.close();

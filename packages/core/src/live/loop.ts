@@ -3920,6 +3920,11 @@ export class LiveLoop {
           ? movementKey(lastGui.command, effectiveGoal)
           : undefined;
       const pairedMovement = movement?.includes("+") === true;
+      const timedGameMove =
+        pairedMovement ||
+        (movement !== undefined &&
+          lastGui?.command.verb === "hold_key" &&
+          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal));
       const boardTap =
         guiResults.length === 1 &&
         lastGui?.ok &&
@@ -4284,7 +4289,7 @@ export class LiveLoop {
           // its width without triggering the global live-frame threshold.
           if (
             actionLumaDiff !== undefined &&
-            actionLumaDiff >= (pairedMovement ? 0.001 : 0.012)
+            actionLumaDiff >= (timedGameMove ? 0.001 : 0.012)
           ) {
             screenMovedDuringAction = true;
           }
@@ -4716,11 +4721,13 @@ export class LiveLoop {
       const heldWithActiveChange =
         this.#executor.isMouseHeld === true &&
         (hasActiveMotionAtLatest || screenMovedDuringAction);
-      const realtimeStreamActive =
+      // A run and jump can return to the starting view on respawn. Keep
+      // evidence of movement throughout the burst, including the run-up.
+      const activeVisualMotion =
         hasActiveMotionAtLatest ||
-        (pairedMovement && screenMovedDuringAction) ||
-        liveAudioStreamActive ||
+        (timedGameMove && screenMovedDuringAction) ||
         heldWithActiveChange;
+      const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
       const repeatedRoute = direction !== undefined && cyclePeriod === 4;
       const canSuppressCycle =
@@ -4798,9 +4805,7 @@ export class LiveLoop {
       }
       if (realtimeStreamActive) {
         consecutiveStaticNoProgressGuiSteps = 0;
-        if (hasActiveMotionAtLatest || heldWithActiveChange) {
-          burstHadActiveMotion = true;
-        }
+        if (activeVisualMotion) burstHadActiveMotion = true;
       }
       const staticNoProgressReached =
         !realtimeStreamActive &&
