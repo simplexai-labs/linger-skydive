@@ -373,7 +373,7 @@ describe("Slow plan handoff", () => {
       const metrics = new FakeMetrics();
       const rejected = "recall_history last 13m";
       const initial = "recall_history last 1m";
-      const followUp = 'say "Please clarify."';
+      const followUp = 'ask "Please clarify."';
       const executed = scenario === "accepted" || scenario === "capped";
       const paused = scenario === "paused";
       const loop = new LiveLoop({
@@ -410,7 +410,7 @@ describe("Slow plan handoff", () => {
       });
       model.enqueueFast(
         ['escalate "check the report"\n'],
-        [followUp + '\ndone "asked"\n'],
+        [followUp + "\n"],
       );
       // A committed, unchanged proposal must keep its original wire text.
       const tool = decision(initial, true);
@@ -1666,7 +1666,7 @@ describe("LiveLoop & SlowGear", () => {
     });
     try {
       for (let i = 1; i <= 13; i += 1) {
-        model.enqueueFast(['say "OK"\ndone "answered"\n']);
+        model.enqueueFast(['answer "OK"\n']);
         const task = await loop.submitTask(`Inspect screen ${String(i)}`);
         expect(task.status).toBe("completed");
         expect(loop.ledger.stats().attachedImages).toBe(i <= 12 ? i : 4);
@@ -2026,8 +2026,8 @@ describe("LiveLoop & SlowGear", () => {
       sleep: fastSleep(clock),
     });
 
-    // 1. Pure Q&A: `say` + `done` -> Slow NOT called.
-    model.enqueueFast(['say "The temperature is 22C"\ndone "answered"\n']);
+    // 1. Pure Q&A: `answer` -> Slow NOT called.
+    model.enqueueFast(['answer "The temperature is 22C"\n']);
     const qaRes = await loop.submitTask("What temperature is shown?");
     expect(qaRes.status).toBe("completed");
     expect(model.slowRequests).toHaveLength(0);
@@ -2113,7 +2113,7 @@ describe("LiveLoop & SlowGear", () => {
       });
 
       // Seed history with an earlier turn.
-      model.enqueueFast(['say "Deployment ticket DEPLOY-42"\ndone "noted"\n']);
+      model.enqueueFast(['answer "Deployment ticket DEPLOY-42"\n']);
       await loop.submitTask("Read the ticket ID");
       clock.advance(15_000);
 
@@ -2304,7 +2304,7 @@ describe("LiveLoop & SlowGear", () => {
     ).toBe(true);
 
     // 3. Interruptible `wait` woken by pushed live motion frames (sampled <= 5).
-    model.enqueueFast(["wait 2000\n"], ['say "Animation done"\ndone "ok"\n']);
+    model.enqueueFast(["wait 2000\n"], ['answer "Animation done"\n']);
     // Use real short sleep for the wait test so pushLive wakes an active wait.
     const realLoop = new LiveLoop({
       model,
@@ -2341,7 +2341,7 @@ describe("LiveLoop & SlowGear", () => {
     const secureFrames = new FakeFrameSource(secureClock, secureFrame);
     secureFrames.capture = async () => secureFrame;
     const secureModel = new FakeModel();
-    secureModel.enqueueFast(['say "Secure field active"\ndone "ok"\n']);
+    secureModel.enqueueFast(['answer "Secure field active"\n']);
     const secureLoop = new LiveLoop({
       model: secureModel,
       executor: new FakeExecutor(secureClock),

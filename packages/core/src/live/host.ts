@@ -589,6 +589,9 @@ function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
       category = "guide";
       break;
     case "say":
+    case "answer":
+    case "ask":
+    case "refuse":
       verb = "say";
       category = "meta";
       text = String(cmd.args.text ?? "");
@@ -3494,7 +3497,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#server.isClientConnected &&
         cmd.verb !== "open_app" &&
         cmd.verb !== "open_url" &&
-        cmd.verb !== "say" &&
+        cmd.kind !== "reply" &&
         cmd.verb !== "clear"
       ) {
         const deadline = Date.now() + 1_500;
@@ -5602,7 +5605,7 @@ export class LiveSkydiveHost extends EventEmitter {
       execute: (cmd): Promise<LiveActionResult> => {
         recorded.push(cmd.raw);
         if (
-          cmd.verb === "say" &&
+          cmd.kind === "reply" &&
           !options.silent &&
           !this.isRunning &&
           typeof cmd.args.text === "string"
@@ -6673,8 +6676,19 @@ export class LiveSkydiveHost extends EventEmitter {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
             const cmd = event.result.command;
-            if (cmd.verb === "say" && typeof cmd.args.text === "string") {
+            if (cmd.kind === "reply" && typeof cmd.args.text === "string") {
               col.replies.push(cmd.args.text);
+              if (
+                event.result.ok &&
+                (cmd.verb === "answer" ||
+                  cmd.verb === "ask" ||
+                  cmd.verb === "refuse") &&
+                cmd.args.text.trim().length > 0
+              ) {
+                col.doneSummary = cmd.args.text.trim();
+                col.doneStep = col.stepCount + 1;
+                delete col.supersededDone;
+              }
             }
             const isPreempted =
               typeof event.result.error === "string" &&
@@ -9485,7 +9499,11 @@ export class LiveSkydiveHost extends EventEmitter {
     cancelledReason?: string,
   ): void {
     const replies = [...collector.replies];
-    if (collector.doneSummary && collector.doneSummary !== "Done") {
+    if (
+      collector.doneSummary &&
+      collector.doneSummary !== "Done" &&
+      replies.at(-1) !== collector.doneSummary
+    ) {
       replies.push(collector.doneSummary);
     }
     const executedCommands = collector.records

@@ -619,7 +619,7 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
           const line =
             callCount === 1
               ? "wait 2000\n"
-              : 'say "motion seen"\ndone "observed"\n';
+              : 'answer "motion seen"\n';
           res.write(
             `data: ${JSON.stringify({ choices: [{ delta: { content: line } }] })}\n\n`,
           );

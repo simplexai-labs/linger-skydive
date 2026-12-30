@@ -557,7 +557,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
           yield "wait 1000\n";
           return;
         }
-        yield 'say "saw event"\ndone "ok"\n';
+        yield 'answer "saw event"\n';
       },
       async completeSlow(): Promise<LiveSlowCompletion> {
         return {

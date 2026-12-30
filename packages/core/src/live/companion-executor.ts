@@ -6158,7 +6158,7 @@ export class CompanionExecutor implements LiveExecutor {
           verb:
             cmd.kind === "overlay"
               ? "ink"
-              : cmd.verb === "say"
+              : cmd.kind === "reply"
                 ? "say"
                 : "note",
           category:

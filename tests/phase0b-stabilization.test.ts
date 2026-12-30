@@ -516,10 +516,10 @@ describe("Phase 0B M0B-1 Stabilization", () => {
 
           const content =
             chatCall === 1
-              ? 'say "step1"\ndone "step1"\n'
+              ? 'answer "step1"\n'
               : chatCall === 2
-                ? 'say "step2"\ndone "step2"\n'
-                : 'say "recovered"\ndone "recovered"\n';
+                ? 'answer "step2"\n'
+                : 'answer "recovered"\n';
           res.writeHead(200, { "content-type": "text/event-stream" });
           res.write(
             `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
