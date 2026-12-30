@@ -30,6 +30,7 @@ export interface BenchCliOptions {
   readonly compareTag: string;
   readonly skipMissingDatasets: boolean;
   readonly force: boolean;
+  readonly ax: "on" | "off";
   readonly trace: boolean;
   readonly dryRun: boolean;
   readonly coreDist: string;

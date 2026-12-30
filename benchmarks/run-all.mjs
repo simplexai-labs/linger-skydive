@@ -13,6 +13,7 @@
  * with exact Wilson 95% CIs and optional paired McNemar p-values.
  */
 
+import { parseAx, axPolicy } from "./shared/chromium-ax.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -81,6 +82,7 @@ Options:
   --skip-missing-datasets       Skip suites whose external datasets are not present instead of failing
   --force                       Re-run suites even when output JSON already exists
   --dry-run                     Resolve config/paths and print execution plan without running
+  --ax <on|off>                 Chromium AX on interactive suites (default: on)
   --trace                       Write a private per-attempt trace alongside the JSON report
   -h, --help                    Show this help
 `);
@@ -116,6 +118,7 @@ export function parseBenchArgs(argv, env = process.env) {
     force: false,
     dryRun: false,
     coreDist: env.CORE_DIST?.trim() || DEFAULT_CORE_DIST,
+    ax: "on",
     trace: false,
     help: false,
   };
@@ -139,6 +142,10 @@ export function parseBenchArgs(argv, env = process.env) {
     const arg = argv[i];
     if (arg === "--") continue;
     switch (arg) {
+      case "--ax":
+        opts.ax = parseAx(requireVal(arg, i));
+        i += 1;
+        break;
       case "--trace":
         opts.trace = true;
         break;
@@ -385,11 +392,22 @@ function extractReportModel(report) {
   return "";
 }
 
-function assertReportMatches(filePath, expectedModel, profile) {
+function assertReportMatches(
+  { outFile: filePath, axPolicy: expectedAx },
+  expectedModel,
+  profile,
+) {
   const existing = readJsonIfExists(filePath);
   if (!matchesPromptProfile(existing, profile)) {
     throw new Error(
       "Missing or mismatched desktop prompt profile in " +
+        filePath +
+        ". Use a distinct --tag or pass --force to overwrite.",
+    );
+  }
+  if (expectedAx && existing.axPolicy !== expectedAx) {
+    throw new Error(
+      "Missing or mismatched AX policy in " +
         filePath +
         ". Use a distinct --tag or pass --force to overwrite.",
     );
@@ -453,6 +471,15 @@ export function formatSummaryMarkdown(summary) {
   return lines.join("\n");
 }
 
+function webAxTelemetry(report) {
+  if (report.axPolicy === "off") return "AX=off";
+  const tasks = report.tasks.filter((t) => t.ax?.accepted > 0).length;
+  const bound = report.tasks.reduce((n, t) => n + (t.ax?.bound ?? 0), 0);
+  const rejected = report.tasks.reduce((n, t) => n + (t.ax?.rejected ?? 0), 0);
+  const failures = report.tasks.reduce((n, t) => n + (t.ax?.failures ?? 0), 0);
+  return `AX=${report.axPolicy}, tables in ${tasks}/${report.tasks.length} tasks, bound=${bound}, rejected=${rejected}, scan errors=${failures}`;
+}
+
 function summarizeResults(opts, endpoint, outFiles, profile) {
   const selected = new Set(opts.suites);
   const cb = selected.has("capbench")
@@ -492,6 +519,8 @@ function summarizeResults(opts, endpoint, outFiles, profile) {
     if (!ref || !cur) return "—";
     if (!matchesPromptProfile(ref, profile))
       return "Skipped (different or unknown prompt)";
+    if (type !== "grounding" && ref.axPolicy !== cur.axPolicy)
+      return "Skipped (different or unknown AX policy)";
     const m = pairedMcNemarExact(
       buildRecordMap(ref, type),
       buildRecordMap(cur, type),
@@ -509,7 +538,7 @@ function summarizeResults(opts, endpoint, outFiles, profile) {
       suite: "SkydiveCapBench v0.1 (17)",
       score: `${cb.overall_passed}/${cb.overall_total} (${cb.overall_pct}%)`,
       ci: `[${ci[0]}, ${ci[1]}]`,
-      telemetry: `P50=${cb.step_p50_ms}ms, multi_step=${cb.multi_step_wall_mean_s}s, parse=${cb.total_parse_errors}`,
+      telemetry: `${webAxTelemetry(cb)}, P50=${cb.step_p50_ms}ms, multi_step=${cb.multi_step_wall_mean_s}s, parse=${cb.total_parse_errors}`,
       mcnemar: fmtMc(cmpCb, cb, "capbench"),
     });
   }
@@ -561,7 +590,7 @@ function summarizeResults(opts, endpoint, outFiles, profile) {
       suite: `Skydive-Arena (${s.totalTasks || 13}, ${opts.arenaLang}, ${opts.arenaMaxSteps}-step)`,
       score: `${Number((s.avgScore || 0).toFixed(1))} / 1000 (${s.passedTasks}/${s.totalTasks})`,
       ci: `[${ci[0]}, ${ci[1]}]`,
-      telemetry: `Cache=${cachePct}%, Parse=${s.totalParseErrors}, Slow=${s.totalSlowGearCalls}, TTFT=${ttftText}, Dur=${durText}`,
+      telemetry: `${webAxTelemetry(ar)}, Cache=${cachePct}%, Parse=${s.totalParseErrors}, Slow=${s.totalSlowGearCalls}, TTFT=${ttftText}, Dur=${durText}`,
       mcnemar: fmtMc(cmpAr, ar, "arena"),
     });
   }
@@ -784,6 +813,11 @@ async function main() {
     }
   }
 
+  for (const step of plan) {
+    if (step.suite === "capbench" || step.suite === "arena") {
+      step.args.push("--ax", opts.ax);
+    }
+  }
   if (opts.trace) for (const step of plan) step.args.push("--trace");
 
   console.log(
@@ -831,10 +865,18 @@ async function main() {
   }
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
   const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
+  for (const step of plan) {
+    if (step.suite === "capbench" || step.suite === "arena")
+      step.axPolicy = axPolicy(
+        opts.ax,
+        opts.targetOs,
+        core.resolveLiveParams(),
+      );
+  }
   if (!opts.force) {
     for (const step of plan) {
       if (existsSync(step.outFile))
-        assertReportMatches(step.outFile, endpoint.model, profile);
+        assertReportMatches(step, endpoint.model, profile);
     }
   }
   mkdirSync(outDir, { recursive: true });
@@ -849,7 +891,7 @@ async function main() {
       continue;
     }
     runNodeChild(step.script, step.args, childEnv);
-    assertReportMatches(step.outFile, endpoint.model, profile);
+    assertReportMatches(step, endpoint.model, profile);
   }
 
   const summary = summarizeResults(
