@@ -49,6 +49,7 @@ import {
   computeRoi512Plan,
   cropJpegRegion,
   DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
+  DEFAULT_4K_ROI_RECENTER_MAX_DRIFT,
   DEFAULT_ROI_MIN_DOWNSCALE_RATIO,
   detectTargetPatchSwap,
   downscaleJpegWithDimensions,
@@ -7595,13 +7596,14 @@ export class LiveLoop {
       candX: number,
       candY: number,
       refCropSize: number,
+      maxDriftRatio = DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
     ): boolean => {
       const candSrc = toSrcPx(candX, candY);
       const dist = Math.hypot(
         candSrc[0] - coarseSrc[0],
         candSrc[1] - coarseSrc[1],
       );
-      return dist <= refCropSize * DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE;
+      return dist <= refCropSize * maxDriftRatio;
     };
     let totalBudgetExceeded = false;
     let hops = 0;
@@ -7790,12 +7792,19 @@ export class LiveLoop {
         } else {
           c2 = hop2.consistency.centerConsistencyNorm;
           if (
-            (c2 <= profile.tauRecenter || c2 < c1 - 0.02) &&
-            withinTotalDrift(
-              hop2.consistency.x,
-              hop2.consistency.y,
-              profile.initialCropSize,
-            )
+            (c2 <= profile.tauRecenter &&
+              withinTotalDrift(
+                hop2.consistency.x,
+                hop2.consistency.y,
+                profile.initialCropSize,
+                DEFAULT_4K_ROI_RECENTER_MAX_DRIFT,
+              )) ||
+            (c2 < c1 - 0.02 &&
+              withinTotalDrift(
+                hop2.consistency.x,
+                hop2.consistency.y,
+                profile.initialCropSize,
+              ))
           ) {
             finalX = hop2.consistency.x;
             finalY = hop2.consistency.y;

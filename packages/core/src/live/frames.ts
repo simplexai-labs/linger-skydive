@@ -573,6 +573,7 @@ export const DEFAULT_ROI_CONSISTENCY_AGREE = 0.18;
 export const DEFAULT_ROI_CONSISTENCY_RECENTER = 0.25;
 export const DEFAULT_ROI_MAX_HOPS = 3;
 export const DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE = 0.45;
+export const DEFAULT_4K_ROI_RECENTER_MAX_DRIFT = 0.75;
 
 export interface RoiZoomProfile {
   readonly initialCropSize: number;
