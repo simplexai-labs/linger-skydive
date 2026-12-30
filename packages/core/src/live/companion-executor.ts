@@ -12,7 +12,6 @@
  */
 
 import { DemandAxCoordinator } from "./demand-ax.js";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   activeImageHeight,
@@ -66,6 +65,10 @@ import {
 } from "./exact-control.js";
 import { parseLiveCommand } from "./grammar.js";
 import {
+  BackgroundTargets,
+  type BackgroundTarget,
+} from "./background-target.js";
+import {
   explicitScrollDirection,
   planExplicitScroll,
   sameScrollSurface,
@@ -81,59 +84,19 @@ import type {
   ObservationEvent,
 } from "./types.js";
 
-/**
- * Common Chinese/English macOS application aliases -> macOS `.app` bundle names.
- */
-export const MAC_APP_ALIASES: Readonly<Record<string, string>> = Object.freeze({
-  微信: "WeChat",
-  wechat: "WeChat",
-  浏览器: "Google Chrome",
-  谷歌浏览器: "Google Chrome",
-  chrome: "Google Chrome",
-  "google chrome": "Google Chrome",
-  safari: "Safari",
-  safari浏览器: "Safari",
-  访达: "Finder",
-  finder: "Finder",
-  终端: "Terminal",
-  terminal: "Terminal",
-  备忘录: "Notes",
-  notes: "Notes",
-  系统设置: "System Settings",
-  设置: "System Settings",
-  settings: "System Settings",
-  "system settings": "System Settings",
-  "system preferences": "System Settings",
-  计算器: "Calculator",
-  calculator: "Calculator",
-  日历: "Calendar",
-  calendar: "Calendar",
-  邮件: "Mail",
-  mail: "Mail",
-  音乐: "Music",
-  网易云音乐: "NeteaseMusic",
-  飞书: "Lark",
-  lark: "Lark",
-  feishu: "Lark",
-  钉钉: "DingTalk",
-  vscode: "Visual Studio Code",
-  "vs code": "Visual Studio Code",
-  code: "Visual Studio Code",
-  预览: "Preview",
-  preview: "Preview",
-  活动监视器: "Activity Monitor",
-  信息: "Messages",
-  messages: "Messages",
-  wps: "wpsoffice",
-  "wps office": "wpsoffice",
-  wpsoffice: "wpsoffice",
-  powerpoint: "wpsoffice",
-  ppt: "wpsoffice",
-  无边记: "Freeform",
-  freeform: "Freeform",
-  画板: "Freeform",
-  白板: "Freeform",
-});
+import {
+  resolveMacAppName,
+  resolveWindowsAppName,
+  verifyOpenArrival,
+  isOpen,
+  normalizedHttpUrl,
+} from "./open-target.js";
+export {
+  MAC_APP_ALIASES,
+  WINDOWS_APP_ALIASES,
+  resolveMacAppName,
+  resolveWindowsAppName,
+} from "./open-target.js";
 
 const PROTECTED_MAC_OPEN_NAMES = new Set([
   "keychain",
@@ -157,106 +120,6 @@ const PROTECTED_MAC_OPEN_NAMES = new Set([
   "dashlane",
 ]);
 
-export const WINDOWS_APP_ALIASES: Readonly<Record<string, string>> =
-  Object.freeze({
-    calc: "Calculator",
-    calculator: "Calculator",
-    计算器: "Calculator",
-    notepad: "Notepad",
-    记事本: "Notepad",
-    备忘录: "Notepad",
-    notes: "Notepad",
-    mspaint: "Paint",
-    paint: "Paint",
-    "ms paint": "Paint",
-    画图: "Paint",
-    画板: "Paint",
-    白板: "Paint",
-    explorer: "Explorer",
-    "file explorer": "Explorer",
-    "windows explorer": "Explorer",
-    文件资源管理器: "Explorer",
-    资源管理器: "Explorer",
-    访达: "Explorer",
-    finder: "Explorer",
-    chrome: "Google Chrome",
-    "google chrome": "Google Chrome",
-    谷歌浏览器: "Google Chrome",
-    浏览器: "Google Chrome",
-    browser: "Google Chrome",
-    msedge: "Microsoft Edge",
-    edge: "Microsoft Edge",
-    "microsoft edge": "Microsoft Edge",
-    code: "Visual Studio Code",
-    vscode: "Visual Studio Code",
-    "vs code": "Visual Studio Code",
-    "visual studio code": "Visual Studio Code",
-    wt: "Windows Terminal",
-    "windows terminal": "Windows Terminal",
-    终端: "Windows Terminal",
-    terminal: "Windows Terminal",
-    微信: "WeChat",
-    wechat: "WeChat",
-    飞书: "Lark",
-    lark: "Lark",
-    feishu: "Feishu",
-    钉钉: "DingTalk",
-    dingtalk: "DingTalk",
-    slack: "Slack",
-    spotify: "Spotify",
-    notion: "Notion",
-    outlook: "Outlook",
-    olk: "Outlook",
-    mail: "Outlook",
-    邮件: "Outlook",
-    calendar: "Outlook",
-    日历: "Outlook",
-    settings: "Settings",
-    "windows settings": "Settings",
-    "system settings": "Settings",
-    "system preferences": "Settings",
-    系统设置: "Settings",
-    系统偏好设置: "Settings",
-    设置: "Settings",
-    control: "Control Panel",
-    "control panel": "Control Panel",
-    控制面板: "Control Panel",
-  });
-
-export function resolveWindowsAppName(rawName: string): string {
-  const trimmed = rawName.trim();
-  if (!trimmed) return trimmed;
-  const collapsed = trimmed.replace(/\s+/gu, " ");
-  const lower = collapsed.toLowerCase();
-  const direct = WINDOWS_APP_ALIASES[collapsed] ?? WINDOWS_APP_ALIASES[lower];
-  if (direct) return direct;
-  const noSuffix = collapsed.replace(/\.(?:exe|app)$/i, "").trim();
-  const lowerNoSuffix = noSuffix.toLowerCase();
-  const mapped =
-    WINDOWS_APP_ALIASES[noSuffix] ?? WINDOWS_APP_ALIASES[lowerNoSuffix];
-  if (mapped) return mapped;
-  if (
-    /\.(?:exe|app)$/i.test(collapsed) &&
-    !/[/\\:]/.test(collapsed) &&
-    noSuffix.length > 0
-  ) {
-    return noSuffix;
-  }
-  return trimmed;
-}
-
-export function resolveMacAppName(rawName: string): string {
-  const trimmed = rawName.trim();
-  if (!trimmed) return trimmed;
-  const direct =
-    MAC_APP_ALIASES[trimmed] ?? MAC_APP_ALIASES[trimmed.toLowerCase()];
-  if (direct) return direct;
-  const noSuffix = trimmed.replace(/\.app$/i, "").trim();
-  const mapped =
-    MAC_APP_ALIASES[noSuffix] ?? MAC_APP_ALIASES[noSuffix.toLowerCase()];
-  return mapped ?? trimmed;
-}
-
 function isProtectedMacOpenTarget(rawName: string): boolean {
   const lower = rawName
     .trim()
@@ -265,41 +128,6 @@ function isProtectedMacOpenTarget(rawName: string): boolean {
   if (PROTECTED_MAC_OPEN_NAMES.has(lower)) return true;
   if (isProtectedBundleId(rawName.trim())) return true;
   return false;
-}
-
-function execFileAsync(
-  file: string,
-  args: readonly string[],
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<{ readonly ok: boolean; readonly stderr: string }> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve({ ok: false, stderr: "aborted" });
-      return;
-    }
-    const child = execFile(
-      file,
-      [...args],
-      { timeout: timeoutMs },
-      (err, _stdout, stderr) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve({
-          ok: err === null,
-          stderr: typeof stderr === "string" ? stderr.trim() : "",
-        });
-      },
-    );
-    const onAbort = (): void => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      resolve({ ok: false, stderr: "aborted" });
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
@@ -385,7 +213,7 @@ function extractGoalCjkTargetTokens(goal: string): readonly string[] {
 
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
 const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 650;
-const DEFAULT_POST_OPEN_META_WAIT_MS = 350;
+const DEFAULT_POST_OPEN_META_WAIT_MS = 1_000;
 const DEFAULT_POST_OPEN_AX_ALIGN_WAIT_MS = 40;
 const HOLD_KEY_MIN_MS = 50;
 const HOLD_KEY_MAX_MS = 10_000;
@@ -478,6 +306,8 @@ export interface CompanionExecutorOptions {
   readonly onAxObservation?: (
     event: Extract<ObservationEvent, `ax${string}`>,
   ) => void;
+  readonly hasCapability?: (name: string) => boolean;
+  readonly executionGate?: import("./types.js").ExecutionGate;
   /** Ephemeral evidence for progress replies. Never added to the action ledger. */
   readonly onVoiceReceipt?: (
     command: LiveCommand,
@@ -509,12 +339,7 @@ export interface CompanionExecutorOptions {
   readonly postOpenFreshMetaTimeoutMs?: number;
   readonly isSecureInputActive?: () => boolean;
   readonly isScreenCaptureAvailable?: () => boolean;
-  /**
-   * When true on macOS, executes `open_app` / `open_url` directly on the Host
-   * via `open -a` + AppleScript activation, bypassing companion speech-hold /
-   * ownsKeyboard / Accessibility gates while still enforcing protected-app
-   * checks, updating the status label, and waiting for a fresh post-open frame.
-   */
+  /** @deprecated Open actions now require the same verified companion route. */
   readonly enableHostDirectOpen?: boolean;
   readonly onRequestWakeCapture?: (reason: string) => void;
   /**
@@ -567,6 +392,7 @@ interface FreshMetaWaiter {
   readonly prevGen: number;
   readonly prevMono: number | undefined;
   readonly requiredDisplayId?: number;
+  readonly minPairedSeq?: number;
   readonly resolve: (fresh: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
@@ -588,6 +414,7 @@ interface FreshAxWaiter {
 }
 
 interface PendingConfirmWaiter {
+  readonly isTargetCurrent?: () => boolean;
   readonly confirmId: string;
   readonly cmdId: string;
   readonly checkId: string;
@@ -1116,6 +943,8 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #safetyGate: SafetyGate;
   readonly #confirmCountdownSeconds: number;
   readonly #supportsCompanionConfirm: () => boolean;
+  readonly #hasCapability: (name: string) => boolean;
+  readonly #backgroundTargets = new BackgroundTargets();
   readonly #onConfirmRequested:
     | ((request: ConfirmRequestData) => void)
     | undefined;
@@ -1138,7 +967,6 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #postOpenFreshMetaTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
   readonly #isScreenCaptureAvailable: (() => boolean) | undefined;
-  readonly #enableHostDirectOpen: boolean;
   readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
   readonly #onBeforePhysicalInput:
     | CompanionExecutorOptions["onBeforePhysicalInput"]
@@ -1163,9 +991,14 @@ export class CompanionExecutor implements LiveExecutor {
     | undefined;
   readonly #logger: SkydiveLogger;
   readonly #clock: LiveClock;
+  readonly #gate?: import("./types.js").ExecutionGate;
   readonly #randomId: () => string;
 
   #latestMeta: MediaFrameMetaData | undefined;
+  #pairedMeta: MediaFrameMetaData | undefined;
+  // One exact paired launch frame survives ordinary frames on this surface.
+  #launchMeta: MediaFrameMetaData | undefined;
+  #currentPageCommand: string | undefined;
   #latestAx: AxElementsData | undefined;
   readonly #onDemandAx: () => boolean;
   readonly #onAxObservation: CompanionExecutorOptions["onAxObservation"];
@@ -1198,11 +1031,17 @@ export class CompanionExecutor implements LiveExecutor {
   #secureInputFlag = false;
 
   #taskActive = false;
+  #releasePending = false;
+  #inputMode?: "drive" | "background";
+  #releaseInFlight?: Promise<void>;
   #taskSurfaceRefreshedCaptureMs: number | undefined;
   #displayLocked = false;
   #lockedDisplayId: number | undefined;
   #switchingDisplayToId: number | undefined;
   #suppressedDisplayMismatchSeq: number | undefined;
+  // Unlike the task's display lock, launch evidence must not survive a round
+  // trip to a different window, a different display, or a capture reset.
+  #openSurfaceSince: number | undefined;
   #lastSecondaryPeekMeta: MediaFrameMetaData | undefined;
   #taskLease: DesktopActuatorLease | undefined;
   #lastLeaseRefreshClockMs = 0;
@@ -1222,7 +1061,11 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
   readonly #unsettledByCmdId = new Map<
     string,
-    { readonly sessionId: string; readonly releaseInput: () => void }
+    {
+      readonly sessionId: string;
+      readonly releaseInput: () => void;
+      readonly holdsInput: boolean;
+    }
   >();
 
   constructor(options: CompanionExecutorOptions) {
@@ -1243,6 +1086,7 @@ export class CompanionExecutor implements LiveExecutor {
     );
     this.#supportsCompanionConfirm =
       options.supportsCompanionConfirm ?? (() => false);
+    this.#hasCapability = options.hasCapability ?? (() => false);
     this.#onConfirmRequested = options.onConfirmRequested;
     this.#onConfirmResolved = options.onConfirmResolved;
     this.#onExternalConfirmRequest = options.onExternalConfirmRequest;
@@ -1272,7 +1116,6 @@ export class CompanionExecutor implements LiveExecutor {
       options.postOpenFreshMetaTimeoutMs ?? DEFAULT_POST_OPEN_META_WAIT_MS;
     this.#isExternalSecureInput = options.isSecureInputActive;
     this.#isScreenCaptureAvailable = options.isScreenCaptureAvailable;
-    this.#enableHostDirectOpen = options.enableHostDirectOpen ?? false;
     this.#onRequestWakeCapture = options.onRequestWakeCapture;
     this.#onBeforePhysicalInput = options.onBeforePhysicalInput;
     this.#onBeforeDispatch = options.onBeforeDispatch;
@@ -1285,6 +1128,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#onAxObservation = options.onAxObservation;
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.clock ?? Date.now;
+    this.#gate = options.executionGate;
     this.#randomId = options.randomId ?? randomUUID;
   }
 
@@ -1502,6 +1346,29 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#latestMeta;
   }
 
+  isOpenCurrent(proof: NonNullable<LiveActionResult["openProof"]>): boolean {
+    const meta = this.#latestMeta;
+    if (
+      !this.#transport.isClientConnected ||
+      !meta ||
+      this.#isSecureInputActive() ||
+      this.#openSurfaceSince === undefined ||
+      proof.frameSeq < this.#openSurfaceSince ||
+      meta.capture_pid !== proof.pid ||
+      meta.capture_window_id !== proof.windowId ||
+      !meta.capture_bundle_id ||
+      meta.capture_bundle_id !== meta.frontmost_bundle_id ||
+      meta.seq < proof.frameSeq
+    )
+      return false;
+    if (proof.kind === "app") return true;
+    return (
+      this.#launchMeta?.seq === proof.frameSeq &&
+      this.#launchMeta.verification_cmd_id === proof.commandId &&
+      this.#currentPageCommand === proof.commandId
+    );
+  }
+
   get latestAxElements(): AxElementsData | undefined {
     return this.#latestAx;
   }
@@ -1520,6 +1387,33 @@ export class CompanionExecutor implements LiveExecutor {
 
   get hasHeldInput(): boolean {
     return this.#mouseHeld || this.#anyHeldDuringTask;
+  }
+
+  get needsInputCleanup(): boolean {
+    return (
+      this.#releasePending ||
+      this.hasHeldInput ||
+      this.hasActiveHeldInput ||
+      this.hasUnsettledInput() ||
+      this.inFlightReceiptCount > 0
+    );
+  }
+
+  get hasUnverifiedRelease(): boolean {
+    return this.#releasePending && !this.#releaseInFlight;
+  }
+
+  get #inputCleanupError(): string | undefined {
+    if (!this.#releasePending) return;
+    return this.#releaseInFlight
+      ? "input_cleanup_pending"
+      : "input_cleanup_unverified";
+  }
+
+  confirmNativeCleanup(): void {
+    this.#releasePending = false;
+    this.#inputMode = undefined;
+    this.#settleAllInputs();
   }
 
   get hasActiveHeldInput(): boolean {
@@ -1553,24 +1447,27 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   createInputRecoveryConfirm(sessionId: string): (() => boolean) | undefined {
-    const pending = this.#unsettledInputsBySession.get(sessionId);
-    if (!pending || pending.size === 0) {
-      return undefined;
-    }
+    const current = this.#unsettledInputsBySession.get(sessionId);
+    if (!current?.size) return;
+    // A late release or process-exit proof may cover only the reservations
+    // captured before requesting it, even if the session ID is reused.
+    const pending = new Set(current);
     return () => {
+      if (this.#unsettledInputsBySession.get(sessionId) !== current)
+        return false;
       for (const [cmdId, entry] of this.#unsettledByCmdId) {
-        if (entry.sessionId === sessionId) {
+        if (pending.has(entry.releaseInput)) {
           this.#unsettledByCmdId.delete(cmdId);
         }
       }
-      const current = this.#unsettledInputsBySession.get(sessionId);
-      if (current) {
-        this.#unsettledInputsBySession.delete(sessionId);
-        for (const release of current) {
-          release();
-        }
+      let recovered = false;
+      for (const release of pending) {
+        if (!current.delete(release)) continue;
+        release();
+        recovered = true;
       }
-      return true;
+      if (!current.size) this.#unsettledInputsBySession.delete(sessionId);
+      return recovered;
     };
   }
 
@@ -1579,7 +1476,13 @@ export class CompanionExecutor implements LiveExecutor {
     this.#cancelPendingConfirm("shutdown");
     this.#flushAllReceipts("shutdown");
     this.#flushAllMetaAndAxWaiters();
-    this.#settleAllInputs();
+    // Shutdown is not evidence that an injected key or button is up. The
+    // next host can request an independent native idle check on this manager.
+    this.#inputMode = undefined;
+    this.#unsettledByCmdId.clear();
+    for (const inputs of this.#unsettledInputsBySession.values()) {
+      for (const release of inputs) this.#leaseManager.orphanInput(release);
+    }
     this.#heldModifiers.clear();
     this.#activeHeldKeys.clear();
     this.#releaseTaskLease("shutdown");
@@ -1598,6 +1501,21 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
+    if (
+      !meta.peek_static &&
+      !meta.roi_native_1x &&
+      meta.roi_rect === undefined
+    ) {
+      if (
+        this.#getMode() === "background" &&
+        this.#hasCapability("background_target_v1") &&
+        (!this.#displayLocked ||
+          this.#lockedDisplayId === undefined ||
+          this.#lockedDisplayId === meta.display_id)
+      )
+        this.#backgroundTargets.observe(meta);
+      else this.#backgroundTargets.clear();
+    }
     this.#controlBinding = undefined;
     this.#secureInputFlag = Boolean(meta.secure_input);
     if (this.#pendingConfirm) {
@@ -1608,6 +1526,7 @@ export class CompanionExecutor implements LiveExecutor {
         meta.frontmost_bundle_id !== pending.expectedBundleId;
       if (
         meta.frame_gen !== pending.expectedFrameGen ||
+        pending.isTargetCurrent?.() === false ||
         bundleChanged ||
         Boolean(meta.secure_input)
       ) {
@@ -1645,7 +1564,31 @@ export class CompanionExecutor implements LiveExecutor {
       // but record the seq so K2 coalesced batches still detect display changes.
       this.#scrollMeta = undefined;
       this.#suppressedDisplayMismatchSeq = meta.seq;
+      this.#openSurfaceSince = undefined;
+      this.#launchMeta = undefined;
+      this.#currentPageCommand = undefined;
+      this.#pairedMeta = undefined;
       return;
+    }
+    const previous = this.#latestMeta;
+    if (
+      !previous ||
+      this.#openSurfaceSince === undefined ||
+      meta.secure_input ||
+      previous.secure_input ||
+      previous.frame_gen !== meta.frame_gen ||
+      previous.display_id !== meta.display_id ||
+      previous.capture_pid !== meta.capture_pid ||
+      previous.capture_window_id !== meta.capture_window_id ||
+      previous.capture_bundle_id !== meta.capture_bundle_id ||
+      previous.frontmost_bundle_id !== meta.frontmost_bundle_id
+    ) {
+      this.#openSurfaceSince = meta.seq;
+      this.#launchMeta = undefined;
+      this.#currentPageCommand = undefined;
+    } else if (meta.verified_page_cmd_id !== this.#currentPageCommand) {
+      // A missing/negative check permanently retires this page, even on return.
+      this.#currentPageCommand = undefined;
     }
     this.#suppressedDisplayMismatchSeq = undefined;
     if (this.#displayLocked && this.#lockedDisplayId === undefined) {
@@ -1658,6 +1601,7 @@ export class CompanionExecutor implements LiveExecutor {
     // the old table onto a fresh (even pixel-identical) companion sequence.
     if (this.#onDemandAx()) this.invalidateAx();
     this.#latestMeta = meta;
+    this.#pairedMeta = undefined;
     if (
       this.#latestAx &&
       !this.#axByCompanionSeq.has(meta.seq) &&
@@ -1668,11 +1612,47 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       this.#rememberAxForSeq(meta.seq, this.#latestAx);
     }
+    this.#notifyFrameWaiters(meta);
+  }
+
+  /** Called only after admission of the matching, complete image. */
+  onFramePaired(meta: MediaFrameMetaData): void {
+    const latest = this.#latestMeta;
+    if (
+      !latest ||
+      latest.seq !== meta.seq ||
+      latest.frame_gen !== meta.frame_gen ||
+      latest.display_id !== meta.display_id ||
+      latest.capture_pid !== meta.capture_pid ||
+      latest.capture_window_id !== meta.capture_window_id ||
+      latest.capture_bundle_id !== meta.capture_bundle_id ||
+      latest.frontmost_bundle_id !== meta.frontmost_bundle_id ||
+      latest.verification_cmd_id !== meta.verification_cmd_id ||
+      meta.secure_input ||
+      meta.peek_static ||
+      meta.roi_native_1x ||
+      meta.roi_rect
+    )
+      return;
+    this.#pairedMeta = latest;
+    if (
+      latest.verification_cmd_id &&
+      latest.screen_unchanged_after_action === undefined
+    ) {
+      this.#launchMeta = latest;
+      this.#currentPageCommand = latest.verification_cmd_id;
+    }
+    this.#notifyFrameWaiters(latest);
+  }
+
+  #notifyFrameWaiters(meta: MediaFrameMetaData): void {
     if (this.#frameMetaWaiters.size > 0) {
       for (const waiter of [...this.#frameMetaWaiters]) {
         if (
           (waiter.requiredDisplayId === undefined ||
             meta.display_id === waiter.requiredDisplayId) &&
+          (waiter.minPairedSeq === undefined ||
+            (this.#pairedMeta === meta && meta.seq >= waiter.minPairedSeq)) &&
           this.#isMetaNewer(
             meta,
             waiter.prevSeq,
@@ -2294,19 +2274,15 @@ export class CompanionExecutor implements LiveExecutor {
     const code = result.code ?? result.error;
     const settledByCompanion =
       code !== "effect_unknown" && code !== "command_result_timeout";
+    const settled =
+      settledByCompanion &&
+      this.#finishInputCommand(
+        result.cmd_id,
+        !result.ok &&
+          (result.status === "skipped" || code === "stale_lease_epoch"),
+      );
     const waiter = this.#pendingReceipts.get(result.cmd_id);
-    if (!waiter) {
-      const late = this.#unsettledByCmdId.get(result.cmd_id);
-      if (late && settledByCompanion) {
-        this.#settleSessionInput(
-          late.sessionId,
-          late.releaseInput,
-          result.cmd_id,
-        );
-        return true;
-      }
-      return false;
-    }
+    if (!waiter) return settled;
     this.#pendingReceipts.delete(result.cmd_id);
     clearTimeout(waiter.timer);
     waiter.cleanupAbort();
@@ -2333,6 +2309,7 @@ export class CompanionExecutor implements LiveExecutor {
       response.check_id === pending.checkId &&
       hasStrictBoundTuple;
     const contextLive =
+      pending.isTargetCurrent?.() !== false &&
       nowMs < pending.expiresAtMs &&
       !this.#isSecureInputActive() &&
       (this.#latestMeta === undefined ||
@@ -2419,6 +2396,10 @@ export class CompanionExecutor implements LiveExecutor {
       this.#cancelPendingConfirm(`nack:${nack.reason}`);
     }
     if (nack.cmd_id) {
+      this.#finishInputCommand(
+        nack.cmd_id,
+        nack.reason === "stale_lease_epoch",
+      );
       const waiter = this.#pendingReceipts.get(nack.cmd_id);
       if (waiter) {
         this.#pendingReceipts.delete(nack.cmd_id);
@@ -2450,15 +2431,6 @@ export class CompanionExecutor implements LiveExecutor {
               : {}),
           },
         });
-      } else {
-        const late = this.#unsettledByCmdId.get(nack.cmd_id);
-        if (late) {
-          this.#settleSessionInput(
-            late.sessionId,
-            late.releaseInput,
-            nack.cmd_id,
-          );
-        }
       }
     }
   }
@@ -2490,6 +2462,11 @@ export class CompanionExecutor implements LiveExecutor {
     this.#flushAllMetaAndAxWaiters();
     this.#lastSecondaryPeekMeta = undefined;
     this.#latestMeta = undefined;
+    this.#pairedMeta = undefined;
+    this.#openSurfaceSince = undefined;
+    this.#launchMeta = undefined;
+    this.#currentPageCommand = undefined;
+    this.#backgroundTargets.clear();
     this.#scrollMeta = undefined;
     this.#latestAx = undefined;
     this.#verifiedAxFrameSeq = undefined;
@@ -2497,6 +2474,9 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onDisconnected(): void {
+    // Never ask a replacement process to release input it did not own.
+    // The host must verify global idle state before retiring the old lease.
+    this.#inputMode = undefined;
     this.#controlBinding = undefined;
     this.#stopLeaseHeartbeatTimer();
     this.#cancelPendingConfirm("companion_disconnected");
@@ -2543,8 +2523,9 @@ export class CompanionExecutor implements LiveExecutor {
       this.#cancelPendingConfirm("task_ended");
       const sessionId = this.#getSessionId();
       if (
-        this.#mouseHeld ||
-        this.#anyHeldDuringTask ||
+        this.#releasePending ||
+        this.hasHeldInput ||
+        this.hasActiveHeldInput ||
         this.hasUnsettledInput(sessionId)
       ) {
         await this.releaseAll();
@@ -2566,15 +2547,25 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  async releaseAll(): Promise<void> {
+  releaseAll(): Promise<void> {
+    if (this.#releaseInFlight) return this.#releaseInFlight;
+    const release = this.#releaseHeldInput().finally(() => {
+      if (this.#releaseInFlight === release) this.#releaseInFlight = undefined;
+    });
+    this.#releaseInFlight = release;
+    return release;
+  }
+
+  async #releaseHeldInput(): Promise<void> {
     const sessionId = this.#getSessionId();
-    const hadUnsettled = this.hasUnsettledInput(sessionId);
+    const confirmRelease = this.createInputRecoveryConfirm(sessionId);
     const shouldSend =
+      this.#releasePending ||
       this.#mouseHeld ||
       this.#anyHeldDuringTask ||
       this.#heldModifiers.size > 0 ||
       this.#activeHeldKeys.size > 0 ||
-      hadUnsettled;
+      confirmRelease !== undefined;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#heldModifiers.clear();
@@ -2582,12 +2573,11 @@ export class CompanionExecutor implements LiveExecutor {
     if (!shouldSend) {
       return;
     }
+    // A settings change must never turn a real key-up into a dry run.
+    const mode = this.#inputMode;
+    if (!mode) return;
+    this.#releasePending = true;
     if (!this.#transport.isClientConnected) {
-      return;
-    }
-    const mode = this.#getMode();
-    if (mode !== "drive" && mode !== "background") {
-      this.createInputRecoveryConfirm(sessionId)?.();
       return;
     }
     const cmdId = this.#randomId();
@@ -2621,10 +2611,14 @@ export class CompanionExecutor implements LiveExecutor {
     if (
       settledByCompanion &&
       receipt.ok &&
+      !receipt.error &&
+      (!receipt.code || receipt.code === "ok") &&
       receipt.status !== "skipped" &&
       receipt.status !== "error"
     ) {
-      this.createInputRecoveryConfirm(sessionId)?.();
+      this.#releasePending = false;
+      this.#inputMode = undefined;
+      confirmRelease?.();
     }
   }
 
@@ -2632,8 +2626,17 @@ export class CompanionExecutor implements LiveExecutor {
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
     signal: AbortSignal,
+    openCurrent?: () => boolean,
   ): Promise<LiveActionResult> {
     const startedAt = this.#clock();
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked)
+      return {
+        ...this.#finishResult(cmd, startedAt, false, blocked),
+        notDispatched: true,
+      };
+    if (this.#gate)
+      signal = AbortSignal.any([signal, this.#gate.executionSignal]);
     if (signal.aborted) {
       if (this.isLocalCommand(cmd))
         return this.#rejectLocalTarget(cmd, startedAt, "aborted");
@@ -2696,7 +2699,13 @@ export class CompanionExecutor implements LiveExecutor {
       }
     }
 
-    const guiRes = await this.#executeGui(cmd, frame, signal, startedAt);
+    const guiRes = await this.#executeGui(
+      cmd,
+      frame,
+      signal,
+      startedAt,
+      openCurrent,
+    );
     if (cmd.verb !== "move") {
       if (
         guiRes.ok &&
@@ -2950,16 +2959,26 @@ export class CompanionExecutor implements LiveExecutor {
   // GUI execution, lease management & single-retry rules
   // ---------------------------------------------------------------------------
 
+  #rejectStaleOpen(cmd: LiveCommand, startedAt: number): LiveActionResult {
+    this.discardLocalCommand(cmd);
+    return {
+      ...this.#finishResult(cmd, startedAt, false, "open_not_observed"),
+      notDispatched: true,
+    };
+  }
+
   async #executeGui(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
     signal: AbortSignal,
     startedAt: number,
+    openCurrent?: () => boolean,
   ): Promise<LiveActionResult> {
     if (cmd.verb === "type" && this.#isSecureInputActive(frame)) {
       return this.#finishResult(cmd, startedAt, false, "secure_input_blocked");
     }
 
+    if (openCurrent?.() === false) return this.#rejectStaleOpen(cmd, startedAt);
     if (cmd.verb === "switch_display") {
       return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
     }
@@ -2977,6 +2996,27 @@ export class CompanionExecutor implements LiveExecutor {
         : this.#finishResult(cmd, startedAt, false, error, landing, verdict);
     const mode = this.#getMode();
     if (local && mode !== "drive") return refuse("mode_changed");
+    if (
+      cmd.verb === "open_url" &&
+      !normalizedHttpUrl(String(cmd.args.url ?? ""))
+    )
+      return refuse("invalid_url");
+    if (cmd.verb === "open_app") {
+      // Both operations become "open" on the wire. Never let an application
+      // argument become a URL or an unapproved Windows path at dispatch.
+      const app = String(cmd.args.app ?? "").trim();
+      if (
+        !app ||
+        /[:\p{Cc}]/u.test(app) ||
+        (this.#targetOs === "windows" && /[/\\]/u.test(app))
+      )
+        return refuse("invalid_application");
+      if (
+        this.#targetOs === "macos" &&
+        isProtectedMacOpenTarget(resolveMacAppName(app))
+      )
+        return refuse("protected_app");
+    }
     if (mode === "guide") {
       if (cmd.verb === "circle" || cmd.verb === "ellipse") {
         const promoted: LiveCommand = {
@@ -2997,6 +3037,49 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse("guide_mode_readonly", undefined, guideVerdict);
     }
 
+    let background: BackgroundTarget | undefined;
+    let isTargetCurrent = openCurrent;
+    if (mode === "background") {
+      if (
+        this.#targetOs !== "macos" ||
+        !this.#hasCapability("background_target_v1")
+      )
+        return refuse("background_target_unavailable");
+      // Split holds cannot be approved atomically for one background window.
+      // A complete drag and the out-of-band release-all path remain available.
+      if (
+        [
+          "open_app",
+          "open_url",
+          "hold_key",
+          "key_down",
+          "key_up",
+          "mouse_down",
+          "mouse_up",
+          "hotkey",
+          "menu",
+          "window",
+        ].includes(cmd.verb) ||
+        (cmd.verb === "press" && String(cmd.args.key).includes("+"))
+      )
+        return refuse("background_input_unsupported");
+      const captured = this.#backgroundTargets.forFrame(frame);
+      if (!captured) return refuse("stale_context");
+      if (isProtectedBundleId(captured.target_bundle_id))
+        return refuse("protected_app");
+      const sessionId = this.#getSessionId();
+      const lease = this.#ensureTaskLease();
+      if (!lease) return refuse("lease_preempted");
+      background = { ...captured, lease_epoch: lease.epoch };
+      isTargetCurrent = () =>
+        openCurrent?.() !== false &&
+        this.#getMode() === "background" &&
+        this.#hasCapability("background_target_v1") &&
+        this.#backgroundTargets.current(captured) &&
+        !this.#isSecureInputActive() &&
+        this.#isCurrentInputLease(sessionId, lease.epoch) &&
+        this.#leaseManager.currentSnapshot()?.epoch === lease.epoch;
+    }
     const initialBuilt =
       cmd.verb === "hold_key"
         ? {
@@ -3021,6 +3104,14 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse(`unsupported_gui_verb:${cmd.verb}`);
     }
     let built = initialBuilt;
+    if (
+      background &&
+      built.cmds.some((c) => c.element || c.input_focus) &&
+      (this.#latestAx?.target_pid !== background.input_capture_pid ||
+        this.#latestAx?.target_bundle_id !== background.target_bundle_id ||
+        this.#latestAx?.frame_seq !== background.frame_seq)
+    )
+      return refuse("stale_context");
 
     if (
       cmd.exactControl &&
@@ -3081,23 +3172,23 @@ export class CompanionExecutor implements LiveExecutor {
       );
     }
 
+    if (signal.aborted) return refuse("aborted");
+    if (isTargetCurrent?.() === false)
+      return openCurrent
+        ? this.#rejectStaleOpen(cmd, startedAt)
+        : refuse("stale_context");
     let approvedGrant: ApprovedGuardianGrant | undefined;
-    const isHostDirectOpen =
-      this.#enableHostDirectOpen &&
-      this.#targetOs === "macos" &&
-      process.platform === "darwin" &&
-      mode !== "dry-run" &&
-      (cmd.verb === "open_app" || cmd.verb === "open_url");
     const isModifierOrPointerHoldOnly =
       safetyVerdict.outcome === "confirm" &&
       safetyVerdict.rule === "rule4_fast_decider" &&
-      ((safetyVerdict.reason === "persistent_key_hold" &&
-        (cmd.verb === "key_down" ||
-          cmd.verb === "hold_key" ||
-          cmd.verb === "mouse_down")) ||
-        (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
+      safetyVerdict.reason === "persistent_key_hold" &&
+      (cmd.verb === "key_down" ||
+        cmd.verb === "hold_key" ||
+        cmd.verb === "mouse_down");
     if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
       const confirmOutcome = await this.#requestHumanConfirmation({
+        background,
+        isTargetCurrent,
         cmd,
         built,
         frame,
@@ -3107,6 +3198,8 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
       });
       if (!confirmOutcome.approved) {
+        if (!signal.aborted && openCurrent?.() === false)
+          return this.#rejectStaleOpen(cmd, startedAt);
         return refuse(
           confirmOutcome.error ?? "user_declined_confirmation",
           built.landing,
@@ -3115,6 +3208,11 @@ export class CompanionExecutor implements LiveExecutor {
       }
       approvedGrant = confirmOutcome.grant;
     }
+    if (signal.aborted) return refuse("aborted");
+    if (isTargetCurrent?.() === false)
+      return openCurrent
+        ? this.#rejectStaleOpen(cmd, startedAt)
+        : refuse("stale_context");
 
     if (cmd.verb === "hold_key") {
       const holdRes = await this.#executeHoldKey(
@@ -3123,24 +3221,9 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
         startedAt,
         approvedGrant,
+        openCurrent,
       );
       return { ...holdRes, verdict: safetyVerdict };
-    }
-
-    if (
-      this.#enableHostDirectOpen &&
-      this.#targetOs === "macos" &&
-      process.platform === "darwin" &&
-      mode !== "dry-run" &&
-      (cmd.verb === "open_app" || cmd.verb === "open_url")
-    ) {
-      const openRes = await this.#executeMacHostOpen(
-        cmd,
-        frame,
-        signal,
-        startedAt,
-      );
-      return { ...openRes, verdict: safetyVerdict };
     }
 
     if (!this.#transport.isClientConnected) {
@@ -3236,6 +3319,8 @@ export class CompanionExecutor implements LiveExecutor {
         }
       }
 
+      if (openCurrent?.() === false)
+        return this.#rejectStaleOpen(cmd, startedAt);
       // Report lease loss before checking for a superseded utterance. A new
       // goal cannot turn an expired reservation into a fresh model turn.
       if (
@@ -3265,11 +3350,13 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       const frameSeq =
+        background?.frame_seq ??
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??
         frame?.companionSeq ??
         0;
       const frameGen =
+        background?.frame_gen ??
         approvedGrant?.frameGen ??
         this.#latestMeta?.frame_gen ??
         frame?.frameGen ??
@@ -3306,9 +3393,8 @@ export class CompanionExecutor implements LiveExecutor {
           : {}),
         ...(approvedGrant?.targetBundleId
           ? { target_bundle_id: approvedGrant.targetBundleId }
-          : mode === "background" && this.#latestMeta?.frontmost_bundle_id
-            ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
-            : {}),
+          : {}),
+        ...background,
         cmds: cmdsToSend,
       };
 
@@ -3319,8 +3405,25 @@ export class CompanionExecutor implements LiveExecutor {
       if (needsLease && !releaseInput) {
         return refuse("lease_preempted");
       }
-      this.#pinSessionInput(sessionId, releaseInput, cmdId);
+      this.#pinSessionInput(sessionId, releaseInput, cmdId, built.holdsInput);
       this.#onBeforeDispatch?.(cmdId, summary);
+
+      const blocked =
+        this.#gate?.executionBlockedReason ?? this.#inputCleanupError;
+      if (
+        signal.aborted ||
+        blocked ||
+        isTargetCurrent?.() === false ||
+        this.#getMode() !== mode
+      ) {
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
+        this.#onAbortDispatch?.(cmdId);
+        if (!blocked && !signal.aborted && openCurrent?.() === false)
+          return this.#rejectStaleOpen(cmd, startedAt);
+        return refuse(
+          blocked ?? (signal.aborted ? "aborted" : "stale_context"),
+        );
+      }
 
       const receiptTimeoutOverride =
         cmd.verb === "open_app" || cmd.verb === "open_url"
@@ -3332,7 +3435,10 @@ export class CompanionExecutor implements LiveExecutor {
         receiptTimeoutOverride,
       );
       // Only a command crossing the transport boundary can require cleanup.
-      if (built.holdsInput) this.#anyHeldDuringTask = true;
+      if (mode === "drive" || mode === "background") {
+        this.#inputMode = mode;
+        if (built.holdsInput) this.#anyHeldDuringTask = true;
+      }
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -3347,10 +3453,29 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       const { receipt, settledByCompanion } = await receiptPromise;
-      if (settledByCompanion) {
-        this.#settleSessionInput(sessionId, releaseInput, cmdId);
-      }
       const code = receipt.code ?? receipt.error;
+      if (isOpen(cmd) && (!receipt.ok || !settledByCompanion)) {
+        const error = signal.aborted
+          ? "aborted"
+          : !settledByCompanion
+            ? "effect_unknown"
+            : receipt.error === "ambiguous_application"
+              ? "open_target_ambiguous"
+              : (receipt.error ?? code ?? "effect_unknown");
+        return refuse(error, built.landing, safetyVerdict);
+      }
+      if (
+        background &&
+        (!receipt.ok ||
+          receipt.status === "skipped" ||
+          receipt.status === "error")
+      ) {
+        return refuse(
+          receipt.error ?? code ?? "background_input_rejected",
+          built.landing,
+          safetyVerdict,
+        );
+      }
 
       if (
         !binding &&
@@ -3423,7 +3548,7 @@ export class CompanionExecutor implements LiveExecutor {
         continue;
       }
 
-      if (receipt.ok) {
+      if (receipt.ok && needsLease) {
         this.#updateHeldModifiersAfterSuccess(cmd);
         if (cmd.verb === "mouse_down") {
           this.#mouseHeld = true;
@@ -3446,20 +3571,42 @@ export class CompanionExecutor implements LiveExecutor {
         this.#mouseHeld = false;
       }
 
-      if (
-        receipt.ok &&
-        !signal.aborted &&
-        (cmd.verb === "open_app" || cmd.verb === "open_url")
-      ) {
+      let openProof: LiveActionResult["openProof"];
+      if (isOpen(cmd) && mode !== "dry-run") {
+        const strict = this.#hasCapability("open_verified_v1");
+        const priorSeq = Math.max(frameSeq, frame?.companionSeq ?? 0);
+        const settled = receipt.post_state?.settled_frame_seq;
+        if (
+          (strict || settled !== undefined) &&
+          (settled === undefined ||
+            !Number.isSafeInteger(settled) ||
+            settled <= priorSeq)
+        ) {
+          this.#onVoiceReceipt?.(cmd, "unknown");
+          return refuse("effect_unknown", built.landing, safetyVerdict);
+        }
         const waitStarted = this.#clock();
-        const gotFresh = await this.#waitForFreshFrameMeta(
-          frameSeq,
-          frameGen,
-          preDispatchLatestMono,
-          this.#postOpenFreshMetaTimeoutMs,
-          signal,
-          "post_open_activation",
-        );
+        const launchFrame = () =>
+          this.#launchMeta?.verification_cmd_id === cmdId &&
+          this.#launchMeta.seq === settled
+            ? this.#launchMeta
+            : undefined;
+        // settled > priorSeq already guarantees freshness. Do not replace
+        // this timestamp with a stream tick that followed a user's input.
+        const early = strict ? launchFrame() : undefined;
+        if (early) this.#recordTaskSurfaceRefresh(early);
+        const gotFresh =
+          !!early ||
+          (await this.#waitForFreshFrameMeta(
+            frameSeq,
+            frameGen,
+            preDispatchLatestMono,
+            this.#postOpenFreshMetaTimeoutMs,
+            signal,
+            "post_open_activation",
+            undefined,
+            settled ?? priorSeq + 1,
+          ));
         const newBundleId = this.#latestMeta?.frontmost_bundle_id;
         if (
           gotFresh &&
@@ -3481,6 +3628,24 @@ export class CompanionExecutor implements LiveExecutor {
               signal,
             );
           }
+        }
+        if (signal.aborted) return refuse("aborted");
+        if (gotFresh && !this.#isSecureInputActive()) {
+          openProof = verifyOpenArrival({
+            cmd,
+            os: this.#targetOs,
+            receipt,
+            commandId: cmdId,
+            priorSeq,
+            priorGen: frameGen,
+            epoch: leaseEpoch,
+            meta: strict ? launchFrame() : this.#pairedMeta,
+            strict,
+          });
+        }
+        if (!openProof || !this.isOpenCurrent(openProof)) {
+          this.#onVoiceReceipt?.(cmd, "unknown");
+          return refuse("effect_unknown", built.landing, safetyVerdict);
         }
       }
 
@@ -3504,7 +3669,7 @@ export class CompanionExecutor implements LiveExecutor {
       const errorText = receipt.ok
         ? undefined
         : (receipt.error ?? receipt.code ?? "execution_failed");
-      return this.#finishResult(
+      const actionResult = this.#finishResult(
         cmd,
         startedAt,
         receipt.ok,
@@ -3512,189 +3677,10 @@ export class CompanionExecutor implements LiveExecutor {
         built.landing,
         safetyVerdict,
         receipt.completed_monotonic_ms,
-        receipt.post_state?.settled_frame_seq,
+        openProof?.frameSeq ?? receipt.post_state?.settled_frame_seq,
       );
+      return openProof ? { ...actionResult, openProof } : actionResult;
     }
-  }
-
-  async #executeMacHostOpen(
-    cmd: LiveCommand,
-    frame: LiveFrame | undefined,
-    signal: AbortSignal,
-    startedAt: number,
-  ): Promise<LiveActionResult> {
-    if (signal.aborted) {
-      return this.#finishResult(cmd, startedAt, false, "aborted");
-    }
-
-    const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
-    const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
-    const captureMonotonicMs =
-      this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
-
-    if (cmd.verb === "open_url") {
-      const rawUrl = String(cmd.args.url ?? "").trim();
-      if (!rawUrl) {
-        return this.#finishResult(cmd, startedAt, false, "missing_url");
-      }
-      const normalizedUrl = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
-        ? rawUrl
-        : `https://${rawUrl}`;
-      let parsedScheme: string;
-      try {
-        parsedScheme = new URL(normalizedUrl).protocol.toLowerCase();
-      } catch {
-        return this.#finishResult(cmd, startedAt, false, "invalid_url");
-      }
-      if (
-        parsedScheme !== "http:" &&
-        parsedScheme !== "https:" &&
-        parsedScheme !== "mailto:"
-      ) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "unsupported_url_scheme",
-        );
-      }
-      this.#onStatusLabel?.(
-        "working",
-        "Opening link...",
-        this.#latestMeta?.seq,
-        this.#latestAx?.table_id,
-      );
-      const urlTargetDisplay = this.#findOtherDisplayForBrowser();
-      const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
-      if (!res.ok) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          res.stderr || "open_url_failed",
-        );
-      }
-      if (this.#transport.isClientConnected && !signal.aborted) {
-        if (urlTargetDisplay !== undefined) {
-          await this.#switchCaptureToDisplay(urlTargetDisplay, frame, signal);
-        } else {
-          await this.#waitForFreshFrameMeta(
-            frameSeq,
-            frameGen,
-            captureMonotonicMs,
-            this.#postOpenFreshMetaTimeoutMs,
-            signal,
-            "post_open_activation",
-          );
-        }
-      }
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        true,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        this.#latestMeta && this.#latestMeta.seq > frameSeq
-          ? this.#latestMeta.seq
-          : undefined,
-      );
-    }
-
-    const rawApp = String(cmd.args.app ?? "").trim();
-    if (!rawApp) {
-      return this.#finishResult(cmd, startedAt, false, "missing_app");
-    }
-    const resolved = resolveMacAppName(rawApp);
-    if (
-      isProtectedMacOpenTarget(rawApp) ||
-      isProtectedMacOpenTarget(resolved)
-    ) {
-      return this.#finishResult(cmd, startedAt, false, "protected_app");
-    }
-
-    this.#onStatusLabel?.(
-      "working",
-      `Opening ${resolved}...`,
-      this.#latestMeta?.seq,
-      this.#latestAx?.table_id,
-    );
-
-    const openRes = await execFileAsync(
-      "open",
-      ["-a", resolved],
-      5_000,
-      signal,
-    );
-    let launched = openRes.ok;
-    if (!launched && !signal.aborted) {
-      // Fallback: if `rawApp` was a bundle ID or path, try `open -b` / `open`
-      const altArgs =
-        resolved.includes(".") && !resolved.includes(" ")
-          ? ["-b", resolved]
-          : [resolved];
-      const altRes = await execFileAsync("open", altArgs, 5_000, signal);
-      launched = altRes.ok;
-    }
-    if (!launched && !signal.aborted) {
-      const escaped = resolved.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      const osaRes = await execFileAsync(
-        "osascript",
-        ["-e", `tell application "${escaped}" to activate`],
-        5_000,
-        signal,
-      );
-      launched = osaRes.ok;
-    }
-    if (!launched) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        openRes.stderr || "open_app_failed",
-      );
-    }
-
-    // Also bring window to foreground cleanly via AppleScript activation.
-    if (!signal.aborted) {
-      const escaped = resolved.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      await execFileAsync(
-        "osascript",
-        ["-e", `tell application "${escaped}" to activate`],
-        1_500,
-        signal,
-      ).catch(() => undefined);
-    }
-
-    if (this.#transport.isClientConnected && !signal.aborted) {
-      const appTargetDisplay = this.#findOtherDisplayForApp(resolved, rawApp);
-      if (appTargetDisplay !== undefined) {
-        await this.#switchCaptureToDisplay(appTargetDisplay, frame, signal);
-      } else {
-        await this.#waitForFreshFrameMeta(
-          frameSeq,
-          frameGen,
-          captureMonotonicMs,
-          this.#postOpenFreshMetaTimeoutMs,
-          signal,
-          "post_open_activation",
-        );
-      }
-    }
-
-    return this.#finishResult(
-      cmd,
-      startedAt,
-      true,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      this.#latestMeta && this.#latestMeta.seq > frameSeq
-        ? this.#latestMeta.seq
-        : undefined,
-    );
   }
 
   #findOtherDisplayForApp(
@@ -3715,34 +3701,6 @@ export class CompanionExecutor implements LiveExecutor {
           (n) => appLower === n || appLower.includes(n) || n.includes(appLower),
         )
       ) {
-        return w.display_id;
-      }
-    }
-    return undefined;
-  }
-
-  #findOtherDisplayForBrowser(): number | undefined {
-    const meta = this.#latestMeta;
-    const windows = meta?.other_display_windows;
-    if (!meta || !windows || windows.length === 0) return undefined;
-    const browsers = [
-      "google chrome",
-      "chrome",
-      "safari",
-      "arc",
-      "firefox",
-      "microsoft edge",
-      "edge",
-      "brave",
-      "dia",
-      "orion",
-      "vivaldi",
-      "opera",
-    ];
-    for (const w of windows) {
-      if (w.display_id === meta.display_id) continue;
-      const appLower = w.app.trim().toLowerCase();
-      if (browsers.some((b) => appLower.includes(b))) {
         return w.display_id;
       }
     }
@@ -3953,6 +3911,7 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     startedAt: number,
     approvedGrant?: ApprovedGuardianGrant,
+    openCurrent?: () => boolean,
   ): Promise<LiveActionResult> {
     const key = String(cmd.args.key ?? "")
       .trim()
@@ -4001,7 +3960,10 @@ export class CompanionExecutor implements LiveExecutor {
       this.#receiptTimeoutMs,
       approvedGrant,
       key,
+      openCurrent,
     );
+    if (!downRes.sent && downRes.error === "open_not_observed")
+      return this.#rejectStaleOpen(cmd, startedAt);
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
       if (
         downRes.sent &&
@@ -4029,14 +3991,10 @@ export class CompanionExecutor implements LiveExecutor {
         await this.#sleepInterruptible(holdMs, signal);
       }
     } finally {
-      if (this.#transport.isClientConnected) {
-        const releaseSignal = new AbortController().signal;
-        const releaseTimeout = signal.aborted
-          ? Math.min(
-              this.#receiptTimeoutMs,
-              HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
-            )
-          : this.#receiptTimeoutMs;
+      if (signal.aborted || this.#gate?.executionBlockedReason) {
+        // The revoked task may release held input, never acquire another lease.
+        await this.releaseAll();
+      } else if (this.#transport.isClientConnected) {
         const upItems: readonly ComputerCommandItem[] = [
           { line: `release ${key}`, verb: "release", args: [key] },
         ];
@@ -4045,9 +4003,10 @@ export class CompanionExecutor implements LiveExecutor {
           frame,
           mode,
           needsLease,
-          releaseSignal,
-          releaseTimeout,
+          signal,
+          this.#receiptTimeoutMs,
         );
+        if (signal.aborted) await this.releaseAll();
         if (releaseRes.ok) {
           this.#activeHeldKeys.delete(key);
         }
@@ -4077,11 +4036,14 @@ export class CompanionExecutor implements LiveExecutor {
     receiptTimeoutMs: number,
     approvedGrant?: ApprovedGuardianGrant,
     heldKey?: string,
+    openCurrent?: () => boolean,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
     readonly error?: string;
   }> {
+    if (mode === "background")
+      return { sent: false, ok: false, error: "background_input_unsupported" };
     let retriedLease = false;
     let retriedContext = false;
     const summary = cmds.map((c) => c.line).join("; ");
@@ -4165,9 +4127,7 @@ export class CompanionExecutor implements LiveExecutor {
           : {}),
         ...(approvedGrant?.targetBundleId
           ? { target_bundle_id: approvedGrant.targetBundleId }
-          : mode === "background" && this.#latestMeta?.frontmost_bundle_id
-            ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
-            : {}),
+          : {}),
         cmds,
       };
 
@@ -4178,15 +4138,35 @@ export class CompanionExecutor implements LiveExecutor {
       if (needsLease && !releaseInput) {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
-      this.#pinSessionInput(sessionId, releaseInput, cmdId);
+      this.#pinSessionInput(
+        sessionId,
+        releaseInput,
+        cmdId,
+        heldKey !== undefined,
+      );
       this.#onBeforeDispatch?.(cmdId, summary);
 
+      const blocked =
+        heldKey === undefined
+          ? undefined
+          : (this.#gate?.executionBlockedReason ?? this.#inputCleanupError);
+      // Only the down step has a guard. Always allow the paired release.
+      if (signal.aborted || blocked || openCurrent?.() === false) {
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
+        this.#onAbortDispatch?.(cmdId);
+        return {
+          sent: false,
+          ok: false,
+          error: blocked ?? (signal.aborted ? "aborted" : "open_not_observed"),
+        };
+      }
       const receiptPromise = this.#waitForReceipt(
         cmdId,
         signal,
         receiptTimeoutMs,
       );
-      if (heldKey !== undefined) {
+      if (mode === "drive") this.#inputMode = mode;
+      if (heldKey !== undefined && needsLease) {
         this.#anyHeldDuringTask = true;
         this.#activeHeldKeys.add(heldKey);
       }
@@ -4198,10 +4178,7 @@ export class CompanionExecutor implements LiveExecutor {
         return { sent: false, ok: false, error: "companion_send_failed" };
       }
 
-      const { receipt, settledByCompanion } = await receiptPromise;
-      if (settledByCompanion) {
-        this.#settleSessionInput(sessionId, releaseInput, cmdId);
-      }
+      const { receipt } = await receiptPromise;
       const code = receipt.code ?? receipt.error;
 
       if (
@@ -5384,7 +5361,8 @@ export class CompanionExecutor implements LiveExecutor {
   #pinSessionInput(
     sessionId: string,
     releaseInput: (() => void) | undefined,
-    cmdId?: string,
+    cmdId: string,
+    holdsInput: boolean,
   ): void {
     if (!releaseInput) return;
     let bucket = this.#unsettledInputsBySession.get(sessionId);
@@ -5393,25 +5371,28 @@ export class CompanionExecutor implements LiveExecutor {
       this.#unsettledInputsBySession.set(sessionId, bucket);
     }
     bucket.add(releaseInput);
-    if (cmdId !== undefined) {
-      this.#unsettledByCmdId.set(cmdId, { sessionId, releaseInput });
+    this.#unsettledByCmdId.set(cmdId, { sessionId, releaseInput, holdsInput });
+  }
+
+  #finishInputCommand(cmdId: string, rejectedBeforeInput: boolean): boolean {
+    const input = this.#unsettledByCmdId.get(cmdId);
+    if (!input) return false;
+    // A successful down, including a late reply after abort, starts a hold.
+    // Consume the command ID, keeping the reservation until release all.
+    if (input.holdsInput && !rejectedBeforeInput) {
+      this.#unsettledByCmdId.delete(cmdId);
+    } else {
+      this.#settleSessionInput(input.sessionId, input.releaseInput, cmdId);
     }
+    return true;
   }
 
   #settleSessionInput(
     sessionId: string,
     releaseInput: (() => void) | undefined,
-    cmdId?: string,
+    cmdId: string,
   ): void {
-    if (cmdId !== undefined) {
-      this.#unsettledByCmdId.delete(cmdId);
-    } else if (releaseInput) {
-      for (const [id, entry] of this.#unsettledByCmdId) {
-        if (entry.releaseInput === releaseInput) {
-          this.#unsettledByCmdId.delete(id);
-        }
-      }
-    }
+    this.#unsettledByCmdId.delete(cmdId);
     if (!releaseInput) return;
     const bucket = this.#unsettledInputsBySession.get(sessionId);
     if (bucket) {
@@ -5518,8 +5499,8 @@ export class CompanionExecutor implements LiveExecutor {
     return false;
   }
 
-  #recordTaskSurfaceRefresh(): void {
-    const mono = this.#latestMeta?.capture_monotonic_ms;
+  #recordTaskSurfaceRefresh(meta = this.#latestMeta): void {
+    const mono = meta?.capture_monotonic_ms;
     if (mono !== undefined && Number.isFinite(mono)) {
       this.#taskSurfaceRefreshedCaptureMs =
         this.#taskSurfaceRefreshedCaptureMs !== undefined
@@ -5565,6 +5546,7 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     reason: string,
     requiredDisplayId?: number,
+    minPairedSeq?: number,
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
@@ -5579,7 +5561,9 @@ export class CompanionExecutor implements LiveExecutor {
       }
     };
     const matchesDisplay = (m: MediaFrameMetaData): boolean =>
-      requiredDisplayId === undefined || m.display_id === requiredDisplayId;
+      (requiredDisplayId === undefined || m.display_id === requiredDisplayId) &&
+      (minPairedSeq === undefined ||
+        (this.#pairedMeta === m && m.seq >= minPairedSeq));
     if (
       this.#latestMeta &&
       matchesDisplay(this.#latestMeta) &&
@@ -5623,6 +5607,7 @@ export class CompanionExecutor implements LiveExecutor {
         prevGen,
         prevMono,
         ...(requiredDisplayId !== undefined ? { requiredDisplayId } : {}),
+        ...(minPairedSeq !== undefined ? { minPairedSeq } : {}),
         resolve: finish,
         timer,
         cleanupAbort: () => signal.removeEventListener("abort", onAbort),
@@ -6041,8 +6026,11 @@ export class CompanionExecutor implements LiveExecutor {
       provenance: "model_turn",
       frontmostBundleId: this.#latestMeta?.frontmost_bundle_id,
       frontmostApp: this.#latestMeta?.frontmost_app ?? frame?.frontmostApp,
-      ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
-        ? { targetBundleId: this.#latestMeta.frontmost_bundle_id }
+      ...(mode === "background" && this.#backgroundTargets.forFrame(frame)
+        ? {
+            targetBundleId:
+              this.#backgroundTargets.forFrame(frame)!.target_bundle_id,
+          }
         : {}),
       secureInput: this.#isSecureInputActive(frame),
       ...(targetElement ? { targetElement } : {}),
@@ -6159,6 +6147,8 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async #requestHumanConfirmation(params: {
+    readonly background?: BackgroundTarget;
+    readonly isTargetCurrent?: () => boolean;
     readonly cmd: LiveCommand;
     readonly built: BuiltGuiCommands;
     readonly frame: LiveFrame | undefined;
@@ -6199,20 +6189,26 @@ export class CompanionExecutor implements LiveExecutor {
     const checkId = this.#randomId();
     const sessionId = this.#getSessionId();
     const turnId = this.#getActiveTurnId() || "live-turn";
-    const frameSeq = this.#latestMeta?.seq ?? params.frame?.companionSeq ?? 0;
-    const frameGen = this.#latestMeta?.frame_gen ?? params.frame?.frameGen ?? 0;
+    const frameSeq =
+      params.background?.frame_seq ??
+      this.#latestMeta?.seq ??
+      params.frame?.companionSeq ??
+      0;
+    const frameGen =
+      params.background?.frame_gen ??
+      this.#latestMeta?.frame_gen ??
+      params.frame?.frameGen ??
+      0;
     const rawPid =
-      primaryCmd.target !== undefined
+      params.background?.input_capture_pid ??
+      (primaryCmd.target !== undefined
         ? (this.#latestAx?.target_pid ?? this.#latestMeta?.capture_pid)
-        : undefined;
+        : undefined);
     const inputCapturePid =
       typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0
         ? rawPid
         : undefined;
-    const targetBundleId =
-      params.mode === "background"
-        ? (this.#latestMeta?.frontmost_bundle_id ?? undefined)
-        : undefined;
+    const targetBundleId = params.background?.target_bundle_id;
     const expectedFrontmostBundleId =
       this.#latestMeta?.frontmost_bundle_id ?? undefined;
     const countdownS = this.#confirmCountdownSeconds;
@@ -6234,6 +6230,13 @@ export class CompanionExecutor implements LiveExecutor {
         ? { input_capture_pid: inputCapturePid }
         : {}),
       ...(targetBundleId ? { target_bundle_id: targetBundleId } : {}),
+      ...(params.background
+        ? {
+            input_capture_window_id: params.background.input_capture_window_id,
+            display_id: params.background.display_id,
+            lease_epoch: params.background.lease_epoch,
+          }
+        : {}),
       session_id: sessionId,
       turn_id: turnId,
       action_id: params.actionId,
@@ -6253,8 +6256,6 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.seq,
       this.#latestAx?.table_id,
     );
-    this.#onConfirmRequested?.(requestPayload);
-
     if (canAskCompanion) {
       const outcomePromise = new Promise<{
         readonly approved: boolean;
@@ -6263,15 +6264,11 @@ export class CompanionExecutor implements LiveExecutor {
         const timeoutMs = countdownS * 1_000 + 1_500;
         const onAbort = (): void => {
           if (this.#pendingConfirm?.confirmId !== confirmId) return;
-          this.#pendingConfirm = undefined;
-          clearTimeout(timer);
-          resolve({ approved: false, reason: "aborted" });
+          this.#cancelPendingConfirm("aborted");
         };
         const timer = setTimeout(() => {
           if (this.#pendingConfirm?.confirmId !== confirmId) return;
-          this.#pendingConfirm = undefined;
-          params.signal.removeEventListener("abort", onAbort);
-          resolve({ approved: false, reason: "confirmation_timed_out" });
+          this.#cancelPendingConfirm("confirmation_timed_out");
         }, timeoutMs);
         timer.unref?.();
 
@@ -6283,6 +6280,7 @@ export class CompanionExecutor implements LiveExecutor {
           turnId,
           actionId: params.actionId,
           expectedFrameGen: frameGen,
+          isTargetCurrent: params.isTargetCurrent,
           expectedBundleId: expectedFrontmostBundleId,
           expiresAtMs,
           resolve,
@@ -6291,12 +6289,17 @@ export class CompanionExecutor implements LiveExecutor {
             params.signal.removeEventListener("abort", onAbort),
         };
         params.signal.addEventListener("abort", onAbort, { once: true });
+        if (params.signal.aborted) onAbort();
       });
 
-      const sent = this.#transport.sendJson("confirm.request", requestPayload);
-      if (!sent) {
-        this.#cancelPendingConfirm("companion_send_failed");
-        return { approved: false, error: "companion_send_failed" };
+      if (this.#pendingConfirm?.confirmId === confirmId)
+        this.#onConfirmRequested?.(requestPayload);
+      // A synchronous observer may have stopped the task or resolved the dialog.
+      if (this.#pendingConfirm?.confirmId === confirmId) {
+        if (params.signal.aborted || this.#gate?.executionBlockedReason)
+          this.#cancelPendingConfirm("aborted");
+        else if (!this.#transport.sendJson("confirm.request", requestPayload))
+          this.#cancelPendingConfirm("companion_send_failed");
       }
 
       const outcome = await outcomePromise;
@@ -6330,6 +6333,22 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     // External Thin-Host confirmation fallback when no safety_guardian_v1 companion is attached.
+    if (params.signal.aborted || this.#gate?.executionBlockedReason)
+      return { approved: false, error: "aborted" };
+    this.#onConfirmRequested?.(requestPayload);
+    if (params.signal.aborted || this.#gate?.executionBlockedReason) {
+      this.#onConfirmResolved?.({
+        confirm_id: confirmId,
+        cmd_id: cmdId,
+        check_id: checkId,
+        approved: false,
+        source: "cancel",
+        session_id: sessionId,
+        turn_id: turnId,
+        action_id: params.actionId,
+      });
+      return { approved: false, error: "aborted" };
+    }
     const externalPromise = this.#onExternalConfirmRequest?.(
       requestPayload,
       params.signal,

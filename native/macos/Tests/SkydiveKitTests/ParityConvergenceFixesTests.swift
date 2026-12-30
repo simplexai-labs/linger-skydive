@@ -139,6 +139,170 @@ final class ParityConvergenceFixesTests: XCTestCase {
         }
     }
 
+    func testDisabledSessionRejectsCommandsAndWakeupsButAllowsCleanupAndExplicitEnable() throws {
+        let ready = expectation(description: "connected")
+        let completed = expectation(description: "old, cleanup and fresh receipts")
+        completed.expectedFulfillmentCount = 3
+        let server = try MockControlServer { envelope in
+            if envelope.type == "auth" { ready.fulfill() }
+            if envelope.type == "computer.command.results" { completed.fulfill() }
+        }
+        let coordinator = SkydiveCoordinator(socketPath: server.sockPath, authToken: "fixture",
+                                             shouldExitOnStop: false, allowDemoCapture: false)
+        coordinator.connectSocketOnlyForTesting()
+        defer { coordinator.stop() }
+        wait(for: [ready], timeout: 3)
+        func send(_ type: String, _ data: [String: JSONValue]) {
+            coordinator.handleEnvelopeForTesting(WireEnvelope(type: type, id: "fixture", seq: 1, ts: 1, data: data))
+        }
+        func grant(_ epoch: Int64) {
+            send("session.lease", ["session_id": .string("s"), "owner": .string("skydive"),
+                                   "lease_id": .string("l"), "epoch": .int(epoch),
+                                   "expires_at_ms": .double(Date().timeIntervalSince1970 * 1000 + 20_000)])
+        }
+        let session: [String: JSONValue] = ["session_id": .string("s"), "mode": .string("dry-run"),
+            "capabilities": .array([.string("lease.actuator_epoch")])]
+        send("session.created", session.merging(["enabled": .bool(false)]) { _, new in new })
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        send("capture.power", ["state": .string("active"), "reason": .string("late_inspect")])
+        grant(4)
+        XCTAssertNil(coordinator.currentActuatorLeaseStateForTesting().owner)
+        send("computer.commands", ["mode": .string("dry-run"), "cmd_id": .string("old"), "cmds": .array([])])
+        send("computer.commands", ["mode": .string("drive"), "cmd_id": .string("release"), "cmds": .array([
+            .object(["line": .string("release all"), "verb": .string("release"), "args": .array([.string("all")])])
+        ])])
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        send("capture.power", ["enabled": .bool(true), "state": .string("active"), "reason": .string("host_enabled")])
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+        grant(4)
+        XCTAssertNil(coordinator.currentActuatorLeaseStateForTesting().owner)
+        grant(5)
+        XCTAssertEqual(coordinator.currentActuatorLeaseStateForTesting().epoch, 5)
+        send("computer.commands", ["mode": .string("dry-run"), "cmd_id": .string("new"), "cmds": .array([])])
+        wait(for: [completed], timeout: 2)
+        let receipts = server.snapshotEnvelopes().filter { $0.type == "computer.command.results" }
+        XCTAssertEqual(receipts.map { $0.data["cmd_id"] }, [.string("old"), .string("release"), .string("new")])
+        XCTAssertEqual(receipts.first?.data["error"], .string("disabled"))
+        XCTAssertEqual(receipts.map { $0.data["ok"] }, [.bool(false), .bool(true), .bool(true)])
+
+        coordinator.markKeyDownForTesting("a", code: 0)
+        coordinator.setSimulatedStreamActiveForTesting(true)
+        send("capture.power", ["enabled": .bool(false), "state": .string("hibernate"), "reason": .string("host_disabled")])
+        XCTAssertTrue(coordinator.snapshotHeldInputsForTesting().isEmpty)
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        XCTAssertNil(coordinator.currentActuatorLeaseStateForTesting().owner)
+        coordinator.wakeCaptureIfNeeded(reason: "input_text")
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        send("session.created", session)
+        grant(5)
+        XCTAssertNil(coordinator.currentActuatorLeaseStateForTesting().owner)
+        grant(6)
+        XCTAssertEqual(coordinator.currentActuatorLeaseStateForTesting().epoch, 6)
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+    }
+
+    func testDisableWhileVisibleCannotBeUndoneByALateWakeDuringDrain() {
+        let coordinator = SkydiveCoordinator(socketPath: "/tmp/skydive-no-server.sock", authToken: "fixture",
+                                             shouldExitOnStop: false, allowDemoCapture: false)
+        defer { coordinator.stop() }
+        coordinator.setSessionAndMicActiveForTesting(visible: true, streaming: false)
+        coordinator.setSimulatedStreamActiveForTesting(true)
+        let release = coordinator.simulateInFlightCaptureForTesting()
+        coordinator.handleEnvelopeForTesting(WireEnvelope(type: "capture.power", id: "disable", seq: 1, ts: 1,
+            data: ["enabled": .bool(false), "state": .string("hibernate"), "reason": .string("host_disabled")]))
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+        coordinator.wakeCaptureIfNeeded(reason: "voice_speech_onset")
+        release()
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+        coordinator.handleEnvelopeForTesting(WireEnvelope(type: "capture.power", id: "resume", seq: 2, ts: 2,
+            data: ["enabled": .bool(true), "state": .string("active"), "reason": .string("host_enabled")]))
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+    }
+
+    func testStrictTurnCancelOnReconnectRequiresPositiveGlobalNeutrality() throws {
+        let ready = expectation(description: "connected")
+        let replies = expectation(description: "reconnect probes and ordinary stop")
+        replies.expectedFulfillmentCount = 4
+        let server = try MockControlServer { envelope in
+            if envelope.type == "auth" { ready.fulfill() }
+            if envelope.type == "turn.cancelled" { replies.fulfill() }
+        }
+        let coordinator = SkydiveCoordinator(socketPath: server.sockPath, authToken: "fixture", shouldExitOnStop: false)
+        coordinator.enforcePostInterruptReobservation = false
+        final class Probe: @unchecked Sendable {
+            let lock = NSLock()
+            var remaining: [Bool?] = [false, nil, true]
+            func read() -> Bool? { lock.withLock {
+                guard !remaining.isEmpty else { XCTFail("ordinary cancel sampled global input"); return nil }
+                return remaining.removeFirst()
+            } }
+        }
+        let probe = Probe()
+        coordinator.neutralProbeOverrideForTesting = { probe.read() }
+        coordinator.connectSocketOnlyForTesting()
+        defer { coordinator.stop() }
+        wait(for: [ready], timeout: 3)
+        XCTAssertTrue(coordinator.snapshotHeldInputsForTesting().isEmpty)
+        for id in ["held", "ordinary", "unavailable", "clear"] {
+            var data: [String: JSONValue] = ["cancel_id": .string(id), "reason": .string("user_esc")]
+            if id != "ordinary" { data["verify_neutral"] = .bool(true) }
+            coordinator.handleEnvelopeForTesting(WireEnvelope(type: "turn.cancel", id: id, seq: 1, ts: 1, data: data))
+        }
+        wait(for: [replies], timeout: 3)
+        let result = server.snapshotEnvelopes().filter { $0.type == "turn.cancelled" }.map(\.data)
+        XCTAssertEqual(result.map { $0["cancel_id"] }, [.string("held"), .string("ordinary"), .string("unavailable"), .string("clear")])
+        XCTAssertEqual(result.map { $0["ok"] }, [.bool(false), .bool(true), .bool(false), .bool(true)])
+        XCTAssertEqual(result.map { $0["neutral"] }, [.bool(false), nil, .bool(false), .bool(true)])
+        XCTAssertTrue(probe.lock.withLock { probe.remaining.isEmpty })
+        XCTAssertTrue(coordinator.snapshotHeldInputsForTesting().isEmpty)
+    }
+
+    func testStrictTurnCancelAcknowledgesAfterQueuedCommandsAndHoldsDrain() throws {
+        let ready = expectation(description: "connected")
+        let drained = expectation(description: "strict cancel acknowledged")
+        let server = try MockControlServer { envelope in
+            if envelope.type == "auth" { ready.fulfill() }
+            if envelope.type == "turn.cancelled" { drained.fulfill() }
+        }
+        let coordinator = SkydiveCoordinator(socketPath: server.sockPath, authToken: "fixture", shouldExitOnStop: false)
+        coordinator.enforcePostInterruptReobservation = false
+        coordinator.connectSocketOnlyForTesting()
+        defer { coordinator.stop() }
+        wait(for: [ready], timeout: 3)
+        func send(_ type: String, _ data: [String: JSONValue]) {
+            coordinator.handleEnvelopeForTesting(WireEnvelope(type: type, id: "fixture", seq: 1, ts: 1, data: data))
+        }
+        func grant(_ epoch: Int64) {
+            send("session.lease", ["session_id": .string("s"), "owner": .string("skydive"),
+                                   "lease_id": .string("l"), "epoch": .int(epoch),
+                                   "expires_at_ms": .double(Date().timeIntervalSince1970 * 1000 + 20_000)])
+        }
+        send("session.created", ["session_id": .string("s"), "mode": .string("dry-run"),
+                                 "capabilities": .array([.string("lease.actuator_epoch")])])
+        grant(3)
+        send("turn.cancel", ["reason": .string("voice_correction")])
+        send("turn.cancel", ["cancel_id": .int(1)])
+        XCTAssertEqual(coordinator.currentActuatorLeaseStateForTesting().epoch, 3)
+        send("computer.label.updated", ["state": .string("working")])
+        coordinator.markKeyDownForTesting("a", code: 0)
+        send("computer.commands", ["mode": .string("dry-run"), "cmd_id": .string("old"), "cmds": .array([])])
+        send("turn.cancel", ["cancel_id": .string("stop-1"), "turn_id": .string("turn-1")])
+        grant(3)
+        XCTAssertNil(coordinator.currentActuatorLeaseStateForTesting().owner)
+        grant(4)
+        XCTAssertEqual(coordinator.currentActuatorLeaseStateForTesting().epoch, 4)
+        wait(for: [drained], timeout: 2)
+        let events = server.snapshotEnvelopes()
+        let results = events.filter { ["computer.command.results", "turn.cancelled"].contains($0.type) }
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("turn_cancel_ack"))
+        XCTAssertEqual(results.map(\.type), ["computer.command.results", "turn.cancelled"])
+        XCTAssertEqual(results.first?.data["cmd_id"], .string("old"))
+        XCTAssertEqual(results.last?.data["cancel_id"], .string("stop-1"))
+        XCTAssertEqual(results.last?.data["ok"], .bool(true))
+        XCTAssertTrue(coordinator.snapshotHeldInputsForTesting().isEmpty)
+    }
+
     // MARK: - 1. Server Mode Emits Zero Companion RMS `voice.*` While Native Still Endpoints + Speech Unconfirmed + Reversible Privacy Mic
 
     func testServerSttModeEmitsZeroClientRmsVoiceSignalsWhileNativeModeEndpointsCleanly() throws {
@@ -301,6 +465,46 @@ final class ParityConvergenceFixesTests: XCTestCase {
     }
 
     // MARK: - 2. Unified 2-Tier Escape State Table (`0.45s` window, single-Esc silent task stop, idle+hidden no-op)
+
+    func testLauncherSingleEscapeInterruptsWithoutATapAndPreservesMarkedTextHandling() throws {
+        let ready = expectation(description: "connected")
+        let interrupts = expectation(description: "one interrupt per active Escape")
+        interrupts.expectedFulfillmentCount = 3
+        let server = try MockControlServer { envelope in
+            if envelope.type == "auth" { ready.fulfill() }
+            if envelope.type == "computer.input.nack", envelope.data["reason"] == .string("user_stop") {
+                interrupts.fulfill()
+            }
+        }
+        let coordinator = SkydiveCoordinator(socketPath: server.sockPath, authToken: "fixture", shouldExitOnStop: false)
+        coordinator.enforcePostInterruptReobservation = false
+        coordinator.connectSocketOnlyForTesting()
+        defer { coordinator.stop() }
+        wait(for: [ready], timeout: 3)
+        func label(_ state: String) {
+            coordinator.handleEnvelopeForTesting(WireEnvelope(type: "computer.label.updated", id: "label",
+                seq: 1, ts: 1, data: ["state": .string(state)]))
+        }
+        for marked in [true, false] {
+            label("thinking")
+            XCTAssertTrue(coordinator.escapeContextForTesting().taskActive)
+            let now = marked ? 10.0 : 11.0
+            let result = coordinator.nativeEditorEscapeForTesting(at: now, marked: marked)
+            XCTAssertEqual(result, marked ? .system : .dismiss)
+            XCTAssertEqual(coordinator.currentBuddyState(), .idle)
+            let revision = coordinator.currentInterruptionRevisionForTesting()
+            _ = coordinator.nativeEditorEscapeForTesting(at: now, marked: false)
+            XCTAssertEqual(coordinator.currentInterruptionRevisionForTesting(), revision)
+        }
+        label("done")
+        let before = coordinator.currentSpeechClearGenerationForTesting()
+        _ = coordinator.nativeEditorEscapeForTesting(at: 12, marked: false)
+        XCTAssertEqual(coordinator.currentSpeechClearGenerationForTesting(), before)
+        _ = coordinator.nativeEditorEscapeForTesting(at: 13, marked: false, speaking: true)
+        XCTAssertGreaterThan(coordinator.currentSpeechClearGenerationForTesting(), before)
+        wait(for: [interrupts], timeout: 1)
+        XCTAssertEqual(server.snapshotEnvelopes().filter { $0.type == "computer.input.nack" }.count, 3)
+    }
 
     func testTwoTierEscKillswitchDetectorAndCoordinatorSingleVsDoubleEscape() throws {
         let detector = EscKillswitchDetector()

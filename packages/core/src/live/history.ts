@@ -74,6 +74,7 @@ export interface LiveRecallResult {
   readonly entries: readonly RecalledEntry[];
   readonly totalMatchedEntries: number;
   readonly totalMatchedFrames: number;
+  readonly expiresAt?: number;
 }
 
 export interface LiveTimeBounds {
@@ -205,8 +206,7 @@ function isValidDateTimeOrClockToken(token: string): boolean {
   const dtMatch = /^(\d{4}-\d{2}-\d{2})[ T](.+)$/.exec(token);
   if (dtMatch) {
     return (
-      isValidDateToken(dtMatch[1] ?? "") &&
-      isValidClockToken(dtMatch[2] ?? "")
+      isValidDateToken(dtMatch[1] ?? "") && isValidClockToken(dtMatch[2] ?? "")
     );
   }
   return isValidClockToken(token);
@@ -436,6 +436,7 @@ export class LiveHistory {
   #turnSpans: TurnEntrySpan[] = [];
   #openTurnAwaitingReply = false;
   #archivedFrameMeta = new Map<number, FrameMetaRecord>();
+  #vaultReadTime: number | undefined;
   #closed = false;
 
   constructor(options: LiveHistoryOptions = {}) {
@@ -461,28 +462,58 @@ export class LiveHistory {
       ...(options.maxTotalBlobBytes !== undefined
         ? { maxTotalBlobBytes: options.maxTotalBlobBytes }
         : {}),
-      now: this.#clock,
+      now: () => this.#vaultReadTime ?? this.#clock(),
     };
     this.#vault = new EpisodicTimelineVault(vaultOpts);
     this.#hydrateFromVault();
   }
 
+  #resetIndex(): void {
+    this.#firstTs = undefined;
+    this.#lastTs = undefined;
+    this.#userRequestCount = 0;
+    this.#turnSpans = [];
+    this.#openTurnAwaitingReply = false;
+  }
+
   #hydrateFromVault(): void {
+    const openTurn = this.#openTurnAwaitingReply
+      ? this.#turnSpans.at(-1)?.startEntryId
+      : undefined;
+    this.#resetIndex();
     try {
       const hydrated = this.#vault.getTimelineHydrationBounds();
-      if (hydrated.firstTs !== undefined && hydrated.lastTs !== undefined) {
-        this.#firstTs = hydrated.firstTs;
-        this.#lastTs = hydrated.lastTs;
-      }
+      this.#firstTs = hydrated.firstTs;
+      this.#lastTs = hydrated.lastTs;
       this.#userRequestCount = hydrated.userInputCount;
-      if (hydrated.turnSpans.length > 0) {
-        this.#turnSpans = hydrated.turnSpans.map((span) => ({
-          startEntryId: span.startEntryId,
-          endEntryId: span.endEntryId,
-        }));
-      }
+      this.#turnSpans = hydrated.turnSpans.map((span) => ({ ...span }));
+      this.#openTurnAwaitingReply =
+        openTurn !== undefined &&
+        openTurn === this.#turnSpans.at(-1)?.startEntryId;
     } catch {
-      // Best-effort hydration on startup.
+      // Leave the derived index empty if hydration fails.
+    }
+  }
+
+  /** Use one trusted instant for the synchronous index refresh and SQLite query. */
+  #readWithIndex<T>(read: () => T): T {
+    const now = this.#vault.normalizeTimestamp();
+    const previous = this.#vaultReadTime;
+    this.#vaultReadTime = now;
+    try {
+      if (
+        this.#firstTs !== undefined &&
+        this.#vault.expiresAt(this.#firstTs) <= now
+      ) {
+        for (const [seq, meta] of this.#archivedFrameMeta) {
+          if (this.#vault.expiresAt(meta.ts) <= now)
+            this.#archivedFrameMeta.delete(seq);
+        }
+        this.#hydrateFromVault();
+      }
+      return read();
+    } finally {
+      this.#vaultReadTime = previous;
     }
   }
 
@@ -495,20 +526,20 @@ export class LiveHistory {
   }
 
   get turnCount(): number {
-    return this.#turnSpans.length;
+    return this.#readWithIndex(() => this.#turnSpans.length);
   }
 
   get userRequestCount(): number {
-    return this.#userRequestCount;
+    return this.#readWithIndex(() => this.#userRequestCount);
   }
 
   get hasUserRequests(): boolean {
-    return this.#userRequestCount > 0;
+    return this.userRequestCount > 0;
   }
 
   recordUserInput(text: string, source = "text", ts?: number): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const id = this.#vault.recordUserInput(text, source, timestampMs);
     this.#touchTimestamp(timestampMs);
     if (!/partial/i.test(source)) {
@@ -519,20 +550,21 @@ export class LiveHistory {
     return id;
   }
 
-  recordActionResult(step: number, result: LiveActionResult): number {
+  recordActionResult(
+    step: number,
+    result: LiveActionResult,
+    fromRecall = false,
+  ): number {
     if (this.#closed) return -1;
-    const ts = result.finishedAt;
+    const ts = this.#vault.normalizeTimestamp(result.finishedAt);
     const status = result.ok ? "OK" : `ERR(${result.error ?? "unknown"})`;
     const landing = result.landing
       ? ` @(${String(result.landing[0])},${String(result.landing[1])})`
       : "";
-    const summary = `${formatLocalClock(result.startedAt)}..${formatLocalClock(ts)} ${result.command.raw} -> ${status}${landing}`;
-    const id = this.#vault.recordActions(
-      step,
-      [result.command.raw],
-      summary,
-      ts,
-    );
+    // Keep the new receipt, not arguments copied from an older timeline.
+    const line = fromRecall ? result.command.verb : result.command.raw;
+    const summary = `${formatLocalClock(result.startedAt)}..${formatLocalClock(ts)} ${line} -> ${status}${landing}`;
+    const id = this.#vault.recordActions(step, [line], summary, ts);
     this.#touchTimestamp(ts);
     this.#attachEntryToTurn(id, true);
     return id;
@@ -544,7 +576,7 @@ export class LiveHistory {
     ts?: number,
   ): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const rawLines = lines.map((l) => l.raw);
     const summary =
       lines.length > 0
@@ -568,7 +600,7 @@ export class LiveHistory {
 
   recordAssistantReply(text: string, ts?: number): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const id = this.#vault.recordAssistantReply(text, timestampMs);
     this.#touchTimestamp(timestampMs);
     this.#attachEntryToTurn(id, true);
@@ -582,7 +614,7 @@ export class LiveHistory {
     ts?: number,
   ): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const verdict = decision.taskCompleted
       ? "completed"
       : decision.shouldContinue
@@ -608,7 +640,7 @@ export class LiveHistory {
     ts?: number,
   ): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const status = ok ? "OK" : "ERR";
     const id = this.#vault.recordProbe(
       "shell",
@@ -622,7 +654,7 @@ export class LiveHistory {
 
   recordProbe(kind: string, summary: string, ts?: number): number {
     if (this.#closed) return -1;
-    const timestampMs = ts ?? this.#clock();
+    const timestampMs = this.#vault.normalizeTimestamp(ts);
     const id = this.#vault.recordProbe(kind, summary, timestampMs);
     this.#touchTimestamp(timestampMs);
     this.#attachEntryToTurn(id, false);
@@ -634,7 +666,13 @@ export class LiveHistory {
     label = "screen",
   ): RecordedFrameResult | undefined {
     if (this.#closed) return undefined;
-    if (this.#archivedFrameMeta.has(frame.seq)) return undefined;
+    const previous = this.#archivedFrameMeta.get(frame.seq);
+    if (
+      previous &&
+      this.#vault.expiresAt(previous.ts) > this.#vault.normalizeTimestamp()
+    ) {
+      return undefined;
+    }
 
     const recorded = this.#vault.recordFrame(
       {
@@ -677,10 +715,12 @@ export class LiveHistory {
 
   /** Earliest and latest recorded millisecond timestamps in this session. */
   timeBounds(): LiveTimeBounds | undefined {
-    if (this.#firstTs === undefined || this.#lastTs === undefined) {
-      return undefined;
-    }
-    return { from: this.#firstTs, to: this.#lastTs };
+    return this.#readWithIndex(() => {
+      if (this.#firstTs === undefined || this.#lastTs === undefined) {
+        return undefined;
+      }
+      return { from: this.#firstTs, to: this.#lastTs };
+    });
   }
 
   /** Compact chronological digest of recent requests and replies. */
@@ -715,6 +755,13 @@ export class LiveHistory {
       };
     }
 
+    return this.#readWithIndex(() => this.#recall(directive, options));
+  }
+
+  #recall(
+    directive: LiveRecallDirective,
+    options: LiveRecallQueryOptions,
+  ): LiveRecallResult {
     const maxImages = Math.max(
       0,
       Math.floor(options.maxFrames ?? this.#maxRecallFrames),
@@ -723,7 +770,6 @@ export class LiveHistory {
       64,
       Math.floor(options.maxChars ?? this.#maxRecallChars),
     );
-    const nowMs = this.#clock();
 
     let result;
     switch (directive.mode) {
@@ -738,7 +784,6 @@ export class LiveHistory {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
-          nowMs,
         });
         break;
       case "last_duration":
@@ -751,7 +796,6 @@ export class LiveHistory {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
-          nowMs,
         });
         break;
       case "turns": {
@@ -777,7 +821,6 @@ export class LiveHistory {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
-          nowMs,
         });
         break;
       }
@@ -792,7 +835,6 @@ export class LiveHistory {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
-          nowMs,
         });
         break;
       }
@@ -811,7 +853,6 @@ export class LiveHistory {
             ...(options.maxEntries !== undefined
               ? { maxEntries: options.maxEntries }
               : {}),
-            nowMs,
           });
         } else {
           result = this.#vault.recallWindow({
@@ -823,7 +864,6 @@ export class LiveHistory {
             ...(options.maxEntries !== undefined
               ? { maxEntries: options.maxEntries }
               : {}),
-            nowMs,
           });
         }
         break;
@@ -838,7 +878,6 @@ export class LiveHistory {
             ? { maxEntries: options.maxEntries }
             : {}),
           scanLimit: DEFAULT_RECALL_SCAN_LIMIT,
-          nowMs,
         });
         break;
       }
@@ -846,7 +885,8 @@ export class LiveHistory {
 
     const lines = result.entries.map(formatRecalledLine);
     const frames: LiveFrame[] = result.frames.map((rf) => {
-      const meta = this.#archivedFrameMeta.get(rf.seq);
+      const cached = this.#archivedFrameMeta.get(rf.seq);
+      const meta = cached?.entryId === rf.entryId ? cached : undefined;
       return {
         seq: rf.seq,
         ts: rf.timestampMs,
@@ -880,23 +920,24 @@ export class LiveHistory {
       entries: result.entries,
       totalMatchedEntries: result.totalMatchedEntries,
       totalMatchedFrames: result.totalMatchedFrames,
+      ...(result.expiresAt !== undefined
+        ? { expiresAt: result.expiresAt }
+        : {}),
     };
   }
 
   clear(): void {
     if (this.#closed) return;
     this.#vault.clearAll();
-    this.#firstTs = undefined;
-    this.#lastTs = undefined;
-    this.#userRequestCount = 0;
-    this.#turnSpans = [];
-    this.#openTurnAwaitingReply = false;
+    this.#resetIndex();
     this.#archivedFrameMeta.clear();
   }
 
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resetIndex();
+    this.#archivedFrameMeta.clear();
     this.#vault.close();
   }
 

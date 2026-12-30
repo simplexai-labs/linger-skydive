@@ -9,6 +9,7 @@
  */
 
 import { isProtectedBundleId } from "../protocol/types.js";
+import { normalizedHttpUrl, openUrlKey } from "../live/open-target.js";
 
 export type SpeculativePlatform = "macos" | "windows";
 
@@ -206,11 +207,7 @@ export function isProtectedInstantAppTarget(rawApp: string): boolean {
     return true;
   }
   const baseRaw =
-    trimmed
-      .replace(/\\/g, "/")
-      .replace(/\/+$/, "")
-      .split("/")
-      .pop() ?? "";
+    trimmed.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() ?? "";
   if (!baseRaw) return false;
   const baseNormalized = normalizeInstantAppKey(baseRaw);
   return (
@@ -303,7 +300,9 @@ function stripLeadingFillers(text: string): string {
     if (next === current) break;
     current = next;
   }
-  return current.replace(STRIP_EDGE_PUNCT_RE, "").trim();
+  return /https?:\/\//iu.test(current)
+    ? current.trim()
+    : current.replace(STRIP_EDGE_PUNCT_RE, "").trim();
 }
 
 export function isDestructiveOrIrreversibleUtterance(text: string): boolean {
@@ -400,7 +399,7 @@ function normalizeExplicitUrl(rawTarget: string): string | undefined {
       : undefined;
   if (!candidate) return undefined;
   if (!isSafeSpeculativeUrl(candidate)) return undefined;
-  return new URL(candidate).toString().replace(/\/$/, "");
+  return normalizedHttpUrl(candidate);
 }
 
 export function matchSpeculativeTier0(
@@ -428,10 +427,13 @@ export function matchSpeculativeTier0(
     return undefined;
   }
 
-  const rawTarget = openMatch[1].replace(STRIP_EDGE_PUNCT_RE, "").trim();
+  const rawTarget =
+    normalizeExplicitUrl(openMatch[1]) ??
+    openMatch[1].replace(STRIP_EDGE_PUNCT_RE, "").trim();
   if (!rawTarget) return undefined;
   // Reject compound multi-step phrases so Tier-0 only fires for unambiguous standalone opens.
   if (
+    !normalizeExplicitUrl(rawTarget) &&
     /\b(?:and|then|or|to\s+delete|to\s+send)\b|(?:\u7136\u540e|\u5e76\u4e14|\u518d|\u63a5\u7740)/iu.test(
       rawTarget,
     )
@@ -444,7 +446,9 @@ export function matchSpeculativeTier0(
     return undefined;
   }
 
-  const appEntry = SAFE_APP_CATALOG[lowerTarget];
+  const appEntry = Object.hasOwn(SAFE_APP_CATALOG, lowerTarget)
+    ? SAFE_APP_CATALOG[lowerTarget]
+    : undefined;
   if (appEntry) {
     const resolvedApp = appEntry[platform];
     if (!resolvedApp || isProtectedInstantAppTarget(resolvedApp)) {
@@ -461,10 +465,12 @@ export function matchSpeculativeTier0(
     };
   }
 
-  const catalogSite = SAFE_SITE_CATALOG[lowerTarget];
+  const catalogSite = Object.hasOwn(SAFE_SITE_CATALOG, lowerTarget)
+    ? SAFE_SITE_CATALOG[lowerTarget]
+    : undefined;
   if (catalogSite) {
     return {
-      key: `open_url:${catalogSite.toLowerCase()}`,
+      key: `open_url:${openUrlKey(catalogSite)}`,
       kind: "open_url",
       action: {
         verb: "open_url",
@@ -477,7 +483,7 @@ export function matchSpeculativeTier0(
   const explicitUrl = normalizeExplicitUrl(rawTarget);
   if (explicitUrl) {
     return {
-      key: `open_url:${explicitUrl.toLowerCase()}`,
+      key: `open_url:${openUrlKey(explicitUrl)}`,
       kind: "open_url",
       action: {
         verb: "open_url",
@@ -492,6 +498,8 @@ export function matchSpeculativeTier0(
 
 function buildActionDedupKey(action: SpeculativeAction): string {
   const verb = action.verb.trim().toLowerCase();
+  if (verb === "open_url")
+    return "open_url:" + openUrlKey(action.target ?? action.args?.[0] ?? "");
   const target = (action.target ?? "").trim().toLowerCase();
   const args = (action.args ?? []).map((a) => a.trim().toLowerCase()).join("|");
   return `${verb}:${target}:${args}`;

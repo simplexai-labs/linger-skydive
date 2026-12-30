@@ -214,6 +214,7 @@ export interface SkydivePermissionsStatus {
 }
 
 export interface SkydiveStatus {
+  readonly inputCleanup?: "pending" | "unverified";
   readonly available: boolean;
   readonly enabled: boolean;
   readonly state: SkydiveLauncherState;
@@ -244,6 +245,7 @@ export interface SkydiveBinaryFrame {
 }
 
 export interface SessionCreatedData {
+  readonly enabled?: boolean;
   /** A running host audio track survives companion restarts. */
   readonly host_mic_reservation_id?: string;
   readonly launcher_shortcut?: string;
@@ -372,6 +374,8 @@ export interface StreamingCommandUpdate {
 }
 
 export interface ComputerCommandsData {
+  readonly input_capture_window_id?: number;
+  readonly display_id?: number;
   /** A focus-relative first keyboard action must still address the speech-onset control. */
   readonly input_speech_seq?: number;
   readonly check_id?: string;
@@ -433,6 +437,9 @@ export interface ComputerSafetyEventData {
 }
 
 export interface GuardianBinding {
+  readonly input_capture_window_id?: number;
+  readonly display_id?: number;
+  readonly lease_epoch?: number;
   readonly frame_seq: number;
   readonly check_id: string;
   readonly command: ComputerCommandItem;
@@ -515,6 +522,9 @@ export interface SessionStopData {
 }
 
 export interface TurnCancelData {
+  readonly cancel_id?: string;
+  /** A new process cannot verify prior ownership using its local key table. */
+  readonly verify_neutral?: boolean;
   readonly turn_id?: string;
   readonly reason: string;
   readonly interrupt_monotonic_ms?: number;
@@ -662,8 +672,11 @@ export interface MediaFrameMetaData {
   readonly can_verify_choice?: boolean;
   /** A live frame superseded a pinned, initially unlabelled surface. */
   readonly replaced_surface_seq?: number;
-  /** Only set together on standard frames compared with a pre-action luma grid. */
+  /** Standard frame bound to one native command. Opens include the captured window identity. */
   readonly verification_cmd_id?: string;
+  /** Local active-document recheck for an earlier open_url. Never contains a URL. */
+  readonly verified_page_cmd_id?: string;
+  /** Only supplied with a pre-action luminance comparison. */
   readonly screen_unchanged_after_action?: boolean;
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
@@ -677,6 +690,7 @@ export interface MediaFrameMetaData {
   /** Optional base64-encoded top-down 64x36 8-bit grayscale grid (2,304 raw bytes) for zero-decode diffing. */
   readonly luma_grid_64x36_b64?: string;
   readonly capture_pid?: number;
+  readonly capture_window_id?: number;
   readonly capture_bundle_id?: string;
   readonly request_id?: string;
   readonly seq: number;
@@ -893,6 +907,8 @@ export type SkydiveCapturePowerTarget = "active" | "hibernate";
 export type SkydiveCaptureLifecycleState = "active" | "draining" | "hibernated";
 
 export interface CapturePowerData {
+  /** An explicit host policy change. Ordinary idle/wake requests omit it. */
+  readonly enabled?: boolean;
   readonly state: SkydiveCapturePowerTarget;
   readonly reason?: string;
   readonly drain_timeout_ms?: number;
@@ -946,6 +962,14 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =
+  | SkydiveEnvelope<
+      "turn.cancelled",
+      {
+        readonly cancel_id: string;
+        readonly ok: boolean;
+        readonly neutral?: boolean;
+      }
+    >
   | SkydiveEnvelope<"auth", AuthData>
   | SkydiveEnvelope<"input.text", InputTextData>
   | SkydiveEnvelope<"input.audio.start", InputAudioData>

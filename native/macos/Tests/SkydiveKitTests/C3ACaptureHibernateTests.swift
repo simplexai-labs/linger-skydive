@@ -5,6 +5,48 @@ import XCTest
 
 @available(macOS 14.0, *)
 final class C3ACaptureHibernateTests: XCTestCase {
+    func testDisabledLauncherDoesNotReopenOnHotkeyOrVisibilityAndHidesAnExistingComposer() {
+        let coordinator = SkydiveCoordinator(socketPath: "/tmp/skydive-unused.sock", authToken: "fixture",
+                                             shouldExitOnStop: false, allowDemoCapture: false)
+        defer { coordinator.stop() }
+        func send(_ type: String, _ data: [String: JSONValue]) {
+            coordinator.handleEnvelopeForTesting(.init(type: type, id: "fixture", seq: 1, ts: 1, data: data))
+        }
+        send("session.created", ["session_id": .string("fixture"), "mode": .string("dry-run"),
+            "enabled": .bool(false), "visible": .bool(true), "launcher_shortcut": .string("none"),
+            "capabilities": .array([.string("lease.actuator_epoch")])])
+        XCTAssertFalse(coordinator.isOverlayVisibleForTesting())
+        send("ui.visibility", ["visible": .bool(false)])
+        coordinator.toggleLauncherVisibility()
+        XCTAssertFalse(coordinator.isOverlayVisibleForTesting())
+        send("ui.visibility", ["visible": .bool(true), "open_composer": .bool(true)])
+        XCTAssertFalse(coordinator.isOverlayVisibleForTesting())
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+        send("capture.power", ["enabled": .bool(true), "state": .string("active")])
+        send("ui.visibility", ["visible": .bool(true)])
+        XCTAssertTrue(coordinator.isOverlayVisibleForTesting())
+        send("capture.power", ["enabled": .bool(false), "state": .string("hibernate")])
+        XCTAssertFalse(coordinator.isOverlayVisibleForTesting())
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+    }
+
+    func testLateWakeCannotCancelADisableDrainInsideTheCaptureManager() {
+        let manager = ScreenCaptureManager(privacyPolicy: PrivacyPolicy(), frameFence: DisplayFrameFence())
+        manager.setSimulatedStreamActiveForTesting(true)
+        let release = manager.simulateInFlightCaptureForTesting()
+        manager.setHostEnabled(false)
+        let completed = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        manager.drainAndHibernate { stopped, _, _ in completed.withLock { $0 = stopped } }
+        // The caller observed enabled before disable and resumes at the manager lock.
+        manager.cancelPendingHibernateDrain()
+        XCTAssertNil(completed.withLock { $0 })
+        XCTAssertFalse(manager.wakeFromHibernate(startStream: false).woke)
+        release()
+        XCTAssertEqual(completed.withLock { $0 }, true)
+        XCTAssertTrue(manager.isHibernated)
+        XCTAssertFalse(manager.isStreamActive)
+    }
+
     func testScreenCaptureManagerDrainsInFlightCapturesPreservesBackgroundTargetAndAbortsOnMidDrainWake() {
         let privacy = PrivacyPolicy()
         let fence = DisplayFrameFence()

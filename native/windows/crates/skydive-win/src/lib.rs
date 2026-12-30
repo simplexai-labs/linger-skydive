@@ -15,8 +15,12 @@ pub mod capture;
 mod hooks;
 #[cfg(windows)]
 mod input;
+#[cfg(any(windows, test))]
+mod mic_session;
 #[cfg(windows)]
 mod open;
+#[cfg(any(windows, test))]
+mod open_check;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
@@ -30,7 +34,7 @@ mod uia;
 mod win_platform {
     use super::*;
     use serde_json::{json, Value};
-    use skydive_proto::{Backend, Cancel, Frame, Result};
+    use skydive_proto::{Backend, Cancel, Frame, OpenEvidence, Result};
     use std::{
         cell::Cell,
         sync::mpsc::Receiver,
@@ -54,6 +58,8 @@ mod win_platform {
         hooks: hooks::Hooks,
         held: input::Held,
         capture: capture::Capture,
+        pending_open: Option<open_check::VerifiedLaunch>,
+        active_page: Option<(String, open_check::VerifiedLaunch)>,
         automation: uia::Automation,
         audio: audio::AudioEngine,
         hud: overlay::HudOverlay,
@@ -85,23 +91,24 @@ mod win_platform {
                 .map(|v| parse_window(v.to_str().ok_or("invalid_window")?))
                 .transpose()?;
             let mut capsule_exempt_bound = false;
-            let capsule = if restricted.is_none()
-                && std::env::var_os("SKYDIVE_DISABLE_CAPSULE").is_none()
-            {
-                let ui = capsule::CapsuleUi::new();
-                let hwnd = ui.hwnd();
-                if hwnd != 0 {
-                    hooks.set_exempt_hwnd(hwnd);
-                    capsule_exempt_bound = true;
-                }
-                Some(ui)
-            } else {
-                None
-            };
+            let capsule =
+                if restricted.is_none() && std::env::var_os("SKYDIVE_DISABLE_CAPSULE").is_none() {
+                    let ui = capsule::CapsuleUi::new(hooks.capsule_keys());
+                    let hwnd = ui.hwnd();
+                    if hwnd != 0 {
+                        hooks.set_exempt_hwnd(hwnd);
+                        capsule_exempt_bound = true;
+                    }
+                    Some(ui)
+                } else {
+                    None
+                };
             Ok(Self {
                 hooks,
                 held,
                 capture: capture::Capture::new(),
+                pending_open: None,
+                active_page: None,
                 automation: uia::Automation::new()?,
                 audio: audio::AudioEngine::new(),
                 hud: overlay::HudOverlay::new(),
@@ -213,6 +220,11 @@ mod win_platform {
             self.active = false;
             self.driving = false;
             self.interrupted_at = None;
+            if !enabled {
+                self.capture.stop_monitor_stream();
+                self.launcher_target = None;
+                self.bounds = None;
+            }
             self.release_checked()?;
             if enabled {
                 self.held.check()?;
@@ -263,15 +275,21 @@ mod win_platform {
                     }
                 }
             }
-            let mut events = self.hooks.poll();
+            let interrupts = self.hooks.poll();
+            // A just-submitted input must reach the host before its Escape.
+            let mut events = self.capsule.as_ref().map(|c| c.poll()).unwrap_or_default();
+            events.extend(self.audio.poll_events());
+            events.extend(interrupts);
             if events.iter().any(|(k, _)| *k == "computer.input.nack") {
                 self.driving = false;
             }
             if let Some(pid) = self.host {
-                if events.iter().any(|(k, d)| {
-                    *k == "launcher.event"
-                        && matches!(d["action"].as_str(), Some("tap" | "hold_start"))
-                }) {
+                if self.active
+                    && events.iter().any(|(k, d)| {
+                        *k == "launcher.event"
+                            && matches!(d["action"].as_str(), Some("tap" | "hold_start"))
+                    })
+                {
                     let hwnd =
                         unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
                     self.launcher_target =
@@ -296,10 +314,6 @@ mod win_platform {
                         }),
                     ));
                 }
-            }
-            events.extend(self.audio.poll_events());
-            if let Some(ref cap) = self.capsule {
-                events.extend(cap.poll());
             }
             events
         }
@@ -359,6 +373,7 @@ mod win_platform {
                 scale: target.scale,
                 cursor: [cursor.x, cursor.y],
                 pid: target.pid.max(1),
+                window_id: None,
                 app_id: target.app,
                 focus: before.focus,
                 elements: Vec::new(),
@@ -405,7 +420,42 @@ mod win_platform {
             (displays, other_wins)
         }
 
+        fn pause_capture(&mut self) {
+            self.capture.stop_monitor_stream();
+        }
+
+        fn capture_for_open(&mut self, proof: OpenEvidence, command: &str) -> Result<Frame> {
+            if self.pending_open.as_ref().map(|p| p.sample.evidence) != Some(proof) {
+                self.pending_open = None;
+                return Err("effect_unknown");
+            }
+            let frame = self.capture()?;
+            if let Some((id, _)) = &mut self.active_page {
+                *id = command.to_owned();
+            }
+            Ok(frame)
+        }
+
+        fn verified_page_command(&mut self, frame: &Frame) -> Option<&str> {
+            let (id, page) = self.active_page.as_ref()?;
+            let valid = !id.is_empty()
+                && page.confirms_page(frame.pid, frame.window_id, |expected, url| unsafe {
+                    open::foreground_evidence(
+                        expected,
+                        Some(url),
+                        &self.automation,
+                        Duration::from_millis(150),
+                    )
+                });
+            if !valid {
+                self.active_page = None;
+                return None;
+            }
+            self.active_page.as_ref().map(|(id, _)| id.as_str())
+        }
+
         fn capture(&mut self) -> Result<Frame> {
+            let pending_open = self.pending_open.take();
             let _ = take_last_capture_stamp();
             if !self.active {
                 return Err("tcc_denied");
@@ -415,8 +465,36 @@ mod win_platform {
                     startup::effective_display_id(self.peek_display_id, self.locked_display_id);
                 let target = startup::Target::current_with_peek(true, effective_display)?;
                 self.interrupted_at = None;
+                let foreground = target.foreground_window_id();
                 let before = self.automation.inspect(&target, None, true)?;
-                let captured = self.capture.image_stamped(&target)?;
+                let captured = if let Some(mut opened) = pending_open {
+                    if foreground != Some(opened.sample.evidence.window_id)
+                        || target.pid != opened.sample.evidence.pid
+                    {
+                        return Err("effect_unknown");
+                    }
+                    let pixels = opened.capture(
+                        |expected, page, remaining| unsafe {
+                            open::foreground_evidence(expected, page, &self.automation, remaining)
+                        },
+                        || self.capture.image_stamped(&target),
+                    )?;
+                    if opened.page.is_some() {
+                        opened.deadline = Instant::now() + Duration::from_secs(120);
+                        self.active_page = Some((String::new(), opened));
+                    }
+                    pixels
+                } else {
+                    let frame = self.capture.image_stamped(&target)?;
+                    // A static browser may yield only cached WGC pixels. Take
+                    // one new sample before rechecking the active document.
+                    if !frame.is_fresh && self.active_page.is_some() {
+                        self.capture.stop_monitor_stream();
+                        self.capture.image_stamped(&target)?
+                    } else {
+                        frame
+                    }
+                };
                 let mut rgb = captured.rgb;
                 let is_fresh = self.capture.last_capture_is_fresh();
                 let captured_at = self
@@ -451,6 +529,8 @@ mod win_platform {
                     scale: target.scale,
                     cursor: [cursor.x, cursor.y],
                     pid: target.pid.max(1),
+                    window_id: foreground
+                        .filter(|id| is_fresh && target.foreground_window_id() == Some(*id)),
                     app_id: target.app,
                     focus: before.focus,
                     elements: table.elements,
@@ -506,6 +586,7 @@ mod win_platform {
                 scale: target.scale,
                 cursor: [cursor.x, cursor.y],
                 pid: target.pid,
+                window_id: is_fresh.then(|| target.foreground_window_id()).flatten(),
                 app_id: target.app,
                 focus: before.focus,
                 elements: table.elements,
@@ -513,7 +594,12 @@ mod win_platform {
             })
         }
 
-        fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()> {
+        fn execute(
+            &mut self,
+            item: &Value,
+            expected: &Frame,
+            cancel: &Cancel,
+        ) -> Result<Option<OpenEvidence>> {
             self.check_input()?;
             if self.restricted.is_some() && !input::allowed_in_window(item) {
                 return Err("window_restricted");
@@ -537,14 +623,30 @@ mod win_platform {
                 self.restricted.is_none(),
                 self.pointer_speed_mode,
             );
-            if let Err(reason) = result {
+            if result.is_ok()
+                && !matches!(
+                    item["verb"].as_str(),
+                    Some("move" | "wait" | "scroll" | "inspect")
+                )
+            {
+                self.active_page = None;
+            }
+            if let Ok(Some(opened)) = result {
+                // A frame already queued by WGC can predate the navigation
+                // even when the browser reuses the same foreground HWND.
+                self.pause_capture();
+                let evidence = opened.sample.evidence;
+                self.pending_open = Some(opened);
+                return Ok(Some(evidence));
+            } else if let Err(reason) = result {
                 if matches!(reason, "user_takeover" | "escape_killswitch") {
                     self.hooks.cancel_return_position();
                     let _ = self.set_driving(false);
                 }
-                self.release_checked()?;
+                self.release_after_error(reason)?;
+                return Err(reason);
             }
-            result
+            Ok(None)
         }
 
         fn check_input(&mut self) -> Result<()> {
@@ -556,12 +658,25 @@ mod win_platform {
         }
 
         fn release(&mut self) {
+            self.active_page = None;
+            self.pending_open = None;
             self.held.clear();
             self.recent = table::Recent::default();
+        }
+        fn release_after_error(&mut self, reason: &str) -> Result<()> {
+            let page = self.active_page.take();
+            self.release_checked()?;
+            if open_check::can_retry_on_page(reason) {
+                self.active_page = page;
+            }
+            Ok(())
         }
         fn release_checked(&mut self) -> Result<()> {
             self.release();
             self.held.check()
+        }
+        fn verify_neutral(&mut self) -> bool {
+            self.held.check().is_ok() && !self.held.has_active_holds() && input::verify_neutral()
         }
         fn shortcut(&mut self, text: &str) -> Result<()> {
             let result = self.hooks.shortcut(text);

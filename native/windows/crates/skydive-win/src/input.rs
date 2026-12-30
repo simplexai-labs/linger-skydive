@@ -131,6 +131,22 @@ fn physical(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
 }
 
+pub(crate) fn verify_neutral() -> bool {
+    crate::takeover::inputs_neutral(
+        || {
+            // GetAsyncKeyState can return zero on an inaccessible desktop.
+            // Check session, cursor access and foreground integrity without caches.
+            interactive().ok()?;
+            cursor().ok()?;
+            let hwnd = unsafe { GetForegroundWindow() };
+            let pid = crate::startup::owner(hwnd).ok()?;
+            crate::startup::process_name(pid).ok()?;
+            Some((hwnd.0 as usize, pid))
+        },
+        |key| physical(VIRTUAL_KEY(key)),
+    )
+}
+
 fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -896,11 +912,11 @@ pub fn execute(
     held: &Held,
     unrestricted: bool,
     pointer_speed: PointerSpeedMode,
-) -> Result<()> {
+) -> Result<Option<crate::open_check::VerifiedLaunch>> {
     let verb = item["verb"].as_str().ok_or("invalid_command")?;
     let args = item["args"].as_array().ok_or("invalid_command")?;
     if verb == "release" {
-        return held.up(Button::parse(args)?);
+        return held.up(Button::parse(args)?).map(|_| None);
     }
     let target = Target::current_with_peek(
         unrestricted,
@@ -971,9 +987,13 @@ pub fn execute(
             if !original.is_empty() || args.len() != 1 {
                 return Err("invalid_target");
             }
+            // The host allows 7.5 s for open. Include cold start and leave room for transport.
+            let deadline = Instant::now() + Duration::from_secs(5);
             let destination = crate::open::Destination::resolve(arg(0)?)?;
             guard.verify(None, None)?;
-            destination.launch(cancel, hooks)
+            return destination
+                .launch(cancel, hooks, automation, deadline)
+                .map(Some);
         }
         "window" => {
             if !original.is_empty() {
@@ -1128,7 +1148,8 @@ pub fn execute(
             Ok(())
         }
         _ => Err("unsupported_command"),
-    }
+    }?;
+    Ok(None)
 }
 
 #[cfg(test)]

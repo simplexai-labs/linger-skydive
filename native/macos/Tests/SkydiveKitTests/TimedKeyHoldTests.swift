@@ -37,6 +37,43 @@ final class TimedKeyHoldTests: XCTestCase {
         XCTAssertLessThan(elapsed, 250)
     }
 
+    func testFailedTimedKeyUpAndComboUpsRemainTrackedUntilStrictCleanupSucceeds() throws {
+        let shift = try XCTUnwrap(ModifierTracker.keyCodeForModifier("shift"))
+        let tab = try XCTUnwrap(KeyboardLayout.shared.resolveStroke("tab")?.code)
+        for (label, failedCode) in [("key:a", CGKeyCode(kVK_ANSI_A)), ("key:tab", tab), ("shift", shift)] {
+            var permitted = false
+            var released: [CGKeyCode] = []
+            let tracker = ModifierTracker(releasePermission: { permitted }) { event, _ in
+                XCTAssertEqual(event.type, failedCode == shift ? .flagsChanged : .keyUp)
+                released.append(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
+            }
+            let driver = executor(tracker: tracker)
+            let generation = driver.currentCancellationGeneration()
+            func post(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags, _ pid: pid_t?) -> Bool {
+                if code == shift && !down { XCTAssertFalse(flags.contains(.maskShift)) }
+                return down || code != failedCode
+            }
+            if label == "key:a" {
+                let result = driver.performTimedKeyHold(
+                    key: "a", code: failedCode, flags: [], targetPID: nil, generation: generation,
+                    holdEpoch: driver.currentHoldEpoch(), interruption: driver.currentInterruptionRevision(), durationMs: 1,
+                    owner: .init(mode: .drive, bundle: nil, batch: nil), requireFrontmost: false, canDeliver: { true }, post: post)
+                XCTAssertEqual(result.code, .effectUnknown)
+            } else {
+                XCTAssertEqual(driver.postKeyCombo("shift+tab", targetPID: nil, generation: generation, send: post), .partial)
+            }
+            XCTAssertEqual(tracker.snapshotHeld(), [label])
+            for _ in 0..<2 {
+                XCTAssertFalse(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+                XCTAssertEqual(tracker.snapshotHeld(), [label])
+            }
+            permitted = true
+            XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            XCTAssertEqual(released, [failedCode])
+        }
+    }
+
     func testBindingCheckMayFinishAfterDeadlineAndStillPairsKeyUp() {
         let tracker = ModifierTracker()
         let executor = executor(tracker: tracker)

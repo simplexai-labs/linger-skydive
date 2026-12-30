@@ -15,6 +15,12 @@ import {
   type ActionBoundary,
 } from "./observation-time.js";
 import type { VisionCandidate } from "./vision-queue.js";
+import {
+  consumesOpenProof,
+  isOpen,
+  openCommandKey,
+  verifiedOpen,
+} from "./open-target.js";
 import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
@@ -41,6 +47,7 @@ import {
   isLiveSpeculativeSafe,
   matchInstantLiveClear,
   matchStandaloneInstantCommand,
+  requestedOpens,
   parseLiveCommand,
 } from "./grammar.js";
 import {
@@ -182,6 +189,7 @@ type LoopObservations = ObservationStore & {
 };
 
 export interface LiveLoopOptions {
+  readonly executionGate?: import("./types.js").ExecutionGate;
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
@@ -292,6 +300,11 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<unknown>;
 }
 
+interface GoalAmendment {
+  readonly text: string;
+  readonly ts: number;
+}
+
 interface ActiveRunHandle {
   readonly taskId: string;
   readonly kind: LiveTaskKind;
@@ -301,6 +314,10 @@ interface ActiveRunHandle {
   pendingIntent?: Promise<void>;
   // Only retained during this run. An unknown effect is not a failed write.
   uncertainText?: Set<string>;
+  verifiedOpens?: string[];
+  preExecutedOpen?: string;
+  pendingOpenProof?: LiveActionResult["openProof"];
+  openGoal?: { readonly amendment: GoalAmendment | undefined };
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -350,6 +367,8 @@ interface FastStepOutcome {
 interface RecentInstantEntry {
   readonly command: LiveCommand;
   readonly at: number;
+  readonly openProof?: LiveActionResult["openProof"];
+  readonly failure?: string;
 }
 
 const FATAL_PERMISSION_ERROR_RE =
@@ -395,15 +414,22 @@ function isStaleContextError(error: string | undefined): boolean {
   return Boolean(error && STALE_CONTEXT_ERROR_RE.test(error));
 }
 
-function canonicalInstantCommandKey(cmd: LiveCommand): string {
+function canonicalInstantCommandKey(
+  cmd: LiveCommand,
+  os: LiveTargetOs,
+): string {
   if (cmd.verb === "clear") return "clear";
-  if (cmd.verb === "open_app" && typeof cmd.args.app === "string") {
-    return `open_app:${cmd.args.app.trim().toLowerCase()}`;
-  }
-  if (cmd.verb === "open_url" && typeof cmd.args.url === "string") {
-    return `open_url:${cmd.args.url.trim().toLowerCase().replace(/\/$/, "")}`;
-  }
+  if (isOpen(cmd)) return openCommandKey(cmd, os);
   return cmd.raw.trim().toLowerCase();
+}
+
+function isOpenPause(reason: string | undefined): boolean {
+  return (
+    reason === "open_target_mismatch" ||
+    reason === "open_target_ambiguous" ||
+    reason === "open_not_observed" ||
+    reason === "effect_unknown"
+  );
 }
 
 function defaultTargetOs(): LiveTargetOs {
@@ -633,6 +659,7 @@ export class LiveLoop {
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
+  readonly #gate?: import("./types.js").ExecutionGate;
   readonly #monotonicClock: LiveClock;
   readonly #sleep: LiveSleepFn;
   readonly #diffRatio: LiveDiffRatioFn;
@@ -645,6 +672,7 @@ export class LiveLoop {
   #lastFastStepMs = 550;
   #taskSeq = 0;
   #submissionTicket = 0;
+  #lastStop = { ticket: -1, reason: "user_stop" };
   #activeRun: ActiveRunHandle | undefined;
   #queuedPartial: QueuedPartialEntry | undefined;
 
@@ -658,7 +686,7 @@ export class LiveLoop {
   #liveNotes: Array<{ text: string; consumed?: () => void }> = [];
   #acceptingSpeech = false;
   #pendingBackgroundNotes: string[] = [];
-  #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
+  #goalAmendments: GoalAmendment[] = [];
   #hasPendingLiveSpeech = false;
   #hasUrgentLiveSpeech = false;
   #activeWaitHasQueuedFollowUps = false;
@@ -751,6 +779,7 @@ export class LiveLoop {
     this.#observations = options.observations;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
+    this.#gate = options.executionGate;
     this.#monotonicClock =
       options.monotonicClock ?? hostMonotonicClock(this.#clock);
     this.#sleep = options.sleep ?? defaultSleep;
@@ -972,7 +1001,7 @@ export class LiveLoop {
             : {}),
           ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
         }),
-      detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+      detectMaxModelLen: (signal) => baseModel.detectMaxModelLen(signal),
     };
   }
 
@@ -1090,6 +1119,7 @@ export class LiveLoop {
   }
 
   addWatch(item: string): void {
+    if (this.#gate?.executionBlockedReason) return;
     const trimmed = item.trim();
     if (!trimmed) return;
     if (!this.#watches.includes(trimmed)) {
@@ -1488,7 +1518,14 @@ export class LiveLoop {
     }
     const trimmed = text.trim();
     if (!trimmed) return false;
-    this.#goalAmendments.push({ text: trimmed, ts });
+    const amendment = { text: trimmed, ts };
+    this.#goalAmendments.push(amendment);
+    if (
+      !this.#activeRun.openGoal &&
+      requestedOpens(trimmed, this.#os).targets.length
+    ) {
+      this.#activeRun.openGoal = { amendment };
+    }
     if (this.#goalAmendments.length > 6) {
       this.#goalAmendments.splice(0, this.#goalAmendments.length - 6);
     }
@@ -1498,6 +1535,23 @@ export class LiveLoop {
       wakeWait: true,
     });
     return true;
+  }
+
+  beginUtterance(): void {
+    this.#recentInstantCommands.clear();
+  }
+
+  #rememberLaunch(key: string, entry: RecentInstantEntry): void {
+    // Preserve uncertainty for every launch in this utterance. A different
+    // launch invalidates the previous success, even if speech returns to it.
+    for (const [oldKey, old] of this.#recentInstantCommands) {
+      if (oldKey !== key && old.openProof && !old.failure)
+        this.#recentInstantCommands.set(oldKey, {
+          ...old,
+          failure: "open_not_observed",
+        });
+    }
+    this.#recentInstantCommands.set(key, entry);
   }
 
   /**
@@ -1511,6 +1565,7 @@ export class LiveLoop {
     command: LiveCommand,
     result?: {
       readonly ok?: boolean;
+      readonly openProof?: LiveActionResult["openProof"];
       readonly error?: string;
       readonly startedAt?: number;
       readonly finishedAt?: number;
@@ -1522,18 +1577,41 @@ export class LiveLoop {
     if (cleaned) {
       this.#history.recordUserInput(cleaned, "voice_partial", now);
     }
-    const ok = result?.ok ?? true;
+    const intent = requestedOpens(cleaned, this.#os);
+    const matches =
+      !intent.ambiguous &&
+      (!intent.targets[0] ||
+        openCommandKey(intent.targets[0], this.#os) ===
+          openCommandKey(command, this.#os));
+    const ok = isOpen(command)
+      ? matches &&
+        verifiedOpen({
+          command,
+          ok: result?.ok === true,
+          openProof: result?.openProof,
+        })
+      : (result?.ok ?? true);
+    const error = !matches
+      ? "open_target_mismatch"
+      : (result?.error ??
+        (!ok && isOpen(command) ? "effect_unknown" : undefined));
     const actionRes: LiveActionResult = {
       command,
       ok,
-      ...(result?.error !== undefined ? { error: result.error } : {}),
+      ...(error !== undefined ? { error } : {}),
       startedAt: result?.startedAt ?? now,
       finishedAt: result?.finishedAt ?? now,
     };
     this.#history.recordActionResult(1, actionRes);
-    const key = canonicalInstantCommandKey(command);
+    const key = canonicalInstantCommandKey(command, this.#os);
     if (!ok) {
-      this.#recentInstantCommands.delete(key);
+      if (isOpen(command) && error)
+        this.#rememberLaunch(key, {
+          command,
+          at: actionRes.finishedAt,
+          failure: error,
+        });
+      else this.#recentInstantCommands.delete(key);
       return;
     }
     this.#recordActionFinished(actionRes.finishedAt);
@@ -1554,10 +1632,12 @@ export class LiveLoop {
     if (this.#ledger.evictIfNeeded()) {
       this.#metrics?.increment("evictions");
     }
-    this.#recentInstantCommands.set(key, {
-      command,
-      at: actionRes.finishedAt,
-    });
+    if (isOpen(command))
+      this.#rememberLaunch(key, {
+        command,
+        openProof: result?.openProof,
+        at: actionRes.finishedAt,
+      });
   }
 
   async submitTask(
@@ -1566,6 +1646,8 @@ export class LiveLoop {
     maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent> {
     validateExecutionLimit(maxTurns);
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked) return this.#syntheticCompletion("task", "cancelled", blocked);
     if (this.#closed) {
       return this.#syntheticCompletion("task", "cancelled", "closed");
     }
@@ -1581,7 +1663,14 @@ export class LiveLoop {
     if (this.#activeRun) {
       await this.#interruptActive("superseded", "superseded_by_task");
     }
-    if (this.#closed || ticket !== this.#submissionTicket) {
+    if (this.#closed || ticket < this.#lastStop.ticket) {
+      return this.#syntheticCompletion(
+        "task",
+        "cancelled",
+        this.#closed ? "closed" : this.#lastStop.reason,
+      );
+    }
+    if (ticket !== this.#submissionTicket) {
       return this.#syntheticCompletion(
         "task",
         "superseded",
@@ -1599,7 +1688,7 @@ export class LiveLoop {
     const instantClear = matchInstantClear(trimmed);
     if (instantClear) {
       this.#recentInstantCommands.delete(
-        canonicalInstantCommandKey(instantClear),
+        canonicalInstantCommandKey(instantClear, this.#os),
       );
       return this.#runInstantClear(trimmed, source, instantClear);
     }
@@ -1607,20 +1696,31 @@ export class LiveLoop {
     // Speculative pre-act instant completion: when partial ASR already ran the
     // exact standalone `open_app` / `open_url` command cleanly moments ago and
     // the full utterance has no additional instructions, finish immediately.
-    const standaloneInstant = matchStandaloneInstantCommand(trimmed, this.#os);
-    if (standaloneInstant) {
-      const key = canonicalInstantCommandKey(standaloneInstant);
-      const prior = this.#recentInstantCommands.get(key);
-      if (prior) {
-        this.#recentInstantCommands.delete(key);
-        if (this.#clock() - prior.at <= this.#params.instantDedupWindowMs) {
-          return this.#completePreExecutedInstantTask(
-            trimmed,
-            source,
-            standaloneInstant,
-          );
-        }
-      }
+    const intent = requestedOpens(trimmed, this.#os);
+    const first = intent.targets[0];
+    const key = first && openCommandKey(first, this.#os);
+    // A partial belongs to one utterance. Never reuse it on a later request.
+    const prior =
+      source === "voice" && key
+        ? this.#recentInstantCommands.get(key)
+        : undefined;
+    this.#recentInstantCommands.clear();
+    if (intent.ambiguous)
+      return this.#syntheticCompletion(
+        "task",
+        "paused",
+        "open_target_ambiguous",
+      );
+    if (prior?.failure)
+      return this.#syntheticCompletion("task", "paused", prior.failure);
+    const reuse =
+      prior?.openProof &&
+      this.#clock() - prior.at <= this.#params.instantDedupWindowMs &&
+      this.#executor.isOpenCurrent?.(prior.openProof) === true;
+    if (prior && !reuse)
+      return this.#syntheticCompletion("task", "paused", "open_not_observed");
+    if (first && intent.standalone && reuse) {
+      return this.#completePreExecutedInstantTask(trimmed, source, first);
     }
 
     return this.#launchRun({
@@ -1628,10 +1728,17 @@ export class LiveLoop {
       text: trimmed,
       source,
       ...(maxTurns !== undefined ? { maxTurns } : {}),
+      hasOpenGoal: intent.targets.length > 0,
+      ...(reuse && key
+        ? { preExecutedOpen: key, pendingOpenProof: prior?.openProof }
+        : {}),
     });
   }
 
   async submitPartial(text: string): Promise<LiveTaskCompletedEvent> {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked)
+      return this.#syntheticCompletion("speculative", "cancelled", blocked);
     if (this.#closed) {
       return this.#syntheticCompletion("speculative", "cancelled", "closed");
     }
@@ -1671,8 +1778,16 @@ export class LiveLoop {
     }
 
     if (this.#activeRun) {
+      const ticket = this.#submissionTicket;
       await this.#interruptActive("superseded", "user_partial_speech");
-      if (this.#closed || this.#activeRun) {
+      if (this.#closed || ticket < this.#lastStop.ticket) {
+        return this.#syntheticCompletion(
+          "speculative",
+          "cancelled",
+          this.#closed ? "closed" : this.#lastStop.reason,
+        );
+      }
+      if (this.#activeRun || ticket !== this.#submissionTicket) {
         return this.#syntheticCompletion(
           "speculative",
           "superseded",
@@ -1692,6 +1807,9 @@ export class LiveLoop {
     frame: LiveFrame,
     ratio: number,
   ): Promise<LiveTaskCompletedEvent> {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked)
+      return this.#syntheticCompletion("watch", "cancelled", blocked);
     if (
       this.#closed ||
       this.#state !== "idle" ||
@@ -1781,24 +1899,15 @@ export class LiveLoop {
    * further Reflex steps or GUI actions can start during pre-turn async work
    * (e.g., display alignment before `submitTask()`).
    */
-  supersedeActive(reason = "superseded_by_task"): void {
-    const active = this.#activeRun;
-    if (!active) return;
-    if (!active.interruptStatus) {
-      active.interruptStatus = "superseded";
-      active.interruptReason = reason;
-    }
-    this.#setState("stopping");
-    active.abortController.abort(new Error(reason));
-    this.#wakeWait("speech");
-    if (this.#softPauseWaiters.size > 0) {
-      const waiters = [...this.#softPauseWaiters];
-      this.#softPauseWaiters.clear();
-      for (const w of waiters) w();
-    }
+  supersedeActive(reason = "superseded_by_task"): Promise<void> {
+    return this.#interruptActive("superseded", reason);
   }
 
   async stop(reason = "user_stop"): Promise<void> {
+    // A replacement can already be waiting for the same run to drain.
+    // Revoke it before any callback can resume or queue another submission.
+    this.#lastStop = { ticket: ++this.#submissionTicket, reason };
+    this.#recentInstantCommands.clear();
     this.#cancelPrefill();
     this.clearObservations();
     this.#cancelAotCompaction();
@@ -1811,9 +1920,6 @@ export class LiveLoop {
     }
 
     // When `stop` was called while idle, still honour user cancel semantics.
-    if (isUserCancelReason(reason)) {
-      this.#recentInstantCommands.clear();
-    }
     if (!hadActive && isUserCancelReason(reason)) {
       this.clearWatches();
       const lastTurn = this.#ledger.turns[this.#ledger.turns.length - 1];
@@ -1958,7 +2064,12 @@ export class LiveLoop {
   ): Promise<void> {
     const active = this.#activeRun;
     if (!active) return;
-    if (!active.interruptStatus) {
+    if (
+      !active.interruptStatus ||
+      (status === "cancelled" &&
+        (active.interruptStatus !== "cancelled" ||
+          !isUserCancelReason(active.interruptReason ?? "")))
+    ) {
       active.interruptStatus = status;
       active.interruptReason = reason;
     }
@@ -2174,6 +2285,9 @@ export class LiveLoop {
   #launchRun(input: {
     readonly kind: LiveTaskKind;
     readonly text: string;
+    readonly hasOpenGoal?: boolean;
+    readonly preExecutedOpen?: string;
+    readonly pendingOpenProof?: LiveActionResult["openProof"];
     readonly source?: LiveTaskSource;
     readonly watchFrame?: LiveFrame;
     readonly watchRatio?: number;
@@ -2184,20 +2298,20 @@ export class LiveLoop {
     const handle: ActiveRunHandle = {
       taskId,
       kind: input.kind,
+      ...(input.hasOpenGoal ? { openGoal: { amendment: undefined } } : {}),
+      ...(input.preExecutedOpen
+        ? {
+            preExecutedOpen: input.preExecutedOpen,
+            pendingOpenProof: input.pendingOpenProof,
+            verifiedOpens: [input.preExecutedOpen],
+          }
+        : {}),
       abortController: ac,
       donePromise: Promise.resolve(
         this.#syntheticCompletion(input.kind, "noop"),
       ),
     };
     this.#activeRun = handle;
-
-    const targetState: LiveLoopState =
-      input.kind === "speculative"
-        ? "speculative"
-        : input.kind === "watch"
-          ? "watching"
-          : "running";
-    this.#setState(targetState);
 
     handle.donePromise = this.#executeRun(handle, input);
     return handle.donePromise;
@@ -2224,7 +2338,6 @@ export class LiveLoop {
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
     this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
     this.#currentTaskStep = 0;
-    this.#observations?.resetTask?.();
     this.#activeOnsetAnchor = undefined;
     this.#onsetAnchorTracker.clearCurrentAnchor();
     this.#hasPendingLiveSpeech = false;
@@ -2233,6 +2346,16 @@ export class LiveLoop {
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
     this.#acceptingSpeech = kind === "task";
+    // State listeners can synchronously supply the first correction.
+    // Clear the previous run before publishing either start notification.
+    this.#observations?.resetTask?.();
+    this.#setState(
+      kind === "speculative"
+        ? "speculative"
+        : kind === "watch"
+          ? "watching"
+          : "running",
+    );
     this.#emit({
       type: "task.started",
       taskId,
@@ -2268,7 +2391,7 @@ export class LiveLoop {
 
     this.#executor.beginTask();
     try {
-      await this.#ensureMaxModelLenDetected();
+      await this.#ensureMaxModelLenDetected(signal);
 
       if (kind === "task") {
         this.#tokenBudgetGuard.resetTask();
@@ -2288,7 +2411,9 @@ export class LiveLoop {
           kind,
           input.source,
           input.watchFrame,
+          signal,
         );
+        signal.throwIfAborted();
         if (initial.frame) {
           this.#history.recordFrame(initial.frame, `initial_${kind}`);
         }
@@ -2374,6 +2499,28 @@ export class LiveLoop {
       }
     }
 
+    // Cancellation may have arrived during releaseAll/endTask.
+    if (this.#gate?.executionBlockedReason === "input_cleanup_unverified") {
+      status = "paused";
+      finishReason = "input_cleanup_unverified";
+    }
+    if (handle.interruptStatus === "cancelled") {
+      status = "cancelled";
+      finishReason = handle.interruptReason;
+    }
+    // Both awaits can yield to a new frame or a spoken correction. Check
+    // the arrival at the last synchronous boundary before task completion.
+    if (kind === "task" && status === "completed") {
+      try {
+        if (this.#hasMissingLaunch(handle, input.text)) {
+          status = "paused";
+          finishReason = "open_not_observed";
+        }
+      } catch (err) {
+        status = "failed";
+        finishReason = err instanceof Error ? err.message : "loop_error";
+      }
+    }
     // Apply user cancel notice AFTER any mid-stream lossless interrupt commit
     // has closed the active user turn.
     const effectiveReason = finishReason ?? handle.interruptReason;
@@ -2404,7 +2551,12 @@ export class LiveLoop {
     // Idle rollover + AOT idle-slice compaction + background prefill (§4 & §9.9) when returning to idle.
     let startedPrefill = false;
     let shouldScheduleAot = false;
-    if (!willDrainPartial && status !== "superseded" && !this.#closed) {
+    if (
+      !willDrainPartial &&
+      !signal.aborted &&
+      status !== "superseded" &&
+      !this.#closed
+    ) {
       const aotEligible =
         this.#aotIdleCompaction &&
         this.#hasReachedAotWatermark() &&
@@ -2438,6 +2590,7 @@ export class LiveLoop {
     if (
       !willDrainPartial &&
       !startedPrefill &&
+      !signal.aborted &&
       status !== "superseded" &&
       !this.#closed &&
       kind === "task"
@@ -2494,15 +2647,15 @@ export class LiveLoop {
     return completed;
   }
 
-  async #ensureMaxModelLenDetected(): Promise<void> {
-    if (this.#maxModelLenChecked) return;
-    this.#maxModelLenChecked = true;
+  async #ensureMaxModelLenDetected(signal: AbortSignal): Promise<void> {
+    if (this.#maxModelLenChecked || signal.aborted) return;
     try {
-      const detected = await this.#model.detectMaxModelLen();
-      this.#ledger.setMaxModelLen(detected);
+      const detected = await this.#model.detectMaxModelLen(signal);
+      if (!signal.aborted) this.#ledger.setMaxModelLen(detected);
     } catch {
       // Keep default context window when server does not advertise /v1/models.
     }
+    this.#maxModelLenChecked = !signal.aborted;
   }
 
   #lastCommittedImageSeq(): number | undefined {
@@ -2520,6 +2673,7 @@ export class LiveLoop {
     kind: LiveTaskKind,
     source: LiveTaskSource | undefined,
     watchFrame: LiveFrame | undefined,
+    signal: AbortSignal,
   ): Promise<{ frame?: LiveFrame; alreadyAttachedInLedger: boolean }> {
     const now = this.#clock();
 
@@ -2532,7 +2686,7 @@ export class LiveLoop {
       if (cached && now - cached.ts < this.#params.speculativeFrameReuseMs) {
         return { frame: cached, alreadyAttachedInLedger: false };
       }
-      const captured = (await this.#frames.capture()) ?? cached;
+      const captured = (await this.#frames.capture(signal)) ?? cached;
       return { frame: captured, alreadyAttachedInLedger: false };
     }
 
@@ -2559,7 +2713,7 @@ export class LiveLoop {
       }
     }
 
-    const fresh = (await this.#frames.capture()) ?? this.#frames.latest();
+    const fresh = (await this.#frames.capture(signal)) ?? this.#frames.latest();
     return { frame: fresh, alreadyAttachedInLedger: false };
   }
 
@@ -2593,6 +2747,7 @@ export class LiveLoop {
       executionFrame: frame,
       ephemeral: true,
       speculative: true,
+      targetGoal: partialText,
       onFirstAction,
     });
 
@@ -2623,7 +2778,7 @@ export class LiveLoop {
       return {
         steps: 1,
         ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
-        status: "failed",
+        status: isOpenPause(stepRes.fatalErrorReason) ? "paused" : "failed",
         reason: stepRes.fatalErrorReason,
       };
     }
@@ -2698,7 +2853,7 @@ export class LiveLoop {
       return {
         steps: 1,
         ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
-        status: "failed",
+        status: isOpenPause(stepRes.fatalErrorReason) ? "paused" : "failed",
         reason: stepRes.fatalErrorReason,
       };
     }
@@ -2884,6 +3039,7 @@ export class LiveLoop {
     let roiVetoUsedInTask = false;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
+    let recalledExpiresAt: number | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
     let prevDragStart: readonly [number, number] | undefined;
     let prevNoEffectDragStart: readonly [number, number] | undefined;
@@ -2975,6 +3131,7 @@ export class LiveLoop {
         // Keep receipts and the pending mic notes. Do not carry an obsolete
         // plan, recall, target or completion into the next Fast request.
         activePlan = recalledSummary = undefined;
+        recalledExpiresAt = undefined;
         justReflected = skipNext4KRoiZoom = false;
         burst = consecutiveWaitSteps = 0;
         cycleWindow.clear();
@@ -3049,6 +3206,12 @@ export class LiveLoop {
                 pendingFrames[0].jpeg,
               ) === true);
       const stepTs = this.#clock();
+      // A plan derived from a recall shares the source's lifetime. An
+      // in-flight Slow response may already be stale when Fast first sees it.
+      if (recalledExpiresAt !== undefined && stepTs >= recalledExpiresAt) {
+        activePlan = recalledSummary = undefined;
+        recalledExpiresAt = undefined;
+      }
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
       const continuationGoal = resolveContinuationGoal();
@@ -3139,7 +3302,7 @@ export class LiveLoop {
           drainedNotes,
           motionSummary?.includes("Track:") === true,
         );
-        userText = afterSlowTurn({
+        const continuation = {
           ts: stepTs,
           goal: continuationGoal,
           frame: promptFrameDims,
@@ -3155,13 +3318,28 @@ export class LiveLoop {
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           liveNotes: drainedNotes,
-          ...(recalledSummary !== undefined
-            ? { recalled: recalledSummary }
-            : {}),
           coordinateSpace: coordSpace,
           surfaceMode: this.#getMode(),
-        });
+        } satisfies Parameters<typeof afterSlowTurn>[0];
+        userText = afterSlowTurn(continuation);
         appendOptions = { tag: "after_slow", ts: stepTs };
+        // Keep the independent goal and frame when both the excerpt and
+        // the model's derived plan expire. The plan can carry a verbatim copy.
+        if (recalledExpiresAt !== undefined) {
+          appendOptions = {
+            ...appendOptions,
+            timelineExpiry: {
+              at: recalledExpiresAt,
+              textWithoutRecall: afterSlowTurn({ ...continuation, plan: "" }),
+            },
+          };
+        }
+        if (recalledSummary) {
+          userText = afterSlowTurn({
+            ...continuation,
+            recalled: recalledSummary,
+          });
+        }
         justReflected = false;
         recalledSummary = undefined;
       } else {
@@ -3174,7 +3352,7 @@ export class LiveLoop {
           drainedNotes,
           motionSummary?.includes("Track:") === true,
         );
-        userText = fastContinuationTurn({
+        const continuation = {
           ts: stepTs,
           goal: continuationGoal,
           frame: promptFrameDims,
@@ -3197,14 +3375,27 @@ export class LiveLoop {
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           ...(prevStale ? { stale: true } : {}),
           liveNotes: drainedNotes,
-          ...(activePlan !== undefined ? { activePlan } : {}),
           ...(nextTurnWarnings.length > 0
             ? { warnings: nextTurnWarnings }
             : {}),
           coordinateSpace: coordSpace,
           surfaceMode: this.#getMode(),
-        });
+        } satisfies Parameters<typeof fastContinuationTurn>[0];
+        userText = fastContinuationTurn(
+          activePlan === undefined
+            ? continuation
+            : { ...continuation, activePlan },
+        );
         appendOptions = { tag: "fast_continuation", ts: stepTs };
+        if (recalledExpiresAt !== undefined) {
+          appendOptions = {
+            ...appendOptions,
+            timelineExpiry: {
+              at: recalledExpiresAt,
+              textWithoutRecall: fastContinuationTurn(continuation),
+            },
+          };
+        }
       }
 
       prevStale = false;
@@ -3430,8 +3621,27 @@ export class LiveLoop {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "failed",
+          status: isOpenPause(stepRes.fatalErrorReason) ? "paused" : "failed",
           reason: stepRes.fatalErrorReason,
+        };
+      }
+
+      // A model reply, including Slow reflection, cannot verify activation.
+      if (
+        standaloneInstantGoal &&
+        isOpen(standaloneInstantGoal) &&
+        this.#trackKind === "foreground_desktop" &&
+        this.#getMode() === "drive" &&
+        !handle.verifiedOpens?.length &&
+        !this.#goalAmendments.length &&
+        !stepRes.budgetExceeded &&
+        !stepRes.error
+      ) {
+        flushFastStepTiming();
+        return {
+          steps: reportedSteps(),
+          status: "paused",
+          reason: "open_not_observed",
         };
       }
 
@@ -3445,8 +3655,16 @@ export class LiveLoop {
         };
       }
 
-      prevExecutedInfos = [...stepRes.executedInfos];
-      burstExecutedAccumulator.push(...stepRes.executedInfos);
+      // Later Fast turns and Slow reflections also replay the last
+      // operation. Keep its outcome, never copy recalled arguments there.
+      prevExecutedInfos =
+        recalledExpiresAt === undefined
+          ? [...stepRes.executedInfos]
+          : stepRes.executedInfos.map((info) => ({
+              ...info,
+              raw: parseLiveCommand(info.raw)?.verb ?? "action",
+            }));
+      burstExecutedAccumulator.push(...prevExecutedInfos);
 
       const guiResults = stepRes.results.filter((r) =>
         isLiveGuiCommand(r.command),
@@ -3520,7 +3738,8 @@ export class LiveLoop {
           this.#liveFrames.length === 0
         ) {
           const recovered =
-            (await this.#frames.capture()) ?? this.#frames.latest();
+            (await this.#frames.capture(signal)) ?? this.#frames.latest();
+          signal.throwIfAborted();
           if (!recovered) {
             flushFastStepTiming();
             return {
@@ -3586,9 +3805,14 @@ export class LiveLoop {
         !taskHadAnyError &&
         !stepRes.sawEscalate &&
         stepRes.waitCount === 0 &&
-        this.#liveNotes.length === 0 &&
+        // Opening a window generates its own screen-change note. Only new
+        // speech or a goal amendment should send this intent back to planning.
+        !this.#hasPendingLiveSpeech &&
         guiResults.length === 1 &&
-        guiResults[0]!.ok &&
+        verifiedOpen(guiResults[0]!) &&
+        this.#goalAmendments.length === 0 &&
+        openCommandKey(guiResults[0]!.command, this.#os) ===
+          openCommandKey(standaloneInstantGoal, this.#os) &&
         guiResults[0]!.command.verb === standaloneInstantGoal.verb &&
         stepRes.results.every(
           (r) =>
@@ -3743,7 +3967,8 @@ export class LiveLoop {
           this.#history.recordFrame(latestBeforeWait, "post_action");
         } else if (!hasAnyFrameSource) {
           // Frameless session: probe once without burning 90ms + 400ms dead wait.
-          const captured = await this.#frames.capture();
+          const captured = await this.#frames.capture(signal);
+          signal.throwIfAborted();
           flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
           if (captured) {
             postFrame = captured;
@@ -4805,6 +5030,14 @@ export class LiveLoop {
           signal: reflectSignal,
           beforeCommit: waitForIntent,
         });
+        // Later reflections can still read the prior tool result. A new
+        // plan, or a second recall, cannot extend the first expiry.
+        if (slowRes.recalledExpiresAt !== undefined) {
+          recalledExpiresAt = Math.min(
+            recalledExpiresAt ?? Infinity,
+            slowRes.recalledExpiresAt,
+          );
+        }
       } catch (err) {
         if (signal.aborted || handle.interruptStatus) {
           return {
@@ -5068,6 +5301,13 @@ export class LiveLoop {
         };
       }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
+        if (this.#hasMissingLaunch(handle, goal)) {
+          return {
+            steps: reportedSteps(),
+            status: "paused",
+            reason: "open_not_observed",
+          };
+        }
         if (
           !slowRes.decision.taskCompleted &&
           slowRes.decision.stuck === true &&
@@ -5211,7 +5451,11 @@ export class LiveLoop {
           if (!sayRes.preempted) {
             this.#recordActionFinished(sayRes.finishedAt);
           }
-          this.#history.recordActionResult(turnIndex, sayRes);
+          this.#history.recordActionResult(
+            turnIndex,
+            sayRes,
+            recalledExpiresAt !== undefined,
+          );
           this.#emit({
             type: "command.result",
             taskId: handle.taskId,
@@ -5411,6 +5655,45 @@ export class LiveLoop {
     return finalFrame;
   }
 
+  #openGoalReplaced(handle: ActiveRunHandle): boolean {
+    const amendment = this.#goalAmendments.at(-1);
+    if (!handle.openGoal || handle.openGoal.amendment === amendment)
+      return false;
+    // A clear correction can replace an undispatched destination. An unclear
+    // correction never removes the target constraint or reuses an arrival.
+    return (
+      !!handle.verifiedOpens?.length ||
+      !amendment ||
+      requestedOpens(amendment.text, this.#os).targets.length === 0
+    );
+  }
+
+  #hasMissingLaunch(handle: ActiveRunHandle, goal: string): boolean {
+    if (
+      handle.kind !== "task" ||
+      this.#trackKind !== "foreground_desktop" ||
+      this.#getMode() !== "drive"
+    )
+      return false;
+    if (this.#openGoalReplaced(handle)) return true;
+    const intent = requestedOpens(
+      this.#goalAmendments.at(-1)?.text ?? goal,
+      this.#os,
+    );
+    // Check the final target on both fast and reflected exits. A verified
+    // arrival can be superseded before the turn is reported as complete.
+    if (
+      intent.targets.length > 0 &&
+      handle.pendingOpenProof &&
+      this.#executor.isOpenCurrent?.(handle.pendingOpenProof) !== true
+    )
+      return true;
+    return intent.targets.some(
+      (target, i) =>
+        handle.verifiedOpens?.[i] !== openCommandKey(target, this.#os),
+    );
+  }
+
   async #runFastStep(input: {
     readonly handle: ActiveRunHandle;
     readonly step: number;
@@ -5462,6 +5745,21 @@ export class LiveLoop {
     let modelInputId: number | undefined;
     const userText = axHint ? input.userText + "\n" + axHint : input.userText;
 
+    // A model output may repeat its input. Keep it available in this
+    // conversation until the recall expires, never as a new Vault record.
+    const recallDeadline = input.appendOptions?.timelineExpiry?.at;
+    const commitReply = (text: string, tag: string) => {
+      const ts = this.#clock();
+      this.#ledger.appendAssistant(text, {
+        ts,
+        tag,
+        ...(recallDeadline !== undefined
+          ? { timelineExpiry: { at: recallDeadline } }
+          : {}),
+      });
+      if (recallDeadline === undefined)
+        this.#history.recordAssistantReply(text, ts);
+    };
     const commitUserTurn = () => {
       // Capture can be invalidated while a local command awaits its receipt.
       // Keep the text record without restoring a revoked frame for voice reuse.
@@ -5712,6 +6010,18 @@ export class LiveLoop {
       this.#emit({ type: "command.result", taskId: handle.taskId, result });
     };
 
+    const amendment = this.#goalAmendments.at(-1);
+    const goal = amendment?.text ?? input.targetGoal ?? "";
+    const intent = requestedOpens(goal, this.#os);
+    const denyOpen = (reason: string): void => {
+      fatalErrorReason = reason;
+      stopStepCommands = true;
+      queue.length = 0;
+      sawDone = false;
+      doneSummary = undefined;
+      scheduleTerminalStreamAbort?.();
+    };
+
     // Concurrent FIFO command worker (§9.3.2 & §9.3.3).
     const workerPromise = (async (): Promise<void> => {
       while (!signal.aborted && !stopStepCommands) {
@@ -5728,6 +6038,62 @@ export class LiveLoop {
           await this.#waitForSoftPauseResume(signal);
         }
         if (signal.aborted || stopStepCommands) break;
+
+        if (this.#openGoalReplaced(handle)) {
+          denyOpen("open_not_observed");
+          break;
+        }
+        if (intent.ambiguous) {
+          denyOpen("open_target_ambiguous");
+          break;
+        }
+        const observed = handle.verifiedOpens?.length ?? 0;
+        if (this.#getMode() === "drive" && cmd.kind === "gui" && !isOpen(cmd)) {
+          if (intent.opensOnly || observed < intent.leadingCount) {
+            denyOpen("open_target_mismatch");
+            break;
+          }
+          if (
+            handle.pendingOpenProof &&
+            this.#executor.isOpenCurrent?.(handle.pendingOpenProof) !== true
+          ) {
+            denyOpen("open_not_observed");
+            break;
+          }
+        }
+        if (isOpen(cmd)) {
+          const key = openCommandKey(cmd, this.#os);
+          if (handle.preExecutedOpen && handle.preExecutedOpen === key) {
+            handle.preExecutedOpen = undefined;
+            continue;
+          }
+          const index = handle.verifiedOpens?.length ?? 0;
+          const expected = intent.targets[index];
+          if (
+            intent.surfaceOnly ||
+            (expected && key !== openCommandKey(expected, this.#os)) ||
+            (!expected && intent.targets.length > 0)
+          ) {
+            denyOpen("open_target_mismatch");
+            break;
+          }
+          if (input.speculative) {
+            const prior = this.#recentInstantCommands.get(key);
+            if (prior?.failure) {
+              denyOpen(prior.failure);
+              break;
+            }
+            if (prior) continue;
+          }
+        }
+        // An unsolicited success message cannot stand in for a verified open.
+        if (observed < intent.targets.length && this.#getMode() === "drive") {
+          if (cmd.verb === "say") continue;
+          if (cmd.verb === "done") {
+            denyOpen("open_not_observed");
+            break;
+          }
+        }
 
         if (input.speculative && !isLiveSpeculativeSafe(cmd)) {
           const isLeftClick =
@@ -6092,6 +6458,7 @@ export class LiveLoop {
         }
 
         const dispatchAt = this.#clock();
+        if (signal.aborted) break;
         if (!input.localCommand) input.onFirstAction(dispatchAt);
         this.#emit({
           type: "command.dispatched",
@@ -6101,6 +6468,26 @@ export class LiveLoop {
         });
 
         // Dispatch observers can synchronously stop or amend a task.
+        if (signal.aborted && !input.localCommand) break;
+        // Capture this particular receipt, not a later one. A queued
+        // action can outlive both a focus change and a spoken correction.
+        const dependent =
+          !isOpen(effectiveCmd) && isLiveGuiCommand(effectiveCmd)
+            ? handle.pendingOpenProof
+            : undefined;
+        const openCurrent =
+          isOpen(effectiveCmd) ||
+          dependent ||
+          (handle.openGoal && isLiveGuiCommand(effectiveCmd))
+            ? () =>
+                amendment === this.#goalAmendments.at(-1) &&
+                (!dependent ||
+                  this.#executor.isOpenCurrent?.(dependent) === true)
+            : undefined;
+        if (openCurrent?.() === false) {
+          denyOpen("open_not_observed");
+          break;
+        }
         if (
           input.localCommand &&
           (signal.aborted ||
@@ -6147,11 +6534,86 @@ export class LiveLoop {
                 modelInputId,
               )
             : undefined;
+          // A final transcript may interrupt a speculative open after send
+          // but before the receipt. Assume unknown until the proof arrives.
+          if (input.speculative && isOpen(effectiveCmd) && !signal.aborted) {
+            this.#rememberLaunch(openCommandKey(effectiveCmd, this.#os), {
+              command: effectiveCmd,
+              at: this.#clock(),
+              failure: "effect_unknown",
+            });
+          }
           res = await this.#executor.execute(
             effectiveCmd,
             input.executionFrame,
             signal,
+            openCurrent,
           );
+          if (res.error === "open_not_observed" && !isOpen(effectiveCmd))
+            denyOpen("open_not_observed");
+          if (
+            isOpen(effectiveCmd) &&
+            this.#trackKind === "foreground_desktop" &&
+            this.#getMode() !== "dry-run" &&
+            !signal.aborted
+          ) {
+            if (
+              res.ok &&
+              (!verifiedOpen(res) ||
+                openCommandKey(res.command, this.#os) !==
+                  openCommandKey(effectiveCmd, this.#os))
+            ) {
+              res = { ...res, ok: false, error: "effect_unknown" };
+            }
+            const key = openCommandKey(effectiveCmd, this.#os);
+            if (res.ok) {
+              (handle.verifiedOpens ??= []).push(key);
+              handle.pendingOpenProof = res.openProof;
+              if (intent.targets.length) handle.openGoal = { amendment };
+              if (input.speculative)
+                this.#rememberLaunch(key, {
+                  command: effectiveCmd,
+                  openProof: res.openProof,
+                  at: this.#clock(),
+                });
+            } else {
+              // Never let the planner resend an open or execute a trailing
+              // write after this attempt failed. Preserve definite refusals.
+              const reason = res.error;
+              const failure =
+                reason &&
+                (isOpenPause(reason) ||
+                  isStaleContextError(reason) ||
+                  reason === "stale_lease_epoch" ||
+                  reason === "lease_preempted" ||
+                  reason === "protected_app" ||
+                  reason === "invalid_url" ||
+                  reason === "guide_mode_readonly" ||
+                  reason === "background_input_unsupported" ||
+                  reason === "background_target_unavailable" ||
+                  res.notDispatched ||
+                  classifyFatalPermissionError(reason))
+                  ? reason
+                  : "effect_unknown";
+              if (input.speculative)
+                this.#recentInstantCommands.set(key, {
+                  command: effectiveCmd,
+                  at: this.#clock(),
+                  failure,
+                });
+              denyOpen(failure);
+            }
+          }
+          // The launch guards the first dependent write. Subsequent actions
+          // may legitimately change the window or navigate to another page.
+          if (
+            dependent &&
+            res.ok &&
+            !res.preempted &&
+            !res.notDispatched &&
+            consumesOpenProof(effectiveCmd)
+          )
+            handle.pendingOpenProof = undefined;
           if (isGuiCmd) this.#observations?.finishAction?.(actionId, res);
         } finally {
           if (isGuiCmd) executingGuiAction = false;
@@ -6229,7 +6691,11 @@ export class LiveLoop {
           at: res.finishedAt,
         });
         results.push(res);
-        this.#history.recordActionResult(step, res);
+        this.#history.recordActionResult(
+          step,
+          res,
+          recallDeadline !== undefined,
+        );
         this.#emit({
           type: "command.result",
           taskId: handle.taskId,
@@ -6664,21 +7130,13 @@ export class LiveLoop {
             this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
           }
           const commitText = interruptedCommit(executedLinesForInterrupt);
-          this.#ledger.appendAssistant(commitText, {
-            ts: this.#clock(),
-            tag: "interrupted",
-          });
-          this.#history.recordAssistantReply(commitText, this.#clock());
+          commitReply(commitText, "interrupted");
         } else {
           this.#ledger.discardEphemeral();
         }
       } else {
         const commitText = interruptedCommit(executedLinesForInterrupt);
-        this.#ledger.appendAssistant(commitText, {
-          ts: this.#clock(),
-          tag: "interrupted",
-        });
-        this.#history.recordAssistantReply(commitText, this.#clock());
+        commitReply(commitText, "interrupted");
       }
 
       return {
@@ -6719,12 +7177,10 @@ export class LiveLoop {
           this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
         }
       }
-      const assistantText = rawChunks.join("").trim() || "noop";
-      this.#ledger.appendAssistant(assistantText, {
-        ts: this.#clock(),
-        tag: "reflex_step",
-      });
-      this.#history.recordAssistantReply(assistantText, this.#clock());
+      const assistantText = isOpenPause(fatalErrorReason)
+        ? `# paused: ${fatalErrorReason}`
+        : rawChunks.join("").trim() || "noop";
+      commitReply(assistantText, "reflex_step");
     }
 
     const actionCount = results.length + waitCount;

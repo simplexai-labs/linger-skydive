@@ -1,4 +1,14 @@
 import { PassThrough } from "node:stream";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
@@ -10,6 +20,7 @@ import {
   SKYDIVE_MCP_TOOLS,
   SkydiveMcpSession,
   attachMcpStdioStream,
+  runMcpServer,
   type JsonRpcResponse,
 } from "./mcp.js";
 
@@ -21,6 +32,192 @@ function makeTestJpeg(): Uint8Array {
 }
 
 describe("linger-skydive mcp server", () => {
+  it("blocks screenshots, direct input, goals and opening targets while disabled", async () => {
+    const host = new LiveSkydiveHost({ dbPath: ":memory:", enabled: false });
+    onTestFinished(() => host.stop());
+    const capture = vi.spyOn(host, "captureSnapshot");
+    const act = vi.spyOn(host, "executeDirectActionLine");
+    const turn = vi.spyOn(host, "runTurn");
+    const session = new SkydiveMcpSession({ host });
+    for (const params of [
+      { name: "computer_screenshot", arguments: {} },
+      { name: "computer_action", arguments: { command: "click 10 10" } },
+      { name: "computer_action", arguments: { goal: "test" } },
+      { name: "computer_open", arguments: { target: "https://example.com" } },
+    ]) {
+      const response = await session.handleRequest({
+        id: 1,
+        method: "tools/call",
+        params,
+      });
+      expect(response?.result).toMatchObject({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, error: "disabled" }),
+          },
+        ],
+      });
+    }
+    expect(capture).not.toHaveBeenCalled();
+    expect(act).not.toHaveBeenCalled();
+    expect(turn).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "revokes an accepted shell delegate even after immediate re-enable",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "mcp-delegate-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const host = new LiveSkydiveHost({ dbPath: ":memory:" });
+      onTestFinished(() => host.stop());
+      const session = new SkydiveMcpSession({ host, shellCwd: dir });
+      const task = session.handleRequest({
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "computer_delegate",
+          arguments: {
+            script: "printf ready > ready; sleep 0.4; printf late > late",
+          },
+        },
+      });
+      await vi.waitFor(() => expect(existsSync(join(dir, "ready"))).toBe(true));
+      host.setEnabled(false);
+      host.setEnabled(true);
+      const response = await task;
+      expect(response?.result).toMatchObject({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, error: "user_stop" }),
+          },
+        ],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(existsSync(join(dir, "late"))).toBe(false);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "waits for host cleanup before terminating its own unresponsive companion",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "mcp-child-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const app = join(dir, "Test.app");
+      const executableDir = join(app, "Contents", "MacOS");
+      mkdirSync(executableDir, { recursive: true });
+      const ready = join(dir, "ready");
+      const stopped = join(dir, "stopped");
+      writeFileSync(
+        join(executableDir, "linger-skydive"),
+        `#!${process.execPath}
+const fs = require("node:fs");
+process.on("SIGTERM", () => {
+  fs.writeFileSync(process.env.STOPPED, fs.existsSync(process.argv[3]) ? "early" : "after close");
+});
+fs.writeFileSync(process.env.READY, String(process.pid));
+setTimeout(() => process.exit(1), 3000);
+`,
+        { mode: 0o700 },
+      );
+      const input = new PassThrough();
+      const stdin = vi
+        .spyOn(process, "stdin", "get")
+        .mockReturnValue(input as unknown as typeof process.stdin);
+      onTestFinished(() => stdin.mockRestore());
+      const server = runMcpServer(["--launch", app], {
+        SKYDIVE_STORAGE_PATH: ":memory:",
+        READY: ready,
+        STOPPED: stopped,
+      });
+      try {
+        await vi.waitFor(() => expect(existsSync(ready)).toBe(true));
+      } finally {
+        input.end();
+        await server;
+      }
+      const pid = Number(readFileSync(ready, "utf8"));
+      expect(pid).toBeGreaterThan(1);
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+      expect(readFileSync(stopped, "utf8")).toBe("after close");
+    },
+  );
+
+  it("retires one MCP session when stdin end and close arrive together", async () => {
+    const input = new PassThrough();
+    const stdin = vi
+      .spyOn(process, "stdin", "get")
+      .mockReturnValue(input as unknown as typeof process.stdin);
+    onTestFinished(() => stdin.mockRestore());
+    const stop = vi.spyOn(LiveSkydiveHost.prototype, "stop");
+    onTestFinished(() => stop.mockRestore());
+    const interrupts = process.listenerCount("SIGINT");
+    const terminations = process.listenerCount("SIGTERM");
+    const server = runMcpServer([], { SKYDIVE_STORAGE_PATH: ":memory:" });
+    await vi.waitFor(() => expect(input.listenerCount("data")).toBe(1));
+    input.emit("end");
+    input.emit("close");
+    await server;
+    expect(stop).toHaveBeenCalledOnce();
+    expect(input.listenerCount("data")).toBe(0);
+    expect(process.listenerCount("SIGINT")).toBe(interrupts);
+    expect(process.listenerCount("SIGTERM")).toBe(terminations);
+  });
+
+  it("never reads timeline text or images via a disabled tool session", async () => {
+    const host = new LiveSkydiveHost({ dbPath: ":memory:", enabled: false });
+    onTestFinished(() => host.stop());
+    const read = vi.spyOn(host, "recallTimeline");
+    const session = new SkydiveMcpSession({ host });
+    const response = await session.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "computer_recall",
+        arguments: { query: "overview", include_frames: true },
+      },
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(response?.result).toMatchObject({
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: false, error: "disabled" }),
+        },
+      ],
+    });
+  });
+  it("rejects disabled shell delegation without invoking the local process", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mcp-disabled-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const host = new LiveSkydiveHost({ dbPath: ":memory:", enabled: false });
+    onTestFinished(() => host.stop());
+    const session = new SkydiveMcpSession({ host, shellCwd: dir });
+    const response = await session.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "computer_delegate",
+        arguments: { script: "echo must-not-run > invoked" },
+      },
+    });
+    expect(existsSync(join(dir, "invoked"))).toBe(false);
+    expect(response?.result).toMatchObject({
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: false, error: "disabled" }),
+        },
+      ],
+    });
+  });
   it("serves initialize, tools/list, and all 5 computer_* tools end-to-end with SafetyGate, Guide fence & encrypted recall", async () => {
     const host = new LiveSkydiveHost({
       dbPath: ":memory:",
@@ -39,13 +236,26 @@ describe("linger-skydive mcp server", () => {
       socketPath,
       authToken: host.authToken,
       appVersion: "0.2.0-test",
-      capabilities: ["safety_guardian_v1"],
+      capabilities: ["safety_guardian_v1", "open_verified_v1"],
     });
     let frameSeq = 1;
-    const emitMockFrame = (seq: number): void => {
+    let foreground = {
+      app: "Notepad",
+      bundle: "com.example.notepad",
+      pid: 9001,
+      window: 501,
+    };
+    const emitMockFrame = (seq: number, openCommandId?: string): void => {
       client.sendJson("media.frame.meta", {
         seq,
+        ...(openCommandId
+          ? {
+              tile_budget_tier: "standard" as const,
+              verification_cmd_id: openCommandId,
+            }
+          : {}),
         frame_gen: 0,
+        capture_monotonic_ms: 8000 + seq * 100,
         display_id: 1,
         width: 32,
         height: 32,
@@ -54,16 +264,19 @@ describe("linger-skydive mcp server", () => {
         displays: [
           { display_id: 1, rect: [0, 0, 1280, 720], scale: 1, is_active: true },
         ],
-        frontmost_bundle_id: "com.example.notepad",
-        frontmost_app: "Notepad",
+        frontmost_bundle_id: foreground.bundle,
+        frontmost_app: foreground.app,
+        capture_bundle_id: foreground.bundle,
+        capture_pid: foreground.pid,
+        capture_window_id: foreground.window,
         cursor: { x: 200, y: 150 },
       });
       client.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, makeTestJpeg());
       client.sendJson("ax.elements", {
         table_id: `ax-${String(seq)}`,
         frame_seq: seq,
-        target_bundle_id: "com.example.notepad",
-        target_pid: 9001,
+        target_bundle_id: foreground.bundle,
+        target_pid: foreground.pid,
         truncated: false,
         elements: [
           {
@@ -98,15 +311,36 @@ describe("linger-skydive mcp server", () => {
         return;
       }
       if (msg.type === "computer.commands") {
-        frameSeq += 1;
+        frameSeq = Math.max(frameSeq, msg.data.frame_seq) + 1;
+        const opening = msg.data.cmds.some(
+          (cmd) => cmd.verb === "open" && cmd.args[0] === "https://example.com",
+        );
+        if (opening) {
+          foreground = {
+            app: "Safari",
+            bundle: "com.apple.Safari",
+            pid: 9002,
+            window: 502,
+          };
+        }
+        emitMockFrame(frameSeq, opening ? msg.data.cmd_id : undefined);
         client.sendJson("computer.command.results", {
           cmd_id: msg.data.cmd_id,
           ok: true,
           status: "succeeded",
           code: "ok",
+          lease_epoch: msg.data.lease_epoch,
+          ...(opening
+            ? {
+                observed: {
+                  open_verified: "url",
+                  open_pid: String(foreground.pid),
+                  open_window_id: String(foreground.window),
+                },
+              }
+            : {}),
           post_state: { settled_frame_seq: frameSeq },
         });
-        emitMockFrame(frameSeq);
       }
     });
     await client.connect(true);

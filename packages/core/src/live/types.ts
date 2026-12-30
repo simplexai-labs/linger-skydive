@@ -63,7 +63,7 @@ export interface LiveFrameSource {
     signal?: AbortSignal,
     accept?: (frame: LiveFrame) => boolean,
   ): Promise<LiveFreshFrameResult>;
-  capture(): Promise<LiveFrame | undefined>;
+  capture(signal?: AbortSignal): Promise<LiveFrame | undefined>;
   /**
    * Optional signal-aware, low-timeout live frame probe for `t_exec` NOCA
    * pre-click verification. Disables itself automatically after an unanswered
@@ -125,6 +125,14 @@ export type LiveGrammarParserFactory = () => LiveGrammarParser;
 // ---------------------------------------------------------------------------
 
 export interface LiveActionResult {
+  /** Correlated native arrival and a post-dispatch observation. No URL or title. */
+  readonly openProof?: {
+    readonly commandId: string;
+    readonly kind: "app" | "url";
+    readonly pid: number;
+    readonly windowId: number;
+    readonly frameSeq: number;
+  };
   command: LiveCommand;
   ok: boolean;
   /** True when execution was skipped/preempted by burst cap, speech epoch, or visual change. */
@@ -151,6 +159,8 @@ export interface LiveExecutor {
     frame: LiveFrame,
     signal: AbortSignal,
   ): Promise<void> | undefined;
+  /** A previous launch cannot authorize a write on a different window. */
+  isOpenCurrent?(proof: NonNullable<LiveActionResult["openProof"]>): boolean;
   freezeActionBasis?(frame: LiveFrame): void;
   discardLocalCommand?(command: LiveCommand): void;
   planExactControl?(
@@ -188,6 +198,8 @@ export interface LiveExecutor {
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
     signal: AbortSignal,
+    /** Re-check a launch or its first dependent input after any asynchronous wait. */
+    openCurrent?: () => boolean,
   ): Promise<LiveActionResult>;
   readonly hasActiveHeldInput?: boolean;
   readonly hasHeldInput?: boolean;
@@ -244,7 +256,7 @@ export interface LiveModel {
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
-  detectMaxModelLen(): Promise<number | undefined>;
+  detectMaxModelLen(signal?: AbortSignal): Promise<number | undefined>;
   readonly lastTtftMs?: number;
   readonly lastUsage?: Usage;
   readonly lastFinishReason?: string;
@@ -263,6 +275,12 @@ export type LiveLoopState =
   | "stopping";
 
 export type LiveTaskSource = "voice" | "text";
+
+/** A host can invalidate already accepted work without reusing its signal. */
+export interface ExecutionGate {
+  readonly executionSignal: AbortSignal;
+  readonly executionBlockedReason: string | undefined;
+}
 
 export type LiveTaskKind = "task" | "speculative" | "watch";
 

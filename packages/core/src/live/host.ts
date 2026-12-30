@@ -117,6 +117,7 @@ import {
   type SkydiveDelegationHandler,
 } from "../safety/delegation.js";
 import { AppNotesStore } from "../settings/app-notes.js";
+import { InputCleanup } from "./input-cleanup.js";
 import {
   buildSkydiveSettingsSections,
   createSkydiveSettingsState,
@@ -171,7 +172,9 @@ import {
   readJpegDimensions,
 } from "./frames.js";
 import { parseLiveCommand, parseLiveLine } from "./grammar.js";
+import { isOpen, verifiedOpen, openCommandKey } from "./open-target.js";
 import { LiveHistory, type LiveRecallDirective } from "./history.js";
+import type { TimelineDigestLine } from "../storage/episodic-timeline.js";
 import {
   applyLiveHostSettingUpdate,
   settingTriggersCompanionSync,
@@ -620,7 +623,8 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #composition = new MultiDisplayComposition();
   readonly #frameRing = new FrameRing(12);
   readonly #appNotes: AppNotesStore;
-  #startupDigestBlock = "";
+  readonly #sessionStartupDigest: string[] = [];
+  #vaultStartupDigest: TimelineDigestLine[] = [];
   readonly #storage?: AccountStorageOptions;
   #memory?: SessionMemory;
 
@@ -630,6 +634,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #saveSettingsOnPrivacyClear = false;
   #enabled: boolean;
   #retiring = false;
+  #shutdownNotified = false;
+  #cleanup?: InputCleanup;
   #sessionId = randomUUID();
   #sessionHistory: SkydiveSessionHistoryEntry[] = [];
 
@@ -645,10 +651,12 @@ export class LiveSkydiveHost extends EventEmitter {
   #isBackgroundDelegationReady: (() => boolean) | undefined;
   #backgroundState: HostBackgroundStateUpdate = { activeCount: 0 };
   readonly #trackedHandoffIds = new Set<string>();
+  // An older host snapshot cannot settle a request awaiting acceptance.
+  readonly #pendingHandoffIds = new Set<string>();
   readonly #backgroundDigests: string[] = [];
   readonly #pendingEscalationPackets = new Map<string, HandoffPacketV1>();
   readonly #activeHandoffs = new Map<symbol, number>();
-  #stopEpoch = 0;
+  #execution = new AbortController();
   #turnEpoch = 0;
   #temporaryModeOwner: symbol | undefined;
   #temporaryModeRestoreTo: SkydiveMode | undefined;
@@ -751,6 +759,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastAgentSayText: string | undefined;
   #lastAgentSayAtMs: number | undefined;
   #directActionAbort: AbortController | undefined;
+  #activeInstant?: AbortSignal;
   #directActionCoordinateSpaceOverride: ResolvedCoordinateSpace | undefined;
   #activeDirectActionCount = 0;
   #directActionChain: Promise<void> = Promise.resolve();
@@ -1035,6 +1044,9 @@ export class LiveSkydiveHost extends EventEmitter {
     );
 
     this.#executor = new CompanionExecutor({
+      executionGate: this,
+      hasCapability: (name) =>
+        this.#companionConnected && this.#companionCapabilities.has(name),
       onVoiceReceipt:
         this.#autoVoiceIntent || this.#progress
           ? (cmd, outcome, label) =>
@@ -1097,9 +1109,6 @@ export class LiveSkydiveHost extends EventEmitter {
           !this.#screenSuspended
         );
       },
-      enableHostDirectOpen:
-        options.enableHostDirectOpen ??
-        (options.transport === undefined && process.platform === "darwin"),
       onRequestWakeCapture: (reason) => {
         if (this.#companionConnected && this.#server.isClientConnected) {
           this.#requestImmediateCompanionFrame(reason);
@@ -1173,19 +1182,31 @@ export class LiveSkydiveHost extends EventEmitter {
       ...(enableLocalFallback
         ? {
             fallbackCaptureFrame: async () => {
-              if (this.#screenSuspended || this.#privacyHoldActive) {
+              if (
+                this.executionBlockedReason ||
+                this.#screenSuspended ||
+                this.#privacyHoldActive
+              ) {
                 return undefined;
               }
-              return captureMacLocalScreenFrame({
+              const execution = this.executionSignal;
+              const frame = await captureMacLocalScreenFrame({
                 maxEdge: this.#params.frameMaxEdge,
                 quality: this.#params.frameJpegQuality,
                 clock: this.#clock,
               });
+              return execution.aborted || this.executionBlockedReason
+                ? undefined
+                : frame;
             },
           }
         : {}),
       requestCompanionCapture: () => {
-        if (!this.#companionConnected || !this.#server.isClientConnected) {
+        if (
+          this.executionBlockedReason ||
+          !this.#companionConnected ||
+          !this.#server.isClientConnected
+        ) {
           return false;
         }
         const latest = this.#frameStore.latest();
@@ -1203,6 +1224,7 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       requestPreflightCapture: () => {
         if (
+          this.executionBlockedReason ||
           !this.#companionConnected ||
           !this.#server.isClientConnected ||
           this.#capturePowerState !== "active"
@@ -1235,7 +1257,6 @@ export class LiveSkydiveHost extends EventEmitter {
       clock: this.#clock,
     });
 
-    const startupDigestLines: string[] = [];
     if (this.#memory) {
       try {
         const recent = this.#memory.history(6);
@@ -1247,7 +1268,7 @@ export class LiveSkydiveHost extends EventEmitter {
             ""
           ).trim();
           if (u) {
-            startupDigestLines.push(
+            this.#sessionStartupDigest.push(
               `- User: ${u.slice(0, 120)}${r ? ` -> Assistant: ${r.slice(0, 120)}` : ""}`,
             );
           }
@@ -1256,26 +1277,16 @@ export class LiveSkydiveHost extends EventEmitter {
         // Ignore memory read errors on startup.
       }
     }
-    if (startupDigestLines.length === 0) {
-      const vaultDigest = liveHistory
-        .sessionSummary({ maxTurns: 6, maxChars: 900 })
-        .trim();
-      if (vaultDigest.length > 0) {
-        startupDigestLines.push(vaultDigest);
-      }
+    if (this.#sessionStartupDigest.length === 0) {
+      this.#vaultStartupDigest = liveHistory.vault.buildStartupDigestLines({
+        maxTurns: 6,
+        maxChars: 900,
+      });
     }
-    this.#startupDigestBlock =
-      startupDigestLines.length > 0
-        ? `[Recent session memory from previous runs]\n${startupDigestLines.join("\n")}`
-        : "";
-    const mergedCustomInstructions = [
-      this.#settings.systemPrompt.trim(),
-      this.#startupDigestBlock,
-    ]
-      .filter((s) => s.length > 0)
-      .join("\n\n");
+    const mergedCustomInstructions = this.#mergedCustomInstructions();
 
     this.#loop = new LiveLoop({
+      executionGate: this,
       observations: this.#observations,
       onDemandAx: () => this.#usesOnDemandAx(),
       model: activeModel,
@@ -1324,7 +1335,9 @@ export class LiveSkydiveHost extends EventEmitter {
       },
     });
 
+    this.#bindVaultDigestExpiry();
     this.#scheduler = new DualTrackScheduler({
+      executionGate: this,
       model: this.#injectedModel ?? this.#modelClient,
       foregroundExecutor: this.#customExecutor ?? this.#executor,
       foregroundFrames: this.#frameStore,
@@ -1347,6 +1360,7 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     this.#triggerRouter = new LiveTriggerRouter({
+      executionGate: this,
       loop: this.#loop,
       platform: this.#targetOs === "windows" ? "windows" : "macos",
       params: this.#params,
@@ -1354,20 +1368,42 @@ export class LiveSkydiveHost extends EventEmitter {
       logger: liveLogger,
       clock: this.#clock,
       instantExecutor: async (cmd, partialText) => {
+        // Speculation may only borrow an idle executor. The final transcript
+        // remains the ordinary path if a real action already owns the desktop.
+        if (
+          this.executionBlockedReason ||
+          this.#activeDirectActionCount ||
+          this.#activeInstant ||
+          this.#loop.state !== "idle"
+        )
+          return;
+        const execution = this.executionSignal;
+        this.#activeInstant = execution;
         const exec = this.#customExecutor ?? this.#executor;
+        let release!: () => void;
+        this.#directActionChain = new Promise<void>((resolve) => {
+          release = resolve;
+        });
         try {
+          exec.beginTask();
           const res = await exec.execute(
             cmd,
             this.#frameStore.latest(),
-            new AbortController().signal,
+            execution,
           );
-          this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+          if (!execution.aborted)
+            this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
         } finally {
+          await exec.endTask().catch(() => undefined);
+          release();
           // `instantExecutor` runs outside `#loop`, so `exec.execute(open_app)` sets
           // `#buddyState = "working"` / `#launcher.working = true` without a loop idle
           // transition. Reset back to idle if no real task has started so companion
           // never gets stranded in `.working` or blocks idle capture hibernation [WHI-2025].
-          this.#resetOrphanWorkingStateIfIdle("instant_complete");
+          if (this.#activeInstant === execution) {
+            this.#activeInstant = undefined;
+            this.#resetOrphanWorkingStateIfIdle("instant_complete");
+          }
         }
       },
       onArchiveOnlyFrame: (frame) => {
@@ -1416,6 +1452,7 @@ export class LiveSkydiveHost extends EventEmitter {
     const initialVoiceCfg = this.#tryResolveInitialVoiceConfigSync();
 
     this.#voice = new VoiceSessionController({
+      targetOs: toPromptTargetOs(this.#targetOs),
       sttAdapter: initialVoiceCfg?.sttAdapter ?? options.sttAdapter,
       ttsAdapter: initialVoiceCfg?.ttsAdapter ?? options.ttsAdapter,
       voiceMode:
@@ -1514,6 +1551,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#memory?.recordConversation(user, reply);
       },
       onUtteranceStart: () => {
+        this.#loop.beginUtterance();
         this.#logger.info("skydive.voice.vad_start", {
           vadBackend: this.#voice.vadBackend,
         });
@@ -1578,8 +1616,9 @@ export class LiveSkydiveHost extends EventEmitter {
           req.signal?.removeEventListener("abort", onAbort);
         }
       },
-      onExecuteDirectActionLine: async (rawLine, mode) => {
-        await this.executeDirectActionLine(rawLine, {
+      onExecuteDirectActionLine: async (rawLine, mode, openCurrent) => {
+        return this.executeDirectActionLine(rawLine, {
+          openCurrent,
           modeOverride: mode,
           coordinateSpaceOverride: "norm1000",
         });
@@ -1701,7 +1740,11 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   async triggerAotIdleMaintenance(): Promise<boolean> {
-    if (this.#retiring || this.isRunning || this.#loop.state !== "idle") {
+    if (
+      this.executionBlockedReason ||
+      this.isRunning ||
+      this.#loop.state !== "idle"
+    ) {
       return false;
     }
     return this.#loop.maybeRunAotIdleCompaction();
@@ -1758,6 +1801,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   async start(): Promise<string> {
     this.#retiring = false;
+    this.#shutdownNotified = false;
     if (this.#storage && !this.#memory) {
       this.#memory = new SessionMemory(this.#storage);
     }
@@ -1772,7 +1816,21 @@ export class LiveSkydiveHost extends EventEmitter {
     reason: SkydiveStopReason = "shutdown",
     timeoutMs = 450,
   ): Promise<void> {
+    const hasNativeWork =
+      this.#executor.needsInputCleanup || this.#executor.hasPendingConfirmation;
     this.#retiring = true;
+    this.#revokeExecution("shutdown");
+    this.#triggerRouter.onStop();
+    this.#directActionAbort?.abort();
+    const stopping = this.#scheduler.stopAll(
+      reason === "escape_killswitch" ? "user_esc" : reason,
+    );
+    if (hasNativeWork && this.#cleanup?.state !== "pending") {
+      this.#drainInput(
+        "shutdown",
+        Promise.all([stopping, this.#directActionChain]),
+      );
+    }
     this.#voiceIntentLifecycle?.abort();
     this.#voiceIntentLifecycle = undefined;
     this.#cancelIntent(true);
@@ -1786,18 +1844,18 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
 
-    const loopStopReason = reason === "escape_killswitch" ? "user_esc" : reason;
     const drainBudget = Math.max(
       25,
       Math.min(180, deadline - performance.now()),
     );
     await Promise.race([
-      this.#loop.stop(loopStopReason),
+      Promise.all([stopping, this.#cleanup?.done]),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, drainBudget);
         t.unref?.();
       }),
     ]);
+    this.#cleanup?.fail();
     await this.#executor.endTask();
     await this.#scheduler.close();
     await this.#loop.close();
@@ -1811,9 +1869,9 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#explicitAdapter?.release?.();
     closeAllCodexAppServers();
 
-    if (this.#server.isClientConnected) {
+    if (this.#server.isClientConnected && !this.#shutdownNotified) {
       this.#server.sendJson("audio.clear", { reason: "stop" });
-      this.#server.sendJson("session.stop", { reason });
+      this.#notifyTransportStop(reason);
     }
     this.#companionConnected = false;
     this.#companionCapabilities.clear();
@@ -1842,6 +1900,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   open(anchor?: SkydiveAnchor, openComposer = true): void {
+    if (this.executionBlockedReason) return;
     this.#launcher.visible = true;
     this.#launcher.returning = false;
     this.#triggerRouter.setEscPaused(false);
@@ -1896,6 +1955,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#server.sendJson("ui.visibility", { visible: false });
     this.#emitStatus();
     if (
+      this.#enabled &&
       this.#companionConnected &&
       this.#server.isClientConnected &&
       !this.isRunning
@@ -1908,11 +1968,45 @@ export class LiveSkydiveHost extends EventEmitter {
     if (this.#enabled === enabled) return;
     this.#enabled = enabled;
     if (!enabled) {
-      this.stopSession("user_stop", { emitGlobalBrake: false });
+      this.#voiceIntentLifecycle?.abort();
+      this.#voiceIntentLifecycle = undefined;
+      this.#proactiveWatchEnabled = false;
+      this.#loop.clearWatches();
+      // Only the outer host can cancel work that it already accepted.
+      // Keep its handoff IDs until a subsequent state update confirms exit.
+      this.stopSession("user_stop", {
+        emitGlobalBrake: this.getActiveHandoffIds().length > 0,
+      });
       this.hide();
-      return;
-    }
+    } else this.#refreshVoiceIntent(true);
+    this.#syncCaptureEnabled();
     this.#emitStatus();
+  }
+
+  #syncCaptureEnabled(): void {
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#flushCaptureStateWaiters(undefined);
+    this.#needsPostWakeInspect = true;
+    if (!this.#enabled) {
+      this.#captureFramesClosed = true;
+      this.#capturePowerState = "hibernated";
+      this.#loop.invalidateCapture();
+      this.#executor.invalidateCapture();
+      this.#frameRing.clearSensitive();
+      this.#frameStore.reset();
+      this.#composition.reset();
+    } else {
+      this.#capturePowerState = "active";
+      this.#reopenCaptureFrames();
+    }
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("capture.power", {
+        enabled: this.#enabled,
+        state: this.#enabled ? "active" : "hibernate",
+        reason: this.#enabled ? "host_enabled" : "host_disabled",
+      });
+    }
   }
 
   getBuddyState(): SkydiveBuddyState {
@@ -1920,6 +2014,12 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   getStatus(): SkydiveStatus {
+    const cleanup =
+      this.#cleanup?.state ??
+      (this.#executor.hasUnverifiedRelease ||
+      this.#actuatorLeaseManager.hasOrphanedInput
+        ? "unverified"
+        : undefined);
     return {
       available: true,
       enabled: this.#enabled,
@@ -1927,7 +2027,12 @@ export class LiveSkydiveHost extends EventEmitter {
       mode: this.#settings.mode,
       settingsReady: this.#settingsReady,
       companionConnected: this.#companionConnected,
-      ...(this.#lastError ? { error: this.#lastError } : {}),
+      ...(cleanup && cleanup !== "verified" ? { inputCleanup: cleanup } : {}),
+      ...(cleanup === "unverified"
+        ? { error: "input_cleanup_unverified" }
+        : this.#lastError
+          ? { error: this.#lastError }
+          : {}),
     };
   }
 
@@ -1947,6 +2052,126 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#emitStatus();
   }
 
+  /** Capture at ingress, before queuing. A stopped generation is never reused. */
+  get executionSignal(): AbortSignal {
+    return this.#execution.signal;
+  }
+
+  get executionBlockedReason(): string | undefined {
+    if (this.#retiring) return "shutdown";
+    if (!this.#enabled) return "disabled";
+    if (this.#cleanup?.state === "pending") return "input_cleanup_pending";
+    if (
+      this.#cleanup?.state === "unverified" ||
+      this.#executor.hasUnverifiedRelease ||
+      this.#actuatorLeaseManager.hasOrphanedInput
+    )
+      return "input_cleanup_unverified";
+    return undefined;
+  }
+
+  #interruptExecution(reason: string): void {
+    this.#revokeExecution(reason);
+    if (reason === "user_esc" || reason === "nack:user_takeover") {
+      this.#voice.supersedeRecognition("user_takeover");
+    }
+    this.#directActionAbort?.abort();
+    this.#triggerRouter.onStop();
+    const loopReason = reason === "escape_killswitch" ? "user_esc" : reason;
+    // A task-level stop preserves independent headless work and listening.
+    const stopping =
+      reason === "user_esc" || reason === "nack:user_takeover"
+        ? this.#scheduler.stopForeground(loopReason)
+        : this.#scheduler.stopAll(loopReason);
+    this.#drainInput(reason, Promise.all([stopping, this.#directActionChain]));
+  }
+
+  #supersedeForeground(reason: string): void {
+    const nativePending =
+      this.#executor.needsInputCleanup || this.#executor.hasPendingConfirmation;
+    const stopping = this.#loop.supersedeActive(reason);
+    if (nativePending) this.#drainInput(reason, stopping);
+  }
+
+  #drainInput(reason: string, stopping: Promise<unknown>): void {
+    const strict =
+      this.#companionCapabilities.has("turn_cancel_ack") &&
+      this.#companionCapabilities.has("turn_cancel");
+    const cancel =
+      this.#server.isClientConnected &&
+      this.#companionCapabilities.has("turn_cancel");
+    // Do not downgrade an unverified stop to a legacy, unacknowledged cancel.
+    const recoverOrphans =
+      this.#actuatorLeaseManager.createOrphanedInputRecoveryConfirm();
+    const requireProof =
+      strict || !!recoverOrphans || this.#cleanup?.requiresAck === true;
+    const barrier =
+      requireProof || this.#executor.needsInputCleanup
+        ? new InputCleanup(
+            requireProof,
+            !!recoverOrphans || this.#cleanup?.verifyNeutral,
+          )
+        : undefined;
+    this.#cleanup?.fail();
+    this.#cleanup = barrier;
+    const ending = this.#executor.endTask();
+    if (barrier) {
+      void Promise.all([stopping, ending]).then(
+        () => {
+          if (!requireProof)
+            barrier.acknowledge(!this.#executor.needsInputCleanup);
+          barrier.localDone();
+        },
+        () => barrier.fail(),
+      );
+      void barrier.done.then(() => {
+        if (this.#cleanup !== barrier) return;
+        if (barrier.state === "verified") {
+          if (strict) this.#executor.confirmNativeCleanup();
+          recoverOrphans?.();
+          this.#cleanup = undefined;
+          this.#resetOrphanWorkingStateIfIdle("input_cleanup", true);
+        } else if (this.#server.isClientConnected && !this.#retiring) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "error",
+            label: "Input cleanup unverified. Stop again to retry.",
+          });
+        }
+        this.#emitStatus();
+      });
+    }
+    if (cancel) {
+      const sent = this.#server.sendJson("turn.cancel", {
+        reason,
+        ...(strict && barrier
+          ? {
+              cancel_id: barrier.id,
+              ...(barrier.verifyNeutral ? { verify_neutral: true } : {}),
+            }
+          : {}),
+      });
+      if (!sent) barrier?.fail();
+    }
+    if (requireProof && (!cancel || !strict)) barrier?.fail();
+    if (barrier) this.#emitStatus();
+  }
+
+  #revokeExecution(reason: string): void {
+    this.#delegationAuthorizer.revokePending();
+    this.#pendingPermissionsWaiter?.(this.#permissions);
+    const old = this.#execution;
+    this.#execution = new AbortController();
+    old.abort(reason);
+  }
+
+  #notifyTransportStop(reason: SkydiveStopReason): void {
+    if (!this.#shutdownNotified && this.#server.isClientConnected) {
+      this.#shutdownNotified = this.#server.sendJson("session.stop", {
+        reason,
+      });
+    }
+  }
+
   stopSession(
     reason: SkydiveStopReason = "user_stop",
     options?: {
@@ -1956,36 +2181,24 @@ export class LiveSkydiveHost extends EventEmitter {
     },
   ): void {
     const activeHandoffIds = this.getActiveHandoffIds();
-    this.#stopEpoch += 1;
+    if (reason === "shutdown") this.#retiring = true;
+    this.#interruptExecution(reason);
     this.#activeHandoffs.clear();
     this.#cancelVoiceWork();
     this.#cancelIntent(reason === "shutdown");
-    if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
     this.#resetPartialStopTracker();
     this.#speechActiveStartedAtMs = undefined;
     this.#lastPointerLanding = undefined;
     this.#recentDroppedVoiceTimestamps = [];
     this.#adaptiveHoldBypassUntilMs = 0;
-    this.#directActionAbort?.abort();
     this.#releaseSpeechHold("discard");
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#voice.resetSession();
-    this.#triggerRouter.onStop();
 
     if (reason === "escape_killswitch") {
       this.#triggerRouter.setEscPaused(true);
-    }
-    const loopReason = reason === "escape_killswitch" ? "user_esc" : reason;
-    void this.#loop.stop(loopReason);
-    void this.#executor.endTask();
-
-    if (
-      this.#server.isClientConnected &&
-      this.#companionCapabilities.has("turn_cancel")
-    ) {
-      this.#server.sendJson("turn.cancel", { reason });
     }
     this.#frameRing.clearSensitive();
     if (reason === "user_stop" || reason === "escape_killswitch") {
@@ -2001,13 +2214,17 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#server.sendJson("audio.clear", {
       reason: reason === "escape_killswitch" ? "escape" : "stop",
     });
-    if (reason !== "shutdown") {
+    if (reason !== "shutdown" && !this.executionBlockedReason) {
       this.#server.sendJson("computer.label.updated", {
         state: "idle",
         label: "Ready",
       });
-    } else {
-      this.#server.sendJson("session.stop", { reason });
+    } else if (reason === "shutdown") {
+      // A bridge retires the host before stop() closes the transport.
+      // Leave the connection alive for the final native cleanup receipt.
+      if (this.#cleanup)
+        void this.#cleanup.done.then(() => this.#notifyTransportStop(reason));
+      else this.#notifyTransportStop(reason);
     }
     const shouldEmitGlobalBrake =
       options?.emitGlobalBrake !== false &&
@@ -2061,6 +2278,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   getActiveHandoffIds(): readonly string[] {
     const ids = new Set<string>(this.#trackedHandoffIds);
+    for (const id of this.#pendingHandoffIds) ids.add(id);
     for (const task of this.#backgroundState.tasks ?? []) {
       if (
         task.handoffId &&
@@ -2096,7 +2314,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (
       this.#server.isClientConnected &&
       !this.isRunning &&
-      !this.#retiring &&
+      !this.executionBlockedReason &&
       this.#buddyState === "idle"
     ) {
       const approvalCount = state.awaitingApprovalCount ?? 0;
@@ -2119,6 +2337,7 @@ export class LiveSkydiveHost extends EventEmitter {
     readonly injected: boolean;
     readonly spoke: boolean;
   } {
+    if (this.executionBlockedReason) return { injected: false, spoke: false };
     const now = this.#clock();
     const prefix = note.handoffId
       ? `[Background ${note.kind} handoffId=${note.handoffId}]`
@@ -2190,6 +2409,15 @@ export class LiveSkydiveHost extends EventEmitter {
     readonly timeoutMs?: number;
   }): Promise<HostDelegateBackgroundResolution> {
     const requestId = `del_${randomUUID()}`;
+    const blocked = this.executionBlockedReason;
+    if (blocked)
+      return {
+        requestId,
+        ok: false,
+        accepted: false,
+        rejectionCode: "CANCELLED",
+        error: blocked,
+      };
     if (this.#currentHandoffDepth() >= MAX_HANDOFF_DEPTH) {
       return {
         requestId,
@@ -2210,7 +2438,7 @@ export class LiveSkydiveHost extends EventEmitter {
       };
     }
     const handoffId = `ho_${randomUUID()}`;
-    const stopEpochAtStart = this.#stopEpoch;
+    const execution = this.executionSignal;
     const packet: HandoffPacketV1 = {
       schemaVersion: 1,
       handoffId,
@@ -2234,25 +2462,37 @@ export class LiveSkydiveHost extends EventEmitter {
       packet,
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     };
-    this.#trackedHandoffIds.add(handoffId);
-    const resolution = await this.#backgroundDelegationBridge(event);
+    this.#pendingHandoffIds.add(handoffId);
+    let resolution: HostDelegateBackgroundResolution;
+    try {
+      resolution = await this.#backgroundDelegationBridge(event);
+    } finally {
+      this.#pendingHandoffIds.delete(handoffId);
+    }
+    if (execution.aborted) {
+      return {
+        requestId,
+        handoffId,
+        ok: false,
+        accepted: false,
+        rejectionCode: "CANCELLED",
+        error: "user_stop",
+      };
+    }
     const overrideHandoffId =
       typeof resolution.handoffId === "string" &&
       resolution.handoffId.trim().length > 0
         ? resolution.handoffId.trim().slice(0, 128)
         : undefined;
     const resolvedHandoffId = overrideHandoffId ?? handoffId;
-    if (
-      !resolution.ok ||
-      resolution.accepted === false ||
-      this.#stopEpoch !== stopEpochAtStart
-    ) {
+    if (!resolution.ok || resolution.accepted === false) {
       this.#trackedHandoffIds.delete(handoffId);
       if (resolvedHandoffId !== handoffId) {
         this.#trackedHandoffIds.delete(resolvedHandoffId);
       }
-    } else if (resolvedHandoffId !== handoffId) {
-      this.#trackedHandoffIds.delete(handoffId);
+    } else {
+      if (resolvedHandoffId !== handoffId)
+        this.#trackedHandoffIds.delete(handoffId);
       this.#trackedHandoffIds.add(resolvedHandoffId);
     }
     return {
@@ -2274,11 +2514,11 @@ export class LiveSkydiveHost extends EventEmitter {
         error: "shutdown",
       };
     }
-    if (!this.#enabled) {
+    if (this.executionBlockedReason) {
       return {
         accepted: false,
         handoffId: packet.handoffId,
-        error: "disabled",
+        error: this.executionBlockedReason,
       };
     }
     if (packet.handoffDepth > MAX_HANDOFF_DEPTH) {
@@ -2410,7 +2650,19 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#releaseSpeechHold("discard");
       }
       this.#voice.supersedeRecognition();
-      void this.#loop.stop("mode_changed");
+      this.#revokeExecution("mode_changed");
+      this.#triggerRouter.onStop();
+      this.#directActionAbort?.abort();
+      const stopping = this.#loop.stop("mode_changed");
+      if (
+        this.#executor.needsInputCleanup ||
+        this.#executor.hasPendingConfirmation
+      ) {
+        this.#drainInput(
+          "mode_changed",
+          Promise.all([stopping, this.#directActionChain]),
+        );
+      }
       this.#frameRing.clearSensitive();
     }
 
@@ -2601,6 +2853,11 @@ export class LiveSkydiveHost extends EventEmitter {
     commit?: boolean,
   ): boolean {
     if (
+      this.executionBlockedReason &&
+      (action === "start" || action === "unmute" || commit)
+    )
+      return false;
+    if (
       ((this.#privacyHoldActive || !this.#launcher.visible) &&
         action === "start") ||
       (this.#hostMic && (action === "start" || action === "unmute")) ||
@@ -2692,6 +2949,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   wakeCapture(reason = "activity"): void {
+    if (this.executionBlockedReason) return;
     this.#clearIdleHibernateTimer();
     this.#capturePowerEpoch += 1;
     this.#flushCaptureStateWaiters(undefined);
@@ -2718,6 +2976,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #requestImmediateCompanionFrame(reason: string): void {
+    if (this.executionBlockedReason) return;
     this.wakeCapture(reason);
     if (this.#server.isClientConnected && !this.#privacyHoldActive) {
       this.#server.sendJson("computer.inspect.request", {
@@ -2777,6 +3036,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #wakeCaptureForActivity(reason: string): void {
+    if (this.executionBlockedReason) return;
     const wasHibernated =
       this.#capturePowerState !== "active" ||
       this.#companionCaptureState?.state === "hibernated" ||
@@ -2941,6 +3201,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#reopenCaptureFrames();
       if (
         ackState?.reason !== "hibernate_refused" &&
+        !this.executionBlockedReason &&
         this.#companionConnected &&
         this.#server.isClientConnected
       ) {
@@ -3019,7 +3280,7 @@ export class LiveSkydiveHost extends EventEmitter {
     permission: SkydivePermissionName,
     action: SkydivePermissionAction,
   ): Promise<SkydivePermissionsStatus> {
-    if (!this.#server.isClientConnected) {
+    if (this.executionBlockedReason || !this.#server.isClientConnected) {
       return this.#permissions;
     }
     const type =
@@ -3084,6 +3345,8 @@ export class LiveSkydiveHost extends EventEmitter {
     readonly ttlMs?: number;
     readonly grantId?: string;
   }): RegisteredDelegationGrant {
+    if (this.executionBlockedReason)
+      throw new Error(this.executionBlockedReason);
     return this.#delegationAuthorizer.registerVerifiedDelegationGrant({
       sessionId: this.#sessionId,
       turnId: params.turnId,
@@ -3102,6 +3365,8 @@ export class LiveSkydiveHost extends EventEmitter {
     readonly turnId: string;
     readonly ttlMs?: number;
   }): IssuedConfirmationToken {
+    if (this.executionBlockedReason)
+      throw new Error(this.executionBlockedReason);
     return this.#delegationAuthorizer.issueConfirmationToken({
       sessionId: this.#sessionId,
       turnId: params.turnId,
@@ -3112,6 +3377,14 @@ export class LiveSkydiveHost extends EventEmitter {
   async executeRendererDelegationIntent(
     intent: RendererDelegationIntent,
   ): Promise<DelegationExecutionResult> {
+    if (this.executionBlockedReason)
+      return {
+        ok: false,
+        requestId: intent?.grantId ?? "unknown",
+        tier: "pi",
+        durationMs: 0,
+        error: this.executionBlockedReason,
+      };
     const startedAt = Date.now();
     const rawKeys =
       intent && typeof intent === "object" ? Object.keys(intent) : [];
@@ -3207,6 +3480,15 @@ export class LiveSkydiveHost extends EventEmitter {
     } = {},
   ): Promise<DelegationExecutionResult> {
     const startedAt = Date.now();
+    if (this.executionBlockedReason)
+      return {
+        ok: false,
+        requestId: "unknown",
+        tier: "pi",
+        durationMs: 0,
+        error: this.executionBlockedReason,
+      };
+    const execution = this.executionSignal;
     const grantedRoots = this.#grantedWorkspaceRoots?.() ?? [];
     const auth = this.#delegationAuthorizer.authorize(candidateRequest, {
       grantedWorkspaceRoots: grantedRoots,
@@ -3272,9 +3554,18 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const execResult = await this.#delegationHandler.execute(auth.request, {
+      signal: execution,
       resolvedPiTools: auth.resolvedPiTools,
       grantedWorkspaceRoots: grantedRoots,
     });
+    if (execution.aborted)
+      return {
+        ok: false,
+        requestId: auth.request.requestId,
+        tier: auth.request.tier,
+        error: this.executionBlockedReason ?? "user_stop",
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
     this.#hostEvents.publish({
       kind: execResult.ok ? "delegation.completed" : "delegation.rejected",
       summary: execResult.ok
@@ -3328,6 +3619,12 @@ export class LiveSkydiveHost extends EventEmitter {
         readonly error: string;
       }
   > {
+    if (this.executionBlockedReason)
+      return { ok: false, error: this.executionBlockedReason };
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, this.executionSignal])
+      : this.executionSignal;
+    if (signal.aborted) return { ok: false, error: "aborted" };
     if (this.#privacyHoldActive || this.#screenSuspended) {
       return { ok: false, error: "privacy_suppressed" };
     }
@@ -3338,7 +3635,7 @@ export class LiveSkydiveHost extends EventEmitter {
     const waitMs = Math.max(0, Math.min(10_000, options.waitMs ?? 1_500));
     if (!frame && waitMs > 0) {
       const deadline = Date.now() + waitMs;
-      while (!frame && Date.now() < deadline && !options.signal?.aborted) {
+      while (!frame && Date.now() < deadline && !signal.aborted) {
         await new Promise<void>((resolve) => {
           const t = setTimeout(resolve, 25);
           t.unref?.();
@@ -3346,6 +3643,7 @@ export class LiveSkydiveHost extends EventEmitter {
         frame = this.#frameStore.latest();
       }
     }
+    if (signal.aborted) return { ok: false, error: "aborted" };
     if (this.#privacyHoldActive || this.#screenSuspended) {
       return { ok: false, error: "privacy_suppressed" };
     }
@@ -3360,15 +3658,14 @@ export class LiveSkydiveHost extends EventEmitter {
     const axCount = this.#executor.latestAxElements?.elements.length ?? 0;
 
     if (options.roi) {
-      const abortCtrl = new AbortController();
-      const sig = options.signal ?? abortCtrl.signal;
       const roiRes = await this.#inspectRoiRegion({
         rect: options.roi,
         coordinateSpace:
           options.coordinateSpace ?? this.#resolveEffectiveCoordinateSpace(),
         frame,
-        signal: sig,
+        signal,
       });
+      if (signal.aborted) return { ok: false, error: "aborted" };
       if (!roiRes) {
         return { ok: false, error: "roi_inspect_unavailable" };
       }
@@ -3420,13 +3717,22 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly signal?: AbortSignal;
       readonly modeOverride?: SkydiveMode;
       readonly coordinateSpaceOverride?: ResolvedCoordinateSpace;
+      readonly openCurrent?: () => boolean;
     } = {},
   ): Promise<{
     readonly ok: boolean;
+    readonly isOpenCurrent?: () => boolean;
     readonly verb?: string;
     readonly error?: string;
     readonly landing?: readonly [number, number];
   }> {
+    if (this.executionBlockedReason)
+      return { ok: false, error: this.executionBlockedReason };
+    const execution = this.executionSignal;
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, execution])
+      : execution;
+    if (signal.aborted) return { ok: false, error: "aborted" };
     if (this.#privacyHoldActive || this.#screenSuspended) {
       return { ok: false, error: "privacy_suppressed" };
     }
@@ -3442,11 +3748,19 @@ export class LiveSkydiveHost extends EventEmitter {
           const t = setTimeout(resolve, ms);
           t.unref?.();
         });
+        if (signal.aborted) return { ok: false, error: "aborted" };
         return { ok: true, verb: "wait" };
       }
       return { ok: true, verb: cmd.verb };
     }
     const effectiveMode = options.modeOverride ?? this.#settings.mode;
+    if (
+      cmd.kind === "gui" &&
+      effectiveMode !== this.#settings.mode &&
+      effectiveMode !== "guide"
+    ) {
+      return { ok: false, verb: cmd.verb, error: "mode_changed" };
+    }
     if (
       cmd.kind === "gui" &&
       cmd.verb !== "switch_display" &&
@@ -3464,17 +3778,32 @@ export class LiveSkydiveHost extends EventEmitter {
 
     try {
       await prevChain.catch(() => undefined);
-      if (options.signal?.aborted) {
+      if (this.executionBlockedReason)
+        return {
+          ok: false,
+          verb: cmd.verb,
+          error: this.executionBlockedReason,
+        };
+      if (signal.aborted) {
         return { ok: false, verb: cmd.verb, error: "aborted" };
       }
       if (this.#loop.state !== "idle") {
-        await this.#loop.stop("direct_action");
+        const nativePending =
+          this.#executor.needsInputCleanup ||
+          this.#executor.hasPendingConfirmation;
+        const stopping = this.#loop.stop("direct_action");
+        if (nativePending) this.#drainInput("direct_action", stopping);
+        await stopping;
+        if (this.#cleanup) await this.#cleanup.done;
       }
+      if (signal.aborted || this.executionBlockedReason)
+        return {
+          ok: false,
+          verb: cmd.verb,
+          error: this.executionBlockedReason ?? "aborted",
+        };
       const controller = new AbortController();
-      const onExternalAbort = (): void => controller.abort();
-      options.signal?.addEventListener("abort", onExternalAbort, {
-        once: true,
-      });
+      const actionSignal = AbortSignal.any([signal, controller.signal]);
       this.#directActionAbort = controller;
       const exec = this.#customExecutor ?? this.#executor;
       const prevCoordOverride = this.#directActionCoordinateSpaceOverride;
@@ -3495,7 +3824,7 @@ export class LiveSkydiveHost extends EventEmitter {
         cmd.verb !== "clear"
       ) {
         const deadline = Date.now() + 1_500;
-        while (!frame && Date.now() < deadline && !controller.signal.aborted) {
+        while (!frame && Date.now() < deadline && !actionSignal.aborted) {
           await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, 25);
             t.unref?.();
@@ -3503,26 +3832,57 @@ export class LiveSkydiveHost extends EventEmitter {
           frame = this.#frameStore.latest();
         }
       }
-      exec.beginTask();
+      let begun = false;
+      let res: LiveActionResult;
       try {
-        const res = await exec.execute(cmd, frame, controller.signal);
-        if (res.ok) {
-          this.#loop.history.recordActionResult(0, res);
-        }
-        return {
-          ok: res.ok,
-          verb: cmd.verb,
-          ...(res.error !== undefined ? { error: res.error } : {}),
-          ...(res.landing !== undefined ? { landing: res.landing } : {}),
-        };
+        if (actionSignal.aborted)
+          return { ok: false, verb: cmd.verb, error: "aborted" };
+        if (
+          cmd.kind === "gui" &&
+          effectiveMode !== this.#settings.mode &&
+          effectiveMode !== "guide"
+        )
+          return { ok: false, verb: cmd.verb, error: "mode_changed" };
+        exec.beginTask();
+        begun = true;
+        if (options.openCurrent?.() === false)
+          return { ok: false, verb: cmd.verb, error: "open_not_observed" };
+        res = await exec.execute(cmd, frame, actionSignal, options.openCurrent);
       } finally {
         this.#directActionCoordinateSpaceOverride = prevCoordOverride;
-        options.signal?.removeEventListener("abort", onExternalAbort);
-        await exec.endTask().catch(() => undefined);
+        if (begun) await exec.endTask().catch(() => undefined);
         if (this.#directActionAbort === controller) {
           this.#directActionAbort = undefined;
         }
       }
+      if (actionSignal.aborted)
+        return { ok: false, verb: cmd.verb, error: "aborted" };
+      if (this.#executor.hasUnverifiedRelease) {
+        this.#emitStatus();
+        return { ok: false, verb: cmd.verb, error: "input_cleanup_unverified" };
+      }
+      const proof = res.openProof;
+      let isOpenCurrent: (() => boolean) | undefined;
+      if (res.ok && options.openCurrent && isOpen(cmd)) {
+        if (
+          !verifiedOpen(res) ||
+          !proof ||
+          openCommandKey(cmd, toPromptTargetOs(this.#targetOs)) !==
+            openCommandKey(res.command, toPromptTargetOs(this.#targetOs))
+        )
+          return { ok: false, verb: cmd.verb, error: "open_not_observed" };
+        isOpenCurrent = () => exec.isOpenCurrent?.(proof) === true;
+        if (!isOpenCurrent())
+          return { ok: false, verb: cmd.verb, error: "open_not_observed" };
+      }
+      if (res.ok) this.#loop.history.recordActionResult(0, res);
+      return {
+        ok: res.ok,
+        ...(isOpenCurrent ? { isOpenCurrent } : {}),
+        verb: cmd.verb,
+        ...(res.error !== undefined ? { error: res.error } : {}),
+        ...(res.landing !== undefined ? { landing: res.landing } : {}),
+      };
     } finally {
       this.#activeDirectActionCount = Math.max(
         0,
@@ -3658,7 +4018,6 @@ export class LiveSkydiveHost extends EventEmitter {
         ? { maxEntries: input.maxEntries }
         : {}),
       scanLimit: 500,
-      nowMs: this.#clock(),
     });
     return {
       text: res.formatText(input.maxChars ?? 4000),
@@ -3824,6 +4183,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   addProactiveWatch(watchRequest: string): void {
+    if (this.executionBlockedReason) return;
     this.#loop.addWatch(watchRequest);
     this.#proactiveWatchEnabled = true;
     this.#clearIdleHibernateTimer();
@@ -3837,6 +4197,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   setProactiveWatchEnabled(enabled: boolean): void {
+    if (enabled && this.executionBlockedReason) return;
     this.#proactiveWatchEnabled = Boolean(enabled);
     if (this.#proactiveWatchEnabled) {
       this.#clearIdleHibernateTimer();
@@ -3869,19 +4230,46 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#syncLauncherHistory(true);
   }
 
-  #syncLoopCustomInstructions(): void {
-    const merged = [
-      this.#settings.systemPrompt.trim(),
-      this.#startupDigestBlock,
-    ]
-      .filter((s) => s.length > 0)
+  #mergedCustomInstructions(): string {
+    const now = this.#clock();
+    this.#vaultStartupDigest = this.#vaultStartupDigest.filter(
+      (line) => line.expiresAt > now,
+    );
+    const lines = [
+      ...this.#sessionStartupDigest,
+      ...this.#vaultStartupDigest.map((line) => line.text),
+    ];
+    const digest = lines.length
+      ? `[Recent session memory from previous runs]\n${lines.join("\n")}`
+      : "";
+    return [this.#settings.systemPrompt.trim(), digest]
+      .filter(Boolean)
       .join("\n\n");
-    this.#loop.setCustomInstructions(merged || undefined);
+  }
+
+  #bindVaultDigestExpiry(): void {
+    const first = this.#vaultStartupDigest[0];
+    this.#loop.ledger.setSystemPromptExpiry(
+      first
+        ? {
+            at: first.expiresAt,
+            refresh: () => this.#syncLoopCustomInstructions(),
+          }
+        : undefined,
+    );
+  }
+
+  #syncLoopCustomInstructions(): void {
+    this.#loop.setCustomInstructions(
+      this.#mergedCustomInstructions() || undefined,
+    );
+    this.#bindVaultDigestExpiry();
   }
 
   clearMemory(resetSettings = false): void {
     this.stopSession("user_stop", { emitGlobalBrake: false });
-    this.#startupDigestBlock = "";
+    this.#sessionStartupDigest.length = 0;
+    this.#vaultStartupDigest = [];
     this.#backgroundDigests.length = 0;
     this.#trackedHandoffIds.clear();
     this.#pendingEscalationPackets.clear();
@@ -4760,7 +5148,7 @@ export class LiveSkydiveHost extends EventEmitter {
             : {}),
           ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
         }),
-      detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+      detectMaxModelLen: (signal) => baseModel.detectMaxModelLen(signal),
       ...(typeof ext.probeLoadsIdle === "function"
         ? {
             probeLoadsIdle: (signal?: AbortSignal) =>
@@ -4867,6 +5255,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #handleIncomingPartialTranscript(rawText: string): boolean {
+    if (this.executionBlockedReason) return false;
     const trimmed = rawText.trim();
     if (!trimmed) return false;
     const activeBusy =
@@ -5023,6 +5412,7 @@ export class LiveSkydiveHost extends EventEmitter {
         return this.#executor.prepareLocalTable(goal, frame, signal);
       },
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
+      isOpenCurrent: (proof) => baseExecutor.isOpenCurrent?.(proof) === true,
       discardLocalCommand: (command) =>
         this.#executor.discardLocalCommand(command),
       planExactControl: (goal, frame, permitted) => {
@@ -5080,7 +5470,12 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#hasControlAccess() && plan.contextCurrent(),
         };
       },
-      execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
+      execute: async (
+        cmd,
+        frame,
+        signal,
+        openCurrent,
+      ): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
           const isOverlay = cmd.kind === "overlay";
           const isMove = cmd.kind === "gui" && cmd.verb === "move";
@@ -5521,7 +5916,12 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           this.#fastStepInFlightActions += 1;
           try {
-            const actionResult = await baseExecutor.execute(cmd, frame, signal);
+            const actionResult = await baseExecutor.execute(
+              cmd,
+              frame,
+              signal,
+              openCurrent,
+            );
             if (!isOverlay && !isMove && !isCanvas) {
               this.#fastStepLastActionOk = actionResult.ok;
             }
@@ -5536,7 +5936,7 @@ export class LiveSkydiveHost extends EventEmitter {
             }
           }
         }
-        return await baseExecutor.execute(cmd, frame, signal);
+        return await baseExecutor.execute(cmd, frame, signal, openCurrent);
       },
     };
   }
@@ -5644,6 +6044,42 @@ export class LiveSkydiveHost extends EventEmitter {
   // Internal pipeline execution & event wiring
   // ---------------------------------------------------------------------------
 
+  #checkTurnAdmission(
+    execution: AbortSignal,
+    epoch: number,
+  ): LiveHostTurnResult | undefined {
+    if (execution.aborted || this.#retiring)
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        status: "cancelled",
+        cancelledReason: this.#retiring ? "shutdown" : "user_stop",
+        records: [],
+        parseErrors: [],
+      };
+    if (epoch !== this.#turnEpoch)
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        status: "superseded",
+        cancelledReason: "superseded_by_newer_task",
+        records: [],
+        parseErrors: [],
+      };
+    const blocked = this.executionBlockedReason;
+    if (blocked)
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        status: "paused",
+        error: blocked,
+        errorCode: blocked,
+        records: [],
+        parseErrors: [],
+      };
+    return undefined;
+  }
+
   async #runLiveTask(
     text: string,
     source: LiveTaskSource,
@@ -5660,8 +6096,20 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly allowPreObservationDelegation?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
-    const stopEpochAtStart = this.#stopEpoch;
+    const execution = this.executionSignal;
     const turnEpochAtStart = ++this.#turnEpoch;
+    if (
+      (this.#activeDirectActionCount > 0 || this.#activeInstant) &&
+      !this.executionBlockedReason
+    )
+      await this.#directActionChain;
+    if (
+      !execution.aborted &&
+      this.executionBlockedReason === "input_cleanup_pending"
+    )
+      await this.#cleanup?.done;
+    const beforeStart = this.#checkTurnAdmission(execution, turnEpochAtStart);
+    if (beforeStart) return beforeStart;
     const ownedHandoffToken =
       options.handoffToken ??
       (options.handoffPacket
@@ -5722,10 +6170,11 @@ export class LiveSkydiveHost extends EventEmitter {
             rawUserUtterance: text,
             handoffReason: "explicit_background",
           });
-          if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
+          if (execution.aborted || this.#retiring) {
             return {
               turnId: randomUUID(),
               ok: false,
+              status: "cancelled",
               cancelledReason: "user_stop",
               records: [],
               parseErrors: [],
@@ -5854,24 +6303,34 @@ export class LiveSkydiveHost extends EventEmitter {
         };
       }
 
+      if (this.#loop.hasActiveTask) {
+        this.#supersedeForeground("superseded_by_task");
+        await this.#cleanup?.done;
+        const afterCleanup = this.#checkTurnAdmission(
+          execution,
+          turnEpochAtStart,
+        );
+        if (afterCleanup) return afterCleanup;
+      }
       const voiceStart = source === "voice" ? new AbortController() : undefined;
       this.#voiceStart = voiceStart;
       this.wakeCapture("turn_started");
       if (!this.#screenSuspended) {
         const prevFrame = this.#frameStore.latest();
         const alignAc = new AbortController();
+        const alignSignal = AbortSignal.any([execution, alignAc.signal]);
         const alignTimer = setTimeout(() => alignAc.abort(), 800);
         alignTimer.unref?.();
         try {
           const switched =
             await this.#executor.alignToFrontmostAppDisplayIfNeeded(
               prevFrame,
-              alignAc.signal,
+              alignSignal,
             );
-          if (switched && !alignAc.signal.aborted) {
+          if (switched && !alignSignal.aborted) {
             const afterFrameTs =
               prevFrame?.captureMonotonicMs ?? prevFrame?.ts ?? this.#clock();
-            await this.#frameStore.waitFresh(afterFrameTs, 450);
+            await this.#frameStore.waitFresh(afterFrameTs, 450, alignSignal);
           }
         } catch {
           // Non-fatal pre-turn display alignment.
@@ -5882,15 +6341,13 @@ export class LiveSkydiveHost extends EventEmitter {
 
       // Recheck after asynchronous display alignment, before dispatch.
       if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
-      if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
-        return {
-          turnId: randomUUID(),
-          ok: false,
-          cancelledReason: "user_stop",
-          records: [],
-          parseErrors: [],
-        };
-      }
+      if (this.#activeDirectActionCount > 0 && !execution.aborted)
+        await this.#directActionChain;
+      const beforeDispatch = this.#checkTurnAdmission(
+        execution,
+        turnEpochAtStart,
+      );
+      if (beforeDispatch) return beforeDispatch;
       const voiceStartSuppressed = this.#voiceIntent
         ? this.#intentSuppressed()
         : this.#privacyHoldActive ||
@@ -5997,10 +6454,34 @@ export class LiveSkydiveHost extends EventEmitter {
       try {
         const limits: [] | [number] =
           options.maxTurns === undefined ? [] : [options.maxTurns];
+        const current = () =>
+          this.#turnEpoch === turnEpochAtStart &&
+          !execution.aborted &&
+          this.#activeDirectActionCount === 0;
         const maybeCompleted =
           source === "voice"
-            ? await this.#triggerRouter.onFinalTranscript(text, ...limits)
-            : await this.#triggerRouter.onTypedText(text, ...limits);
+            ? await this.#triggerRouter.onFinalTranscript(
+                text,
+                options.maxTurns,
+                current,
+              )
+            : await this.#triggerRouter.onTypedText(
+                text,
+                options.maxTurns,
+                current,
+              );
+        if (!maybeCompleted && !current()) {
+          if (memoryTurn && this.#memory)
+            this.#memory.endTurn(memoryTurn, "stopped");
+          return {
+            turnId: randomUUID(),
+            ok: false,
+            status: "cancelled",
+            cancelledReason: "user_stop",
+            records: [],
+            parseErrors: [],
+          };
+        }
         completedEvent =
           maybeCompleted ??
           (await this.#loop.submitTask(text, source, ...limits));
@@ -6060,7 +6541,7 @@ export class LiveSkydiveHost extends EventEmitter {
         options.allowPreObservationDelegation !== false &&
         !options.handoffPacket &&
         this.#currentHandoffDepth() === 0 &&
-        this.#stopEpoch === stopEpochAtStart &&
+        !execution.aborted &&
         this.#turnEpoch === turnEpochAtStart &&
         !this.#retiring &&
         !this.#privacyHoldActive &&
@@ -6113,7 +6594,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (!supersededByNewerTurn && this.#progress?.taskId === turnId) {
           this.#progress.clear();
         }
-        if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
+        if (execution.aborted || this.#retiring) {
           if (memoryTurn && this.#memory) {
             this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
           }
@@ -6283,8 +6764,8 @@ export class LiveSkydiveHost extends EventEmitter {
         };
       }
       if (
-        completedEvent.status === "stuck" &&
-        (this.#stopEpoch !== stopEpochAtStart || this.#retiring)
+        completedEvent.status !== "cancelled" &&
+        (execution.aborted || this.#retiring)
       ) {
         if (this.#queuedVoice?.taskId === turnId) {
           this.#queuedVoice = undefined;
@@ -6386,6 +6867,34 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
           );
         }
+      } else if (
+        effectiveStatus === "paused" &&
+        error &&
+        !execution.aborted &&
+        !this.#privacyHoldActive &&
+        !this.#retiring &&
+        this.#server.isClientConnected &&
+        [
+          "open_target_mismatch",
+          "open_target_ambiguous",
+          "open_not_observed",
+          "effect_unknown",
+        ].includes(error)
+      ) {
+        const zh = /[\u4e00-\u9fff]/u.test(text);
+        const notice =
+          error === "open_target_ambiguous"
+            ? zh
+              ? "你想打开哪一个？请指定应用或网址。"
+              : "Which one should I open? Please specify the application or URL."
+            : error === "open_target_mismatch"
+              ? zh
+                ? "计划与指定目标不符。已暂停，未执行不符的动作。"
+                : "The planned action did not match your target. I paused before sending it."
+              : zh
+                ? "无法确认操作结果。已暂停，请先核对当前画面。"
+                : "I couldn't verify the result. I paused so you can check the screen.";
+        this.#server.sendJson("say", { text: notice, speak: false });
       } else if (
         cancelledReason === "nack:user_takeover" &&
         !this.#privacyHoldActive &&
@@ -6546,7 +7055,10 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (event.state === "idle") {
             this.#buddyState = "idle";
             this.#launcher.working = false;
-            if (this.#server.isClientConnected && !this.#retiring) {
+            if (
+              this.#server.isClientConnected &&
+              !this.executionBlockedReason
+            ) {
               this.#server.sendJson("computer.label.updated", {
                 state: "idle",
                 label: "Ready",
@@ -6848,6 +7360,7 @@ export class LiveSkydiveHost extends EventEmitter {
       );
 
       this.#server.sendJson("session.created", {
+        enabled: this.#enabled,
         session_id: this.#sessionId,
         host_mic_reservation_id: this.#hostMic?.id,
         exclusion_epoch: this.#exclusionEpoch,
@@ -6899,7 +7412,11 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       this.#server.sendJson("permissions.get", {});
 
-      if (this.#negotiatedCapabilities.supportsCaptureIdleHibernate) {
+      if (!this.#enabled) this.#syncCaptureEnabled();
+      else if (
+        this.#negotiatedCapabilities.supportsCaptureIdleHibernate &&
+        !this.executionBlockedReason
+      ) {
         if (
           this.#windowShareCaptureActive &&
           !this.#launcher.visible &&
@@ -6923,11 +7440,27 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       }
 
+      if (
+        (this.#cleanup || this.#actuatorLeaseManager.hasOrphanedInput) &&
+        this.#companionCapabilities.has("turn_cancel_ack")
+      )
+        this.#interruptExecution("user_stop");
       this.emit("companionAuthenticated", auth);
       this.#emitStatus();
     });
 
     this.#server.on("disconnected", () => {
+      const requiresNeutral =
+        this.#executor.needsInputCleanup ||
+        this.#cleanup?.verifyNeutral === true;
+      this.#revokeExecution("companion_disconnected");
+      this.#triggerRouter.onStop();
+      this.#directActionAbort?.abort();
+      if (requiresNeutral) {
+        this.#cleanup?.fail();
+        this.#cleanup = new InputCleanup(true, true);
+      }
+      this.#cleanup?.fail();
       this.#hostMic?.finish?.(false);
       this.#companionConnected = false;
       this.#companionReportedPermissions = false;
@@ -6956,7 +7489,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#releaseSpeechHold("discard");
       this.#abortStreamingTts();
       this.#voice.resetSession();
-      void this.#loop.stop("companion_disconnected");
+      void this.#scheduler.stopForeground("companion_disconnected");
       this.#executor.onDisconnected();
       this.#composition.reset();
       this.#frameRing.clearSensitive();
@@ -6964,7 +7497,12 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     this.#server.on("message", (msg: CompanionToHostMessage) => {
-      if (this.#retiring && msg.type !== "computer.command.results") return;
+      if (
+        this.#retiring &&
+        msg.type !== "computer.command.results" &&
+        msg.type !== "turn.cancelled"
+      )
+        return;
       this.#handleCompanionMessage(msg);
     });
 
@@ -6974,6 +7512,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #handleBinaryFrame(frame: SkydiveBinaryFrame): void {
+    if (!this.#enabled) return;
     if (
       frame.kind !== BINARY_KIND_MIC_PCM16 &&
       !this.#acceptsCapturePart(frame.seq)
@@ -7028,7 +7567,15 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #handleCompanionMessage(msg: CompanionToHostMessage): void {
     switch (msg.type) {
+      case "turn.cancelled":
+        if (
+          this.#companionCapabilities.has("turn_cancel_ack") &&
+          this.#cleanup?.id === msg.data.cancel_id
+        )
+          this.#cleanup.acknowledge(msg.data.ok, msg.data.neutral);
+        break;
       case "media.frame.meta": {
+        if (!this.#enabled) return;
         if (this.#screenSuspended || this.#captureFramesClosed) return;
         if (msg.data.frame_gen < this.#minimumWakeFrameGen) {
           this.#rejectCapture(msg.data.seq);
@@ -7255,8 +7802,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#clearPlaybackEchoState();
           this.#abortStreamingTts();
           this.#voice.cancelActiveSpeech();
-          this.#triggerRouter.onStop();
-          void this.#loop.stop("user_esc");
+          this.#interruptExecution("user_esc");
         } else if (msg.data.reason === "escape_killswitch") {
           this.stopSession("escape_killswitch", {
             globalBrakeReason: "double_escape",
@@ -7267,7 +7813,9 @@ export class LiveSkydiveHost extends EventEmitter {
             !this.#loop.hasActiveTask &&
             this.#loop.state === "idle" &&
             this.#activeDirectActionCount === 0;
-          void this.#loop.stop(`nack:${msg.data.reason}`);
+          if (msg.data.reason === "user_takeover")
+            this.#interruptExecution("nack:user_takeover");
+          else void this.#loop.stop(`nack:${msg.data.reason}`);
           if (msg.data.reason === "user_takeover" && wasIdle) {
             // Break any Companion/Host state desync where Companion is stranded in `.working`
             // while Host is already idle (prevents repeated `user_takeover` NACK storms) [WHI-2025].
@@ -7279,6 +7827,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "launcher.state": {
+        if (!this.#enabled) break;
         const wasVisible = this.#launcher.visible;
         if (this.#launcher.visible && !msg.data.visible) {
           this.emit("openCancelled");
@@ -7555,13 +8104,11 @@ export class LiveSkydiveHost extends EventEmitter {
             )
           ) {
             this.#voice.resetSession();
-            this.#triggerRouter.onStop();
             this.#triggerRouter.setEscPaused(true);
           } else {
             this.#voice.cancelActiveSpeech();
-            this.#triggerRouter.onStop();
           }
-          void this.#loop.stop("user_esc");
+          this.#interruptExecution("user_esc");
           if (
             this.#resolvedVoiceSttMode() === "server" &&
             this.#voice.isHandsFree
@@ -7572,8 +8119,7 @@ export class LiveSkydiveHost extends EventEmitter {
         } else if (msg.data.reason === "stop") {
           this.#releaseSpeechHold();
           this.#voice.resetSession();
-          this.#triggerRouter.onStop();
-          void this.#loop.stop("user_stop");
+          this.#interruptExecution("user_stop");
         }
         this.#voice.handleAudioClear(msg.data.reason);
         this.emit("audioClear", msg.data);
@@ -7669,6 +8215,7 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           break;
         }
+        if (!this.#enabled && msg.data.state === "listening") break;
         const prevMicState = this.#companionMicState;
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
@@ -7709,7 +8256,18 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "input.text": {
-        if (!this.#enabled) return;
+        if (this.executionBlockedReason) {
+          this.emit("turnCompleted", {
+            turnId: randomUUID(),
+            ok: false,
+            status: "paused",
+            error: this.executionBlockedReason,
+            errorCode: this.executionBlockedReason,
+            records: [],
+            parseErrors: [],
+          });
+          return;
+        }
         this.#wakeCaptureForActivity("input_text");
         if (
           msg.data.source === "voice" &&
@@ -7803,16 +8361,20 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  #isStaleCapture(meta: MediaFrameMetaData): boolean {
+  #isStaleCapture(meta: MediaFrameMetaData, completing = false): boolean {
     // The previous JPEG may still be in flight or cleared for privacy.
+    const latest = this.#executor.latestFrameMeta;
+    // Only the JPEG of the already admitted metadata may share its timestamp.
     const previousCapture = Math.max(
       this.#frameStore.latest()?.captureMonotonicMs ?? -Infinity,
-      this.#executor.latestFrameMeta?.capture_monotonic_ms ?? -Infinity,
+      completing && latest?.seq === meta.seq
+        ? -Infinity
+        : (latest?.capture_monotonic_ms ?? -Infinity),
     );
     return (
       meta.seq <= this.#lastIngestedCompanionSeq ||
       (meta.capture_monotonic_ms !== undefined &&
-        meta.capture_monotonic_ms < previousCapture)
+        meta.capture_monotonic_ms <= previousCapture)
     );
   }
 
@@ -7823,7 +8385,7 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
     // JPEG and metadata may arrive separately. Recheck at completion.
-    if (this.#isStaleCapture(completed.meta)) return;
+    if (this.#isStaleCapture(completed.meta, true)) return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {
       this.#needsPostWakeInspect = false;
@@ -7887,6 +8449,7 @@ export class LiveSkydiveHost extends EventEmitter {
       if (admission === "stale" || admission === "blocked") return;
       // Inter-turn speech can refer to a frame before any task is active.
       this.#loop.recordFrameForOnsetAnchor(ingested.frame);
+      this.#executor.onFramePaired(meta);
       this.#metrics.recordObservation("framesObserved");
       if (admission === "changed") {
         this.#loop.clearVisionFrames();
@@ -8042,7 +8605,12 @@ export class LiveSkydiveHost extends EventEmitter {
   // partial speech handling) stays in effect. Model changes invalidate both
   // the in-flight probe and any requests bound to the previous provider.
   #refreshVoiceIntent(starting = false): void {
-    if (this.#retiring || (!starting && !this.#voiceIntentLifecycle)) return;
+    if (
+      !this.#enabled ||
+      this.#retiring ||
+      (!starting && !this.#voiceIntentLifecycle)
+    )
+      return;
     this.#voiceIntentLifecycle?.abort();
     const lifecycle = new AbortController();
     this.#voiceIntentLifecycle = lifecycle;
@@ -8101,6 +8669,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #handleFinalVoiceUtterance(rawText: string): void {
+    if (this.executionBlockedReason) return;
     const now = this.#clock();
     const trimmed = rawText.trim();
     this.#speechActiveStartedAtMs = undefined;
@@ -8447,7 +9016,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#cancelVoiceWork();
       this.#directActionAbort?.abort();
       this.#liveSpeechEpoch += 1;
-      this.#loop.supersedeActive("superseded_by_voice");
+      this.#supersedeForeground("superseded_by_voice");
       this.#releaseSpeechHold("discard");
     } else {
       this.#releaseSpeechHold("allow");
@@ -9077,6 +9646,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #micSuppressed(): boolean {
     return (
+      !this.#enabled ||
       this.#retiring ||
       Boolean(this.#hostMic) ||
       this.#companionMicState === "muted" ||
@@ -9362,6 +9932,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #resetOrphanWorkingStateIfIdle(reason: string, forceSendIdle = false): void {
     if (
+      this.#executor.hasUnverifiedRelease ||
+      (this.#activeInstant && !this.#activeInstant.aborted) ||
+      this.#cleanup ||
       this.isRunning ||
       this.#loop.hasActiveTask ||
       this.#loop.state !== "idle" ||
@@ -9385,7 +9958,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#buddyState = "idle";
       this.#launcher.working = false;
     }
-    if (this.#server.isClientConnected && !this.#retiring) {
+    if (this.#server.isClientConnected && !this.executionBlockedReason) {
       this.#server.sendJson("computer.label.updated", {
         state: "idle",
         label: "Ready",
@@ -9399,7 +9972,12 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #armIdleHibernateIfEligible(reason: string): void {
     this.#clearIdleHibernateTimer();
-    if (!this.isRunning && this.#loop.state === "idle") {
+    if (!this.#enabled) return;
+    if (
+      !this.executionBlockedReason &&
+      !this.isRunning &&
+      this.#loop.state === "idle"
+    ) {
       void this.#loop.maybeRunAotIdleCompaction();
     }
     if (

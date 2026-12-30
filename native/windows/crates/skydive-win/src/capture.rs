@@ -339,6 +339,16 @@ impl Capture {
         self.last_captured_at
     }
 
+    pub(crate) fn stop_monitor_stream(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            // MonitorStream::drop closes the live WGC session, pool and cached pixels.
+            gpu.monitor_stream = None;
+        }
+        self.vision_shm_ring.clear();
+        self.last_captured_at = None;
+        self.last_frame_fresh = false;
+    }
+
     pub fn image(&mut self, target: &Target) -> Result<Vec<u8>> {
         Ok(self.image_stamped(target)?.rgb)
     }

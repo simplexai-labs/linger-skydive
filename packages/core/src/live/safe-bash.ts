@@ -181,7 +181,6 @@ export function createSafeBashRunner(
       let stderrBytes = 0;
       let timedOut = false;
       let settled = false;
-      let killTimer: NodeJS.Timeout | undefined;
 
       const decodeCollected = (chunks: readonly Buffer[]): string => {
         if (chunks.length === 0) return "";
@@ -209,73 +208,48 @@ export function createSafeBashRunner(
         resolve(res);
       };
 
-      const terminate = (): void => {
-        if (isWin && child.pid !== undefined) {
-          try {
-            const killer = spawn(
-              "taskkill.exe",
-              ["/T", "/F", "/PID", String(child.pid)],
-              { stdio: "ignore", windowsHide: true },
-            );
-            killer.on("error", () => undefined);
-          } catch {
-            // Fall through to child.kill below.
-          }
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
-          killTimer = setTimeout(() => {
-            try {
-              if (child.exitCode === null) child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-          }, 500);
-          killTimer.unref?.();
-          return;
-        }
-
-        if (!isWin && child.pid !== undefined) {
-          const pgid = child.pid;
-          try {
-            process.kill(-pgid, "SIGTERM");
-          } catch {
-            try {
-              child.kill("SIGTERM");
-            } catch {
-              // ignore
-            }
-          }
-          killTimer = setTimeout(() => {
-            try {
-              process.kill(-pgid, "SIGKILL");
-            } catch {
-              try {
-                if (child.exitCode === null) child.kill("SIGKILL");
-              } catch {
-                // ignore
-              }
-            }
-          }, 500);
-          killTimer.unref?.();
-          return;
-        }
-
+      const killChild = (): void => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
         try {
-          child.kill("SIGTERM");
+          child.kill("SIGKILL");
         } catch {
-          // ignore
+          // The shell may have exited concurrently.
         }
-        killTimer = setTimeout(() => {
+      };
+
+      const terminate = (): void => {
+        const pid = child.pid;
+        if (pid === undefined || pid <= 1) return;
+        if (!isWin) {
+          // detached:true creates this job's own process group. Stop it now:
+          // shell exit and pipe close say nothing about surviving descendants.
           try {
-            if (child.exitCode === null) child.kill("SIGKILL");
+            process.kill(-pid, "SIGKILL");
           } catch {
-            // ignore
+            killChild();
           }
-        }, 500);
-        killTimer.unref?.();
+          return;
+        }
+
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        try {
+          // taskkill needs the live parent to enumerate its process tree.
+          const killer = spawn(
+            "taskkill.exe",
+            ["/T", "/F", "/PID", String(pid)],
+            {
+              stdio: "ignore",
+              windowsHide: true,
+              timeout: 1000,
+            },
+          );
+          killer.once("error", killChild);
+          killer.once("close", (code) => {
+            if (code !== 0) killChild();
+          });
+        } catch {
+          killChild();
+        }
       };
 
       const onAbort = (): void => {
@@ -332,7 +306,6 @@ export function createSafeBashRunner(
       });
 
       child.once("error", (err) => {
-        if (killTimer) clearTimeout(killTimer);
         finish({
           ok: false,
           reason: "spawn_error",
@@ -342,7 +315,6 @@ export function createSafeBashRunner(
       });
 
       child.once("close", (code) => {
-        if (killTimer) clearTimeout(killTimer);
         const outTrim = decodeCollected(stdoutChunks);
         const errTrim = decodeCollected(stderrChunks);
         const ok = !timedOut && code === 0;

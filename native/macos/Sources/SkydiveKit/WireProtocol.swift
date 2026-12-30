@@ -44,6 +44,9 @@ public enum SkydiveProtocolConstants {
         "mic_control",
         "playback_state",
         "turn_cancel",
+        "turn_cancel_ack",
+        "background_target_v1",
+        "open_verified_v1",
         "post_state",
         "ax_delta_stable_ids",
         "roi_frame",
@@ -610,6 +613,8 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let frameGen: UInt64
     public let leaseEpoch: Int64?
     public let inputCapturePID: Int32?
+    public let inputCaptureWindowID: UInt32?
+    public let displayID: UInt32?
     public let inputSpeechSeq: UInt64?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
@@ -627,6 +632,8 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case frameGen = "frame_gen"
         case leaseEpoch = "lease_epoch"
         case inputCapturePID = "input_capture_pid"
+        case inputCaptureWindowID = "input_capture_window_id"
+        case displayID = "display_id"
         case inputSpeechSeq = "input_speech_seq"
         case targetBundleId = "target_bundle_id"
         case cmds
@@ -646,6 +653,8 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
         self.leaseEpoch = try c.decodeIfPresent(Int64.self, forKey: .leaseEpoch)
         self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
+        self.inputCaptureWindowID = try c.decodeIfPresent(UInt32.self, forKey: .inputCaptureWindowID)
+        self.displayID = try c.decodeIfPresent(UInt32.self, forKey: .displayID)
         self.inputSpeechSeq = try c.decodeIfPresent(UInt64.self, forKey: .inputSpeechSeq)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
@@ -664,6 +673,8 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         frameGen: UInt64,
         leaseEpoch: Int64? = nil,
         inputCapturePID: Int32? = nil,
+        inputCaptureWindowID: UInt32? = nil,
+        displayID: UInt32? = nil,
         inputSpeechSeq: UInt64? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
@@ -680,6 +691,8 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.frameGen = frameGen
         self.leaseEpoch = leaseEpoch
         self.inputCapturePID = inputCapturePID
+        self.inputCaptureWindowID = inputCaptureWindowID
+        self.displayID = displayID
         self.inputSpeechSeq = inputSpeechSeq
         self.targetBundleId = targetBundleId
         self.cmds = cmds
@@ -791,6 +804,9 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
     public let command: ComputerCommand
     public let mode: SkydiveMode
     public let inputCapturePID: Int32?
+    public let inputCaptureWindowID: UInt32?
+    public let displayID: UInt32?
+    public let leaseEpoch: Int64?
     public let targetBundleId: String?
     public let confirmId: String
     public let cmdId: String
@@ -804,8 +820,12 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
     public init(checkId: String, frameGen: UInt64, command: ComputerCommand, mode: SkydiveMode,
                 inputCapturePID: Int32?, targetBundleId: String?, confirmId: String, cmdId: String,
                 summary: String, countdownS: Double, sessionId: String? = nil, turnId: String? = nil,
-                actionId: String? = nil, expiresAtMs: Double? = nil, frameSeq: UInt64? = nil) {
+                actionId: String? = nil, expiresAtMs: Double? = nil, frameSeq: UInt64? = nil,
+                inputCaptureWindowID: UInt32? = nil, displayID: UInt32? = nil, leaseEpoch: Int64? = nil) {
         self.frameSeq = frameSeq
+        self.inputCaptureWindowID = inputCaptureWindowID
+        self.displayID = displayID
+        self.leaseEpoch = leaseEpoch
         self.checkId = checkId
         self.frameGen = frameGen
         self.command = command
@@ -828,6 +848,9 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
         case frameSeq = "frame_seq"
         case command, mode
         case inputCapturePID = "input_capture_pid"
+        case inputCaptureWindowID = "input_capture_window_id"
+        case displayID = "display_id"
+        case leaseEpoch = "lease_epoch"
         case targetBundleId = "target_bundle_id"
         case confirmId = "confirm_id"
         case cmdId = "cmd_id"

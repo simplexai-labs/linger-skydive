@@ -1036,7 +1036,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         sttAdapter: {
           id: "test-stt",
           async transcribe() {
-            return { text: "打开计算器", durationMs: 400 };
+            return { text: "计算一下三加五", durationMs: 400 };
           },
         },
       }),
@@ -1133,7 +1133,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     const flushRes = await flushCompleted;
     expect(flushRes.ok).toBe(true);
     expect(flushRes.cancelledReason).toBeUndefined();
-    expect(submittedPrompts.at(-1)).toContain("打开计算器");
+    expect(submittedPrompts.at(-1)).toContain("计算一下三加五");
 
     await host.stop();
   });
@@ -1303,7 +1303,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       host.once("turnCompleted", (res) => resolve(res));
     });
     comp.sendEnvelope("input.text", {
-      text: "打开飞书",
+      text: "介绍一下飞书",
       source: "voice",
     });
 
@@ -1314,7 +1314,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     // Task 1 must NEVER dispatch stale clicks OR start a Step 2 streamFast during async alignment!
     expect(dispatchedCmds).toEqual([]);
     expect(seenPrompts).toHaveLength(2);
-    expect(seenPrompts[1]).toContain("New user request (voice): 打开飞书");
+    expect(seenPrompts[1]).toContain("New user request (voice): 介绍一下飞书");
 
     // Verify awaiting-answer short reply ("可以") on LiveSkydiveHost routes to `hard_steer`
     // (`amendActiveTask`) rather than superseding via `submitTask`!

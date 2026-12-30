@@ -102,7 +102,7 @@ imported from `planner-loop`.
 | slow max output tokens                    | 6144                                                                                                                                                                        |
 | slow thinking                             | enabled, effort `low`                                                                                                                                                       |
 | reflect policy                            | `smart` (§9.7)                                                                                                                                                              |
-| max steps per task                        | 36                                                                                                                                                                          |
+| max steps per task                        | 120                                                                                                                                                                         |
 | fast burst max steps                      | 12                                                                                                                                                                          |
 | context window                            | 131072 tokens, clamped to server `max_model_len` if advertised (`GET /v1/models`)                                                                                           |
 | evict high watermark                      | 0.90 of input budget                                                                                                                                                        |
@@ -252,9 +252,9 @@ time with ms):
 
 | Turn kind                    | Must contain                                                                                                                                                                                                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| first task of session        | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/36`, fast output contract reminder                                                                                                                                                                               |
+| first task of session        | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/120`, fast output contract reminder                                                                                                                                                                               |
 | new task                     | `New user request (source)`, resolution note, step                                                                                                                                                                                                                                               |
-| fast continuation            | `Goal`, resolution note, `Step: n/36 (fast b/12)`, `Previous action:` summary with `OK`/`ERR(code)` per line and crosshair landing point, optional motion note (`k chronological frames: seq=…@ts -> …; last image is current`), stale-frame warning (§9.5), live stream notes, active plan line |
+| fast continuation            | `Goal`, resolution note, `Step: n/120 (fast b/12)`, `Previous action:` summary with `OK`/`ERR(code)` per line and crosshair landing point, optional motion note (`k chronological frames: seq=…@ts -> …; last image is current`), stale-frame warning (§9.5), live stream notes, active plan line |
 | after slow decision          | `Goal`, resolution, step, "screen updated while planning" note if frames were captured, live notes, `Execute the planner's next_action_plan: …`, recalled excerpts block if any                                                                                                                  |
 | speculative (partial speech) | trigger = partial speech, partial text so far, resolution; ask for ONE safe action or `noop`                                                                                                                                                                                                     |
 | proactive watch              | trigger = screen change with changed-area %, active watch list, ask to compare with previous screenshots                                                                                                                                                                                         |
@@ -377,7 +377,7 @@ to min(ms, 550) waking on speech.
 ### 9.6 Fast stop conditions
 
 No commands, `done`, `escalate`, no GUI action, repeat/cycle, burst ≥ 12, or
-step ≥ 36. Otherwise continue fast with the post frame + drained live frames
+step ≥ 120. Otherwise continue fast with the post frame + drained live frames
 (chronological, motion-sampled).
 
 ### 9.7 Reflect policy (`smart`)
@@ -477,10 +477,9 @@ For every ingested frame compute ratio vs previous ingested frame.
   the ledger summary; the model stream is never paused for receipts.
 - **Lease**: acquire one actuator lease when a task's first GUI command is
   dispatched (drive/background modes), reuse it for the task, release at task
-  end. No per-action heartbeat. If the companion replies `stale_lease_epoch`,
-  re-acquire once and resend once.
-- `stale_context` from the companion ⇒ resend once with the newest frame
-  seq/gen.
+  end. Section 21.1 defines lease renewal and outstanding input reservations.
+- Eligible foreground commands may retry once after a stale lease or frame.
+  Opens and window-bound background writes never retry automatically.
 - AX targeting (keeps calculator-class accuracy): for `click`/`double_click`
   whose point falls inside an AX element known from the latest `ax.elements`
   snapshot, attach `element` / `target` refs (via `ax-candidate-selector`) so the
@@ -609,8 +608,8 @@ results). Required cases:
    `# interrupted by user`; `release all` sent.
 10. Eviction at 0.90 → 0.50 with the system prompt intact and one summary pair.
 11. Provider profile: `http://192.168.10.118:3425/v1` ⇒ `local-vllm`.
-12. Lease: one acquire per task, zero heartbeats; `stale_lease_epoch` ⇒
-    re-acquire + single resend.
+12. Lease renewal follows §21.1. Only eligible foreground commands may
+    reacquire and resend after `stale_lease_epoch`.
 13. Settings: every linger settings field update returns `ok:true`.
 14. Metrics counters all > 0 after a scripted session covering the above.
 
@@ -775,8 +774,8 @@ non-hold local STT).
 
 - Every `computer.commands` payload emitted by `CompanionExecutor` carries
   `input_capture_monotonic_ms`, `input_capture_ntp_ms`, and `batch_seq` from the
-  latest `media.frame.meta`, refreshing metadata before retrying on
-  `stale_context` and after `open_app` / `open_url`.
+  latest `media.frame.meta` for foreground commands. Window-bound background
+  writes keep the decision frame. See §21.1 for launch verification.
 - In macOS Swift `InputAndSafetyMonitor`, when `mode == .drive` and
   `input_capture_pid == nil` (`inputPID == nil` / `captured == nil`,
   `preferredPID == nil`), coordinate `click` / `double`, `move`, `scroll`, and
@@ -886,8 +885,8 @@ Swift companion changes.
   frame after `> 1.5 s` idle) AND whenever `CompanionExecutor` retries after
   `stale_display_frame` or `stale_context` (waiting up to `600 ms` for the new
   `media.frame.meta`). `LiveSkydiveHost` routes `computer.input.nack` with
-  `reason === "stale_display_frame"` to `CompanionExecutor` for retry rather
-  than aborting the active task.
+  `reason === "stale_display_frame"` to `CompanionExecutor` to determine
+  whether the command may be retried.
 
 ---
 
@@ -921,11 +920,68 @@ Swift companion changes.
     both `#unsettledByCmdId` and `#unsettledInputsBySession`.
   - In `endTask()`, whenever `this.hasUnsettledInput(sessionId)` is true (even
     if `#mouseHeld` and `#anyHeldDuringTask` were false, e.g. a click or wait
-    was aborted mid-flight), invoke `releaseAll()`; once the companion confirms
-    `release all` (`receipt.ok === true`) or disconnects (`onDisconnected()` /
-    `dispose()`), settle all remaining input reservations for that session so a
-    cancelled task can never leave `DesktopActuatorLeaseManager` permanently
-    blocked with `LEASE_HELD_BY_OTHER`.
+    was aborted mid-flight), invoke `releaseAll()`. Keep reservations for
+    potentially held inputs until cleanup succeeds. Disconnect, task teardown
+    and lease expiry do not prove that the device is idle.
+
+#### Execution and evidence requirements (WHI-2086)
+
+These rules govern the live runtime and take precedence over older acceptance
+examples that assume unconditional retries or automatic cleanup on disconnect.
+
+The `desktop-raw-v2` benchmark uses the original request and the desktop
+system prompt. The default step horizon is 120. A smaller external
+`executionStepLimit` stops execution without rewriting the model input.
+See [benchmark profiles](../../benchmarks/README.md).
+
+- **Queue and replacement.** Capture the execution signal at ingress. Stop
+  invalidates queued and running work before any asynchronous cleanup.
+  A connected caller receives one terminal result per request. A handled
+  request can have an unsuccessful turn. A normal replacement supersedes
+  the previous turn and cannot revive it after a subsequent stop.
+- **Input recovery.** A single Escape interrupts foreground execution.
+  Double Escape stops the session. Peers advertising `turn_cancel` and
+  `turn_cancel_ack` reply to `turn.cancel` with `turn.cancelled` carrying the
+  same `cancel_id`. Both a positive reply and local drain are required.
+  An inconclusive cleanup blocks new work with `input_cleanup_unverified`.
+  Stop again to retry. Legacy peers need a confirmed release for held input.
+  Reconnecting after an uncertain hold requires `verify_neutral: true` and
+  `neutral: true` from a capable peer. Never release a user's physical keys.
+  Recovery applies only to the orphaned reservations captured for that request.
+- **Disabled state.** Disable revokes existing execution and prevents new
+  input, capture, voice start and task dispatch. Status, stop and cleanup
+  remain available. The companion learns `enabled` on session creation and
+  capture power changes. Idle hibernation alone does not disable the session.
+  External work requires cancellation by its owner after `event.global_brake`.
+  On macOS, a muted session may prepare a mask for a fresh ordinary frame
+  after secure input ends. Only a verified new sample lifts the frame barrier.
+  Buffer arrival time, inspections and secondary previews cannot lift it.
+- **Background writes.** Preserve explicit `background` mode. Require
+  `background_target_v1`, capture PID, bundle and window ID, display, frame
+  sequence, frame generation and lease epoch. Confirmation must bind the
+  same target. Reject lost identity without a foreground fallback.
+  Windows supports foreground control only.
+- **Launch verification.** Compare the requested destination before dispatch.
+  With `open_verified_v1`, require the matching receipt, observed launch kind,
+  PID and window. Require the full JPEG and standard metadata with matching
+  `verification_cmd_id` and exact `post_state.settled_frame_seq`. The peer
+  checks the active URL locally. Keep one paired launch frame on the same
+  uninterrupted surface while waiting for its receipt. A later live frame
+  can sustain a URL binding only with a local document recheck carried as
+  `verified_page_cmd_id`. The URL stays on the device. A missing check or
+  changed page retires the binding. Legacy evidence is limited to known macOS
+  application bundles with a new foreground window observation.
+  An uncertain effect pauses dependent actions. Do not resend the launch.
+  Verify ordered destinations before a dependent write. Recheck the active
+  window at dispatch, including direct Gemini Live actions. Switching away
+  invalidates the receipt even if the original window returns. An in-page
+  request such as opening the Settings tab cannot authorize an app launch.
+- **Episodic timeline.** The storage clock sets a strict lower bound for
+  every read. At the default 72-hour cutoff, text, images and cached context
+  expire before database reclamation. Rebuild retry inputs at the time of
+  each attempt. Discard plans derived from expired recall. Summarize actions
+  based on recall without retaining their text arguments in future prompts.
+  Independent session memory retains its own policy.
 
 ### 21.2 macOS `.drive` Non-AX Keyboard Delivery, `press` Fence Error Classification & Calculator Backspace (`InputAndSafetyMonitor.swift`, `Guardian.swift`)
 

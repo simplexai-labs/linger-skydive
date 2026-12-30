@@ -32,6 +32,8 @@ import {
 } from "./history.js";
 import {
   estimateLiveTextTokens,
+  firstTimelineExpiry,
+  type LedgerAppendOptions,
   type LedgerImage,
   type LiveLedger,
 } from "./ledger.js";
@@ -230,7 +232,11 @@ export interface SlowGearReflectOutput {
   readonly usedRoiZoom?: boolean;
   readonly repeatedRoi?: boolean;
   readonly recalledSummary?: string;
+  readonly recalledExpiresAt?: number;
 }
+
+type SlowCompletion = LiveSlowCompletion &
+  Pick<LedgerAppendOptions, "timelineExpiry">;
 
 const THINK_BLOCK_RE =
   /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
@@ -1051,7 +1057,7 @@ export class SlowGear {
 
     const focused =
       !!attachableFrame && input.isTargetFrameCurrent?.() === true;
-    const reflectText = slowReflectTurn({
+    const reflectInput = {
       singleTarget: focused,
       ts: startedAt,
       goal: input.goal,
@@ -1071,15 +1077,22 @@ export class SlowGear {
         : {}),
       coordinateSpace: this.#getCoordinateSpace(),
       surfaceMode: this.#getMode(),
-      ...(this.#history.timeBounds()
-        ? { historyRange: this.#history.timeBounds() }
-        : {}),
-    });
+    } satisfies Parameters<typeof slowReflectTurn>[0];
+    const historyRange = this.#history.timeBounds();
+    const reflectText = slowReflectTurn({ ...reflectInput, historyRange });
 
     const preserveFromTurnIndex = this.#ledger.turns.length;
     this.#ledger.appendUser(reflectText, images, {
       ts: startedAt,
       tag: "arbiter_verdict",
+      ...(historyRange
+        ? {
+            timelineExpiry: {
+              at: this.#history.vault.expiresAt(historyRange.from),
+              textWithoutRecall: slowReflectTurn(reflectInput),
+            },
+          }
+        : {}),
     });
 
     // Local to this reflection. The active Slow view preserves its tool images
@@ -1103,6 +1116,7 @@ export class SlowGear {
     let repeatedRoi = false;
     const executedRoiKeys = new Set<string>();
     const recalledSnippets: string[] = [];
+    let recalledExpiresAt: number | undefined;
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds) || 0;
 
     while (!input.signal.aborted) {
@@ -1167,7 +1181,13 @@ export class SlowGear {
           toolRounds,
           maxRounds,
         );
-        recalledSnippets.push(recalled);
+        recalledSnippets.push(recalled.text);
+        if (recalled.expiresAt !== undefined) {
+          recalledExpiresAt = Math.min(
+            recalledExpiresAt ?? Infinity,
+            recalled.expiresAt,
+          );
+        }
         decision = await this.#completeAndCommitDecision(
           input,
           preserveFromTurnIndex,
@@ -1276,14 +1296,18 @@ export class SlowGear {
       }
     }
 
-    const elapsedMs = Math.max(0, this.#clock() - startedAt);
+    const finishedAt = this.#clock();
+    const elapsedMs = Math.max(0, finishedAt - startedAt);
     return {
       decision,
       elapsedMs,
       toolRounds,
       ...(usedRoiZoom ? { usedRoiZoom: true } : {}),
       ...(repeatedRoi ? { repeatedRoi: true } : {}),
-      ...(recalledSnippets.length > 0
+      // A plan may echo a recall even if the excerpt expired in flight.
+      ...(recalledExpiresAt !== undefined ? { recalledExpiresAt } : {}),
+      ...(recalledSnippets.length > 0 &&
+      (recalledExpiresAt === undefined || recalledExpiresAt > finishedAt)
         ? { recalledSummary: recalledSnippets.join("\n---\n") }
         : {}),
     };
@@ -1331,6 +1355,7 @@ export class SlowGear {
     this.#ledger.appendAssistant(commitText, {
       ts: this.#clock(),
       tag: "watch_cleanup",
+      timelineExpiry: completion.timelineExpiry,
     });
 
     if (parsed || input.signal.aborted) {
@@ -1353,7 +1378,11 @@ export class SlowGear {
     this.#ledger.appendAssistant(
       rescue.content.trim() ||
         '{"cleared_items":[],"active_watches":[],"continue_watch":false}',
-      { ts: this.#clock(), tag: "watch_cleanup_rescue" },
+      {
+        ts: this.#clock(),
+        tag: "watch_cleanup_rescue",
+        timelineExpiry: rescue.timelineExpiry,
+      },
     );
     return rescued;
   }
@@ -1363,7 +1392,7 @@ export class SlowGear {
   async #callSlowModel(
     signal: AbortSignal,
     preserveFromTurnIndex?: number,
-  ): Promise<LiveSlowCompletion> {
+  ): Promise<SlowCompletion> {
     if (this.#tokenBudgetGuard) {
       const preCheck = this.#tokenBudgetGuard.checkBudget();
       if (!preCheck.allowed) {
@@ -1441,7 +1470,12 @@ export class SlowGear {
         }
       }
     }
-    return completion;
+    // Even malformed output may echo a tool result. Bind the raw ledger copy to
+    // the messages actually sent, including when the source expired in flight.
+    const expiry = firstTimelineExpiry(messages);
+    return expiry
+      ? { ...completion, timelineExpiry: { at: expiry.at } }
+      : completion;
   }
 
   async #completeAndCommitDecision(
@@ -1463,20 +1497,17 @@ export class SlowGear {
       valid: !!decision,
       plan: decision?.nextActionPlan,
     });
-    if (decision) {
-      this.#ledger.appendAssistant(
-        formatDecisionWireText(completion, decision),
-        { ts: this.#clock(), tag: "slow_decision" },
-      );
-      this.#history.recordSlowDecision(step, decision, this.#clock());
-      return decision;
-    }
+    if (decision) return this.#commitDecision(step, completion, decision);
 
     // Commit the non-JSON reply so prefix alternation stays intact, then issue
     // ONE rescue call asking for JSON only (spec §7 / §10.1).
     this.#ledger.appendAssistant(
       completion.content.trim() || "# (missing JSON decision)",
-      { ts: this.#clock(), tag: "slow_non_json" },
+      {
+        ts: this.#clock(),
+        tag: "slow_non_json",
+        timelineExpiry: completion.timelineExpiry,
+      },
     );
 
     if (signal.aborted) {
@@ -1509,11 +1540,29 @@ export class SlowGear {
       nextActionPlan: "",
     };
 
-    this.#ledger.appendAssistant(formatDecisionWireText(rescue, decision), {
+    return this.#commitDecision(step, rescue, decision);
+  }
+
+  #commitDecision(
+    step: number,
+    completion: SlowCompletion,
+    decision: LiveSlowDecision,
+  ): LiveSlowDecision {
+    this.#ledger.appendAssistant(formatDecisionWireText(completion, decision), {
       ts: this.#clock(),
       tag: "slow_decision",
+      timelineExpiry: completion.timelineExpiry,
     });
-    this.#history.recordSlowDecision(step, decision, this.#clock());
+    // A new Vault row would restart the lifetime of a line echoed in next_plan.
+    // Archive only the verdict for timeline-backed calls and deliver the full decision.
+    const archived = completion.timelineExpiry
+      ? {
+          taskCompleted: decision.taskCompleted,
+          shouldContinue: decision.shouldContinue,
+          nextActionPlan: "",
+        }
+      : decision;
+    this.#history.recordSlowDecision(step, archived, this.#clock());
     return decision;
   }
 
@@ -1521,14 +1570,10 @@ export class SlowGear {
     directive: LiveRecallDirective,
     round: number,
     maxRounds: number,
-  ): string {
+  ): { text: string; expiresAt?: number } {
     const ts = this.#clock();
     const recalled = this.#history.recall(directive);
-    this.#history.recordProbe(
-      "timeline",
-      `${directive.raw} -> ${String(recalled.totalMatchedEntries)} entries, ${String(recalled.frames.length)} frames`,
-      ts,
-    );
+    this.#history.recordProbe("timeline", "recall_history", ts);
     const images = recalled.frames
       .filter((f) => f.secureInput !== true)
       .map((f) => frameToLedgerImage(f));
@@ -1542,8 +1587,11 @@ export class SlowGear {
     this.#ledger.appendUser(turnText, images, {
       ts,
       tag: "slow_tool_recall",
+      ...(recalled.expiresAt !== undefined
+        ? { timelineExpiry: { at: recalled.expiresAt } }
+        : {}),
     });
-    return recalled.text;
+    return { text: recalled.text, expiresAt: recalled.expiresAt };
   }
 
   async #executeShellTool(
@@ -1576,6 +1624,7 @@ export class SlowGear {
         },
         signal,
       );
+      signal.throwIfAborted();
       if (
         gateVerdict.outcome === "block" ||
         gateVerdict.outcome === "confirm"
@@ -1593,6 +1642,7 @@ export class SlowGear {
         });
       }
     }
+    signal.throwIfAborted();
     const ts = this.#clock();
     this.#history.recordShellProbe(command, shellRes.summary, shellRes.ok, ts);
     const turnText = slowToolResultTurn({
@@ -1640,6 +1690,7 @@ export class SlowGear {
         };
       }
     }
+    signal.throwIfAborted();
     const ts = this.#clock();
     const summaryStatus = codeRes.ok
       ? "ok"
@@ -1703,6 +1754,7 @@ export class SlowGear {
         roiRes = undefined;
       }
     }
+    signal.throwIfAborted();
     if (!roiRes && frame && frame.secureInput !== true) {
       const cropped = cropJpegRegion(frame.jpeg, rect, coordSpace, {
         quality: 90,

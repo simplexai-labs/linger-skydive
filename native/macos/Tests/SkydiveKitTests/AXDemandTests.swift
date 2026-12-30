@@ -5,6 +5,51 @@ import XCTest
 final class AXDemandTests: XCTestCase {
     private let target = AXObservationQueue.Target(bundleID: "test.app", pid: 42, background: false)
 
+    func testMutedRecoveryRequiresANewOrdinaryFrameAndNeverUnlocksOnDiscovery() {
+        var privacy = VoicePrivacy()
+        privacy.suppress(at: 20)
+        XCTAssertFalse(privacy.allowsRedaction(.secondary))
+        XCTAssertFalse(privacy.allowsRedaction(.auxiliary))
+        XCTAssertFalse(privacy.allowsRedaction(.frame(at: 21, request: .inspect(id: "same", tier: .standard))))
+        XCTAssertFalse(privacy.allowsRedaction(.frame(at: nil, request: nil)))
+        XCTAssertFalse(privacy.allowsRedaction(.frame(at: 20, request: nil)))
+        XCTAssertTrue(privacy.allowsRedaction(.frame(at: 21, request: .postAction(afterMs: 20))))
+        XCTAssertTrue(privacy.blocked)
+        privacy.enter(.locked)
+        XCTAssertFalse(privacy.allowsRedaction(.ordinary(sampledAt: 24)))
+        privacy.leave(.locked, at: 25)
+        XCTAssertFalse(privacy.allowsRedaction(.ordinary(sampledAt: 24)))
+        XCTAssertTrue(privacy.allowsRedaction(.frame(at: 26, request: nil)))
+        privacy.observe(["capture_monotonic_ms": .double(26), "secure_input": .bool(true)])
+        XCTAssertTrue(privacy.blocked)
+        privacy.observe(["capture_monotonic_ms": .double(27), "tile_budget_tier": .string("standard")])
+        XCTAssertFalse(privacy.blocked)
+        XCTAssertTrue(privacy.allowsRedaction(.auxiliary))
+        XCTAssertFalse(privacy.allowsRedaction(.secondary))
+    }
+
+    func testLegacyMaskCannotLiftPrivacyWithDelayedOrAuxiliaryPixels() throws {
+        let client = SkydiveCoordinator(socketPath: "/tmp/offline", authToken: "fixture", shouldExitOnStop: false)
+        func prepare(_ use: ScreenCaptureManager.RedactionUse) -> ScreenCaptureManager.Redaction? {
+            client.captureRedaction(pid: 42, access: .unrestricted, use: use)
+        }
+        let queued = try XCTUnwrap(prepare(.frame(at: nil, request: nil)))
+        XCTAssertTrue(queued.valid())
+        XCTAssertNotNil(prepare(.secondary))
+        client.suppressMicForPrivacyForTesting()
+        XCTAssertFalse(queued.valid())
+        XCTAssertNil(prepare(.frame(at: nil, request: nil)))
+        XCTAssertNil(prepare(.frame(at: 0, request: nil)))
+        XCTAssertNil(prepare(.auxiliary))
+        XCTAssertNil(prepare(.secondary))
+        let fresh = SkydiveProtocolConstants.monotonicNowMs() + 1
+        XCTAssertNil(prepare(.frame(at: fresh, request: .inspect(id: "test", tier: .standard))))
+        let next = try XCTUnwrap(prepare(.ordinary(sampledAt: fresh)))
+        XCTAssertTrue(next.valid())
+        client.suppressMicForPrivacyForTesting()
+        XCTAssertFalse(next.valid())
+    }
+
     func testOnlyNegotiatedDriveCanSuppressAutomaticTables() {
         for negotiated in [true, false] {
             for drive in [true, false] {

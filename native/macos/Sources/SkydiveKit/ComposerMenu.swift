@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 final class ComposerMenu: NSObject, NSMenuDelegate {
     let menu = NSMenu()
@@ -7,9 +8,13 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
     var shortcutLink: ShortcutLink?
     var resetPosition: (() -> Void)?
     var stop: (() -> Void)?
+    var onEscape: ((TimeInterval) -> Void)?
     var changed: ((Bool) -> Void)?
     var updateSetting: (@MainActor (String, String) -> Void)?
     private var openMenus: [ObjectIdentifier: DispatchTime] = [:]
+    private var menuTap: CFMachPort?
+    private var escapeObserver: CFRunLoopObserver?
+    private var lastMenuEscape: TimeInterval?
     static let pauseCheckDelay = DispatchTimeInterval.milliseconds(1500)
     private var hostSequence = 0
     var refreshHostUI: (() -> Void)?
@@ -56,7 +61,43 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         let wasEmpty = openMenus.isEmpty
         openMenus[ObjectIdentifier(menu)] = .now() + Self.pauseCheckDelay
-        if wasEmpty { changed?(true) }
+        guard wasEmpty else { return }
+        beginEscapeTracking()
+        changed?(true)
+    }
+
+    private func beginEscapeTracking() {
+        guard onEscape != nil else { return }
+        let mode = CFRunLoopMode(rawValue: RunLoop.Mode.eventTracking.rawValue as CFString)
+        // A fast down/up pair can be consumed in one AppKit iteration. Watch
+        // only this app's deliveries, only on the main menu tracking loop.
+        // The port is invalidated on last close or before the owner goes away.
+        if CGPreflightListenEventAccess(), let tap = CGEvent.tapCreateForPid(
+            pid: getpid(), place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: 1 << CGEventType.keyDown.rawValue,
+            callback: { _, type, event, context in
+                if type == .keyDown, let context {
+                    let owner = Unmanaged<ComposerMenu>.fromOpaque(context).takeUnretainedValue()
+                    owner.forwardMenuEscape(event)
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ), let source = CFMachPortCreateRunLoopSource(nil, tap, 0) {
+            menuTap = tap
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, mode)
+            return
+        }
+        // Without listen access, use AppKit's own event while the menu is
+        // tracking. By menuDidClose the current event may already be key-up.
+        if let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeSources.rawValue, true, 0, { [weak self] _, _ in
+                guard let event = NSApp?.currentEvent, event.type == .keyDown else { return }
+                self?.forwardMenuEscape(event.cgEvent)
+            }
+        ) {
+            escapeObserver = observer
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, mode)
+        }
     }
 
     // Only the host can confirm that its own UI is closed. Recheck an
@@ -76,13 +117,46 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
         }
     }
 
+    static func escapeClosingMenu(_ event: CGEvent?, openedAt: DispatchTime) -> TimeInterval? {
+        guard let event, event.type == .keyDown, event.timestamp >= openedAt.uptimeNanoseconds,
+              event.getIntegerValueField(.keyboardEventKeycode) == kVK_Escape,
+              event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              event.getIntegerValueField(.eventSourceUserData) != SkydiveProtocolConstants.syntheticEventMagic,
+              event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]).isEmpty
+        else { return nil }
+        return TimeInterval(event.timestamp) / 1_000_000_000
+    }
+
+    func forwardMenuEscape(_ event: CGEvent?) {
+        guard let deadline = openMenus.values.min(),
+              let timestamp = Self.escapeClosingMenu(event, openedAt: deadline - Self.pauseCheckDelay),
+              lastMenuEscape.map({ timestamp > $0 }) ?? true else { return }
+        lastMenuEscape = timestamp
+        onEscape?(timestamp)
+    }
+
     func menuDidClose(_ menu: NSMenu) {
-        finishMenu(ObjectIdentifier(menu))
+        let id = ObjectIdentifier(menu)
+        guard openMenus[id] != nil else { return }
+        forwardMenuEscape(NSApp?.currentEvent?.cgEvent)
+        finishMenu(id)
     }
 
     private func finishMenu(_ id: ObjectIdentifier) {
-        if openMenus.removeValue(forKey: id) != nil && openMenus.isEmpty { changed?(false) }
+        guard openMenus.removeValue(forKey: id) != nil, openMenus.isEmpty else { return }
+        endEscapeTracking()
+        changed?(false)
     }
+
+    private func endEscapeTracking() {
+        if let menuTap { CFMachPortInvalidate(menuTap) }
+        menuTap = nil
+        if let escapeObserver { CFRunLoopObserverInvalidate(escapeObserver) }
+        escapeObserver = nil
+        lastMenuEscape = nil
+    }
+
+    deinit { endEscapeTracking() }
 
     // Tracking can end without a delegate close. Never infer a close from
     // elapsed time alone, or let a delayed close affect a reopened menu.

@@ -12,6 +12,7 @@ use windows::{
         Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
         Graphics::{Dwm::*, Gdi::*},
         Security::*,
+        Storage::Packaging::Appx::GetPackageFamilyName,
         System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -352,7 +353,7 @@ pub fn protected(name: &str) -> bool {
     )
 }
 
-pub(crate) unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
+pub(crate) unsafe fn query_process_path(pid: u32) -> Option<String> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let owned = Owned(process);
     let mut path = [0u16; 2048];
@@ -364,7 +365,21 @@ pub(crate) unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
         &mut len,
     )
     .ok()?;
-    let full = String::from_utf16(&path[..len as usize]).ok()?;
+    String::from_utf16(&path[..len as usize]).ok()
+}
+
+pub(crate) unsafe fn query_package_family(pid: u32) -> Option<String> {
+    let process = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+    let mut family = [0u16; 256];
+    let mut len = family.len() as u32;
+    GetPackageFamilyName(process.0, &mut len, Some(PWSTR(family.as_mut_ptr())))
+        .ok()
+        .ok()?;
+    String::from_utf16(family.get(..len.checked_sub(1)? as usize)?).ok()
+}
+
+pub(crate) unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
+    let full = query_process_path(pid)?;
     let file = full.rsplit('\\').next()?.to_ascii_lowercase();
     if file.is_empty() {
         None
@@ -373,7 +388,7 @@ pub(crate) unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
     }
 }
 
-unsafe fn window_is_visible_uncloaked(hwnd: HWND) -> bool {
+pub(crate) unsafe fn window_is_visible_uncloaked(hwnd: HWND) -> bool {
     if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return false;
     }
@@ -585,7 +600,27 @@ pub fn owner(window: HWND) -> Result<u32> {
     Ok(pid)
 }
 
+// The host accepts only positive 32-bit identifiers. Never truncate a handle
+// into an unrelated window ID, even on a 64-bit process.
+pub(crate) fn wire_window_id(hwnd: HWND) -> Option<u32> {
+    u32::try_from(hwnd.0 as usize).ok().filter(|id| *id != 0)
+}
+
 impl Target {
+    pub(crate) fn foreground_window_id(&self) -> Option<u32> {
+        unsafe {
+            if self.hwnd == GetDesktopWindow()
+                || GetForegroundWindow() != self.hwnd
+                || owner(self.hwnd).ok() != Some(self.pid)
+                || !window_is_visible_uncloaked(self.hwnd)
+                || MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) != self.monitor
+            {
+                return None;
+            }
+        }
+        wire_window_id(self.hwnd)
+    }
+
     pub fn current() -> Result<Self> {
         Self::current_with_mode(false)
     }

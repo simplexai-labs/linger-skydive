@@ -1,6 +1,6 @@
 //! Cross-platform, unit-testable Windows application name validation, bilingual
-//! (`zh-CN` / `en-US`) alias resolution, security blocklists, and deterministic
-//! `Exact -> Prefix/Word -> Substring` fuzzy matching across `shell:AppsFolder`
+//! (`zh-CN` / `en-US`) alias resolution, security blocklists, and exact
+//! matching across `shell:AppsFolder`
 //! and Start Menu `.lnk` shortcuts.
 use skydive_proto::Result;
 
@@ -271,9 +271,12 @@ pub fn resolve_system_app(text: &str) -> Option<SystemApp> {
         "notepad" | "记事本" => Some(SystemApp::Notepad),
         "calculator" | "calc" | "计算器" => Some(SystemApp::Calculator),
         "paint" | "mspaint" | "ms paint" | "画图" => Some(SystemApp::Paint),
-        "explorer" | "file explorer" | "windows explorer" | "文件资源管理器" | "资源管理器" | "此电脑" => {
-            Some(SystemApp::Explorer)
-        }
+        "explorer"
+        | "file explorer"
+        | "windows explorer"
+        | "文件资源管理器"
+        | "资源管理器"
+        | "此电脑" => Some(SystemApp::Explorer),
         "settings" | "windows settings" | "system settings" | "设置" | "系统设置" => {
             Some(SystemApp::Settings)
         }
@@ -292,11 +295,14 @@ fn expand_query_synonyms(norm_query: &str) -> Vec<String> {
     let extra: &[&str] = match norm_query {
         "微信" | "wechat" | "weixin" => &["微信", "wechat", "weixin"],
         "企业微信" | "wecom" | "wxwork" => &["企业微信", "wecom", "wxwork"],
-        "飞书" | "feishu" | "lark" => &["飞书", "feishu", "lark"],
+        "飞书" | "feishu" | "lark" => &["飞书", "feishu", "lark", "飞书 feishu"],
         "钉钉" | "dingtalk" => &["钉钉", "dingtalk"],
-        "vscode" | "vs code" | "code" | "visual studio code" => {
-            &["visual studio code", "vscode", "vs code"]
-        }
+        "vscode" | "vs code" | "code" | "visual studio code" => &[
+            "visual studio code",
+            "vscode",
+            "vs code",
+            "microsoft visual studio code",
+        ],
         "腾讯会议" | "wemeet" | "voov meeting" => &["腾讯会议", "wemeet", "voov meeting"],
         "网易云音乐" | "cloudmusic" | "netease cloud music" => {
             &["网易云音乐", "netease cloud music", "cloudmusic"]
@@ -313,35 +319,6 @@ fn expand_query_synonyms(norm_query: &str) -> Vec<String> {
     keys
 }
 
-fn score_candidate(norm_name: &str, query_variants: &[String]) -> Option<u8> {
-    if norm_name.is_empty() {
-        return None;
-    }
-    let words: Vec<&str> = norm_name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut best: Option<u8> = None;
-    let mut update = |tier: u8| {
-        best = Some(best.map_or(tier, |cur| cur.min(tier)));
-    };
-    for q in query_variants {
-        let q_chars = q.chars().count();
-        if norm_name == q {
-            update(0);
-            continue;
-        }
-        if (q_chars >= 2 && norm_name.starts_with(q)) || words.iter().any(|w| *w == q) {
-            update(1);
-            continue;
-        }
-        if q_chars >= 2 && (words.iter().any(|w| w.starts_with(q.as_str())) || norm_name.contains(q.as_str())) {
-            update(2);
-        }
-    }
-    best
-}
-
 pub fn select_best_app_candidate<'a>(
     query: &str,
     candidates: &'a [AppCandidate],
@@ -349,48 +326,52 @@ pub fn select_best_app_candidate<'a>(
     validate_application_query(query)?;
     let norm_query = normalize_app_key(query);
     let variants = expand_query_synonyms(&norm_query);
+    let system_app = resolve_system_app(query);
 
     let mut saw_protected_match = false;
-    let mut scored: Vec<(u8, usize, bool, String, &'a AppCandidate)> = Vec::new();
-
-    for cand in candidates {
-        if cand.launch_id.is_empty() || is_uninstaller_name(&cand.display_name) {
-            continue;
-        }
-        let norm_name = normalize_app_key(&cand.display_name);
-        let Some(tier) = score_candidate(&norm_name, &variants) else {
-            continue;
-        };
-        if is_protected_identifier(&cand.display_name) || is_protected_identifier(&cand.launch_id) {
-            saw_protected_match = true;
-            continue;
-        }
-        if is_blocked_shell_identifier(&cand.display_name)
-            || is_blocked_shell_identifier(&cand.launch_id)
+    // AppsFolder also enumerates Win32 Start Menu shortcuts. Resolve
+    // uniqueness within one catalog before consulting the fallback.
+    for apps_folder in [true, false] {
+        let mut selected: Option<&AppCandidate> = None;
+        for cand in candidates
+            .iter()
+            .filter(|c| c.is_apps_folder == apps_folder)
         {
-            continue;
+            if cand.launch_id.is_empty() || is_uninstaller_name(&cand.display_name) {
+                continue;
+            }
+            let norm_name = normalize_app_key(&cand.display_name);
+            if !variants.contains(&norm_name)
+                && !system_app.is_some_and(|app| resolve_system_app(&norm_name) == Some(app))
+            {
+                continue;
+            }
+            if is_protected_identifier(&cand.display_name)
+                || is_protected_identifier(&cand.launch_id)
+            {
+                saw_protected_match = true;
+                continue;
+            }
+            if is_blocked_shell_identifier(&cand.display_name)
+                || is_blocked_shell_identifier(&cand.launch_id)
+            {
+                continue;
+            }
+            if let Some(prev) = selected {
+                if prev.launch_id != cand.launch_id {
+                    return Err("ambiguous_application");
+                }
+            }
+            selected = Some(cand);
         }
-        let char_len = norm_name.chars().count();
-        // Prefer AppsFolder AUMID (`!is_apps_folder == false`) on ties, then shorter display name.
-        scored.push((tier, char_len, !cand.is_apps_folder, norm_name, cand));
+        if let Some(best) = selected {
+            return Ok(best);
+        }
+        if saw_protected_match {
+            return Err("protected_app");
+        }
     }
-
-    if scored.is_empty() {
-        return Err(if saw_protected_match {
-            "protected_app"
-        } else {
-            "application_not_found"
-        });
-    }
-
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-
-    Ok(scored[0].4)
+    Err("application_not_found")
 }
 
 #[cfg(test)]
@@ -399,7 +380,14 @@ mod tests {
 
     #[test]
     fn validates_unicode_names_and_rejects_paths_extensions_shells_and_protected() {
-        for valid in ["记事本", "微信", "飞书", "Visual Studio Code", "Notepad++", "7-Zip"] {
+        for valid in [
+            "记事本",
+            "微信",
+            "飞书",
+            "Visual Studio Code",
+            "Notepad++",
+            "7-Zip",
+        ] {
             assert_eq!(validate_application_query(valid), Ok(()));
         }
         for bad in [
@@ -437,10 +425,7 @@ mod tests {
     #[test]
     fn shortcut_target_and_args_validation_blocks_unc_scripts_shells_and_smuggled_args() {
         assert_eq!(
-            validate_shortcut_target_and_args(
-                r"C:\Program Files\Tencent\WeChat\WeChat.exe",
-                ""
-            ),
+            validate_shortcut_target_and_args(r"C:\Program Files\Tencent\WeChat\WeChat.exe", ""),
             Ok(())
         );
         assert_eq!(
@@ -453,8 +438,14 @@ mod tests {
         for (target, args) in [
             (r"\\attacker\share\evil.exe", ""),
             (r"C:\Windows\System32\cmd.exe", ""),
-            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ""),
-            (r"C:\Users\lx\AppData\Local\Microsoft\WindowsApps\wt.exe", ""),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "",
+            ),
+            (
+                r"C:\Users\lx\AppData\Local\Microsoft\WindowsApps\wt.exe",
+                "",
+            ),
             (r"C:\Users\lx\foo\run.bat", ""),
             (r"C:\Users\lx\foo\run.ps1", ""),
             (r"C:\Users\lx\foo\run.vbs", ""),
@@ -476,7 +467,77 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_matcher_ranks_exact_then_prefix_then_substring_and_skips_uninstallers() {
+    fn open_target_prefers_apps_folder_over_duplicate_start_shortcuts() {
+        let app = |id: &str, is_apps_folder| AppCandidate {
+            display_name: "Visual Studio Code".into(),
+            launch_id: id.into(),
+            is_apps_folder,
+        };
+        for entries in [
+            vec![app("Code!App", true), app("Code.lnk", false)],
+            vec![
+                app("Code.lnk", false),
+                app("Code2.lnk", false),
+                app("Code!App", true),
+            ],
+        ] {
+            assert_eq!(
+                select_best_app_candidate("VS Code", &entries)
+                    .unwrap()
+                    .launch_id,
+                "Code!App"
+            );
+        }
+        let shortcuts = [app("Code.lnk", false), app("Other.lnk", false)];
+        assert_eq!(
+            select_best_app_candidate("VS Code", &shortcuts),
+            Err("ambiguous_application")
+        );
+        assert_eq!(
+            select_best_app_candidate("VS Code", &shortcuts[..1])
+                .unwrap()
+                .launch_id,
+            "Code.lnk"
+        );
+    }
+
+    #[test]
+    fn open_target_requires_unique_exact_name_or_known_alias() {
+        let candidate = |name: &str, id: &str| AppCandidate {
+            display_name: name.into(),
+            launch_id: id.into(),
+            is_apps_folder: true,
+        };
+        let partial = [candidate("WeChat Backup", "backup")];
+        assert_eq!(
+            select_best_app_candidate("微信", &partial),
+            Err("application_not_found")
+        );
+        let distinct = [candidate("WeChat", "first"), candidate("微信", "second")];
+        assert_eq!(
+            select_best_app_candidate("Wechat", &distinct),
+            Err("ambiguous_application")
+        );
+        let repeated = [candidate("WeChat", "first"), candidate("微信", "first")];
+        assert_eq!(
+            select_best_app_candidate("微信", &repeated)
+                .unwrap()
+                .launch_id,
+            "first"
+        );
+        assert_eq!(resolve_system_app("计算器"), Some(SystemApp::Calculator));
+        assert_eq!(resolve_system_app("Calc"), Some(SystemApp::Calculator));
+        let chrome = [candidate("Google Chrome", "Chrome")];
+        assert_eq!(
+            select_best_app_candidate("谷歌浏览器", &chrome)
+                .unwrap()
+                .launch_id,
+            "Chrome"
+        );
+    }
+
+    #[test]
+    fn exact_matcher_supports_bilingual_aliases_and_skips_uninstallers() {
         let catalog = vec![
             AppCandidate {
                 display_name: "卸载 微信".into(),
@@ -513,7 +574,7 @@ mod tests {
         let vscode = select_best_app_candidate("VS Code", &catalog).unwrap();
         assert_eq!(vscode.launch_id, "Microsoft.VisualStudioCode!App");
 
-        // Prefix CJK match "飞书" matches "飞书 Feishu"
+        // Known bilingual alias "飞书" matches "飞书 Feishu"
         let feishu = select_best_app_candidate("飞书", &catalog).unwrap();
         assert_eq!(feishu.display_name, "飞书 Feishu");
 

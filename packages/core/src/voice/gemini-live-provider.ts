@@ -14,7 +14,13 @@
  *   every model-emitted action line (never bypassing SafetyGate).
  */
 
-import { parseLiveCommand } from "../live/grammar.js";
+import { parseLiveCommand, requestedOpens } from "../live/grammar.js";
+import {
+  consumesOpenProof,
+  isOpen,
+  openCommandKey,
+} from "../live/open-target.js";
+import { normalizeLiveTargetOs, type LiveTargetOs } from "../live/prompts.js";
 import type { LiveCommand } from "../live/types.js";
 import {
   LineParser,
@@ -168,14 +174,18 @@ function rescueLiteralPlusKeyCommand(rawLine: string): LiveCommand | undefined {
 
 function assertNorm1000(val: number, label: string): number {
   if (!Number.isFinite(val) || val < 0 || val > 1000) {
-    throw new Error(`${label} coordinate out of range [0, 1000]: ${String(val)}`);
+    throw new Error(
+      `${label} coordinate out of range [0, 1000]: ${String(val)}`,
+    );
   }
   return val;
 }
 
 function assertDimNorm1000(val: number, label: string): number {
   if (!Number.isFinite(val) || val <= 0 || val > 1000) {
-    throw new Error(`${label} dimension out of range (0, 1000]: ${String(val)}`);
+    throw new Error(
+      `${label} dimension out of range (0, 1000]: ${String(val)}`,
+    );
   }
   return val;
 }
@@ -599,10 +609,47 @@ export type GeminiLiveSocketFactory = (
 
 export interface GeminiGatedActionLineEvent {
   readonly rawLine: string;
+  /** The executor must recheck this after waiting for physical input. */
+  readonly openCurrent?: () => boolean;
   readonly parsed: LineParseOutcome;
   readonly verdict: SafetyVerdict | undefined;
   readonly allowed: boolean;
   readonly blockedReason?: string;
+}
+
+/** Observers may omit a result. Dependent input requires an acknowledged open. */
+export type GeminiActionResult = void | {
+  readonly ok: boolean;
+  /** Local capability. Never serialize a process or window identifier into a transcript. */
+  readonly isOpenCurrent?: () => boolean;
+};
+
+type OpenRequest = ReturnType<typeof requestedOpens> & {
+  completed: number;
+  failure?: string;
+  pendingWindow?: () => boolean;
+};
+
+function checkOpenTarget(
+  request: OpenRequest,
+  command: ParsedCommand,
+  live: LiveCommand | undefined,
+  os: LiveTargetOs,
+): string | undefined {
+  if (request.failure) return request.failure;
+  if (request.ambiguous) return "open_target_ambiguous";
+  if (live && isOpen(live)) {
+    const expected = request.targets[request.completed];
+    if (!expected || openCommandKey(live, os) !== openCommandKey(expected, os))
+      return "open_target_mismatch";
+  } else if (
+    command.verb === "open" ||
+    (command.category === "acting" &&
+      command.verb !== "wait" &&
+      (request.opensOnly || request.completed < request.leadingCount))
+  ) {
+    return "open_target_mismatch";
+  }
 }
 
 export interface GeminiLiveEndpointConfig {
@@ -633,6 +680,7 @@ export interface GeminiLiveProviderCallbacks extends Pick<
   RealtimeVoiceProviderCallbacks,
   | "sessionId"
   | "generation"
+  | "targetOs"
   | "logger"
   | "getUserMode"
   | "onAudioDelta"
@@ -659,7 +707,7 @@ export interface GeminiLiveProviderCallbacks extends Pick<
    */
   readonly onModelActionLine: (
     event: GeminiGatedActionLineEvent,
-  ) => Promise<void> | void;
+  ) => Promise<GeminiActionResult> | GeminiActionResult;
   /** Optional convenience hook invoked ONLY for SafetyGate-approved commands. */
   readonly onApprovedActionLine?: (
     command: ParsedCommand,
@@ -763,6 +811,7 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
   readonly #cb: GeminiLiveProviderCallbacks;
   readonly #logger: SkydiveLogger;
   readonly #safetyGate: SafetyGate;
+  readonly #targetOs: LiveTargetOs;
   readonly #socketFactory: GeminiLiveSocketFactory;
   readonly #now: () => number;
   readonly #resampler24To16 = new StreamingPcm16Resampler(
@@ -787,6 +836,7 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
   #lastVideoSentAtMs = Number.NEGATIVE_INFINITY;
   #inputTranscriptBuffer = "";
   #latestUserTranscript = "";
+  #openRequest: OpenRequest | undefined;
   #assistantTextParts: string[] = [];
   #actionEpoch = 0;
   #actionQueue: Promise<void> = Promise.resolve();
@@ -807,6 +857,7 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
     this.#cb = callbacks;
     this.#logger = callbacks.logger ?? createNoopLogger();
     this.#safetyGate = callbacks.safetyGate ?? new SafetyGate();
+    this.#targetOs = normalizeLiveTargetOs(callbacks.targetOs);
     this.#socketFactory = cfg.socketFactory ?? defaultSocketFactory;
     this.#now = cfg.now ?? (() => Date.now());
     this.#frameDiffThreshold =
@@ -1395,6 +1446,11 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
     this.#inputTranscriptBuffer = "";
     if (!finalText) return;
     this.#latestUserTranscript = finalText;
+    const intent = requestedOpens(finalText, this.#targetOs);
+    this.#openRequest =
+      intent.targets.length || intent.ambiguous || intent.surfaceOnly
+        ? { ...intent, completed: 0 }
+        : undefined;
     this.#cb.onTranscript(finalText, true);
   }
 
@@ -1437,11 +1493,15 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
   }
 
   #enqueueGatedOutcome(rawOutcome: LineParseOutcome, epoch: number): void {
+    // A later transcript may arrive before this line leaves the action queue.
+    const transcript = this.#latestUserTranscript;
+    const request = this.#openRequest;
     const rawLine = rawOutcome.ok ? rawOutcome.command.line : rawOutcome.line;
+    const live = parseLiveCommand(rawLine);
     const outcome = (() => {
       if (!rawOutcome.ok || rawOutcome.command.category !== "acting") {
         const liveCmd =
-          parseLiveCommand(rawLine) ??
+          live ??
           (!rawOutcome.ok ? rescueLiteralPlusKeyCommand(rawLine) : undefined);
         if (liveCmd && (!rawOutcome.ok || liveCmd.kind === "gui")) {
           return liveCommandToParsedOutcome(liveCmd);
@@ -1470,11 +1530,11 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
           ? this.#cb.getSafetyContext(
               outcome.command,
               outcome.command.line,
-              this.#latestUserTranscript,
+              transcript,
             )
           : {
               mode,
-              userRequest: this.#latestUserTranscript || undefined,
+              userRequest: transcript || undefined,
             };
 
         // Mandatory SafetyGate evaluation: NEVER bypass SafetyGate.
@@ -1487,14 +1547,53 @@ export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
           return;
         }
 
-        const allowed = verdict.outcome === "allow";
-        await this.#cb.onModelActionLine({
+        if (request) {
+          request.failure = checkOpenTarget(
+            request,
+            outcome.command,
+            live,
+            this.#targetOs,
+          );
+        }
+        const opening = request && live && isOpen(live);
+        const binding =
+          !opening && outcome.command.category === "acting"
+            ? request?.pendingWindow
+            : undefined;
+        const openCurrent =
+          request && (opening || binding)
+            ? () =>
+                !this.#closed &&
+                epoch === this.#actionEpoch &&
+                this.#openRequest === request &&
+                (!binding || binding())
+            : undefined;
+        if (request && !request.failure && openCurrent?.() === false)
+          request.failure = "open_not_observed";
+        const allowed = verdict.outcome === "allow" && !request?.failure;
+        const blockedReason = allowed
+          ? undefined
+          : (request?.failure ?? verdict.reason);
+        // Keep the queue closed to dependent writes on a failed or missing receipt.
+        if (opening && !request.failure) request.failure = "open_not_observed";
+        const result = await this.#cb.onModelActionLine({
           rawLine: outcome.command.line,
           parsed: outcome,
           verdict,
           allowed,
-          blockedReason: allowed ? undefined : verdict.reason,
+          blockedReason,
+          ...(openCurrent ? { openCurrent } : {}),
         });
+        if (opening && allowed && result?.ok) {
+          request.completed++;
+          request.failure = undefined;
+          // Acknowledging the launch alone cannot authorize a later write.
+          request.pendingWindow = result.isOpenCurrent ?? (() => false);
+        } else if (request && binding && allowed) {
+          if (!result?.ok) request.failure = "open_not_observed";
+          else if (live && consumesOpenProof(live))
+            request.pendingWindow = undefined;
+        }
 
         if (allowed && this.#cb.onApprovedActionLine) {
           await this.#cb.onApprovedActionLine(outcome.command, verdict);

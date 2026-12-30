@@ -30,6 +30,8 @@ export const DEFAULT_RECALL_SCAN_LIMIT = 5_000;
 export const DEFAULT_STARTUP_DIGEST_MAX_TURNS = 12;
 export const DEFAULT_STARTUP_DIGEST_MAX_CHARS = 2400;
 const AUTO_PRUNE_INSERT_INTERVAL = 200;
+const IDLE_PRUNE_INTERVAL_MS = 60_000;
+const PRUNE_BATCH_SIZE = 500;
 
 const VAULT_APPLICATION_ID = 1280525652; // "LSET"
 const VAULT_SCHEMA_VERSION = 1;
@@ -178,6 +180,11 @@ export interface StartupDigestOptions {
   readonly maxChars?: number;
 }
 
+export interface TimelineDigestLine {
+  readonly text: string;
+  readonly expiresAt: number;
+}
+
 export interface RecallWindowOptions {
   readonly start?: number | string | Date;
   readonly end?: number | string | Date;
@@ -236,6 +243,8 @@ export interface RecallWindowResult {
   readonly totalMatchedFrames: number;
   readonly entries: readonly RecalledEntry[];
   readonly frames: readonly RecalledFrame[];
+  /** Earliest expiry among the rows contributing to this result. */
+  readonly expiresAt?: number;
   formatText(maxChars?: number): string;
 }
 
@@ -625,6 +634,8 @@ export class EpisodicTimelineVault {
   readonly #maxTotalBlobBytes: number;
   readonly #now: () => number;
   readonly #payloadCache = new Map<number, TimelineEntryPayload>();
+  #oldestCachedTs = Infinity;
+  #pruneTimer: ReturnType<typeof setTimeout> | undefined;
   #insertsSincePrune = 0;
   #closed = false;
 
@@ -648,7 +659,12 @@ export class EpisodicTimelineVault {
       0,
       Math.floor(options.maxTotalBlobBytes ?? DEFAULT_MAX_TOTAL_BLOB_BYTES),
     );
-    this.#now = options.now ?? (() => Date.now());
+    const clock = options.now ?? (() => Date.now());
+    this.#now = () => {
+      const now = clock();
+      if (!Number.isFinite(now)) throw new Error("INVALID_TIMELINE_CLOCK");
+      return Math.trunc(now);
+    };
 
     const sqlite = process.getBuiltinModule("node:sqlite");
     if (!sqlite) {
@@ -661,12 +677,14 @@ export class EpisodicTimelineVault {
     this.#sql = new sqlite.DatabaseSync(this.path);
 
     try {
+      this.#sql.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON;");
+      // Only schema creation needs the writer lock. Check the version again
+      // inside the transaction in case another opener initialized it first.
+      const readVersion = this.#sql.prepare("PRAGMA user_version");
       this.#sql.exec(
-        "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;",
+        readVersion.get()?.user_version === 0 ? "BEGIN IMMEDIATE" : "BEGIN",
       );
-      const version = this.#sql
-        .prepare("PRAGMA user_version")
-        .get()?.user_version;
+      const version = readVersion.get()?.user_version;
 
       if (version === 0) {
         if (
@@ -704,6 +722,7 @@ export class EpisodicTimelineVault {
       }
 
       this.#sql.exec("COMMIT; PRAGMA journal_mode=WAL;");
+      if (version !== 0) this.#autoPrune();
     } catch (error) {
       this.close();
       throw error;
@@ -712,7 +731,7 @@ export class EpisodicTimelineVault {
 
   recordUserInput(text: string, source: string, timestampMs?: number): number {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(timestampMs);
+    const ts = this.normalizeTimestamp(timestampMs);
     const normalizedSource = source.trim() || "typed";
     const partial = /partial/i.test(normalizedSource);
     const payload: UserInputPayload = {
@@ -731,7 +750,7 @@ export class EpisodicTimelineVault {
     timestampMs?: number,
   ): number {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(timestampMs);
+    const ts = this.normalizeTimestamp(timestampMs);
     const payload: ActionsPayload = {
       kind: "actions",
       step,
@@ -748,7 +767,7 @@ export class EpisodicTimelineVault {
     timestampMs?: number,
   ): number {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(timestampMs);
+    const ts = this.normalizeTimestamp(timestampMs);
     const payload: ArbiterDecisionPayload = {
       kind: "arbiter_decision",
       step,
@@ -760,7 +779,7 @@ export class EpisodicTimelineVault {
 
   recordAssistantReply(text: string, timestampMs?: number): number {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(timestampMs);
+    const ts = this.normalizeTimestamp(timestampMs);
     const payload: AssistantReplyPayload = {
       kind: "assistant_reply",
       text,
@@ -770,7 +789,7 @@ export class EpisodicTimelineVault {
 
   recordProbe(kind: string, summary: string, timestampMs?: number): number {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(timestampMs);
+    const ts = this.normalizeTimestamp(timestampMs);
     const payload: ProbePayload = {
       kind: "probe",
       probeKind: kind,
@@ -785,7 +804,7 @@ export class EpisodicTimelineVault {
     privacyContext?: DesktopPrivacyContext,
   ): RecordedFrameResult {
     this.#assertOpen();
-    const ts = this.#resolveTimestamp(frame.timestampMs);
+    const ts = this.normalizeTimestamp(frame.timestampMs);
     const isProtected = isProtectedDesktopTarget(privacyContext);
 
     if (isProtected) {
@@ -867,7 +886,7 @@ export class EpisodicTimelineVault {
       return id;
     });
 
-    this.#maybeAutoPrune(ts);
+    this.#maybeAutoPrune();
 
     return {
       entryId,
@@ -881,8 +900,7 @@ export class EpisodicTimelineVault {
   pruneExpired(nowMs?: number): TimelinePruneResult {
     this.#assertOpen();
     this.#insertsSincePrune = 0;
-    const effectiveNow = nowMs ?? this.#now();
-    const cutoffTs = effectiveNow - this.#retentionMs;
+    const cutoffTs = this.#cutoff(Math.min(nowMs ?? Infinity, this.#now()));
 
     return this.#inTransaction(() => {
       const deleted = this.#sql
@@ -903,6 +921,14 @@ export class EpisodicTimelineVault {
    * into a compact chronological digest without loading any raw frame blobs.
    */
   buildStartupDigest(options: StartupDigestOptions = {}): string {
+    return this.buildStartupDigestLines(options)
+      .map((line) => line.text)
+      .join("\n");
+  }
+
+  buildStartupDigestLines(
+    options: StartupDigestOptions = {},
+  ): TimelineDigestLine[] {
     this.#assertOpen();
     const maxTurns = Math.max(
       1,
@@ -913,7 +939,7 @@ export class EpisodicTimelineVault {
       Math.floor(options.maxChars ?? DEFAULT_STARTUP_DIGEST_MAX_CHARS),
     );
     if (maxChars === 0) {
-      return "";
+      return [];
     }
 
     const scanLimit = Math.max(maxTurns * 8, 64);
@@ -921,82 +947,67 @@ export class EpisodicTimelineVault {
       .prepare(
         `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
          FROM entries
-         WHERE kind IN ('user_input', 'assistant_reply', 'arbiter_decision')
+         WHERE timestamp_ms > ? AND kind IN ('user_input', 'assistant_reply', 'arbiter_decision')
          ORDER BY timestamp_ms DESC, id DESC
          LIMIT ?`,
       )
-      .all(scanLimit) as unknown as RawEntryRow[];
+      .all(this.#cutoff(), scanLimit) as unknown as RawEntryRow[];
 
-    const selectedLines: string[] = [];
+    const selectedLines: TimelineDigestLine[] = [];
+    let currentLen = 0;
     for (const row of rows) {
       if (selectedLines.length >= maxTurns) {
         break;
       }
       const payload = this.#decryptEntryPayload(row);
       const tsIso = new Date(row.timestamp_ms).toISOString();
+      let line: string;
 
       if (payload.kind === "user_input") {
         const text = payload.text.trim();
         if (payload.partial || text.length === 0) {
           continue;
         }
-        selectedLines.push(`[${tsIso}] USER (${payload.source}): ${text}`);
+        line = `[${tsIso}] USER (${payload.source}): ${text}`;
       } else if (payload.kind === "assistant_reply") {
         const text = payload.text.trim();
         if (text.length === 0) {
           continue;
         }
-        selectedLines.push(`[${tsIso}] ASSISTANT: ${text}`);
+        line = `[${tsIso}] ASSISTANT: ${text}`;
       } else if (payload.kind === "arbiter_decision") {
         const summary = payload.summary.trim();
         if (summary.length === 0) {
           continue;
         }
-        selectedLines.push(`[${tsIso}] REPLY (${payload.verdict}): ${summary}`);
-      }
-    }
-
-    if (selectedLines.length === 0) {
-      return "";
-    }
-
-    // Restore chronological order (oldest -> newest)
-    selectedLines.reverse();
-
-    // Keep the most recent lines that fit inside maxChars
-    const kept: string[] = [];
-    let currentLen = 0;
-    for (let i = selectedLines.length - 1; i >= 0; i--) {
-      const line = selectedLines[i];
-      if (!line) {
+        line = `[${tsIso}] REPLY (${payload.verdict}): ${summary}`;
+      } else {
         continue;
       }
-      const addition = kept.length === 0 ? line.length : line.length + 1;
-      if (currentLen + addition <= maxChars) {
-        kept.push(line);
-        currentLen += addition;
-      } else if (kept.length === 0) {
-        kept.push(truncateWithEllipsis(line, maxChars));
-        break;
-      } else {
-        break;
-      }
+      if (selectedLines.length === 0)
+        line = truncateWithEllipsis(line, maxChars);
+      currentLen += line.length + (selectedLines.length > 0 ? 1 : 0);
+      if (currentLen > maxChars) break;
+      selectedLines.push({
+        text: line,
+        expiresAt: this.expiresAt(row.timestamp_ms),
+      });
     }
-
-    kept.reverse();
-    return kept.join("\n");
+    return selectedLines.reverse();
   }
 
   recallWindow(options: RecallWindowOptions = {}): RecallWindowResult {
     this.#assertOpen();
-    const referenceNowMs = options.nowMs ?? this.#now();
+    const storageNow = this.#now();
+    const cutoff = this.#cutoff(storageNow);
+    const referenceNowMs = options.nowMs ?? storageNow;
     const maxImages = Math.min(
       HARD_CAP_RECALL_IMAGES,
       Math.max(0, Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES)),
     );
 
-    const whereClauses: string[] = [];
-    const bindings: SQLInputValue[] = [];
+    const whereClauses: string[] = ["timestamp_ms > ?"];
+    const bindings: SQLInputValue[] = [cutoff];
     const rangeParts: string[] = [];
 
     let explicitStartTs: number | undefined;
@@ -1020,11 +1031,7 @@ export class EpisodicTimelineVault {
       const startInput = options.sinceMs ?? options.start;
       const endInput = options.untilMs ?? options.end;
       if (startInput !== undefined) {
-        explicitStartTs = parseTimeBound(
-          startInput,
-          "start",
-          referenceNowMs,
-        );
+        explicitStartTs = parseTimeBound(startInput, "start", referenceNowMs);
       }
       if (endInput !== undefined) {
         explicitEndTs = parseTimeBound(endInput, "end", referenceNowMs);
@@ -1088,8 +1095,7 @@ export class EpisodicTimelineVault {
       rangeParts.push(`seq #${lo}..#${hi}`);
     }
 
-    const whereSql =
-      whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+    const whereSql = `WHERE ${whereClauses.join(" AND ")}`;
     const hasExplicitIdWindow =
       options.entryRange !== undefined || options.seqRange !== undefined;
     const scanLimit = Math.max(
@@ -1250,14 +1256,14 @@ export class EpisodicTimelineVault {
     const sampledFrameRows = evenlySampleItems(frameRowsWithBlob, maxImages);
     const frames: RecalledFrame[] = [];
     const blobStmt = this.#sql.prepare(
-      "SELECT sealed FROM frame_blobs WHERE entry_id = ?",
+      "SELECT sealed FROM frame_blobs WHERE entry_id = ? AND timestamp_ms > ?",
     );
 
     for (const item of sampledFrameRows) {
       if (item.payload.kind !== "frame") {
         continue;
       }
-      const blobRow = blobStmt.get(item.row.id);
+      const blobRow = blobStmt.get(item.row.id, cutoff);
       if (!blobRow || !(blobRow.sealed instanceof Uint8Array)) {
         continue;
       }
@@ -1300,6 +1306,9 @@ export class EpisodicTimelineVault {
       totalMatchedFrames,
       entries,
       frames,
+      ...(firstMatchedTs !== undefined
+        ? { expiresAt: this.expiresAt(firstMatchedTs) }
+        : {}),
       formatText(maxChars = 4000): string {
         const header = `Timeline recall (${rangeDesc}): ${totalMatchedEntries} entries, ${totalMatchedFrames} frames (${frames.length} sampled)`;
         const lines = [
@@ -1317,14 +1326,15 @@ export class EpisodicTimelineVault {
 
   getStats(): TimelineVaultStats {
     this.#assertOpen();
+    const cutoff = this.#cutoff();
     const entryRow = this.#sql
-      .prepare("SELECT COUNT(*) AS count FROM entries")
-      .get();
+      .prepare("SELECT COUNT(*) AS count FROM entries WHERE timestamp_ms > ?")
+      .get(cutoff);
     const blobRow = this.#sql
       .prepare(
-        "SELECT COUNT(*) AS count, COALESCE(SUM(byte_count), 0) AS total_bytes FROM frame_blobs",
+        "SELECT COUNT(*) AS count, COALESCE(SUM(byte_count), 0) AS total_bytes FROM frame_blobs WHERE timestamp_ms > ?",
       )
-      .get();
+      .get(cutoff);
     return {
       entryCount: Number(entryRow?.count ?? 0),
       blobCount: Number(blobRow?.count ?? 0),
@@ -1332,20 +1342,19 @@ export class EpisodicTimelineVault {
     };
   }
 
-  /**
-   * Fast `<0.5ms` zero-decryption SQLite index query used on `LiveHistory`
-   * startup to hydrate session time bounds and turn spans from a persistent Vault.
-   */
-  getTimelineHydrationBounds(maxTurns = 512): TimelineHydrationBounds {
+  /** Rebuild the live index from all retained turns unless explicitly limited. */
+  getTimelineHydrationBounds(maxTurns?: number): TimelineHydrationBounds {
     this.#assertOpen();
+    const cutoff = this.#cutoff();
     const boundsRow = this.#sql
       .prepare(
-        "SELECT MIN(timestamp_ms) AS min_ts, MAX(timestamp_ms) AS max_ts, COALESCE(MAX(id), 0) AS max_id FROM entries",
+        "SELECT MIN(timestamp_ms) AS min_ts, MAX(timestamp_ms) AS max_ts, MIN(id) AS min_id, COALESCE(MAX(id), 0) AS max_id FROM entries WHERE timestamp_ms > ?",
       )
-      .get() as
+      .get(cutoff) as
       | {
           readonly min_ts?: number | null;
           readonly max_ts?: number | null;
+          readonly min_id?: number | null;
           readonly max_id?: number | null;
         }
       | undefined;
@@ -1363,24 +1372,39 @@ export class EpisodicTimelineVault {
       };
     }
 
-    const userCountRow = this.#sql
-      .prepare("SELECT COUNT(*) AS cnt FROM entries WHERE kind = 'user_input'")
-      .get() as { readonly cnt?: number } | undefined;
+    // The partial flag lives inside the encrypted payload, including on legacy databases.
+    const inputs = this.#sql
+      .prepare(
+        `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
+         FROM entries WHERE timestamp_ms > ? AND kind = 'user_input'`,
+      )
+      .iterate(cutoff) as unknown as Iterable<RawEntryRow>;
+    let userInputCount = 0;
+    for (const row of inputs) {
+      const input = this.#decryptEntryPayload(row);
+      if (input.kind === "user_input" && !input.partial) userInputCount++;
+    }
 
     const boundaryRows = this.#sql
       .prepare(
         `SELECT id FROM entries
-         WHERE kind IN ('user_input', 'arbiter_decision')
+         WHERE timestamp_ms > ? AND kind IN ('user_input', 'arbiter_decision')
          ORDER BY id DESC
          LIMIT ?`,
       )
-      .all(Math.max(1, Math.floor(maxTurns))) as unknown as Array<{
+      .all(
+        cutoff,
+        maxTurns === undefined ? -1 : Math.max(1, Math.floor(maxTurns)),
+      ) as unknown as Array<{
       readonly id: number;
     }>;
     const boundaryIds = boundaryRows.map((r) => Number(r.id)).reverse();
     const turnSpans: Array<{ startEntryId: number; endEntryId: number }> = [];
     if (boundaryIds.length === 0) {
-      turnSpans.push({ startEntryId: 1, endEntryId: maxEntryId });
+      turnSpans.push({
+        startEntryId: Number(boundsRow.min_id),
+        endEntryId: maxEntryId,
+      });
     } else {
       for (let i = 0; i < boundaryIds.length; i += 1) {
         const startId = boundaryIds[i]!;
@@ -1397,7 +1421,7 @@ export class EpisodicTimelineVault {
       firstTs: Number(boundsRow.min_ts),
       lastTs: Number(boundsRow.max_ts ?? boundsRow.min_ts),
       maxEntryId,
-      userInputCount: Number(userCountRow?.cnt ?? 0),
+      userInputCount,
       turnSpans,
     };
   }
@@ -1406,6 +1430,7 @@ export class EpisodicTimelineVault {
     this.#assertOpen();
     this.#insertsSincePrune = 0;
     this.#payloadCache.clear();
+    this.#oldestCachedTs = Infinity;
     this.#inTransaction(() => {
       this.#sql.exec("DELETE FROM frame_blobs; DELETE FROM entries;");
     });
@@ -1416,6 +1441,7 @@ export class EpisodicTimelineVault {
       return;
     }
     this.#closed = true;
+    clearTimeout(this.#pruneTimer);
     this.#payloadCache.clear();
     try {
       if (this.path !== ":memory:") {
@@ -1437,11 +1463,11 @@ export class EpisodicTimelineVault {
     }
   }
 
-  #resolveTimestamp(timestampMs?: number): number {
+  normalizeTimestamp(timestampMs?: number): number {
     if (timestampMs !== undefined && Number.isFinite(timestampMs)) {
       return Math.trunc(timestampMs);
     }
-    return Math.trunc(this.#now());
+    return this.#now();
   }
 
   #insertEntry(
@@ -1472,19 +1498,77 @@ export class EpisodicTimelineVault {
         );
       return Number(res.lastInsertRowid);
     });
-    this.#rememberCachedPayload(id, payload);
-    this.#maybeAutoPrune(timestampMs);
+    this.#rememberCachedPayload(id, timestampMs, payload);
+    this.#maybeAutoPrune();
     return id;
   }
 
-  #maybeAutoPrune(referenceTs: number): void {
+  expiresAt(timestampMs: number): number {
+    return timestampMs + this.#retentionMs;
+  }
+
+  #cutoff(now = this.#now()): number {
+    const cutoff = now - this.#retentionMs;
+    if (this.#oldestCachedTs <= cutoff) {
+      this.#payloadCache.clear();
+      this.#oldestCachedTs = Infinity;
+    }
+    return cutoff;
+  }
+
+  #maybeAutoPrune(): void {
     this.#insertsSincePrune += 1;
     if (this.#insertsSincePrune >= AUTO_PRUNE_INSERT_INTERVAL) {
-      this.pruneExpired(referenceTs);
+      this.#autoPrune();
+    } else if (!this.#pruneTimer) {
+      this.#schedulePrune(IDLE_PRUNE_INTERVAL_MS);
     }
   }
 
-  #rememberCachedPayload(id: number, payload: TimelineEntryPayload): void {
+  #schedulePrune(delayMs: number): void {
+    clearTimeout(this.#pruneTimer);
+    this.#pruneTimer = setTimeout(() => this.#autoPrune(), delayMs);
+    this.#pruneTimer.unref?.();
+  }
+
+  #autoPrune(): void {
+    if (this.#closed) return;
+    this.#insertsSincePrune = 0;
+    let delay = IDLE_PRUNE_INTERVAL_MS;
+    try {
+      const cutoff = this.#cutoff();
+      if (
+        !this.#sql
+          .prepare("SELECT 1 FROM entries WHERE timestamp_ms <= ? LIMIT 1")
+          .get(cutoff)
+      )
+        return;
+      // A competing writer must not stall the live loop for the normal busy timeout.
+      this.#sql.exec("PRAGMA busy_timeout=0");
+      try {
+        const deleted = this.#sql
+          .prepare(
+            `DELETE FROM entries WHERE id IN (
+            SELECT id FROM entries WHERE timestamp_ms <= ? ORDER BY timestamp_ms, id LIMIT ?
+          )`,
+          )
+          .run(cutoff, PRUNE_BATCH_SIZE);
+        if (Number(deleted.changes) === PRUNE_BATCH_SIZE) delay = 1;
+      } finally {
+        this.#sql.exec("PRAGMA busy_timeout=3000");
+      }
+    } catch {
+      // Cleanup is best effort. Every read independently enforces the cutoff.
+    } finally {
+      this.#schedulePrune(delay);
+    }
+  }
+
+  #rememberCachedPayload(
+    id: number,
+    timestampMs: number,
+    payload: TimelineEntryPayload,
+  ): void {
     if (this.#payloadCache.size >= 2048) {
       const oldest = this.#payloadCache.keys().next().value;
       if (oldest !== undefined) {
@@ -1492,6 +1576,7 @@ export class EpisodicTimelineVault {
       }
     }
     this.#payloadCache.set(id, payload);
+    this.#oldestCachedTs = Math.min(this.#oldestCachedTs, timestampMs);
   }
 
   #enforceBlobCapInTransaction(): {
@@ -1609,7 +1694,7 @@ export class EpisodicTimelineVault {
       `entry:${row.aad_nonce}:${row.kind}`,
       row.payload_sealed,
     );
-    this.#rememberCachedPayload(row.id, decrypted);
+    this.#rememberCachedPayload(row.id, row.timestamp_ms, decrypted);
     return decrypted;
   }
 

@@ -152,6 +152,7 @@ export interface BackgroundWorkerTaskInput {
 }
 
 export interface DualTrackSchedulerOptions {
+  readonly executionGate?: import("./types.js").ExecutionGate;
   readonly model: LiveModel;
   readonly foregroundExecutor?: LiveExecutor;
   readonly foregroundFrames?: LiveFrameSource;
@@ -248,6 +249,7 @@ export class DualTrackScheduler {
   readonly #allowPlaywrightPool: boolean;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
+  readonly #gate?: import("./types.js").ExecutionGate;
   #playwrightPool: PlaywrightBackgroundWorkerPool | undefined;
   #ownsPlaywrightPool = false;
 
@@ -280,6 +282,7 @@ export class DualTrackScheduler {
     this.#allowPlaywrightPool = options.allowPlaywrightPool !== false;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
+    this.#gate = options.executionGate;
     if (this.#allowPlaywrightPool) {
       if (options.playwrightPool) {
         this.#playwrightPool = options.playwrightPool;
@@ -406,10 +409,14 @@ export class DualTrackScheduler {
         readonly ok: false;
         readonly code:
           | "BACKGROUND_PHYSICAL_LOCK_FORBIDDEN"
+          | "EXECUTION_BLOCKED"
           | "FOREGROUND_LEASE_HELD"
           | "SCHEDULER_CLOSED";
         readonly error: string;
       } {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked)
+      return { ok: false, code: "EXECUTION_BLOCKED", error: blocked };
     if (this.#closed) {
       return {
         ok: false,
@@ -489,6 +496,10 @@ export class DualTrackScheduler {
   async runForegroundTask(
     input: ForegroundTaskInput,
   ): Promise<DualTrackTaskResult> {
+    const execution = this.#gate?.executionSignal;
+    const blocked = this.#gate?.executionBlockedReason;
+    const stopping = this.#stopController.signal;
+    if (blocked) throw new Error(blocked);
     if (this.#closed) {
       throw new Error("DualTrackScheduler is closed");
     }
@@ -504,6 +515,14 @@ export class DualTrackScheduler {
     });
 
     await prevChain.catch(() => undefined);
+    if (
+      execution?.aborted ||
+      stopping.aborted ||
+      this.#gate?.executionBlockedReason
+    ) {
+      releaseChain();
+      throw new Error(this.#gate?.executionBlockedReason ?? "user_stop");
+    }
     if (this.#closed) {
       releaseChain();
       throw new Error("DualTrackScheduler is closed");
@@ -545,6 +564,7 @@ export class DualTrackScheduler {
       );
       loop = new LiveLoop({
         ...(input.loopOptions ?? {}),
+        executionGate: this.#gate,
         model: this.#model,
         executor: guardedExecutor,
         frames,
@@ -633,6 +653,8 @@ export class DualTrackScheduler {
   submitBackgroundTask(
     input: BackgroundWorkerTaskInput,
   ): Promise<DualTrackTaskResult> {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked) return Promise.reject(new Error(blocked));
     if (this.#closed) {
       return Promise.reject(new Error("DualTrackScheduler is closed"));
     }
@@ -731,6 +753,8 @@ export class DualTrackScheduler {
   async submitPlaywrightBackgroundTask(
     input: PlaywrightBackgroundTaskInput,
   ): Promise<DualTrackTaskResult> {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked) throw new Error(blocked);
     if (this.#closed) {
       throw new Error("DualTrackScheduler is closed");
     }
@@ -759,11 +783,16 @@ export class DualTrackScheduler {
         "Playwright background worker cannot reuse foreground sessionId",
       );
     }
-    return this.#scheduleBackgroundJob(sessionId, async () => {
-      const stopSignal = this.#stopController.signal;
+    // stopAll retires this generation. Foreground Escape and its input
+    // cleanup leave independently running browser contexts alone.
+    const stopSignal = this.#stopController.signal;
+    const checkCurrent = (): void => {
       if (this.#closed || stopSignal.aborted) {
-        throw new Error("Background Playwright task cancelled before launch");
+        throw new Error("Background Playwright task cancelled");
       }
+    };
+    return this.#scheduleBackgroundJob(sessionId, async () => {
+      checkCurrent();
       const worker = await pool.acquireWorker({
         workerId: sessionId,
         signal: stopSignal,
@@ -778,10 +807,9 @@ export class DualTrackScheduler {
           ? { coordinateSpace: input.coordinateSpace }
           : {}),
       });
+      let result: DualTrackTaskResult;
       try {
-        if (this.#closed || stopSignal.aborted) {
-          throw new Error("Background Playwright task cancelled after launch");
-        }
+        checkCurrent();
         const baseRes = await this.#executeBackgroundTask({
           sessionId,
           workerKind: "playwright",
@@ -800,10 +828,13 @@ export class DualTrackScheduler {
             ? { loopOptions: input.loopOptions }
             : {}),
         });
+        if (baseRes.event.status === "cancelled") return baseRes;
+        checkCurrent();
         const pageSummary = await worker
           .readPageSummary()
           .catch(() => undefined);
-        return {
+        checkCurrent();
+        result = {
           ...baseRes,
           ...(pageSummary ? { pageSummary } : {}),
           actionLog: worker.getActionLog(),
@@ -811,6 +842,8 @@ export class DualTrackScheduler {
       } finally {
         await worker.close();
       }
+      checkCurrent();
+      return result;
     });
   }
 
@@ -822,6 +855,8 @@ export class DualTrackScheduler {
   async submitPtcBackgroundTask(
     input: PtcBackgroundTaskInput,
   ): Promise<DualTrackTaskResult> {
+    const blocked = this.#gate?.executionBlockedReason;
+    if (blocked) throw new Error(blocked);
     if (this.#closed) {
       throw new Error("DualTrackScheduler is closed");
     }
@@ -849,8 +884,16 @@ export class DualTrackScheduler {
       if (input.initialCode && input.initialCode.trim().length > 0) {
         const pre = await executor.runCode(input.initialCode, {
           ...input.ptcOptions,
-          signal: input.ptcOptions?.signal ?? stopSignal,
+          signal: input.ptcOptions?.signal
+            ? AbortSignal.any([input.ptcOptions.signal, stopSignal])
+            : stopSignal,
         });
+        if (
+          this.#closed ||
+          stopSignal.aborted ||
+          input.ptcOptions?.signal?.aborted
+        )
+          throw new Error("Background PTC task cancelled during preflight");
         const serialized = pre.ok
           ? JSON.stringify(pre.data)
           : `error=${pre.error ?? "unknown"}`;
@@ -880,6 +923,15 @@ export class DualTrackScheduler {
     });
   }
 
+  async stopForeground(reason: string): Promise<void> {
+    const loops = new Set(
+      [...this.#sessions.values()]
+        .filter((rec) => rec.track === "foreground")
+        .map((rec) => rec.loop),
+    );
+    await Promise.allSettled([...loops].map((loop) => loop.stop(reason)));
+  }
+
   async stopAll(reason = "scheduler_stop"): Promise<void> {
     this.#stopController.abort(
       new Error(`Background task cancelled: ${reason}`),
@@ -889,10 +941,8 @@ export class DualTrackScheduler {
       const queued = this.#backgroundQueue.shift();
       queued?.reject(new Error(`Background task cancelled: ${reason}`));
     }
-    const stops: Promise<void>[] = [];
-    for (const rec of this.#sessions.values()) {
-      stops.push(rec.loop.stop(reason));
-    }
+    const loops = new Set([...this.#sessions.values()].map((rec) => rec.loop));
+    const stops = [...loops].map((loop) => loop.stop(reason));
     await Promise.allSettled(stops);
   }
 
@@ -960,9 +1010,9 @@ export class DualTrackScheduler {
     );
     const delegatedFrames: LiveFrameSource = {
       latest: () => backgroundBinding.frames.latest(),
-      waitFresh: (afterTs, timeoutMs) =>
-        backgroundBinding.frames.waitFresh(afterTs, timeoutMs),
-      capture: () => backgroundBinding.frames.capture(),
+      waitFresh: (afterTs, timeoutMs, signal, accept) =>
+        backgroundBinding.frames.waitFresh(afterTs, timeoutMs, signal, accept),
+      capture: (signal) => backgroundBinding.frames.capture(signal),
     };
 
     let loop: LiveLoop;

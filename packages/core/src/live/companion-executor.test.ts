@@ -1,11 +1,17 @@
+import { openCommandKey } from "./open-target.js";
 import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import type {
   ComputerCommandsData,
+  ConfirmRequestData,
   MediaFrameMetaData,
   SessionLeaseData,
 } from "../protocol/types.js";
 import { CompanionExecutor } from "./companion-executor.js";
+import {
+  validateCompanionMessage,
+  validateHostMessage,
+} from "../protocol/codec.js";
 import { parseLiveCommand } from "./grammar.js";
 import type { LiveFrame } from "./types.js";
 
@@ -47,6 +53,703 @@ function makeFrame(seq = 1, ts = 1_000): LiveFrame {
     frontmostApp: "Calculator",
   };
 }
+
+it.each([false, true])(
+  "releases in the original drive mode, rejecting contradictory receipts (%s)",
+  async (contradiction) => {
+    let mode: "drive" | "dry-run" = "drive";
+    const sent: ComputerCommandsData[] = [];
+    const executor = new CompanionExecutor({
+      getMode: () => mode,
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const payload = data as ComputerCommandsData;
+            sent.push(payload);
+            const error =
+              contradiction && payload.cmds[0]!.line === "release all"
+                ? "release_unverified"
+                : undefined;
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                error,
+              }),
+            );
+          }
+          return true;
+        },
+      },
+    });
+    executor.onFrameMeta(makeFrameMeta());
+    executor.beginTask();
+    try {
+      expect(
+        (
+          await executor.execute(
+            parseLiveCommand("key_down shift")!,
+            makeFrame(),
+            new AbortController().signal,
+          )
+        ).ok,
+      ).toBe(true);
+      mode = "dry-run";
+      await executor.endTask();
+      expect(sent.map((s) => [s.mode, s.cmds[0]!.line])).toEqual([
+        ["drive", "hold shift"],
+        ["drive", "release all"],
+      ]);
+      expect(executor.hasUnverifiedRelease).toBe(contradiction);
+    } finally {
+      executor.dispose();
+    }
+  },
+);
+
+describe("open arrival evidence", () => {
+  const frame = {
+    ...makeFrameMeta(2, 1300),
+    capture_pid: 1234,
+    capture_window_id: 456,
+    capture_bundle_id: "com.apple.calculator",
+  };
+  const proof = {
+    open_verified: "app",
+    open_pid: "1234",
+    open_window_id: "456",
+    open: "com.apple.calculator",
+  };
+  it.each(['type "22"', "hold_key space 100", 'open_app "Calculator"'])(
+    "does not send %s if launch intent or its target changes before transport",
+    async (raw) => {
+      for (const at of ["permission", "send"]) {
+        const sent: string[] = [];
+        const executor = new CompanionExecutor({
+          transport: {
+            isClientConnected: true,
+            sendJson(type) {
+              sent.push(type);
+              return type !== "computer.commands";
+            },
+          },
+          getMode: () => "drive",
+          getSessionId: () => "open-barrier",
+          onBeforePhysicalInput: async () => {
+            if (at === "permission") change();
+            return { allowed: true };
+          },
+          onBeforeDispatch: () => {
+            if (at === "send") change();
+          },
+        });
+        const opened = {
+          commandId: "launch",
+          kind: "app" as const,
+          pid: 1234,
+          windowId: 456,
+          frameSeq: 2,
+        };
+        let changed = false;
+        function change() {
+          changed = true;
+          executor.onFrameMeta({
+            ...frame,
+            seq: 3,
+            capture_monotonic_ms: 1350,
+            capture_window_id: 457,
+          });
+        }
+        executor.onFrameMeta(frame);
+        executor.beginTask();
+        try {
+          const r = await executor.execute(
+            parseLiveCommand(raw)!,
+            makeFrame(2, 1300),
+            new AbortController().signal,
+            () => executor.isOpenCurrent(opened),
+          );
+          expect(changed).toBe(true);
+          expect.soft(sent).not.toContain("computer.commands");
+          expect(r).toMatchObject({
+            ok: false,
+            error: "open_not_observed",
+            notDispatched: true,
+          });
+          expect(executor.hasUnsettledInput("open-barrier")).toBe(false);
+          expect(executor.hasActiveHeldInput).toBe(false);
+        } finally {
+          await executor.endTask();
+          executor.dispose();
+        }
+      }
+    },
+  );
+  it.each(["display", "same app", "peek", "region"] as const)(
+    "tracks the original open across an intervening %s frame",
+    async (kind) => {
+      const executor = new CompanionExecutor({
+        transport: { isClientConnected: true, sendJson: () => true },
+      });
+      const opened = {
+        commandId: "open-1",
+        kind: "app" as const,
+        pid: 1234,
+        windowId: 456,
+        frameSeq: 2,
+      };
+      const initial = { ...frame, verification_cmd_id: opened.commandId };
+      try {
+        executor.onFrameMeta(initial);
+        executor.onFramePaired(initial);
+        executor.beginTask();
+        expect(executor.isOpenCurrent(opened)).toBe(true);
+        const auxiliary = kind === "peek" || kind === "region";
+        executor.onFrameMeta({
+          ...frame,
+          seq: 3,
+          frame_gen: 2,
+          capture_window_id: 457,
+          display_id: kind === "same app" ? 1 : 2,
+          ...(kind === "peek"
+            ? { peek_static: true }
+            : kind === "region"
+              ? { roi_native_1x: true }
+              : {}),
+        });
+        expect.soft(executor.isOpenCurrent(opened)).toBe(auxiliary);
+        await executor.endTask();
+        executor.beginTask();
+        executor.onFrameMeta({ ...frame, seq: 4 });
+        expect(executor.isOpenCurrent(opened)).toBe(auxiliary);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+  it("does not reuse a partial launch after the page or target window changes", () => {
+    const executor = new CompanionExecutor({
+      transport: { isClientConnected: true, sendJson: () => true },
+    });
+    const opened = {
+      commandId: "open-1",
+      pid: 1234,
+      windowId: 456,
+      frameSeq: 2,
+      kind: "app" as const,
+    };
+    const page = { ...opened, kind: "url" as const };
+    const verification = {
+      ...frame,
+      tile_budget_tier: "standard" as const,
+      verification_cmd_id: opened.commandId,
+    };
+    try {
+      executor.onFrameMeta(verification);
+      executor.onFramePaired(verification);
+      expect(executor.isOpenCurrent(opened)).toBe(true);
+      expect(executor.isOpenCurrent(page)).toBe(true);
+      const next = {
+        ...frame,
+        seq: 3,
+        capture_monotonic_ms: 1400,
+        verified_page_cmd_id: opened.commandId,
+      };
+      executor.onFrameMeta(next);
+      executor.onFramePaired(next);
+      expect(executor.isOpenCurrent(page)).toBe(true);
+      executor.onFrameMeta({ ...frame, seq: 4, capture_monotonic_ms: 1500 });
+      expect(executor.isOpenCurrent(page)).toBe(false);
+      expect(executor.isOpenCurrent(opened)).toBe(true);
+      executor.onFrameMeta({ ...next, seq: 5, capture_monotonic_ms: 1600 });
+      expect(executor.isOpenCurrent(page)).toBe(false);
+      executor.onFrameMeta({
+        ...frame,
+        seq: 6,
+        capture_monotonic_ms: 1700,
+        capture_window_id: 457,
+      });
+      expect(executor.isOpenCurrent(opened)).toBe(false);
+      executor.onDisconnected();
+      expect(executor.isOpenCurrent(opened)).toBe(false);
+    } finally {
+      executor.dispose();
+    }
+  });
+  it("accepts an open-only command id on a standard window capture without a luma comparison", () => {
+    const data = {
+      ...frame,
+      tile_budget_tier: "standard",
+      verification_cmd_id: "open-1",
+    };
+    const validate = (d: unknown) =>
+      validateCompanionMessage({
+        type: "media.frame.meta",
+        id: "1",
+        seq: 1,
+        ts: 1,
+        data: d,
+      });
+    expect(() => validate(data)).not.toThrow();
+    const continuation = { ...frame, verified_page_cmd_id: "open-1" };
+    expect(() => validate(continuation)).not.toThrow();
+    for (const bad of ["", 1, "x".repeat(257)]) {
+      expect(() =>
+        validate({ ...continuation, verified_page_cmd_id: bad }),
+      ).toThrow();
+    }
+    for (const field of [
+      "capture_window_id",
+      "capture_pid",
+      "capture_bundle_id",
+      "tile_budget_tier",
+    ]) {
+      expect(() => validate({ ...data, [field]: undefined })).toThrow();
+    }
+  });
+  it("normalizes all Windows Feishu aliases to one launch intent", () => {
+    const keys = ["飞书", "Feishu", "Lark"].map((name) =>
+      openCommandKey(parseLiveCommand(`open_app "${name}"`)!, "windows"),
+    );
+    expect(new Set(keys).size).toBe(1);
+  });
+  it("keeps exact launch evidence across a newer paired stream frame", async () => {
+    expect((await attempt({ overtake: true })).result.ok).toBe(true);
+    expect((await attempt({ overtake: true, pair: false })).result.ok).toBe(
+      false,
+    );
+    const result = await attempt({
+      overtake: true,
+      raw: 'open_url "https://example.com/"',
+      observed: { ...proof, open_verified: "url" },
+    });
+    expect(result.result.openProof?.frameSeq).toBe(2);
+  });
+  async function attempt({
+    meta = frame,
+    observed = proof,
+    raw = 'open_app "Calculator"',
+    direct = false,
+    code = "ok",
+    pair = true,
+    settled = 2,
+    windows = false,
+    ordinary = false,
+    overtake = false,
+  }: {
+    meta?: MediaFrameMetaData;
+    observed?: Record<string, string>;
+    raw?: string;
+    direct?: boolean;
+    code?: string;
+    pair?: boolean;
+    settled?: number | null;
+    windows?: boolean;
+    ordinary?: boolean;
+    overtake?: boolean;
+  } = {}) {
+    const sent: string[] = [];
+    const executor = new CompanionExecutor({
+      hasCapability: (name) => name === "open_verified_v1",
+      targetOs: windows ? "windows" : "macos",
+      getMode: () => "drive",
+      enableHostDirectOpen: direct,
+      postOpenFreshMetaTimeoutMs: 5,
+      receiptTimeoutMs: 50,
+      staleContextFreshMetaTimeoutMs: 5,
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const payload = data as ComputerCommandsData;
+            sent.push(payload.cmds[0]!.line);
+            queueMicrotask(() => {
+              const verification: MediaFrameMetaData = {
+                tile_budget_tier: "standard",
+                ...(!ordinary ? { verification_cmd_id: payload.cmd_id } : {}),
+                ...meta,
+              };
+              executor.onFrameMeta(verification);
+              if (pair) executor.onFramePaired(verification);
+              if (overtake) {
+                const next = {
+                  ...meta,
+                  seq: 3,
+                  capture_monotonic_ms: 1400,
+                  verified_page_cmd_id: payload.cmd_id,
+                };
+                executor.onFrameMeta(next);
+                executor.onFramePaired(next);
+              }
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: code === "ok",
+                status: code === "ok" ? "succeeded" : "error",
+                observed,
+                error: code === "ok" ? undefined : code,
+                ...(settled !== null
+                  ? { post_state: { settled_frame_seq: settled } }
+                  : {}),
+              });
+            });
+          }
+          return true;
+        },
+      },
+    });
+    executor.onFrameMeta({
+      ...makeFrameMeta(),
+      frontmost_bundle_id: "com.apple.Notes",
+      frontmost_app: "Notes",
+    });
+    executor.beginTask();
+    try {
+      const result = await executor.execute(
+        parseLiveCommand(raw)!,
+        makeFrame(),
+        new AbortController().signal,
+      );
+      return { sent, result };
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  }
+  it.each([
+    { ordinary: true },
+    { meta: { ...frame, verification_cmd_id: "other" } },
+    { meta: { ...frame, seq: 3 } },
+    { pair: false },
+    { settled: null },
+    { settled: 1 },
+    { settled: 3 },
+    { observed: {} },
+    { meta: { ...frame, seq: 1 } },
+    { meta: { ...frame, capture_window_id: 999 } },
+    { meta: { ...frame, capture_pid: 444 } },
+    { meta: { ...frame, frontmost_bundle_id: "com.apple.Notes" } },
+    { observed: { ...proof, open: "com.apple.Notes" } },
+    { observed: { ...proof, open_verified: "url" } },
+    { meta: { ...frame, secure_input: true } },
+    { code: "stale_context" },
+    { code: "stale_lease_epoch" },
+  ])("refuses mismatched, stale or unknown open evidence %o", async (opts) => {
+    const { sent, result } = await attempt(opts);
+    expect(sent).toHaveLength(1);
+    expect(result.ok).toBe(false);
+  });
+  it("accepts a matching native proof and newer frame for an app alias", async () => {
+    const { result } = await attempt({ raw: 'open_app "计算器"' });
+    expect(result).toMatchObject({
+      ok: true,
+      openProof: { kind: "app", pid: 1234, windowId: 456, frameSeq: 2 },
+    });
+  });
+  it.each([
+    [true, "https://example.org"],
+    [false, "https://example.org"],
+    [true, "C:/Temp/WinApp.exe"],
+    [true, "Folder/subdir"],
+  ] as const)(
+    "refuses a URL or Windows path in an app command before dispatch (%s, %s)",
+    async (windows, target) => {
+      const { sent, result } = await attempt({
+        raw: 'open_app "' + target + '"',
+        windows,
+      });
+      expect(sent).toHaveLength(0);
+      expect(result.ok).toBe(false);
+    },
+  );
+  it("accepts a verified Windows application frame on the same window", async () => {
+    const id = "ApplicationFrameHost.exe";
+    const { result } = await attempt({
+      raw: 'open_app "calc.exe"',
+      windows: true,
+      observed: { ...proof, open: id },
+      meta: { ...frame, frontmost_bundle_id: id, capture_bundle_id: id },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      openProof: { kind: "app", pid: 1234, windowId: 456, frameSeq: 2 },
+    });
+  });
+  it("requires local page verification for a URL, even with a new browser frame", async () => {
+    const browser = {
+      ...frame,
+      frontmost_app: "Safari",
+      frontmost_bundle_id: "com.apple.Safari",
+      capture_bundle_id: "com.apple.Safari",
+    };
+    const raw = 'open_url "https://example.com/A?x=B#one"';
+    const bad = await attempt({ raw, meta: browser, observed: {} });
+    expect(bad.result).toMatchObject({ ok: false, error: "effect_unknown" });
+    const good = await attempt({
+      raw,
+      meta: browser,
+      observed: { ...proof, open_verified: "url", open: "com.apple.Safari" },
+    });
+    expect(good.result).toMatchObject({ ok: true, openProof: { kind: "url" } });
+    expect(JSON.stringify(good.result.openProof)).not.toContain("example.com");
+  });
+});
+
+describe("background input confinement", () => {
+  it.each(["on request", "after send"])(
+    "closes a pending confirmation exactly once on abort %s",
+    async (when) => {
+      const ctrl = new AbortController();
+      const events: string[] = [];
+      const resolved = vi.fn();
+      const executor = new CompanionExecutor({
+        supportsCompanionConfirm: () => true,
+        getMode: () => "drive",
+        onConfirmRequested: () => {
+          if (when === "on request") ctrl.abort();
+        },
+        onConfirmResolved: resolved,
+        transport: {
+          isClientConnected: true,
+          sendJson(type) {
+            events.push(type);
+            if (type === "confirm.request") {
+              ctrl.abort();
+              queueMicrotask(() => {
+                void executor.endTask();
+              });
+            }
+            return true;
+          },
+        },
+      });
+      vi.spyOn(executor, "assessCommandSafetySync").mockReturnValue({
+        rule: "rule3_always_confirm",
+        outcome: "confirm",
+        risk: 0.7,
+        reason: "test",
+      });
+      executor.onFrameMeta(makeFrameMeta());
+      executor.beginTask();
+      try {
+        expect(
+          await executor.execute(
+            parseLiveCommand("press right")!,
+            makeFrame(),
+            ctrl.signal,
+          ),
+        ).toMatchObject({ ok: false });
+        expect(events.filter((e) => e === "confirm.request")).toHaveLength(
+          when === "on request" ? 0 : 1,
+        );
+        expect(events).not.toContain("computer.commands");
+        expect(resolved).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ approved: false, source: "cancel" }),
+        );
+        expect(executor.hasPendingConfirmation).toBe(false);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+  const observed = {
+    ...makeFrameMeta(),
+    capture_pid: 1111,
+    capture_bundle_id: "com.apple.Notes",
+    capture_window_id: 812,
+    frontmost_bundle_id: "com.apple.TextEdit",
+    frontmost_app: "TextEdit",
+  };
+  const expected = {
+    mode: "background",
+    target_bundle_id: "com.apple.Notes",
+    input_capture_pid: 1111,
+    input_capture_window_id: 812,
+    frame_seq: 1,
+    frame_gen: 1,
+    display_id: 1,
+    lease_epoch: expect.any(Number),
+  };
+  function session({
+    meta = observed,
+    capable = true,
+    confirm = false,
+    change,
+    code = "ok",
+    windows = false,
+  }: {
+    meta?: MediaFrameMetaData;
+    capable?: boolean;
+    confirm?: boolean;
+    change?: Partial<MediaFrameMetaData>;
+    code?: string;
+    windows?: boolean;
+  } = {}) {
+    const sent: ComputerCommandsData[] = [];
+    const confirmations: ConfirmRequestData[] = [];
+    const executor = new CompanionExecutor({
+      getMode: () => "background",
+      targetOs: windows ? "windows" : "macos",
+      hasCapability: () => capable,
+      supportsCompanionConfirm: () => true,
+      staleContextFreshMetaTimeoutMs: 5,
+      receiptTimeoutMs: 100,
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const payload = data as ComputerCommandsData;
+            sent.push(payload);
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: code === "ok",
+                status: code === "ok" ? "succeeded" : "error",
+                error: code === "ok" ? undefined : code,
+              }),
+            );
+          }
+          if (type === "confirm.request") {
+            const req = data as ConfirmRequestData;
+            confirmations.push(req);
+            queueMicrotask(() => {
+              if (change)
+                executor.onFrameMeta({ ...observed, seq: 2, ...change });
+              executor.onConfirmResponse({
+                ...req,
+                source: "tab",
+                approved: true,
+              });
+            });
+          }
+          return true;
+        },
+      },
+    });
+    if (confirm)
+      vi.spyOn(executor, "assessCommandSafetySync").mockReturnValue({
+        rule: "rule3_always_confirm",
+        outcome: "confirm",
+        risk: 0.7,
+        reason: "test_confirmation",
+      });
+    executor.onFrameMeta(meta);
+    executor.beginTask();
+    const dispatch = async (raw = 'type "demo"', frame = makeFrame()) => {
+      try {
+        return await executor.execute(
+          parseLiveCommand(raw)!,
+          frame,
+          new AbortController().signal,
+        );
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    };
+    return { sent, confirmations, dispatch, executor };
+  }
+  it.each(['type "demo"', "press right", "click 220 200"])(
+    "uses the captured PID and window instead of frontmost for %s",
+    async (raw) => {
+      const { dispatch, sent } = session();
+      expect(await dispatch(raw)).toMatchObject({ ok: true });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject(expected);
+    },
+  );
+  it("uses one binding across confirmation, a newer frame and dispatch", async () => {
+    const { dispatch, sent, confirmations } = session({
+      confirm: true,
+      change: {},
+    });
+    expect(await dispatch()).toMatchObject({ ok: true });
+    expect(confirmations[0]).toMatchObject(expected);
+    const grant = confirmations[0]!;
+    expect(sent[0]).toMatchObject({
+      ...expected,
+      cmd_id: grant.cmd_id,
+      check_id: grant.check_id,
+      lease_epoch: grant.lease_epoch,
+    });
+    for (const [type, payload] of [
+      ["confirm.request", grant],
+      ["computer.commands", sent[0]!],
+    ] as const) {
+      const envelope = { type, id: "1", seq: 1, ts: 1, data: payload };
+      expect(() => validateHostMessage(envelope)).not.toThrow();
+      for (const field of [
+        "input_capture_window_id",
+        "input_capture_pid",
+        "lease_epoch",
+        "display_id",
+        "target_bundle_id",
+        "frame_seq",
+        "frame_gen",
+      ]) {
+        expect(() =>
+          validateHostMessage({
+            ...envelope,
+            data: { ...payload, [field]: undefined },
+          }),
+        ).toThrow();
+      }
+    }
+  });
+  it.each([
+    { display_id: 2 },
+    { capture_pid: 1122 },
+    { capture_window_id: 813 },
+    { capture_bundle_id: "com.apple.TextEdit" },
+    { frame_gen: 2 },
+    { secure_input: true },
+  ])("invalidates confirmation on %o", async (change) => {
+    const { dispatch, sent } = session({ confirm: true, change });
+    expect(await dispatch()).toMatchObject({ ok: false });
+    expect(sent).toEqual([]);
+  });
+  it.each([
+    { capable: false },
+    { windows: true },
+    { meta: { ...observed, capture_pid: undefined } },
+    { meta: { ...observed, capture_window_id: undefined } },
+    { meta: { ...observed, capture_bundle_id: "" } },
+    { meta: { ...observed, capture_bundle_id: "com.apple.keychainaccess" } },
+  ])("blocks missing, protected or unsupported targets %o", async (opts) => {
+    const { dispatch, sent } = session(opts);
+    expect(await dispatch()).toMatchObject({ ok: false });
+    expect(sent).toEqual([]);
+  });
+  it.each(["stale_context", "stale_lease_epoch", "stale_display_frame"])(
+    "never rebinds a rejected %s action",
+    async (code) => {
+      const { dispatch, sent } = session({ code });
+      expect(await dispatch()).toMatchObject({ ok: false });
+      expect(sent).toHaveLength(1);
+    },
+  );
+  it.each([
+    "hold_key a 300",
+    'open_app "Notes"',
+    "press cmd+v",
+    "mouse_down 220 200",
+    "mouse_up 220 200",
+  ])("does not downgrade %s to foreground input", async (raw) => {
+    const { dispatch, sent } = session();
+    expect(await dispatch(raw)).toMatchObject({ ok: false });
+    expect(sent).toHaveLength(0);
+  });
+  it("does not bind the same captured frame after a window change and return", async () => {
+    const { dispatch, executor, sent } = session();
+    executor.onFrameMeta({ ...observed, seq: 2, capture_window_id: 813 });
+    executor.onFrameMeta({ ...observed, seq: 3 });
+    expect(await dispatch()).toMatchObject({ ok: false });
+    expect(sent).toEqual([]);
+  });
+});
 
 describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spec §21.1)", () => {
   it.each([

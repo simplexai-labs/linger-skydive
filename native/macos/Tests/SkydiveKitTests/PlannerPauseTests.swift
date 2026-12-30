@@ -5,6 +5,24 @@ import XCTest
 final class PlannerPauseTests: XCTestCase {
     typealias Snapshot = CapsuleStateTransitionDebouncer.Snapshot
 
+    func testStrictTurnCancelReportsLateHoldAndReleaseFailureBeforeIdle() {
+        var allowed = false
+        var releases = 0
+        let tracker = ModifierTracker(releasePermission: { allowed }) { event, pid in
+            XCTAssertEqual(pid, 90001)
+            XCTAssertEqual(event.type, .keyUp)
+            releases += 1
+        }
+        tracker.markKeyDown("d", code: 2, targetPID: 90001)
+        XCTAssertFalse(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+        XCTAssertEqual(tracker.snapshotHeld(), ["key:d"])
+        XCTAssertEqual(releases, 0)
+        allowed = true
+        XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+        XCTAssertEqual(releases, 1)
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
     func testTerminalPauseEndsDriveAndRestoresSubmissionWhileKeepingInputMethodProtection() {
         for reason in ["stagnant_ui_loop", "action_mode_required"] {
             let status = Snapshot(state: .paused, label: "Take over or try another action.", detail: reason)

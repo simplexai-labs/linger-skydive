@@ -112,6 +112,16 @@ struct VoicePrivacy {
         return .grant
     }
 
+    /// Permission to prepare a mask is not permission to publish a frame.
+    /// The ordinary frame still has to pass observe before input or audio can resume.
+    func allowsRedaction(_ use: ScreenCaptureManager.RedactionUse) -> Bool {
+        if awaitingUnlock { return false }
+        if case .secondary = use { return false }
+        guard let blockedAt else { return true }
+        guard case .ordinary(let sample) = use else { return false }
+        return sample.isFinite && sample > blockedAt
+    }
+
     mutating func observe(_ meta: [String: JSONValue]) {
         guard !awaitingUnlock, let blockedAt, let time = meta["capture_monotonic_ms"]?.doubleValue,
               time > blockedAt, meta["secure_input"]?.boolValue != true,

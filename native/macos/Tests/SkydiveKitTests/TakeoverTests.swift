@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import XCTest
 @testable import SkydiveKit
 
@@ -158,6 +159,153 @@ final class TakeoverTests: XCTestCase {
         frame["capture_monotonic_ms"] = .double(281)
         gate.stamp(&frame, tracker: tracker)
         XCTAssertEqual(frame["resume_ready"], .bool(true))
+    }
+
+    func testNativeEscapeStopsWorkInLauncherMenuWithoutStealingMenuKeys() throws {
+        final class Recorder: @unchecked Sendable {
+            var interrupted = 0
+            var killed = 0
+        }
+        for activeTap in [true, false] {
+            for task in [true, false] {
+                let events = Recorder()
+                let tap = UserInputTap(secureInputChecker: { false })
+                tap.escapeContextProvider = { (engaged: true, taskActive: task) }
+                tap.setTTSSpeaking(!task)
+                tap.setComposerCapturingText(true)
+                tap.setMenuActive(true)
+                tap.onSingleEscape = { events.interrupted += 1 }
+                tap.onEscapeKillswitch = { events.killed += 1 }
+                tap.onIdleEscape = { XCTFail("menu owns the Escape") }
+                tap.onComposerEscape = { XCTFail("menu owns the Escape") }
+                func escape(at time: UInt64, down: Bool = true, repeatKey: Bool = false) throws {
+                    let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down))
+                    event.flags = []
+                    event.timestamp = time
+                    event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+                    XCTAssertNotNil(tap.handlePhysicalInput(type: down ? .keyDown : .keyUp, event: event, activeTap: activeTap))
+                }
+                try escape(at: 10_000_000_000)
+                XCTAssertEqual(events.interrupted, 1)
+                tap.handleNativeEditorEscape(at: 10, playing: !task)
+                try escape(at: 10_050_000_000, repeatKey: true)
+                try escape(at: 10_100_000_000, down: false)
+                XCTAssertEqual(events.killed, 0)
+                try escape(at: 10_300_000_000)
+                // Both callbacks can still see the task active before stop
+                // propagation. The same second key must not start a new pair.
+                tap.handleNativeEditorEscape(at: 10.3, playing: !task)
+                XCTAssertEqual(events.interrupted, 1)
+                XCTAssertEqual(events.killed, 1)
+                XCTAssertTrue(tap.menuActive)
+            }
+        }
+    }
+
+    func testNativeEscapeInAnIdleMenuDoesNotInterruptOrDismissTheLauncher() throws {
+        let tap = UserInputTap(secureInputChecker: { false })
+        tap.setMenuActive(true)
+        tap.escapeContextProvider = { (engaged: true, taskActive: false) }
+        tap.onSingleEscape = { XCTFail("idle stop") }
+        tap.onEscapeKillswitch = { XCTFail("single Escape") }
+        tap.onIdleEscape = { XCTFail("menu owns the Escape") }
+        tap.onComposerEscape = { XCTFail("menu owns the Escape") }
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        event.flags = []
+        event.timestamp = 10_000_000_000
+        XCTAssertNotNil(tap.handlePhysicalInput(type: .keyDown, event: event, activeTap: true))
+        XCTAssertTrue(tap.menuActive)
+    }
+
+    func testNativeEscapeClosingMenuOnlyAcceptsAFreshPhysicalPress() throws {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        event.flags = []
+        event.timestamp = 10_000_000_000
+        func escape() -> TimeInterval? {
+            ComposerMenu.escapeClosingMenu(event, openedAt: .init(uptimeNanoseconds: 9_000_000_000))
+        }
+        XCTAssertEqual(escape(), 10)
+        XCTAssertNil(ComposerMenu.escapeClosingMenu(event, openedAt: .init(uptimeNanoseconds: 11_000_000_000)))
+        event.flags = [.maskCommand, .maskAlternate]
+        XCTAssertNil(escape())
+        event.flags = []
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        XCTAssertNil(escape())
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        event.setIntegerValueField(.keyboardEventKeycode, value: 48)
+        XCTAssertNil(escape())
+        event.setIntegerValueField(.keyboardEventKeycode, value: 53)
+        event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
+        XCTAssertNil(escape())
+        event.setIntegerValueField(.eventSourceUserData, value: 0)
+        event.type = .keyUp
+        XCTAssertNil(escape())
+    }
+
+    func testNativeEscapeDuringMenuTrackingOnlyForwardsEachDownOnce() throws {
+        let owner = ComposerMenu()
+        var times: [TimeInterval] = []
+        owner.onEscape = { times.append($0) }
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        event.flags = []
+        event.timestamp = 1
+        owner.menuWillOpen(owner.menu)
+        owner.forwardMenuEscape(event)
+        XCTAssertTrue(times.isEmpty)
+        let now = DispatchTime.now().uptimeNanoseconds
+        event.timestamp = now
+        owner.forwardMenuEscape(event)
+        owner.forwardMenuEscape(event)
+        event.type = .keyUp
+        event.timestamp = now + 20_000_000
+        owner.forwardMenuEscape(event)
+        XCTAssertEqual(times, [TimeInterval(now) / 1_000_000_000])
+        event.type = .keyDown
+        event.timestamp = now + 150_000_000
+        owner.forwardMenuEscape(event)
+        owner.menuDidClose(owner.menu)
+        event.timestamp = now + 200_000_000
+        owner.forwardMenuEscape(event)
+        XCTAssertEqual(times.count, 2)
+    }
+
+    func testNativeEscapeFromMenuWithNoGlobalTapStopsOnlyActiveWorkOrSpeech() {
+        final class Recorder: @unchecked Sendable { var interrupted = 0 }
+        for task in [false, true] {
+            let events = Recorder()
+            let tap = UserInputTap(secureInputChecker: { false })
+            tap.setMenuActive(true)
+            tap.escapeContextProvider = { (engaged: true, taskActive: task) }
+            tap.onSingleEscape = { events.interrupted += 1 }
+            tap.onEscapeKillswitch = { XCTFail("duplicate interrupt") }
+            tap.handleNativeEditorEscape(at: 10, playing: false)
+            XCTAssertEqual(events.interrupted, task ? 1 : 0)
+            tap.handleNativeEditorEscape(at: 11, playing: true)
+            tap.handleNativeEditorEscape(at: 11, playing: true)
+            XCTAssertEqual(events.interrupted, task ? 2 : 1)
+        }
+    }
+
+    func testNativeEscapeAndGlobalTapCannotCountTheSamePressTwice() throws {
+        final class Recorder: @unchecked Sendable { var interrupted = 0; var killed = 0 }
+        for editorFirst in [true, false] {
+            let events = Recorder()
+            let tap = UserInputTap(secureInputChecker: { false })
+            tap.setNativeEditorFocused(true)
+            tap.escapeContextProvider = { (engaged: true, taskActive: true) }
+            tap.onSingleEscape = { events.interrupted += 1 }
+            tap.onEscapeKillswitch = { events.killed += 1 }
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+            event.timestamp = 10_000_000_000
+            event.flags = []
+            if editorFirst { tap.handleNativeEditorEscape(at: 10, playing: false) }
+            XCTAssertNotNil(tap.handlePhysicalInput(type: .keyDown, event: event, activeTap: false))
+            if !editorFirst { tap.handleNativeEditorEscape(at: 10, playing: false) }
+            XCTAssertEqual(events.interrupted, 1)
+            XCTAssertEqual(events.killed, 0)
+        }
+        _ = ComposerEditor.key(53, flags: [], marked: true, repeated: true) { XCTFail("held Escape") }
+        _ = ComposerEditor.key(53, flags: [.command, .option], marked: false, repeated: false) { XCTFail("system shortcut") }
     }
 
     func testNativeEscapeBelongsToTextInputButDoubleEscapeStillStops() throws {

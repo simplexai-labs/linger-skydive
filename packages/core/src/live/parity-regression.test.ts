@@ -281,8 +281,10 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       "guide",
     ]);
 
-    // External background mode write normalizes to drive.
+    // Hidden modes stay out of the toggle without authorizing foreground writes.
     host.updateSetting("mode", "background");
+    expect(host.getSettingsState().mode).toBe("background");
+    host.updateSetting("mode", "drive");
     expect(host.getSettingsState().mode).toBe("drive");
 
     // Run 1 turn in Drive mode.
@@ -454,6 +456,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           return true;
         },
       },
+      targetOs: "macos",
+      postOpenFreshMetaTimeoutMs: 2,
       enableHostDirectOpen: false,
     });
 
@@ -468,12 +472,11 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       new AbortController().signal,
     );
 
-    expect(res.ok).toBe(true);
+    // A valid alias alone is no proof of activation.
+    expect(res).toMatchObject({ ok: false, error: "effect_unknown" });
     const cmdPayload = sent.find((m) => m.type === "computer.commands")
       ?.data as { cmds: Array<{ verb: string; args: string[] }> };
-    if (process.platform === "darwin") {
-      expect(cmdPayload.cmds[0]?.args[0]).toBe("Calculator");
-    }
+    expect(cmdPayload.cmds[0]?.args[0]).toBe("Calculator");
     executor.dispose();
   });
 
@@ -2817,9 +2820,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     }) => {
       const dx = opts?.shiftX ?? 0;
       const widProp =
-        opts?.windowId === null
-          ? {}
-          : { window_id: opts?.windowId ?? 4100 };
+        opts?.windowId === null ? {} : { window_id: opts?.windowId ?? 4100 };
       return [
         {
           n: 1,
@@ -3023,7 +3024,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
             publishSnapshot(
               "com.apple.calculator",
               551,
-              makeKeypadElements(clickNum === 1 ? { inDialog: true } : undefined),
+              makeKeypadElements(
+                clickNum === 1 ? { inDialog: true } : undefined,
+              ),
             );
           }, 50);
         } else if (scenario === "stale_ax_timeout") {
@@ -3402,11 +3405,41 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     // Push 190 640x352 frames (~97K heuristic at 512/img, ~47K actual on Qwen4 32x32 merge).
     for (let i = 0; i < 38; i += 1) {
       ledger.appendUser(`Step ${String(i)}`, [
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 1, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 2, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 3, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 4, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 5, ts: i, width: 640, height: 352 },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 1,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 2,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 3,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 4,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 5,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
       ]);
       ledger.appendAssistant("wait 100");
     }
@@ -3421,11 +3454,41 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     // Adding 40 more 640x352 frames pushes heuristic > 118K (>0.90*124.9K) but calibrated < 70K.
     for (let i = 38; i < 46; i += 1) {
       ledger.appendUser(`Step ${String(i)}`, [
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 1, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 2, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 3, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 4, ts: i, width: 640, height: 352 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 5 + 5, ts: i, width: 640, height: 352 },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 1,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 2,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 3,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 4,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 5 + 5,
+          ts: i,
+          width: 640,
+          height: 352,
+        },
       ]);
       ledger.appendAssistant("wait 100");
     }
@@ -3460,16 +3523,38 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     });
     for (let i = 0; i < 40; i += 1) {
       downLedger.appendUser(`D${String(i)}`, [
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 1, ts: i, width: 1280, height: 720 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 2, ts: i, width: 1280, height: 720 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 3, ts: i, width: 1280, height: 720 },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 1,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 2,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 3,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
       ]);
       downLedger.appendAssistant("wait 100");
     }
     const downEst = downLedger.estimateTokens();
     const downActual = Math.ceil(0.92 * downLedger.inputBudget);
     const downScale = downActual / downEst;
-    downLedger.recordPromptCalibration(downEst, downLedger.prefixEpoch, downActual);
+    downLedger.recordPromptCalibration(
+      downEst,
+      downLedger.prefixEpoch,
+      downActual,
+    );
     expect(downLedger.evictIfNeeded()).toBe(true);
     // Remaining heuristic tokens * downScale should land near 0.5 * inputBudget (not ~0.25x).
     expect(downLedger.estimateTokens() * downScale).toBeGreaterThan(
@@ -3489,7 +3574,13 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     });
     for (let i = 0; i < 30; i += 1) {
       upLedger.appendUser(`U${String(i)}`, [
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i + 1, ts: i, width: 1280, height: 720 },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i + 1,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
       ]);
       upLedger.appendAssistant("wait 100");
     }
@@ -3514,23 +3605,49 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     });
     for (let i = 0; i < 22; i += 1) {
       aotLedger.appendUser(`A${String(i)}`, [
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 1, ts: i, width: 1280, height: 720 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 2, ts: i, width: 1280, height: 720 },
-        { dataUrl: "data:image/jpeg;base64,AA==", seq: i * 3 + 3, ts: i, width: 1280, height: 720 },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 1,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 2,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
+        {
+          dataUrl: "data:image/jpeg;base64,AA==",
+          seq: i * 3 + 3,
+          ts: i,
+          width: 1280,
+          height: 720,
+        },
       ]);
       aotLedger.appendAssistant("wait 100");
     }
-    expect(aotLedger.estimateTokens()).toBeGreaterThan(0.75 * aotLedger.inputBudget);
+    expect(aotLedger.estimateTokens()).toBeGreaterThan(
+      0.75 * aotLedger.inputBudget,
+    );
     aotLedger.recordPromptCalibration(
       aotLedger.estimateTokens(),
       aotLedger.prefixEpoch,
       Math.floor(0.37 * aotLedger.inputBudget),
     );
-    const aotRes = await aotLedger.compactOlderFramesAot({ minWatermarkRatio: 0.75 });
+    const aotRes = await aotLedger.compactOlderFramesAot({
+      minWatermarkRatio: 0.75,
+    });
     expect(aotRes.compactedImages).toBe(0);
 
     // Conservative upward calibration triggers eviction early before server overflow.
-    ledger.recordPromptCalibration(curEst, epoch, Math.ceil(0.92 * ledger.inputBudget));
+    ledger.recordPromptCalibration(
+      curEst,
+      epoch,
+      Math.ceil(0.92 * ledger.inputBudget),
+    );
     expect(ledger.evictIfNeeded()).toBe(true);
     expect(ledger.hasPromptCalibration).toBe(false);
     expect(ledger.prefixEpoch).toBeGreaterThan(epoch);
@@ -3633,8 +3750,20 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     const { LiveHistory } = await import("./history.js");
     const slowLedger = new LiveLedger({ systemPrompt: "sys" });
     slowLedger.appendUser("S", [
-      { dataUrl: "data:image/jpeg;base64,AA==", seq: 1, ts: 1, width: 1280, height: 720 },
-      { dataUrl: "data:image/jpeg;base64,AA==", seq: 2, ts: 2, width: 1280, height: 720 },
+      {
+        dataUrl: "data:image/jpeg;base64,AA==",
+        seq: 1,
+        ts: 1,
+        width: 1280,
+        height: 720,
+      },
+      {
+        dataUrl: "data:image/jpeg;base64,AA==",
+        seq: 2,
+        ts: 2,
+        width: 1280,
+        height: 720,
+      },
     ]);
     let slowAttempts = 0;
     const sg = new SlowGear({

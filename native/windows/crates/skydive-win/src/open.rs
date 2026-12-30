@@ -1,5 +1,5 @@
 //! Resolve display names through `FOLDERID_AppsFolder` and verified OS Start Menu
-//! `.lnk` directories using deterministic bilingual fuzzy matching (`app_match`).
+//! `.lnk` directories using unique bilingual name matching (`app_match`).
 //! Never interpret an argument as a command line, arbitrary executable path, or shell script.
 use crate::{
     app_match::{
@@ -7,8 +7,11 @@ use crate::{
         validate_shortcut_target_and_args, AppCandidate, SystemApp,
     },
     hooks::Hooks,
+    open_check::{wait_for_activation, ExpectedApp, ForegroundSample, VerifiedLaunch},
+    startup,
+    uia::Automation,
 };
-use skydive_proto::{Cancel, Result};
+use skydive_proto::{Cancel, OpenEvidence, OpenKind, Result};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -26,18 +29,17 @@ use windows::{
         UI::{
             Shell::*,
             WindowsAndMessaging::{
-                AllowSetForegroundWindow, GetForegroundWindow, IsWindowVisible, ASFW_ANY,
-                SW_SHOWNORMAL,
+                AllowSetForegroundWindow, FindWindowExW, GetClassNameW, GetForegroundWindow,
+                IsWindowVisible, ASFW_ANY, SW_SHOWNORMAL,
             },
         },
     },
 };
 
-#[derive(Debug)]
 pub enum Destination {
-    Web(Url),
+    Web(String),
     Application(String),
-    Shortcut(PathBuf),
+    Shortcut { link: PathBuf, executable: String },
     System(SystemApp),
 }
 
@@ -227,7 +229,7 @@ fn system_exe_path(exe: &str, windows_dir: bool) -> Result<String> {
 /// Inspects a Start Menu `.lnk` file through `IShellLinkW` + `IPersistFile::Load`
 /// before launching, rejecting UNC paths, blocked shells/scripts, protected apps,
 /// or suspicious command-line arguments.
-unsafe fn inspect_shortcut_target(lnk_path: &Path) -> Result<()> {
+unsafe fn inspect_shortcut_target(lnk_path: &Path) -> Result<String> {
     let Some(path_str) = lnk_path.to_str() else {
         return Err("invalid_application");
     };
@@ -236,9 +238,9 @@ unsafe fn inspect_shortcut_target(lnk_path: &Path) -> Result<()> {
     let wide_path: Vec<u16> = clean_path.encode_utf16().chain([0]).collect();
 
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    let check = (|| -> Result<()> {
-        let link: IShellLinkW =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|_| "invalid_application")?;
+    let check = (|| -> Result<String> {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|_| "invalid_application")?;
         let persist: IPersistFile = link.cast().map_err(|_| "invalid_application")?;
         persist
             .Load(PCWSTR(wide_path.as_ptr()), STGM_READ)
@@ -261,7 +263,8 @@ unsafe fn inspect_shortcut_target(lnk_path: &Path) -> Result<()> {
             .unwrap_or(args_buf.len());
         let args = String::from_utf16_lossy(&args_buf[..args_len]);
 
-        validate_shortcut_target_and_args(&target, &args)
+        validate_shortcut_target_and_args(&target, &args)?;
+        Ok(target)
     })();
     if com.is_ok() {
         CoUninitialize();
@@ -316,29 +319,31 @@ fn resolve_installed(query: &str) -> Result<Destination> {
     unsafe {
         collect_apps_folder_candidates(&mut candidates, started);
     }
+    match select_best_app_candidate(query, &candidates) {
+        Ok(best) => return Ok(Destination::Application(best.launch_id.clone())),
+        Err("application_not_found") => candidates.clear(),
+        Err(reason) => return Err(reason),
+    }
     let roots = start_menu_roots();
     for root in &roots {
         scan_lnk_dir(root, 0, &mut candidates, 3072);
     }
     let best = select_best_app_candidate(query, &candidates)?;
-    if best.is_apps_folder {
-        Ok(Destination::Application(best.launch_id.clone()))
-    } else {
-        let lnk = PathBuf::from(&best.launch_id);
-        let canon = lnk.canonicalize().map_err(|_| "application_not_found")?;
-        if !roots.iter().any(|root| canon.starts_with(root))
-            || !canon
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-        {
-            return Err("invalid_application");
-        }
-        unsafe {
-            inspect_shortcut_target(&canon)?;
-        }
-        Ok(Destination::Shortcut(canon))
+    let lnk = PathBuf::from(&best.launch_id);
+    let canon = lnk.canonicalize().map_err(|_| "application_not_found")?;
+    if !roots.iter().any(|root| canon.starts_with(root))
+        || !canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return Err("invalid_application");
     }
+    let executable = unsafe { inspect_shortcut_target(&canon)? };
+    Ok(Destination::Shortcut {
+        link: canon,
+        executable,
+    })
 }
 
 impl Destination {
@@ -347,7 +352,9 @@ impl Destination {
             return Err("invalid_target");
         }
         if text.contains(':') {
-            return web(text).map(Self::Web);
+            // Url::as_str() would drop an explicit default port and rewrite paths.
+            web(text)?;
+            return Ok(Self::Web(text.to_owned()));
         }
         validate_application_query(text)?;
         if let Some(sys) = resolve_system_app(text) {
@@ -364,31 +371,50 @@ impl Destination {
         resolve_installed(text)
     }
 
-    pub fn launch(&self, cancel: &Cancel, hooks: &Hooks) -> Result<()> {
-        unsafe {
-            let prev_fg = GetForegroundWindow();
-            // Grant foreground activation permission only for `ShellExecuteW` branches so
-            // Windows 11 MSIX/Win32 targets launched while our topmost capsule holds focus
-            // open in front rather than flashing behind existing windows.
+    pub fn launch(
+        self,
+        cancel: &Cancel,
+        hooks: &Hooks,
+        automation: &Automation,
+        deadline: Instant,
+    ) -> Result<VerifiedLaunch> {
+        let check = || {
+            cancel.check()?;
+            hooks.check()
+        };
+        let before_dispatch = || {
+            check()?;
+            if Instant::now() >= deadline {
+                return Err("open_timeout");
+            }
+            Ok(())
+        };
+        let (expected, page) = unsafe {
             match self {
+                Self::Application(id) => {
+                    let target: Vec<u16> = id.encode_utf16().chain([0]).collect();
+                    let manager: IApplicationActivationManager =
+                        CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                            .map_err(|_| "activation_unavailable")?;
+                    before_dispatch()?;
+                    let pid = manager
+                        .ActivateApplication(PCWSTR(target.as_ptr()), None, AO_NONE)
+                        .map_err(|_| "open_failed")?;
+                    (ExpectedApp::Activated(pid), None)
+                }
                 Self::Web(url) => {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
-                    let status = ShellExecuteW(
-                        None,
-                        w!("open"),
-                        PCWSTR(target.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                    if status.0 as usize <= 32 {
-                        return Err("open_failed");
-                    }
+                    let browser = registered_browser(&url);
+                    shell_open(&url, before_dispatch)?;
+                    let path = browser.ok_or("effect_unknown")?;
+                    (ExpectedApp::Executable(path), Some(url))
+                }
+                Self::Shortcut { link, executable } => {
+                    let path = link.to_str().ok_or("invalid_application")?;
+                    shell_open(path.strip_prefix(r"\\?\").unwrap_or(path), before_dispatch)?;
+                    (ExpectedApp::Executable(executable), None)
                 }
                 Self::System(app) => {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let target_str = match app {
+                    let command = match app {
                         SystemApp::Notepad => system_exe_path("notepad.exe", false)?,
                         SystemApp::Calculator => system_exe_path("calc.exe", false)?,
                         SystemApp::Paint => system_exe_path("mspaint.exe", false)?,
@@ -399,85 +425,138 @@ impl Destination {
                         SystemApp::Photos => "ms-photos:".to_owned(),
                         SystemApp::Store => "ms-windows-store:".to_owned(),
                         SystemApp::Edge | SystemApp::Chrome => {
-                            find_browser_executable(*app).ok_or("application_not_found")?
+                            find_browser_executable(app).ok_or("application_not_found")?
                         }
                     };
-                    let target: Vec<u16> = target_str.encode_utf16().chain([0]).collect();
-                    let status = ShellExecuteW(
-                        None,
-                        w!("open"),
-                        PCWSTR(target.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                    if status.0 as usize <= 32 {
-                        return Err("open_failed");
-                    }
-                }
-                Self::Shortcut(lnk_path) => {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let Some(path_str) = lnk_path.to_str() else {
-                        return Err("invalid_application");
-                    };
-                    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
-                    let target: Vec<u16> = clean_path.encode_utf16().chain([0]).collect();
-                    let status = ShellExecuteW(
-                        None,
-                        w!("open"),
-                        PCWSTR(target.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                    if status.0 as usize <= 32 {
-                        return Err("open_failed");
-                    }
-                }
-                Self::Application(id) => {
-                    let target: Vec<u16> = id.encode_utf16().chain([0]).collect();
-                    let manager: IApplicationActivationManager =
-                        CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
-                            .map_err(|_| "activation_unavailable")?;
-                    manager
-                        .ActivateApplication(PCWSTR(target.as_ptr()), None, AO_NONE)
-                        .map_err(|_| "open_failed")?;
+                    shell_open(&command, before_dispatch)?;
+                    (ExpectedApp::System(app, command), None)
                 }
             }
-
-            wait_for_foreground_activation(prev_fg, cancel, hooks)?;
-        }
-        Ok(())
+        };
+        let sample = wait_for_activation(deadline, check, |remaining| unsafe {
+            foreground_evidence(&expected, page.as_deref(), automation, remaining)
+        })?;
+        Ok(VerifiedLaunch {
+            expected,
+            page,
+            sample,
+            deadline,
+        })
     }
 }
 
-/// Waits up to `400 ms` total (checking cancellation and takeover hooks every `25 ms`)
-/// for an asynchronously activated Windows 11 MSIX/UWP/Win32 app to materialize as the
-/// visible foreground window and paint its first frame without risking the Host's `1500 ms`
-/// command receipt timeout.
-unsafe fn wait_for_foreground_activation(
-    prev_fg: HWND,
-    cancel: &Cancel,
-    hooks: &Hooks,
-) -> Result<()> {
-    let started = Instant::now();
-    let max_wait = Duration::from_millis(400);
-    while started.elapsed() < max_wait {
-        cancel.check()?;
-        hooks.check()?;
-        let cur_fg = GetForegroundWindow();
-        if !cur_fg.0.is_null() && cur_fg != prev_fg && IsWindowVisible(cur_fg).as_bool() {
-            let settle_until = Instant::now() + Duration::from_millis(80);
-            while Instant::now() < settle_until && started.elapsed() < max_wait {
-                cancel.check()?;
-                hooks.check()?;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(25));
+unsafe fn shell_open(text: &str, check: impl Fn() -> Result<()>) -> Result<()> {
+    let target: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    check()?;
+    let status = ShellExecuteW(
+        None,
+        w!("open"),
+        PCWSTR(target.as_ptr()),
+        None,
+        None,
+        SW_SHOWNORMAL,
+    );
+    if status.0 as usize <= 32 {
+        return Err("open_failed");
     }
     Ok(())
+}
+
+unsafe fn registered_browser(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let protocol = if scheme.eq_ignore_ascii_case("https") {
+        w!("https")
+    } else {
+        w!("http")
+    };
+    let mut buf = [0u16; 2048];
+    let mut len = buf.len() as u32;
+    AssocQueryStringW(
+        ASSOCF_IS_PROTOCOL,
+        ASSOCSTR_EXECUTABLE,
+        protocol,
+        w!("open"),
+        Some(PWSTR(buf.as_mut_ptr())),
+        &mut len,
+    )
+    .ok()
+    .ok()?;
+    String::from_utf16(buf.get(..len.checked_sub(1)? as usize)?).ok()
+}
+
+// UWP apps can have a shared ApplicationFrameHost top-level window. Require
+// the actual visible CoreWindow's process and keep the top-level capture PID.
+unsafe fn frame_child_pid(hwnd: HWND) -> Option<u32> {
+    let mut previous = None;
+    let mut selected = None;
+    for _ in 0..32 {
+        let Ok(child) = FindWindowExW(Some(hwnd), previous, w!("Windows.UI.Core.CoreWindow"), None)
+        else {
+            return selected;
+        };
+        previous = Some(child);
+        if IsWindowVisible(child).as_bool() {
+            let pid = startup::owner(child).ok()?;
+            if selected.is_some_and(|old| old != pid) {
+                return None;
+            }
+            selected = Some(pid);
+        }
+    }
+    None
+}
+
+pub(crate) unsafe fn foreground_evidence(
+    expected: &ExpectedApp,
+    page: Option<&str>,
+    automation: &Automation,
+    remaining: Duration,
+) -> Option<ForegroundSample> {
+    let hwnd = GetForegroundWindow();
+    if !startup::window_is_visible_uncloaked(hwnd) {
+        return None;
+    }
+    let owner = startup::owner(hwnd).ok()?;
+    let mut image = startup::query_process_path(owner)?;
+    let mut pid = owner;
+    if image
+        .rsplit('\\')
+        .next()?
+        .eq_ignore_ascii_case("ApplicationFrameHost.exe")
+    {
+        pid = frame_child_pid(hwnd)?;
+        image = startup::query_process_path(pid)?;
+    }
+    let mut class = [0u16; 256];
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    let class_name = String::from_utf16_lossy(&class[..len]);
+    let package = startup::query_package_family(pid);
+    if !expected.matches(pid, &image, package.as_deref(), &class_name) {
+        return None;
+    }
+    let kind = if let Some(url) = page {
+        if !automation.active_page_matches(hwnd, owner, url, remaining) {
+            return None;
+        }
+        OpenKind::Url
+    } else {
+        OpenKind::App
+    };
+    if GetForegroundWindow() != hwnd
+        || startup::owner(hwnd).ok()? != owner
+        || (pid != owner && frame_child_pid(hwnd) != Some(pid))
+    {
+        return None;
+    }
+    Some(ForegroundSample {
+        evidence: OpenEvidence {
+            kind,
+            pid: owner,
+            window_id: startup::wire_window_id(hwnd)?,
+        },
+        content_pid: pid,
+    })
 }
 
 #[cfg(test)]

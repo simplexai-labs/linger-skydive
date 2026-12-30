@@ -40,6 +40,11 @@ import {
   type VisionShmDescriptor,
 } from "../protocol/types.js";
 import { parseLiveText } from "./grammar.js";
+import {
+  expireWithTimeline,
+  firstTimelineExpiry,
+  refreshTimelineMessages,
+} from "./ledger.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   ChatContentPart,
@@ -124,6 +129,19 @@ export type ContextOverflowRecoveryHandler = (
   | undefined
   | void
   | Promise<readonly ChatMessage[] | undefined | void>;
+
+// A custom compactor may clone messages and discard their local expiry metadata.
+// If its input has expired while awaiting a retry, use the filtered source instead.
+function messagesForRetry(
+  source: readonly ChatMessage[],
+  active: readonly ChatMessage[],
+  signal: AbortSignal,
+): readonly ChatMessage[] {
+  const fresh = refreshTimelineMessages(source, signal);
+  return fresh !== source || source === active
+    ? fresh
+    : refreshTimelineMessages(active, signal);
+}
 
 export interface PreencodeFrameOptions {
   /** Authorized live observation. Requires an exact image receipt. */
@@ -1077,12 +1095,15 @@ function messagesToPlannerTurnInput(
   onUsage: (usage: ModelTurnUsage) => void,
   signal: AbortSignal,
   maxTokensOverride?: number,
+  turnId = `live-${gear}-${String(Date.now())}`,
 ): PlannerTurnInput {
   let systemPrompt: string | undefined;
+  const projected: ChatMessage[] = [];
   const nonSystem: ChatMessage[] = [];
   for (const msg of messages) {
     if (msg.role === "system" && systemPrompt === undefined) {
       systemPrompt = extractTextFromContent(msg.content);
+      projected.push(msg);
     } else {
       nonSystem.push(msg);
     }
@@ -1101,6 +1122,7 @@ function messagesToPlannerTurnInput(
   for (let i = 0; i < historyEnd; i += 1) {
     const msg = nonSystem[i];
     if (msg?.role === "assistant") {
+      projected.push(msg);
       history.push({
         assistantLines: extractTextFromContent(msg.content),
         outcome: "ok",
@@ -1109,13 +1131,31 @@ function messagesToPlannerTurnInput(
   }
 
   const lastUser = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined;
+  if (lastUser) projected.push(lastUser);
   const userText = lastUser ? extractTextFromContent(lastUser.content) : "";
   const frameJpeg = lastUser
     ? extractLastJpegFromContent(lastUser.content)
     : undefined;
 
+  // Earlier user turns are omitted from PlannerTurnInput. Their expiry must
+  // not suppress a retry of unrelated, current adapter input.
+  const expiry = firstTimelineExpiry(projected);
+  const refreshForRetry = (): PlannerTurnInput | undefined => {
+    const fresh = refreshTimelineMessages(projected, signal);
+    if (fresh === projected) return undefined;
+    return messagesToPlannerTurnInput(
+      fresh,
+      gear,
+      params,
+      onUsage,
+      signal,
+      maxTokensOverride,
+      turnId,
+    );
+  };
   return {
-    turnId: `live-${gear}-${String(Date.now())}`,
+    turnId,
+    ...(expiry ? { refreshForRetry } : {}),
     taskSignal: signal,
     generationSignal: signal,
     userText,
@@ -1899,7 +1939,11 @@ export class LiveModelClient implements LiveModel {
           this.#backgroundActiveCalls - 1,
         );
       }
-      if (!signal.aborted && isForeground && this.#foregroundActiveCalls === 0) {
+      if (
+        !signal.aborted &&
+        isForeground &&
+        this.#foregroundActiveCalls === 0
+      ) {
         this.#vision.turnEnded(callState.sessionId);
       }
     }
@@ -2056,13 +2100,14 @@ export class LiveModelClient implements LiveModel {
   }
 
   async detectMaxModelLen(signal?: AbortSignal): Promise<number | undefined> {
+    if (signal?.aborted) return undefined;
     if (this.#maxModelLenDetected) {
       return this.#detectedMaxModelLen;
     }
-    this.#maxModelLenDetected = true;
-
+    const epoch = this.#configEpoch;
     const cfg = this.resolvedConfig;
     if (cfg.transport !== "http" || !cfg.baseUrl) {
+      this.#maxModelLenDetected = true;
       this.#detectedMaxModelLen = undefined;
       return undefined;
     }
@@ -2085,11 +2130,13 @@ export class LiveModelClient implements LiveModel {
         headers: this.#buildHeaders(cfg),
         signal: combinedSignal,
       });
+      if (signal?.aborted || epoch !== this.#configEpoch) return undefined;
       if (!response.ok) {
         this.#detectedMaxModelLen = undefined;
         return undefined;
       }
       const payload = (await response.json()) as ModelsListResponse;
+      if (signal?.aborted || epoch !== this.#configEpoch) return undefined;
       const list = payload.data ?? payload.models ?? [];
       const matched =
         list.find((entry) => entry.id === cfg.model) ??
@@ -2119,9 +2166,12 @@ export class LiveModelClient implements LiveModel {
       this.#detectedMaxModelLen = undefined;
       return undefined;
     } catch {
+      if (signal?.aborted || epoch !== this.#configEpoch) return undefined;
       this.#detectedMaxModelLen = undefined;
       return undefined;
     } finally {
+      if (!signal?.aborted && epoch === this.#configEpoch)
+        this.#maxModelLenDetected = true;
       clearTimeout(timer);
     }
   }
@@ -2969,13 +3019,19 @@ export class LiveModelClient implements LiveModel {
     callState: CallMetricsState,
   ): Promise<string> {
     const excerpt = reasoning.trim().slice(-2000);
-    const rescuePrompt = excerpt
-      ? `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply.`
-      : "Output ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply (keep next_plan concise, max 1-2 sentences).";
-    const rescueMessages: ChatMessage[] = [
-      ...messages,
-      { role: "user", content: rescuePrompt },
-    ];
+    const plain: ChatMessage = {
+      role: "user",
+      content:
+        "Output ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply (keep next_plan concise, max 1-2 sentences).",
+    };
+    const prompt: ChatMessage = excerpt
+      ? {
+          role: "user",
+          content: `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply.`,
+        }
+      : plain;
+    if (excerpt) expireWithTimeline(prompt, messages, plain);
+    const rescueMessages = [...messages, prompt];
     try {
       let content = "";
       for await (const chunk of this.#streamEndpoint(
@@ -3183,7 +3239,7 @@ export class LiveModelClient implements LiveModel {
     let recordedTtft = false;
 
     const turnInput = messagesToPlannerTurnInput(
-      messages,
+      refreshTimelineMessages(messages, signal),
       gear,
       this.#params,
       (usage: ModelTurnUsage) => {
@@ -3450,7 +3506,7 @@ export class LiveModelClient implements LiveModel {
       let didContextOverflowRetry = false;
       let body = this.#buildAnthropicMessagesBody(
         cfg,
-        activeMessages,
+        refreshTimelineMessages(activeMessages, requestSignal),
         gear,
         omitTemperature,
         maxTokensOverride,
@@ -3476,10 +3532,11 @@ export class LiveModelClient implements LiveModel {
           const overflowHandler =
             callState.onContextOverflow ?? this.#onContextOverflow;
           if (!didContextOverflowRetry && overflowHandler) {
+            messages = refreshTimelineMessages(activeMessages, requestSignal);
             const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
-              messages: activeMessages,
+              messages,
               gear,
               attempt: 0,
               sessionId: callState.sessionId,
@@ -3489,7 +3546,7 @@ export class LiveModelClient implements LiveModel {
               activeMessages = compacted;
               body = this.#buildAnthropicMessagesBody(
                 cfg,
-                activeMessages,
+                messagesForRetry(messages, activeMessages, requestSignal),
                 gear,
                 omitTemperature,
                 maxTokensOverride,
@@ -3529,7 +3586,7 @@ export class LiveModelClient implements LiveModel {
         omitCacheControl = omitCacheControl || rejectCacheControl;
         body = this.#buildAnthropicMessagesBody(
           cfg,
-          activeMessages,
+          messagesForRetry(messages, activeMessages, requestSignal),
           gear,
           omitTemperature,
           maxTokensOverride,
@@ -3990,7 +4047,7 @@ export class LiveModelClient implements LiveModel {
 
       let currentBody = this.#buildOpenAiResponsesBody(
         cfg,
-        activeMessages,
+        refreshTimelineMessages(activeMessages, requestSignal),
         gear,
         omitReasoning,
         omitTextFormat,
@@ -4019,10 +4076,11 @@ export class LiveModelClient implements LiveModel {
           const overflowHandler =
             callState.onContextOverflow ?? this.#onContextOverflow;
           if (!didContextOverflowRetry && overflowHandler) {
+            messages = refreshTimelineMessages(activeMessages, requestSignal);
             const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
-              messages: activeMessages,
+              messages,
               gear,
               attempt: 0,
               sessionId: callState.sessionId,
@@ -4032,7 +4090,7 @@ export class LiveModelClient implements LiveModel {
               activeMessages = compacted;
               currentBody = this.#buildOpenAiResponsesBody(
                 cfg,
-                activeMessages,
+                messagesForRetry(messages, activeMessages, requestSignal),
                 gear,
                 omitReasoning,
                 omitTextFormat,
@@ -4106,7 +4164,7 @@ export class LiveModelClient implements LiveModel {
 
         currentBody = this.#buildOpenAiResponsesBody(
           cfg,
-          activeMessages,
+          messagesForRetry(messages, activeMessages, requestSignal),
           gear,
           omitReasoning,
           omitTextFormat,
@@ -4415,13 +4473,28 @@ export class LiveModelClient implements LiveModel {
         callState.temperatureOverride,
       );
 
+      const send = () => {
+        const fresh = messagesForRetry(messages, activeMessages, requestSignal);
+        if (fresh !== activeMessages) {
+          // Discard all prepared image references when a cached source expires.
+          activeMessages = fresh;
+          preparedMessages = this.#applyImageDetail(fresh);
+          wireMessages = this.#stripVisionShmForWire(
+            this.#stripBlobKeysForRawFallback(preparedMessages),
+          );
+          currentBody.messages = wireMessages;
+          dedupActive = shmActive = false;
+          uploadedKeys = [];
+        }
+        return fetchFn(url, {
+          method: "POST",
+          headers: buildAttemptHeaders(),
+          body: JSON.stringify(currentBody),
+          signal: requestSignal,
+        });
+      };
       resetIdleTimer();
-      let response = await fetchFn(url, {
-        method: "POST",
-        headers: buildAttemptHeaders(),
-        body: JSON.stringify(currentBody),
-        signal: requestSignal,
-      });
+      let response = await send();
       resetIdleTimer();
 
       // Transparent fallback to inline Base64 / linger-blob:// if vision_shm fails with 400/403/404,
@@ -4464,12 +4537,7 @@ export class LiveModelClient implements LiveModel {
             callState.temperatureOverride,
           );
           resetIdleTimer();
-          response = await fetchFn(url, {
-            method: "POST",
-            headers: buildAttemptHeaders(),
-            body: JSON.stringify(currentBody),
-            signal: requestSignal,
-          });
+          response = await send();
           resetIdleTimer();
         }
       }
@@ -4532,12 +4600,7 @@ export class LiveModelClient implements LiveModel {
           callState.temperatureOverride,
         );
         resetIdleTimer();
-        response = await fetchFn(url, {
-          method: "POST",
-          headers: buildAttemptHeaders(),
-          body: JSON.stringify(currentBody),
-          signal: requestSignal,
-        });
+        response = await send();
         resetIdleTimer();
       }
 
@@ -4555,10 +4618,11 @@ export class LiveModelClient implements LiveModel {
           const overflowHandler =
             callState.onContextOverflow ?? this.#onContextOverflow;
           if (!didContextOverflowRetry && overflowHandler) {
+            messages = refreshTimelineMessages(activeMessages, requestSignal);
             const compacted = await overflowHandler({
               status: response.status,
               responseBody: errText,
-              messages: activeMessages,
+              messages,
               gear,
               attempt: 0,
               sessionId: callState.sessionId,
@@ -4597,12 +4661,7 @@ export class LiveModelClient implements LiveModel {
                 callState.temperatureOverride,
               );
               resetIdleTimer();
-              response = await fetchFn(url, {
-                method: "POST",
-                headers: buildAttemptHeaders(),
-                body: JSON.stringify(currentBody),
-                signal: requestSignal,
-              });
+              response = await send();
               resetIdleTimer();
               continue;
             }
@@ -4729,12 +4788,7 @@ export class LiveModelClient implements LiveModel {
           callState.temperatureOverride,
         );
         resetIdleTimer();
-        response = await fetchFn(url, {
-          method: "POST",
-          headers: buildAttemptHeaders(),
-          body: JSON.stringify(currentBody),
-          signal: requestSignal,
-        });
+        response = await send();
         resetIdleTimer();
         if (response.ok) {
           if (rejectedPreserveThinking) {

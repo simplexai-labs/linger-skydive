@@ -268,6 +268,8 @@ export interface PlannerTurnInput {
   readonly taskSignal?: AbortSignal;
   /** Stop this observation's generation without cancelling its accepted actions. */
   readonly generationSignal?: AbortSignal;
+  /** Rebuild expired live context before retrying. Unchanged input returns undefined. */
+  readonly refreshForRetry?: () => PlannerTurnInput | undefined;
   /** A replacement may be resumed only after the planner confirms its owner. */
   readonly canvasReplacement?: CanvasReplacement;
   readonly userText: string;
@@ -2594,7 +2596,9 @@ export class OpenAIModelAdapter implements ModelAdapter {
         emittedVisibleChars === 0 &&
         reasoningBuffer.trim().length > 0 &&
         input.purpose !== "voice_intent" &&
-        !signal?.aborted
+        !signal?.aborted &&
+        // A reasoning excerpt can repeat an expired live timeline verbatim.
+        !input.refreshForRetry?.()
       ) {
         const tailReasoning = reasoningBuffer.trim().slice(-1_600);
         try {

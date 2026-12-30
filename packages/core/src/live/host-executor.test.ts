@@ -17,7 +17,10 @@ import {
   createSkydiveSettingsState,
   DEFAULT_SKYDIVE_SETTINGS,
 } from "../settings/schema.js";
-import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import {
+  createInMemoryCompanionTransportPair,
+  type InMemoryCompanionEndpoint,
+} from "../transport/companion-transport.js";
 import {
   computeAcceptKey,
   encodeCloseFrame,
@@ -79,6 +82,34 @@ function makeSolidJpeg(
     encoded.data.byteOffset,
     encoded.data.byteLength,
   );
+}
+
+function confirmCalculatorOpen(
+  companion: InMemoryCompanionEndpoint,
+  data: ComputerCommandsData,
+): void {
+  const seq = data.frame_seq + 1;
+  companion.sendEnvelope("media.frame.meta", {
+    ...makeFrameMeta(seq, { capture_monotonic_ms: 8000 + seq * 100 }),
+    capture_window_id: 456,
+    tile_budget_tier: "standard",
+    verification_cmd_id: data.cmd_id,
+  });
+  companion.sendBinary(
+    BINARY_KIND_JPEG,
+    Date.now(),
+    seq,
+    makeSolidJpeg(64, 36, 40, 80, 120, seq),
+  );
+  companion.sendEnvelope("computer.command.results", {
+    cmd_id: data.cmd_id,
+    ok: true,
+    status: "succeeded",
+    code: "ok",
+    lease_epoch: data.lease_epoch,
+    observed: { open_verified: "app", open_pid: "4242", open_window_id: "456" },
+    post_state: { settled_frame_seq: seq },
+  });
 }
 
 function makeFrameMeta(
@@ -839,7 +870,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
             // When `open` activates Calculator, deliver Calculator's fresh frame + AX 30 ms later.
             if (payload.cmds[0]?.verb === "open") {
               setTimeout(() => {
-                activeExec.onFrameMeta({
+                const calculatorFrame = {
                   ...makeFrameMeta(12, {
                     frame_gen: 2,
                     capture_monotonic_ms: 5_380,
@@ -849,7 +880,10 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
                     capture_pid: 991,
                   }),
                   capture_ntp_ms: 1_700_000_005_380,
-                });
+                  capture_window_id: 342,
+                };
+                activeExec.onFrameMeta(calculatorFrame);
+                activeExec.onFramePaired(calculatorFrame);
                 activeExec.onAxElements({
                   table_id: "calc-fresh-12",
                   frame_seq: 12,
@@ -2227,12 +2261,17 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       expect(host.composition.capturePid).toBe(404);
       expect(host.frameRing.latestComplete()?.seq).toBe(4);
       send(6, 10, 180, true);
-      send(7, 10, 190);
+
       expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
         ok: false,
         error: "privacy_suppressed",
       });
-      send(8, 10, 200);
+      send(7, 10, 200);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      send(8, 10, 201);
       expect(host.frameStore.latest()?.companionSeq).toBe(8);
       expect(host.executor.latestFrameMeta?.seq).toBe(8);
       expect(host.composition.capturePid).toBe(408);
@@ -2253,7 +2292,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         error: "privacy_suppressed",
       });
       expect(host.executor.latestFrameMeta?.seq).toBe(8);
-      send(11, 10, 201);
+      send(11, 10, 202);
       expect(host.frameStore.latest()?.companionSeq).toBe(11);
     } finally {
       await host.stop("shutdown");
@@ -2613,7 +2652,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(releaseEvt!.at - holdEvt!.at).toBeGreaterThanOrEqual(760);
     await host.stop("shutdown");
 
-    // 3. Mid-hold AbortSignal at ~100ms during `hold_key w 5000` wakes immediately and STILL sends `release w`,
+    // 3. Mid-hold AbortSignal at ~100ms during `hold_key w 5000` immediately sends lease-free cleanup,
     //    and unpaired `key_down shift` triggers `release all` on endTask().
     const directLines: string[] = [];
     const execRef: { current?: CompanionExecutor } = {};
@@ -2656,7 +2695,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(abortedHold.ok).toBe(false);
     expect(abortedHold.error).toBe("aborted");
     expect(elapsedAbortMs).toBeLessThan(400);
-    expect(directLines).toEqual(["hold w", "release w"]);
+    expect(directLines).toEqual(["hold w", "release all"]);
     await executor.endTask();
     expect(directLines).toContain("release all");
 
@@ -2686,8 +2725,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       },
       liveModel: {
         async *streamFast(): AsyncIterable<string> {
-          yield 'open_app "Calculator"\n';
-          yield 'done "Calculator opened"\n';
+          // A pointer move can retry a proven skip. Opening an app cannot be replayed.
+          yield "move 120 140\n";
+          yield 'done "Pointer moved"\n';
         },
         completeSlow(): Promise<LiveSlowCompletion> {
           return Promise.resolve({
@@ -2823,7 +2863,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       return origSendJson(type, data, id);
     });
 
-    const result = await host.runTurn("Open Calculator");
+    const result = await host.runTurn("Move the pointer to 120 140");
     expect(result.ok).toBe(true);
     expect(result.cancelledReason).toBeUndefined();
     expect(inspectRequestsReceived).toBeGreaterThanOrEqual(2);
@@ -3750,13 +3790,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     companion.on("message", (msg) => {
       if (msg.type === "computer.commands") {
         commandDispatches += 1;
-        const data = msg.data;
-        companion.sendEnvelope("computer.command.results", {
-          cmd_id: data.cmd_id,
-          ok: true,
-          status: "executed",
-          lease_epoch: data.lease_epoch,
-        });
+        confirmCalculatorOpen(companion, msg.data);
       }
     });
     companion.connect();
@@ -3771,6 +3805,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         "lease.actuator_epoch",
         "mic_control",
         "turn_cancel",
+        "open_verified_v1",
       ],
     });
     companion.sendEnvelope("permissions.status", {
@@ -4373,14 +4408,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       }
       if (msg.type === "computer.commands") {
         commandDispatches += 1;
-        const data = msg.data;
-        companion.sendEnvelope("computer.command.results", {
-          cmd_id: data.cmd_id,
-          ok: true,
-          status: "succeeded",
-          code: "ok",
-          lease_epoch: data.lease_epoch,
-        });
+        confirmCalculatorOpen(companion, msg.data);
       }
     });
 
@@ -4396,6 +4424,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         "lease.actuator_epoch",
         "mic_control",
         "turn_cancel",
+        "open_verified_v1",
       ],
     });
     companion.sendEnvelope("permissions.status", {

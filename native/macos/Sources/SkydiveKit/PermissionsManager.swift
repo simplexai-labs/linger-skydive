@@ -17,6 +17,68 @@ public enum SkydivePermissionAction: String, Codable, Sendable {
     case relaunch
 }
 
+/// A direct CLI child can inherit privacy attribution from the app that
+/// started the CLI. Requesting access with no usage string aborts the child.
+/// This preflight is only for first prompts. The OS still decides access.
+enum AudioPrivacyPrompt: String {
+    case microphone = "NSMicrophoneUsageDescription"
+    case speech = "NSSpeechRecognitionUsageDescription"
+
+    enum Launcher {
+        case application(String?)
+        case process(parent: pid_t)
+    }
+
+    // An embedded launcher and its containing app may have different plists.
+    static func usage(in bundle: URL, read: (URL) -> String?) -> String? {
+        guard bundle.pathExtension.lowercased() == "app" else { return nil }
+        var url = bundle
+        var usage: String?
+        while url.path != "/" && !url.path.isEmpty {
+            if url.pathExtension.lowercased() == "app" {
+                guard let value = read(url), !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { return nil }
+                usage = value
+            }
+            url.deleteLastPathComponent()
+        }
+        return usage
+    }
+
+    static func permitsPrompt(usage: String?, parent: pid_t, lookup: (pid_t) -> Launcher?) -> Bool {
+        func declared(_ text: String?) -> Bool {
+            text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+        guard declared(usage) else { return false }
+        if parent == 1 { return true } // Launched as its own app.
+        var pid = parent
+        for _ in 0..<16 {
+            guard pid > 1, let entry = lookup(pid) else { return false }
+            switch entry {
+            case .application(let description): return declared(description)
+            case .process(let next): pid = next
+            }
+        }
+        return false
+    }
+
+    var canPrompt: Bool {
+        func usage(_ url: URL) -> String? {
+            Self.usage(in: url) { Bundle(url: $0)?.object(forInfoDictionaryKey: rawValue) as? String }
+        }
+        return Self.permitsPrompt(usage: usage(Bundle.main.bundleURL), parent: getppid()) { pid in
+            if let url = NSRunningApplication(processIdentifier: pid)?.bundleURL, url.pathExtension.lowercased() == "app" {
+                return .application(usage(url))
+            }
+            var info = kinfo_proc()
+            var size = MemoryLayout.size(ofValue: info)
+            var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+            guard sysctl(&query, 4, &info, &size, nil, 0) == 0, size == MemoryLayout.size(ofValue: info) else { return nil }
+            return .process(parent: info.kp_eproc.e_ppid)
+        }
+    }
+}
+
 public final class PermissionsManager: @unchecked Sendable {
     private struct ScreenCaptureAccessCacheState {
         var granted: Bool?
@@ -165,7 +227,7 @@ public final class PermissionsManager: @unchecked Sendable {
                     completion(currentStatus())
                     return
                 }
-                if Self.shouldOpenSettingsFallback(for: micStatus) {
+                if Self.shouldOpenSettingsFallback(for: micStatus) || !AudioPrivacyPrompt.microphone.canPrompt {
                     openSystemSettings(for: .microphone)
                     completion(currentStatus())
                     return

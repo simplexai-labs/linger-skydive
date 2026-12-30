@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+pub const DOUBLE_ESCAPE_WINDOW: std::time::Duration = std::time::Duration::from_millis(450);
 
 #[derive(Clone)]
 pub struct Cancel(pub Arc<AtomicU64>, pub u64);
@@ -27,10 +28,25 @@ pub struct Frame {
     pub scale: f64,
     pub cursor: [i32; 2],
     pub pid: u32,
+    pub window_id: Option<u32>, // stable foreground HWND on the captured display
     pub app_id: String,
     pub focus: String,        // opaque window/focus key; never transmitted
     pub elements: Vec<Value>, // AxElementEntry
     pub truncated: bool,      // True if the AX table is incomplete or unavailable.
+}
+
+/// Local positive evidence. The URL and any UI Automation text stay on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenEvidence {
+    pub kind: OpenKind,
+    pub pid: u32,
+    pub window_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenKind {
+    App,
+    Url,
 }
 
 pub trait Backend: Sized {
@@ -48,6 +64,14 @@ pub trait Backend: Sized {
     fn set_exempt_hwnd(&mut self, _hwnd: isize) {}
     fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route, guardian.key
     fn capture(&mut self) -> Result<Frame>;
+    fn capture_for_open(&mut self, _proof: OpenEvidence, _command: &str) -> Result<Frame> {
+        Err("effect_unknown")
+    }
+    /// Return only the original command ID after a local active-document check.
+    fn verified_page_command(&mut self, _frame: &Frame) -> Option<&str> {
+        None
+    }
+    fn pause_capture(&mut self) {}
     fn target_rect(&self) -> Option<[i32; 4]> {
         None
     }
@@ -73,14 +97,27 @@ pub trait Backend: Sized {
             Vec::new(),
         )
     }
-    fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()>;
+    fn execute(
+        &mut self,
+        item: &Value,
+        expected: &Frame,
+        cancel: &Cancel,
+    ) -> Result<Option<OpenEvidence>>;
     fn release(&mut self);
+    /// Release input even on a pre-dispatch rejection. A retry still needs
+    /// a fresh document check against the original launch.
+    fn release_after_error(&mut self, _reason: &str) -> Result<()> {
+        self.release_checked()
+    }
     fn release_checked(&mut self) -> Result<()> {
         self.release();
         Ok(())
     }
     fn check_input(&mut self) -> Result<()> {
         Ok(())
+    }
+    fn verify_neutral(&mut self) -> bool {
+        false
     }
     fn begin_task(&mut self) {}
     fn host_pid(&mut self, _pid: u32) {}

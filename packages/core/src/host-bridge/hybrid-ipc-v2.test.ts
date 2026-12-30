@@ -39,6 +39,7 @@ class TestHostIpcClient {
   #socket!: Socket;
   #buf = "";
   readonly events: PushEvent[] = [];
+  readonly replyIds: string[] = [];
   readonly #eventWaiters: Array<{
     readonly predicate: (evt: PushEvent) => boolean;
     readonly resolve: (evt: PushEvent) => void;
@@ -91,6 +92,7 @@ class TestHostIpcClient {
             typeof parsed.id === "number"
           ) {
             const id = String(parsed.id);
+            this.replyIds.push(id);
             const p = this.#pending.get(id);
             if (p) {
               clearTimeout(p.timer);
@@ -123,6 +125,17 @@ class TestHostIpcClient {
       this.#pending.set(id, { resolve, timer });
       this.#socket.write(`${JSON.stringify({ id, method, params })}\n`);
     });
+  }
+
+  batch(
+    ...calls: Array<Parameters<TestHostIpcClient["call"]>>
+  ): Promise<RpcReply[]> {
+    this.#socket.cork();
+    try {
+      return Promise.all(calls.map((args) => this.call(...args)));
+    } finally {
+      this.#socket.uncork();
+    }
   }
 
   waitForEvent(
@@ -160,6 +173,208 @@ function makeInitialProvision() {
 }
 
 describe("Host IPC v2 hybrid foreground/background contract (WHI-2017)", () => {
+  it("cancels queued turns once at stop, including a run and stop in one write", async () => {
+    const started: string[] = [];
+    let entered!: () => void;
+    const active = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let calls = 0;
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      transport: createInMemoryCompanionTransportPair().hostTransport,
+      enableLocalScreenCaptureFallback: false,
+      enableHostDirectOpen: false,
+      voiceIntent: false,
+      liveModel: {
+        async *streamFast(_, signal) {
+          if (++calls === 1) {
+            entered();
+            if (!signal.aborted)
+              await new Promise<void>((resolve) =>
+                signal.addEventListener("abort", () => resolve(), {
+                  once: true,
+                }),
+              );
+            return;
+          }
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          throw new Error("unexpected reflection");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return undefined;
+        },
+      },
+    });
+    engine.loop.on((e) => {
+      if (e.type === "task.started") started.push(e.text);
+    });
+    await engine.start();
+    const ipc = await startHostIpcServer(engine, {
+      initialProvision: makeInitialProvision(),
+    });
+    const client = new TestHostIpcClient();
+    try {
+      await client.connect(ipc.socketPath, ipc.authToken);
+      const first = client.call("a", "session.run_turn", {
+        prompt: "first question",
+      });
+      await active;
+      const [queued, permission] = await client.batch(
+        ["b", "session.run_turn", { prompt: "old question" }],
+        [
+          "ask",
+          "permissions.request",
+          { permission: "accessibility", action: "open_settings" },
+        ],
+        ["stop", "session.stop"],
+      );
+      expect(permission).toMatchObject({ ok: false, error: "user_stop" });
+      expect(queued).toMatchObject({
+        id: "b",
+        ok: true,
+        result: {
+          ok: false,
+          status: "cancelled",
+          cancelledReason: "user_stop",
+          recordCount: 0,
+        },
+      });
+      expect((await first).result).toMatchObject({ status: "cancelled" });
+      const [burst] = await client.batch(
+        ["burst", "session.run_turn", { prompt: "same write" }],
+        ["stop2", "session.stop"],
+        ["stop3", "session.stop"],
+      );
+      expect(burst?.result).toMatchObject({ status: "cancelled" });
+      const fresh = await client.call("c", "session.run_turn", {
+        prompt: "fresh question",
+      });
+      expect(fresh.result).toMatchObject({ ok: true, status: "completed" });
+      expect(client.replyIds.sort()).toEqual([
+        "a",
+        "ask",
+        "b",
+        "burst",
+        "c",
+        "stop",
+        "stop2",
+        "stop3",
+      ]);
+      expect(started).toEqual(["first question", "fresh question"]);
+      expect(calls).toBe(2);
+    } finally {
+      client.close();
+      await ipc.close();
+      await engine.stop();
+    }
+  });
+
+  it("holds disabled arrivals out of the queue even with immediate re-enable", async () => {
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      voiceIntent: false,
+      enableLocalScreenCaptureFallback: false,
+      liveModel: {
+        async *streamFast() {
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          throw new Error("unexpected reflection");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return undefined;
+        },
+      },
+    });
+    const started: string[] = [];
+    engine.loop.on((e) => {
+      if (e.type === "task.started") started.push(e.text);
+    });
+    await engine.start();
+    const ipc = await startHostIpcServer(engine, {
+      initialProvision: makeInitialProvision(),
+    });
+    const client = new TestHostIpcClient();
+    try {
+      await client.connect(ipc.socketPath, ipc.authToken);
+      const [prior, , disabled, launcher, recall, status, , fresh] =
+        await client.batch(
+          ["before", "session.run_turn", { prompt: "first question" }],
+          ["off", "host.set_enabled", { enabled: false }],
+          ["during", "session.run_turn", { prompt: "disabled question" }],
+          ["launcher", "session.open_launcher"],
+          ["recall", "timeline.recall", { query: "overview" }],
+          ["status", "host.get_status"],
+          ["on", "host.set_enabled", { enabled: true }],
+          ["after", "session.run_turn", { prompt: "new question" }],
+        );
+      expect(prior?.result).toMatchObject({ ok: false, status: "cancelled" });
+      expect(disabled?.result).toMatchObject({
+        ok: false,
+        error: "disabled",
+        recordCount: 0,
+      });
+      expect(launcher).toMatchObject({ ok: false, error: "disabled" });
+      expect(recall).toMatchObject({ ok: false, error: "disabled" });
+      expect(status?.result).toMatchObject({ enabled: false });
+      expect(fresh?.result).toMatchObject({ ok: true });
+      expect(started).toEqual(["new question"]);
+    } finally {
+      client.close();
+      await ipc.close();
+      await engine.stop();
+    }
+  });
+
+  it("detaches stopped delegation requests before a late peer acknowledgement", async () => {
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      transport: createInMemoryCompanionTransportPair().hostTransport,
+      enableLocalScreenCaptureFallback: false,
+    });
+    const ipc = await startHostIpcServer(engine, {
+      initialProvision: makeInitialProvision(),
+    });
+    const client = new TestHostIpcClient();
+    try {
+      await client.connect(ipc.socketPath, ipc.authToken);
+      await client.call("hello", "host.client_hello", {
+        protocolVersion: 2,
+        features: ["delegate_background_v1"],
+      });
+      const pending = client.call("delegate", "session.delegate_background", {
+        goal: "read the docs",
+      });
+      const sent = await client.waitForEvent(
+        (e) => e.event === "event.delegate_background_task",
+      );
+      const { requestId } = sent.data as HostDelegateBackgroundTaskEvent;
+      const [, late] = await client.batch(
+        ["stop", "session.stop"],
+        [
+          "late",
+          "host.resolve_delegation",
+          { requestId, ok: true, accepted: true },
+        ],
+      );
+      expect(late?.result).toEqual({ applied: false });
+      expect((await pending).result).toMatchObject({
+        ok: false,
+        rejectionCode: "CANCELLED",
+      });
+      expect(engine.getActiveHandoffIds()).toHaveLength(0);
+    } finally {
+      client.close();
+      await ipc.close();
+      await engine.stop();
+    }
+  });
+
   it("exposes hostIpcProtocolVersion=2 + features and executes OOB stop/state/note in <50ms while session.run_turn is blocked", async () => {
     let notifyStreamEntered!: () => void;
     const streamEntered = new Promise<void>((resolve) => {

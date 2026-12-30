@@ -5,6 +5,7 @@ import {
   isProtectedInstantAppTarget,
   matchInstantLiveClear,
   matchInstantPartialPrep,
+  requestedOpens,
   matchStandaloneInstantCommand,
   parseLiveCommand,
   parseLiveLine,
@@ -12,10 +13,7 @@ import {
   resolveLiveColorName,
   type LiveColorName,
 } from "./grammar.js";
-import {
-  SLOW_TOOLS_DESCRIPTION,
-  fastContinuationTurn,
-} from "./prompts.js";
+import { SLOW_TOOLS_DESCRIPTION, fastContinuationTurn } from "./prompts.js";
 
 describe("live grammar CSS color aliases and bare trailing colors", () => {
   const aliasExpectations: ReadonlyArray<readonly [string, LiveColorName]> = [
@@ -388,6 +386,36 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     });
   });
 
+  it.each([
+    ["Open calc.exe", "windows"],
+    ["Open Calculator.app", "macos"],
+    ["打开Calculator.app", "macos"],
+  ])(
+    "matches a catalogued executable before interpreting %s as a domain",
+    (text, os) => {
+      expect(matchStandaloneInstantCommand(text, os)).toMatchObject({
+        verb: "open_app",
+        args: { app: "Calculator" },
+      });
+      expect(
+        matchStandaloneInstantCommand("Open https://calculator.app", os),
+      ).toMatchObject({ verb: "open_url" });
+    },
+  );
+  it.each([
+    "切到图表",
+    "切换到 报表",
+    "打开首页",
+    "打开编辑器",
+    "Open the billing settings tab",
+    "Open the details panel",
+    "Open bookmarks in the browser",
+    "Open preferences of the device",
+    "打开当前窗口中的偏好设置",
+    "open bad url",
+  ])("does not interpret a surface as an app in %s", (text) => {
+    expect(requestedOpens(text, "macos").targets).toEqual([]);
+  });
   it("matches standalone single-intent open/clear utterances while rejecting compound multi-step instructions", () => {
     expect(matchStandaloneInstantCommand("打开计算器", "macos")).toMatchObject({
       verb: "open_app",
@@ -475,7 +503,15 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(boxCmd).toMatchObject({
       verb: "box",
       kind: "overlay",
-      args: { x: 120, y: 200, w: 300, h: 140, color: "sky", width: 4, ttlMs: 3000 },
+      args: {
+        x: 120,
+        y: 200,
+        w: 300,
+        h: 140,
+        color: "sky",
+        width: 4,
+        ttlMs: 3000,
+      },
     });
     expect(isLiveSpeculativeSafe(boxCmd!)).toBe(true);
     expect(parseLiveCommand("rect 0.1 0.2 0.3 0.4 red")).toMatchObject({
@@ -547,17 +583,13 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       kind: "gui",
       args: { app: "Calculator" },
     });
-    expect(
-      parseLiveCommand("caption Step 1 ttl=3000 # note"),
-    ).toMatchObject({
+    expect(parseLiveCommand("caption Step 1 ttl=3000 # note")).toMatchObject({
       verb: "caption",
       kind: "overlay",
       args: { text: "Step 1", ttlMs: 3000 },
     });
 
-    expect(
-      parseLiveCommand("say '90s music and '80s hits"),
-    ).toMatchObject({
+    expect(parseLiveCommand("say '90s music and '80s hits")).toMatchObject({
       verb: "say",
       args: { text: "'90s music and '80s hits" },
     });
@@ -584,7 +616,9 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     // Unified protected-app blocklist across INSTANT_APPS_BY_TARGET & matchStandaloneInstantCommand
     for (const targetOs of ["macos", "windows", "linux", "android"] as const) {
       expect(matchInstantPartialPrep("打开系统设置", targetOs)).toBeUndefined();
-      expect(matchInstantPartialPrep("open settings", targetOs)).toBeUndefined();
+      expect(
+        matchInstantPartialPrep("open settings", targetOs),
+      ).toBeUndefined();
     }
     for (const protectedApp of [
       "settings",

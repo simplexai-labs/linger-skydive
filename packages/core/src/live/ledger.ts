@@ -34,6 +34,11 @@ export interface LedgerAppendOptions {
   readonly pinned?: boolean;
   readonly tag?: string;
   readonly ts?: number;
+  /** A Vault result or any transient message that may echo it. */
+  readonly timelineExpiry?: {
+    readonly at: number;
+    readonly textWithoutRecall?: string;
+  };
 }
 
 export interface LedgerTurnView {
@@ -76,6 +81,7 @@ interface Turn {
   readonly tag?: string;
   pinned: boolean;
   wire?: ChatMessage;
+  timelineExpiry?: LedgerAppendOptions["timelineExpiry"];
 }
 
 interface PendingEphemeral {
@@ -128,8 +134,61 @@ const SUMMARY_HEADER = "Compacted earlier timeline (screenshots omitted):";
 const SUMMARY_ACK_TEXT = "# earlier timeline noted";
 const SYNTHETIC_ASSISTANT_TEXT = "# no reply (interrupted)";
 const SYNTHETIC_USER_TEXT = "# (no new input)";
+const EXPIRED_RECALL = "[Timeline recall expired]";
 const MAX_SUMMARY_CHARS = 6000;
 const MAX_SUMMARY_LINES_PER_TURN = 12;
+
+// A retry can outlive the ledger snapshot. Keep local expiry information off the
+// wire, including when an adapter copies the array to append a rescue prompt.
+const timelineExpiry = new WeakMap<
+  ChatMessage,
+  {
+    at: number;
+    clock: LiveClock;
+    replace: () => ChatMessage;
+  }
+>();
+
+export function refreshTimelineMessages(
+  messages: readonly ChatMessage[],
+  signal: AbortSignal,
+): readonly ChatMessage[] {
+  signal.throwIfAborted();
+  let updated: ChatMessage[] | undefined;
+  for (const [index, message] of messages.entries()) {
+    const expiry = timelineExpiry.get(message);
+    if (!expiry || expiry.clock() < expiry.at) continue;
+    updated ??= messages.slice();
+    updated[index] = expiry.replace();
+    // Refreshing the system prompt can synchronously cancel a background prefill.
+    signal.throwIfAborted();
+  }
+  return updated ?? messages;
+}
+
+/** A derived prompt cannot outlive the earliest Vault source in its input. */
+export function firstTimelineExpiry(
+  source: readonly ChatMessage[],
+): { readonly at: number; readonly clock: LiveClock } | undefined {
+  let first: { at: number; clock: LiveClock } | undefined;
+  for (const part of source) {
+    const expiry = timelineExpiry.get(part);
+    if (expiry && expiry.at < (first?.at ?? Infinity)) {
+      first = { at: expiry.at, clock: expiry.clock };
+    }
+  }
+  return first;
+}
+
+export function expireWithTimeline(
+  message: ChatMessage,
+  source: readonly ChatMessage[],
+  fallback: ChatMessage,
+): void {
+  const expiry = firstTimelineExpiry(source);
+  if (expiry)
+    timelineExpiry.set(message, { ...expiry, replace: () => fallback });
+}
 
 const CJK_RE =
   /[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
@@ -265,6 +324,8 @@ function toWire(
 export class LiveLedger {
   #systemPrompt: string;
   #systemWire: ChatMessage;
+  #systemPromptExpiry?: { at: number; refresh: () => void };
+  #nextTimelineExpiry = Infinity;
   readonly #params: LiveParams;
   readonly #reserve: number;
   readonly #keepInitialFrame: boolean;
@@ -296,7 +357,48 @@ export class LiveLedger {
   }
 
   get systemPrompt(): string {
+    this.#refreshExpiredTimeline();
     return this.#systemPrompt;
+  }
+
+  /** Refresh even if a timer has not fired yet, e.g. immediately after wake. */
+  setSystemPromptExpiry(expiry?: { at: number; refresh: () => void }): void {
+    this.#systemPromptExpiry = expiry;
+  }
+
+  #refreshExpiredTimeline(): void {
+    if (!this.#systemPromptExpiry && this.#nextTimelineExpiry === Infinity)
+      return;
+    const now = this.#clock();
+    const expiry = this.#systemPromptExpiry;
+    if (expiry && expiry.at <= now) {
+      this.#systemPromptExpiry = undefined;
+      expiry.refresh();
+    }
+    if (now < this.#nextTimelineExpiry) return;
+    this.#nextTimelineExpiry = Infinity;
+    let changed = false;
+    for (const turn of this.#turns) {
+      const source = turn.timelineExpiry;
+      if (!source) continue;
+      if (source.at > now) {
+        this.#nextTimelineExpiry = Math.min(
+          this.#nextTimelineExpiry,
+          source.at,
+        );
+        continue;
+      }
+      turn.text = source.textWithoutRecall ?? EXPIRED_RECALL;
+      if (source.textWithoutRecall === undefined) turn.images = [];
+      delete turn.timelineExpiry;
+      delete turn.wire;
+      changed = true;
+    }
+    if (changed) {
+      this.#prefixEpoch += 1;
+      this.#clearCalibration();
+      this.#needsPrefill = true;
+    }
   }
 
   /**
@@ -324,6 +426,7 @@ export class LiveLedger {
   }
 
   get turns(): readonly LedgerTurnView[] {
+    this.#refreshExpiredTimeline();
     return this.#turns;
   }
 
@@ -398,7 +501,15 @@ export class LiveLedger {
       );
     }
     const pinned = options.pinned === true && this.#allPinned();
-    this.#push("user", text, [...images], ts, pinned, options.tag);
+    this.#push(
+      "user",
+      text,
+      [...images],
+      ts,
+      pinned,
+      options.tag,
+      options.timelineExpiry,
+    );
   }
 
   appendAssistant(text: string, options: LedgerAppendOptions = {}): void {
@@ -411,12 +522,21 @@ export class LiveLedger {
     const pinned =
       (options.pinned === true || previous?.pinned === true) &&
       this.#allPinned();
-    this.#push("assistant", text, [], ts, pinned, options.tag);
+    this.#push(
+      "assistant",
+      text,
+      [],
+      ts,
+      pinned,
+      options.tag,
+      options.timelineExpiry,
+    );
   }
 
   /** Full committed conversation, system prompt first. */
   messages(): ChatMessage[] {
-    const out: ChatMessage[] = [this.#systemWire];
+    this.#refreshExpiredTimeline();
+    const out: ChatMessage[] = [this.#currentSystemWire()];
     for (const turn of this.#turns) out.push(this.#wireOf(turn));
     return out;
   }
@@ -435,6 +555,7 @@ export class LiveLedger {
     readonly maxRecentImages?: number;
     readonly preserveFromTurnIndex?: number;
   }): SlowViewProjection {
+    this.#refreshExpiredTimeline();
     const maxRecentImages = Math.max(
       0,
       Math.floor(options?.maxRecentImages ?? this.#params.slowMaxRecentImages),
@@ -499,7 +620,7 @@ export class LiveLedger {
       }
     }
 
-    const out: ChatMessage[] = [this.#systemWire];
+    const out: ChatMessage[] = [this.#currentSystemWire()];
     let omittedImages = 0;
     let compactedTextTurns = 0;
     let estimatedTokens = estimateLiveTextTokens(this.#systemPrompt);
@@ -544,14 +665,19 @@ export class LiveLedger {
         omittedSeqs.length > 0
           ? `${baseText}\n[screenshot seq=${omittedSeqs.join(",")} omitted; use recall_history if needed]`
           : baseText;
-      out.push(toWire(turn.role, omittedNote, keptImgs));
+      out.push(this.#turnWire(turn, omittedNote, keptImgs));
       estimatedTokens += estimateLiveTextTokens(omittedNote);
       for (const img of keptImgs) {
         estimatedTokens += this.#estimateImageTokens(img);
       }
     }
 
-    return { messages: out, omittedImages, compactedTextTurns, estimatedTokens };
+    return {
+      messages: out,
+      omittedImages,
+      compactedTextTurns,
+      estimatedTokens,
+    };
   }
 
   /**
@@ -614,6 +740,7 @@ export class LiveLedger {
   }
 
   estimateTokens(): number {
+    this.#refreshExpiredTimeline();
     let total = estimateLiveTextTokens(this.#systemPrompt);
     for (const turn of this.#turns) total += this.#turnTokens(turn);
     return total;
@@ -686,9 +813,7 @@ export class LiveLedger {
     const est = this.estimateTokens();
     if (this.hasPromptCalibration) {
       return (
-        this.#calActualTokens +
-        Math.max(0, est - this.#calSentEstimate) +
-        extra
+        this.#calActualTokens + Math.max(0, est - this.#calSentEstimate) + extra
       );
     }
     return est + extra;
@@ -1096,7 +1221,10 @@ export class LiveLedger {
     const maxHeight = Math.max(1, options.maxHeight ?? AOT_COMPACT_MAX_HEIGHT);
     const quality = Math.min(
       100,
-      Math.max(1, Math.round(options.quality ?? this.#params.motionFrameJpegQuality)),
+      Math.max(
+        1,
+        Math.round(options.quality ?? this.#params.motionFrameJpegQuality),
+      ),
     );
     const includePinned = options.includePinned === true;
     const sliceBudgetMs = options.sliceBudgetMs ?? AOT_DEFAULT_SLICE_BUDGET_MS;
@@ -1170,10 +1298,7 @@ export class LiveLedger {
         let targetMaxEdge = maxWidth;
         if (srcW > 0 && srcH > 0) {
           const scale = Math.min(maxWidth / srcW, maxHeight / srcH, 1);
-          targetMaxEdge = Math.max(
-            1,
-            Math.floor(Math.max(srcW, srcH) * scale),
-          );
+          targetMaxEdge = Math.max(1, Math.floor(Math.max(srcW, srcH) * scale));
         }
 
         const resized = await downscaleFn(rawBytes, targetMaxEdge, quality, {
@@ -1220,7 +1345,10 @@ export class LiveLedger {
           compactedTurnSet.add(turn);
         }
 
-        if (sliceBudgetMs <= 0 || performance.now() - sliceStart >= sliceBudgetMs) {
+        if (
+          sliceBudgetMs <= 0 ||
+          performance.now() - sliceStart >= sliceBudgetMs
+        ) {
           await new Promise<void>((resolve) => {
             setImmediate(resolve);
           });
@@ -1298,6 +1426,7 @@ export class LiveLedger {
   /** Drops every turn (memory clear); the system prompt stays. */
   reset(): void {
     this.#turns = [];
+    this.#nextTimelineExpiry = Infinity;
     this.#pending = undefined;
     this.#prefixEpoch += 1;
     this.#clearCalibration();
@@ -1313,7 +1442,13 @@ export class LiveLedger {
     ts: number,
     pinned: boolean,
     tag: string | undefined,
+    timelineExpiry?: LedgerAppendOptions["timelineExpiry"],
   ): void {
+    if (timelineExpiry)
+      this.#nextTimelineExpiry = Math.min(
+        this.#nextTimelineExpiry,
+        timelineExpiry.at,
+      );
     this.#turns.push({
       role,
       text,
@@ -1321,6 +1456,7 @@ export class LiveLedger {
       ts,
       pinned,
       ...(tag !== undefined ? { tag } : {}),
+      ...(timelineExpiry ? { timelineExpiry } : {}),
     });
   }
 
@@ -1329,8 +1465,44 @@ export class LiveLedger {
   }
 
   #wireOf(turn: Turn): ChatMessage {
-    if (!turn.wire) turn.wire = toWire(turn.role, turn.text, turn.images);
+    if (!turn.wire) turn.wire = this.#turnWire(turn, turn.text, turn.images);
     return turn.wire;
+  }
+
+  #currentSystemWire(): ChatMessage {
+    if (this.#systemPromptExpiry && !timelineExpiry.has(this.#systemWire)) {
+      timelineExpiry.set(this.#systemWire, {
+        at: this.#systemPromptExpiry.at,
+        clock: this.#clock,
+        replace: () => {
+          this.#refreshExpiredTimeline();
+          return this.#currentSystemWire();
+        },
+      });
+    }
+    return this.#systemWire;
+  }
+
+  #turnWire(
+    turn: Turn,
+    text: string,
+    images: readonly LedgerImage[],
+  ): ChatMessage {
+    const wire = toWire(turn.role, text, images);
+    if (turn.timelineExpiry) {
+      const { at, textWithoutRecall } = turn.timelineExpiry;
+      timelineExpiry.set(wire, {
+        at,
+        clock: this.#clock,
+        replace: () =>
+          toWire(
+            turn.role,
+            textWithoutRecall ?? EXPIRED_RECALL,
+            textWithoutRecall === undefined ? [] : images,
+          ),
+      });
+    }
+    return wire;
   }
 
   #estimateImageTokens(image: LedgerImage): number {
@@ -1464,6 +1636,12 @@ export class LiveLedger {
     }
     for (const turn of evicted) {
       if (turn.tag === "synthetic") continue;
+      // Compaction must not turn expiring Vault data into permanent history.
+      if (
+        turn.timelineExpiry &&
+        turn.timelineExpiry.textWithoutRecall === undefined
+      )
+        continue;
       const clock = formatLocalClock(turn.ts);
       if (turn.role === "user") {
         const imgTag =
@@ -1472,7 +1650,7 @@ export class LiveLedger {
             : turn.images.length === 1
               ? ` [img seq=${String(turn.images[0]!.seq)}]`
               : "";
-        const kept = turn.text
+        const kept = (turn.timelineExpiry?.textWithoutRecall ?? turn.text)
           .split("\n")
           .map((l) => l.trim())
           .filter(

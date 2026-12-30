@@ -36,7 +36,41 @@ pub const TAG: usize = 0x534b5944;
 const KEYBOARD: u8 = 1;
 const POINTER: u8 = 2;
 const CLICK: u8 = 3;
-const ESCAPE: u8 = 4;
+const SINGLE_ESCAPE: u8 = 4;
+const SUBMITTED_ESCAPE: u8 = 5;
+const ESCAPE: u8 = 6;
+
+/// The editor owns IME and submission state. Use the same interrupt latch as
+/// raw input so a busy runtime cannot delay the stop or receive two events.
+#[derive(Clone, Default)]
+pub(crate) struct CapsuleKeys {
+    signal: Arc<AtomicU8>,
+    composing: Arc<AtomicBool>,
+}
+
+impl CapsuleKeys {
+    pub fn composing(&self, active: bool) {
+        self.composing.store(active, Ordering::SeqCst);
+    }
+
+    pub fn escape(&self, submitted: bool) {
+        let signal = if submitted {
+            SUBMITTED_ESCAPE
+        } else {
+            SINGLE_ESCAPE
+        };
+        self.signal.fetch_max(signal, Ordering::SeqCst);
+    }
+}
+
+fn check_signal(signal: &AtomicU8) -> Result<()> {
+    match signal.load(Ordering::SeqCst) {
+        0 => Ok(()),
+        SINGLE_ESCAPE | SUBMITTED_ESCAPE => Err("user_stop"),
+        ESCAPE => Err("escape_killswitch"),
+        _ => Err("user_takeover"),
+    }
+}
 
 struct HookThreadContext {
     signal: Arc<AtomicU8>,
@@ -186,6 +220,7 @@ unsafe fn keyboard(
     return_pos: &Mutex<ReturnPosition>,
     return_cancelled: &AtomicBool,
     esc_detector: &mut EscKillswitchDetector,
+    composing: &AtomicBool,
     tx: &SyncSender<Event>,
 ) {
     let mut data = RAWINPUT::default();
@@ -210,9 +245,9 @@ unsafe fn keyboard(
     let is_break = info.Flags & RI_KEY_BREAK as u16 != 0;
 
     if info.VKey == VK_ESCAPE.0 {
-        if !is_break && confirm_pending.swap(false, Ordering::SeqCst) {
+        let in_capsule = is_hwnd_exempt(GetForegroundWindow(), exempt_hwnd.load(Ordering::SeqCst));
+        if in_capsule && composing.load(Ordering::SeqCst) {
             esc_detector.reset();
-            let _ = tx.try_send(("guardian.key", json!({"key":"escape"})));
             return;
         }
         match esc_detector.on_escape_key(is_break, Instant::now()) {
@@ -221,9 +256,11 @@ unsafe fn keyboard(
                 // When our own capsule editor is foregrounded, let its Win32 `WM_KEYDOWN`
                 // handle single-Esc so active Chinese/IME composition can cancel pre-edit
                 // without prematurely closing the capsule.
-                let fg = GetForegroundWindow();
-                if !is_hwnd_exempt(fg, exempt_hwnd.load(Ordering::SeqCst)) {
-                    let _ = tx.try_send(("launcher.event", json!({"action":"escape"})));
+                if !in_capsule {
+                    confirm_pending.store(false, Ordering::SeqCst);
+                    // Interrupt resolution, launch verification and held keys even
+                    // while the runtime thread is too busy to poll launcher events.
+                    signal.fetch_max(SINGLE_ESCAPE, Ordering::SeqCst);
                 }
             }
             EscapeOutcome::DoubleEscapeKillswitch => {
@@ -310,6 +347,7 @@ pub struct Hooks {
     tasks: SyncSender<(Task, Reply)>,
     events: Receiver<Event>,
     signal: Arc<AtomicU8>,
+    composing: Arc<AtomicBool>,
     confirm_pending: Arc<AtomicBool>,
     exempt_hwnd: Arc<AtomicIsize>,
     return_pos: Arc<Mutex<ReturnPosition>>,
@@ -325,6 +363,8 @@ impl Hooks {
         let (tx, events) = sync_channel(32);
         let (ready_tx, ready_rx) = sync_channel::<bool>(1);
         let signal = Arc::new(AtomicU8::new(0));
+        let composing = Arc::new(AtomicBool::new(false));
+        let ime = composing.clone();
         let driving = Arc::new(AtomicBool::new(false));
         let confirm_pending = Arc::new(AtomicBool::new(false));
         let exempt_hwnd = Arc::new(AtomicIsize::new(0));
@@ -344,18 +384,8 @@ impl Hooks {
             .name("input-guard".into())
             .spawn(move || unsafe {
                 pump(
-                    rx,
-                    tx,
-                    ready_tx,
-                    state,
-                    drv,
-                    pending,
-                    exempt,
-                    ret,
-                    ret_cancel,
-                    stop,
-                    hwnd_slot,
-                    held,
+                    rx, tx, ready_tx, state, drv, pending, exempt, ret, ret_cancel, stop,
+                    hwnd_slot, held, ime,
                 )
             })
             .map_err(|_| "takeover_unavailable")?;
@@ -363,6 +393,7 @@ impl Hooks {
             tasks,
             events,
             signal,
+            composing,
             confirm_pending,
             exempt_hwnd,
             return_pos,
@@ -379,6 +410,13 @@ impl Hooks {
         }
         hooks.active(false)?;
         Ok(hooks)
+    }
+
+    pub fn capsule_keys(&self) -> CapsuleKeys {
+        CapsuleKeys {
+            signal: self.signal.clone(),
+            composing: self.composing.clone(),
+        }
     }
 
     pub fn set_confirm_pending(&self, pending: bool) {
@@ -461,11 +499,7 @@ impl Hooks {
         if self.worker.as_ref().is_none_or(|t| t.is_finished()) {
             return Err("takeover_unavailable");
         }
-        match self.signal.load(Ordering::SeqCst) {
-            0 => Ok(()),
-            ESCAPE => Err("escape_killswitch"),
-            _ => Err("user_takeover"),
-        }
+        check_signal(&self.signal)
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -477,6 +511,13 @@ impl Hooks {
                 ret.cancel();
             }
             let _ = self.set_driving(false);
+            if matches!(signal, SINGLE_ESCAPE | SUBMITTED_ESCAPE) {
+                events.push((
+                    "launcher.event",
+                    json!({"action":"escape","submitted":signal == SUBMITTED_ESCAPE}),
+                ));
+                return events;
+            }
             let scope = match signal {
                 KEYBOARD => "keyboard",
                 POINTER => "pointer",
@@ -524,6 +565,7 @@ unsafe fn pump(
     shutdown: Arc<AtomicBool>,
     pump_hwnd: Arc<AtomicIsize>,
     held: Held,
+    composing: Arc<AtomicBool>,
 ) {
     let Ok(window) = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
@@ -617,12 +659,15 @@ unsafe fn pump(
                 }
                 Ok((Task::Driving(on), reply)) => {
                     if on {
+                        if let Err(reason) = check_signal(&signal) {
+                            let _ = reply.send(Err(reason));
+                            continue;
+                        }
                         if mouse_hook.is_some() && driving.load(Ordering::SeqCst) {
                             // Idempotent within an active Drive turn: preserve anchor & ReturnPosition.
                             let _ = reply.send(Ok(()));
                             continue;
                         }
-                        signal.store(0, Ordering::SeqCst);
                         let mut pt = POINT::default();
                         let cur = GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y));
                         let newly_set = return_pos
@@ -710,6 +755,7 @@ unsafe fn pump(
                     &return_pos,
                     &return_cancelled,
                     &mut esc_detector,
+                    &composing,
                     &tx,
                 );
             }

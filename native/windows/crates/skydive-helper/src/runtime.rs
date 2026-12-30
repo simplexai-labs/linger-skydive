@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use skydive_proto::{Backend, Cancel, Frame, Result};
+use skydive_proto::{Backend, Cancel, Frame, OpenEvidence, OpenKind, Result};
 use std::{
     collections::VecDeque,
     io::Write,
@@ -16,12 +16,20 @@ pub enum Inbound {
 
 // Captures and command receipts must share a clock. Wall time is only
 // for wire timestamps and can jump during a session.
-pub fn monotonic_ms() -> f64 {
-    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn monotonic_at(instant: Instant) -> f64 {
+    instant
+        .saturating_duration_since(*ORIGIN.get_or_init(Instant::now))
+        .as_secs_f64()
+        * 1000.0
 }
 
-#[cfg(all(windows, test))]
+pub fn monotonic_ms() -> f64 {
+    monotonic_at(Instant::now())
+}
+
+#[cfg(test)]
 thread_local! {
     static TEST_CAPTURE_STAMP_OVERRIDE: std::cell::Cell<Option<(bool, Instant)>> =
         const { std::cell::Cell::new(None) };
@@ -35,7 +43,7 @@ fn clear_runtime_capture_stamp() {
 }
 
 fn take_runtime_capture_stamp() -> Option<(bool, Instant)> {
-    #[cfg(all(windows, test))]
+    #[cfg(test)]
     if let Some(stamp) = TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.take()) {
         return Some(stamp);
     }
@@ -52,14 +60,9 @@ fn take_runtime_capture_stamp() -> Option<(bool, Instant)> {
 fn compute_capture_monotonic_ms(
     fallback_mono_ms: f64,
     stamp: Option<(bool, Instant)>,
-    now_mono_ms: f64,
-    now_instant: Instant,
 ) -> (f64, bool) {
     if let Some((is_fresh, captured_at)) = stamp {
-        let age_ms = now_instant
-            .checked_duration_since(captured_at)
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        ((now_mono_ms - age_ms).max(0.0), is_fresh)
+        (monotonic_at(captured_at), is_fresh)
     } else {
         (fallback_mono_ms, true)
     }
@@ -100,7 +103,7 @@ impl VisionShmSessionState {
     }
 }
 
-const DOUBLE_ESCAPE_WINDOW_MS: f64 = 450.0;
+const DOUBLE_ESCAPE_WINDOW_MS: f64 = skydive_proto::DOUBLE_ESCAPE_WINDOW.as_millis() as f64;
 
 fn paint_delay(d: &Value) -> Duration {
     if d["mode"] == "drive"
@@ -207,11 +210,7 @@ struct ApprovedGuardian {
     expires_at: Instant,
 }
 
-fn build_confirm_response(
-    pending: &PendingConfirm,
-    approved: bool,
-    stale_context: bool,
-) -> Value {
+fn build_confirm_response(pending: &PendingConfirm, approved: bool, stale_context: bool) -> Value {
     let mut payload = json!({
         "confirm_id": pending.confirm_id,
         "cmd_id": pending.cmd_id,
@@ -238,6 +237,9 @@ struct Session {
     turn_active: bool,
     standalone_drive_deadline: Option<Instant>,
     hibernated: bool,
+    host_disabled: bool,
+    launcher_shortcut: String,
+    capture_token: Option<Cancel>,
     capture_gen: u64,
     privacy_suppressed: bool,
     launcher_visible: bool,
@@ -249,6 +251,7 @@ struct Session {
     epoch: u64,
     bound_epoch: Option<u64>,
     lease_epoch: Option<u64>,
+    revoked_lease_epoch: Option<u64>,
     lease_has_full_grant: bool,
     lease_owner: Option<String>,
     lease_id: Option<String>,
@@ -281,12 +284,82 @@ struct Session {
 }
 
 impl Session {
+    fn enable_host(&mut self, b: &mut impl Backend, cancel: &Cancel) {
+        self.host_disabled = false;
+        let _ = b.shortcut(&self.launcher_shortcut);
+        b.begin_task();
+        self.active = b.activate(true, cancel).is_ok();
+        if !self.active {
+            let _ = b.active(false);
+        }
+    }
+
+    fn stop_mic(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        force: bool,
+    ) -> Result<()> {
+        if !force && !self.mic_streaming && !self.live_listening {
+            return Ok(());
+        }
+        let stopped = b.mic_control("stop");
+        self.live_listening = false;
+        if std::mem::replace(&mut self.mic_streaming, false) {
+            w.send(
+                "input.audio.end",
+                json!({"sample_rate":24000,"commit":false}),
+            )?;
+        }
+        let state = match stopped {
+            Ok("off") => json!({"state":"off"}),
+            _ => json!({"state":"unavailable","reason":"mic_stop_unverified"}),
+        };
+        b.hud_event("mic.state", &state);
+        w.send("mic.state", state)?;
+        stopped.map(|_| ())
+    }
+
+    fn disable_host(&mut self, b: &mut impl Backend, w: &mut Wire<impl Write>) -> Result<()> {
+        self.host_disabled = true;
+        self.active = false;
+        self.launcher_visible = false;
+        // Invalidate capture before hook teardown. A failed microphone stop
+        // must still revoke confirmation, stop input and release owned keys.
+        b.pause_capture();
+        let mic_stopped = self.stop_mic(b, w, false);
+        let stopped = b.active(false);
+        let unregistered = b.shortcut("none");
+        b.hud_event("capsule.visibility", &json!({"visible":false}));
+        b.hud_event("ink.clear", &json!({}));
+        b.clear_tts();
+        self.cancel_pending_confirm(b, w, false)?;
+        self.revoked_lease_epoch = self.lease_epoch;
+        self.clear_lease(b);
+        self.reset(b)?;
+        self.retired_through = self.seq;
+        self.bound_epoch = None;
+        stopped.and(unregistered).and(mic_stopped)
+    }
+
+    fn can_capture(&self) -> bool {
+        !self.host_disabled
+            && self
+                .capture_token
+                .as_ref()
+                .is_none_or(|c| c.check().is_ok())
+    }
+
     fn is_turn_active(&self) -> bool {
         self.label_turn_active || self.command_executing || self.has_held_inputs
     }
 
     fn is_driving_active(&self) -> bool {
-        self.active && !self.reviewing && !self.held && self.mode == "drive" && self.is_turn_active()
+        self.active
+            && !self.reviewing
+            && !self.held
+            && self.mode == "drive"
+            && self.is_turn_active()
     }
 
     fn reset(&mut self, b: &mut impl Backend) -> Result<()> {
@@ -329,11 +402,12 @@ impl Session {
         self.driving = false;
         self.turn_active = false;
         self.standalone_drive_deadline = None;
-        b.release_checked()?;
+        let released = b.release_checked();
         self.has_held_inputs = false;
         self.command_executing = false;
         self.label_turn_active = false;
-        self.cancel_pending_confirm(b, w, true)?;
+        self.cancel_pending_confirm(b, w, !matches!(reason, "user_stop" | "escape_killswitch"))?;
+        released?;
         if !self.history.is_empty() {
             self.retire_observations();
             self.generation += 1;
@@ -367,20 +441,13 @@ impl Session {
                 self.tts_speaking = false;
             }
             b.clear_tts();
-            let _ = b.mic_control("stop");
-            self.live_listening = false;
-            if std::mem::replace(&mut self.mic_streaming, false) {
-                w.send(
-                    "input.audio.end",
-                    json!({"sample_rate": 24000, "commit": false}),
-                )?;
-                w.send("mic.state", json!({"state": "off"}))?;
-            }
-            return self.emit_input_nack(
+            let stopped = self.stop_mic(b, w, true);
+            self.emit_input_nack(
                 b,
                 w,
                 json!({"reason": "escape_killswitch", "scope": "all", "held_released": []}),
-            );
+            )?;
+            return stopped;
         }
         if turn_or_tts {
             self.last_escape_mono_ms = Some(mono_ms);
@@ -556,6 +623,15 @@ impl Session {
 
     fn poll_events(&mut self, b: &mut impl Backend, w: &mut Wire<impl Write>) -> Result<()> {
         for (kind, data) in b.poll() {
+            if self.host_disabled
+                && !matches!(
+                    kind,
+                    "computer.input.nack" | "session.revoked" | "audio.route"
+                )
+                && !(matches!(kind, "ui.action" | "launcher.event") && data["action"] == "stop")
+            {
+                continue;
+            }
             match kind {
                 "guardian.key" => {
                     if let Some(key) = data["key"].as_str() {
@@ -582,23 +658,15 @@ impl Session {
                     }
                 }
                 "computer.input.nack" => {
-                    let is_killswitch = data["reason"] == "escape_killswitch";
-                    if is_killswitch {
+                    let stopped = if data["reason"] == "escape_killswitch" {
                         b.clear_tts();
-                        let _ = b.mic_control("stop");
-                        self.live_listening = false;
-                        if std::mem::replace(&mut self.mic_streaming, false) {
-                            w.send(
-                                "input.audio.end",
-                                json!({"sample_rate": 24000, "commit": false}),
-                            )?;
-                            w.send("mic.state", json!({"state": "off"}))?;
-                        }
-                    }
+                        self.tts_speaking = false;
+                        self.stop_mic(b, w, true)
+                    } else {
+                        Ok(())
+                    };
                     self.emit_input_nack(b, w, data)?;
-                    if is_killswitch {
-                        w.send("ui.action", json!({"action": "stop"}))?;
-                    }
+                    stopped?;
                 }
                 "audio.playback.state" => {
                     if let Some(gen_id) = data["playback_gen"].as_u64() {
@@ -629,20 +697,27 @@ impl Session {
                 "launcher.event" => {
                     let action = data["action"].as_str().unwrap_or("");
                     if action == "escape" {
+                        let stop = self.tts_speaking
+                            || data["submitted"] == true
+                            || self.pending_confirm.is_some()
+                            || self.turn_active
+                            || self.driving
+                            || self.is_turn_active();
                         b.clear_tts();
                         self.tts_speaking = false;
+                        if stop {
+                            self.emit_input_nack(
+                                b,
+                                w,
+                                json!({"reason": "user_stop", "scope": "all", "held_released": []}),
+                            )?;
+                        }
                         if self.launcher_visible {
                             self.launcher_visible = false;
                             b.hud_event("capsule.visibility", &json!({"visible": false}));
                             w.send(
                                 "launcher.state",
                                 json!({"visible":false,"working":self.turn_active,"state":"idle","settings_ready":true}),
-                            )?;
-                        } else if self.turn_active || self.driving || self.is_turn_active() {
-                            self.emit_input_nack(
-                                b,
-                                w,
-                                json!({"reason": "user_stop", "scope": "all", "held_released": []}),
                             )?;
                         }
                     } else if action == "stop" {
@@ -703,17 +778,7 @@ impl Session {
                     }
                 }
                 "session.revoked" => {
-                    if self.mic_streaming || self.live_listening {
-                        let _ = b.mic_control("stop");
-                        self.live_listening = false;
-                        if std::mem::replace(&mut self.mic_streaming, false) {
-                            w.send(
-                                "input.audio.end",
-                                json!({"sample_rate": 24000, "commit": false}),
-                            )?;
-                            w.send("mic.state", json!({"state": "off"}))?;
-                        }
-                    }
+                    let stopped = self.stop_mic(b, w, false);
                     self.cancel_pending_confirm(b, w, true)?;
                     self.reset(b)?;
                     self.active = false;
@@ -723,6 +788,7 @@ impl Session {
                         "computer.input.nack",
                         json!({"reason":"tcc_denied","raw_reason":raw,"held_released":[]}),
                     )?;
+                    stopped?;
                 }
                 _ => {
                     w.send(kind, data)?;
@@ -751,12 +817,15 @@ impl Session {
         let Some(epoch) = d["epoch"].as_u64().filter(|&ep| ep > 0) else {
             return false;
         };
+        if self.revoked_lease_epoch.is_some_and(|old| epoch <= old) {
+            return false;
+        }
         let has_full_grant = d["owner"].is_string() || d["expires_at_ms"].is_number();
         if !has_full_grant {
             if self.lease_epoch.is_some_and(|cur| epoch < cur) {
                 return false;
             }
-            self.lease_epoch = Some(epoch);
+            self.record_lease_epoch(b, epoch);
             return true;
         }
         let Some(owner) = d["owner"].as_str().filter(|s| !s.is_empty()) else {
@@ -833,14 +902,27 @@ impl Session {
 
     fn check_lease_expiry(&mut self, b: &mut impl Backend, now_ms: f64) {
         if self.lease_expires_at_ms.is_some_and(|exp| now_ms >= exp) {
-            self.lease_expires_at_ms = None;
-            self.lease_has_full_grant = false;
-            self.lease_owner = None;
-            self.lease_id = None;
-            self.display_locked = false;
-            self.locked_display_id = None;
-            b.set_locked_display(None);
+            self.clear_lease(b);
         }
+    }
+
+    fn record_lease_epoch(&mut self, b: &mut impl Backend, epoch: u64) {
+        if self.lease_epoch != Some(epoch) {
+            // Command delivery can precede its full session.lease snapshot.
+            // Revoke the epoch actually used and still accept that snapshot.
+            self.clear_lease(b);
+            self.lease_epoch = Some(epoch);
+        }
+    }
+
+    fn clear_lease(&mut self, b: &mut impl Backend) {
+        self.lease_expires_at_ms = None;
+        self.lease_has_full_grant = false;
+        self.lease_owner = None;
+        self.lease_id = None;
+        self.display_locked = false;
+        self.locked_display_id = None;
+        b.set_locked_display(None);
     }
 
     fn observe_static_peek(
@@ -849,6 +931,9 @@ impl Session {
         w: &mut Wire<impl Write>,
         request: &Value,
     ) -> Result<()> {
+        if !self.can_capture() {
+            return Ok(());
+        }
         if self.window_only {
             return Err("window_only");
         }
@@ -867,14 +952,16 @@ impl Session {
         }
         let capture_mono_ms = monotonic_ms();
         let f = b.capture_static_display(display_id)?;
+        if !self.can_capture() {
+            return Ok(());
+        }
         self.safe(&f)?;
         let inspect = request["tier"] == "inspect";
         let image = f.encode(None, inspect)?;
         self.seq = self.seq.checked_add(1).ok_or("seq_overflow")?;
         let seq = self.seq;
         let ts = now();
-        let (displays, other_display_windows) =
-            b.display_topology(f.display_id, f.rect, f.scale);
+        let (displays, other_display_windows) = b.display_topology(f.display_id, f.rect, f.scale);
         let mut meta = json!({
             "epoch": self.epoch,
             "seq": seq,
@@ -905,6 +992,9 @@ impl Session {
         if let Some(ep) = self.exclusion_epoch {
             meta["exclusion_epoch"] = json!(ep);
         }
+        if !self.can_capture() {
+            return Ok(());
+        }
         w.send("media.frame.meta", meta)?;
         // Static peek never stages vision_shm, never pushes history, never emits ax.elements,
         // and uses binary kind 4 so it cannot replace the live primary frame stream.
@@ -930,17 +1020,55 @@ impl Session {
         w: &mut Wire<impl Write>,
         request: &Value,
     ) -> Result<()> {
+        self.publish_frame(b, w, request, None).map(|_| ())
+    }
+
+    // A sequence is authoritative only after the metadata, JPEG and (for
+    // full frames) accessibility table were accepted by the ordered writer.
+    fn publish_frame(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        request: &Value,
+        opened: Option<(OpenEvidence, &str)>,
+    ) -> Result<Option<u32>> {
+        if !self.can_capture() {
+            return Ok(None);
+        }
+        // Retiring observations after cancellation, takeover or a privacy
+        // boundary empties history. Discard the monitor cache before the next
+        // sample, including a delayed wake. Explicit inspections also need a
+        // new sample even when a static desktop has no pending WGC update.
+        if opened.is_none()
+            && (self.history.is_empty() || self.privacy_suppressed || !request.is_null())
+        {
+            b.pause_capture();
+        }
         clear_runtime_capture_stamp();
         let capture_started = monotonic_ms();
-        let f = b.capture()?;
+        let f = match opened {
+            Some((proof, command)) => b.capture_for_open(proof, command)?,
+            None => b.capture()?,
+        };
         let capture_stamp = take_runtime_capture_stamp();
-        let (capture_mono_ms, frame_is_fresh) = compute_capture_monotonic_ms(
-            capture_started,
-            capture_stamp,
-            monotonic_ms(),
-            Instant::now(),
-        );
+        if !self.can_capture() {
+            return Ok(None);
+        }
+        let (capture_mono_ms, frame_is_fresh) =
+            compute_capture_monotonic_ms(capture_started, capture_stamp);
         self.safe(&f)?;
+        if !frame_is_fresh && (request.is_null() || self.privacy_suppressed) && opened.is_none() {
+            // No new pixels on this periodic tick. Keep the last full frame.
+            return Ok(None);
+        }
+        if opened.is_some_and(|(proof, _)| {
+            !frame_is_fresh
+                || !request["rect"].is_null()
+                || f.pid != proof.pid
+                || f.window_id != Some(proof.window_id)
+        }) {
+            return Err("effect_unknown");
+        }
         if self.display_locked && self.locked_display_id.is_none() && f.display_id > 0 {
             self.locked_display_id = Some(f.display_id);
             b.set_locked_display(Some(f.display_id));
@@ -968,9 +1096,11 @@ impl Session {
             .is_some_and(|prev| !prev.frame.same_display(&f))
         {
             let keep_turn = self.turn_active;
+            let keep_command = self.command_executing;
             self.cancel_pending_confirm(b, w, true)?;
             self.reset(b)?;
             self.turn_active = keep_turn;
+            self.command_executing = keep_command;
         } else if self.window_only
             && self
                 .history
@@ -994,8 +1124,7 @@ impl Session {
         self.seq = self.seq.checked_add(1).ok_or("seq_overflow")?;
         let seq = self.seq;
         let ts = now();
-        let (displays, other_display_windows) =
-            b.display_topology(f.display_id, f.rect, f.scale);
+        let (displays, other_display_windows) = b.display_topology(f.display_id, f.rect, f.scale);
         let mut meta = json!({
             "epoch":self.epoch,"seq":seq,"frame_gen":self.generation,"display_id":f.display_id,
             "active_display_rect":f.rect,"displays":displays,
@@ -1005,14 +1134,25 @@ impl Session {
             "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_mono_ms,"tile_count":image.tiles,
             "tile_budget_tier":if inspect{"inspect"}else{"standard"}
         });
-        #[cfg(windows)]
         if frame_is_fresh && roi.is_none() {
-            if let Some(desc) = self.vision_shm.stage(&image.jpeg, image.width, image.height) {
+            if let Some(id) = f.window_id.filter(|id| *id != 0) {
+                meta["capture_window_id"] = json!(id);
+            }
+            if let Some((_, cmd_id)) = opened {
+                meta["verification_cmd_id"] = json!(cmd_id);
+            } else if f.window_id.is_some_and(|id| id != 0) {
+                if let Some(command) = b.verified_page_command(&f) {
+                    meta["verified_page_cmd_id"] = json!(command);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(desc) = self
+                .vision_shm
+                .stage(&image.jpeg, image.width, image.height)
+            {
                 meta["vision_shm"] = desc.to_json_value();
             }
         }
-        #[cfg(not(windows))]
-        let _ = frame_is_fresh;
         if !other_display_windows.is_empty() {
             meta["other_display_windows"] = json!(other_display_windows);
         }
@@ -1033,6 +1173,9 @@ impl Session {
         }
         if request["request_id"].is_string() {
             meta["request_id"] = request["request_id"].clone()
+        }
+        if !self.can_capture() {
+            return Ok(None);
         }
         w.send("media.frame.meta", meta)?;
         write_image(
@@ -1055,34 +1198,32 @@ impl Session {
                 at: Instant::now(),
             });
         }
-        Ok(())
+        Ok(Some(seq))
     }
 
-    fn apply(&mut self, b: &mut impl Backend, d: &Value, c: &Cancel) -> Result<()> {
+    fn apply(
+        &mut self,
+        b: &mut impl Backend,
+        d: &Value,
+        c: &Cancel,
+    ) -> Result<Option<OpenEvidence>> {
         let cmds = d["cmds"].as_array().ok_or("invalid_commands")?;
         if cmds.len() == 1 && cmds[0]["verb"] == "release" && cmds[0]["args"][0] == "all" {
-            return b.release_checked();
+            return b.release_checked().map(|_| None);
+        }
+        if self.host_disabled {
+            return Err("disabled");
         }
         c.check()?;
         if self.mode == "guide" || d["mode"] == "guide" {
             return Err("guide_mode_readonly");
         }
-        if let Some(req_lease) = d["lease_epoch"].as_u64() {
-            if self.lease_epoch.is_some_and(|cur| req_lease < cur) {
-                return Err("stale_lease_epoch");
-            }
-            // Do not mark `lease_has_full_grant` or advance ahead of an
-            // incoming `session.lease` carrying `lock_display` at the same epoch.
-            if !self.lease_has_full_grant {
-                self.lease_epoch = Some(req_lease);
-            }
+        let read_only = d["mode"] == "dry-run" || (cmds.len() == 1 && cmds[0]["verb"] == "inspect");
+        if !read_only && (self.mode == "background" || d["mode"] == "background") {
+            return Err("background_unsupported");
         }
-        if self.active
-            && !self.reviewing
-            && !self.privacy_suppressed
-            && (d["mode"] == "dry-run" || (cmds.len() == 1 && cmds[0]["verb"] == "inspect"))
-        {
-            return Ok(());
+        if self.active && !self.reviewing && !self.privacy_suppressed && read_only {
+            return Ok(None);
         }
         if self.privacy_suppressed {
             return Err("protected_app");
@@ -1095,6 +1236,14 @@ impl Session {
             || !b.capabilities().contains(&"input")
         {
             return Err("tcc_denied");
+        }
+        let requested = d["lease_epoch"].as_u64();
+        if self
+            .revoked_lease_epoch
+            .is_some_and(|old| requested.is_none_or(|epoch| epoch <= old))
+            || requested.is_some_and(|epoch| self.lease_epoch.is_some_and(|cur| epoch < cur))
+        {
+            return Err("stale_lease_epoch");
         }
         if let Some(check_id) = d["check_id"].as_str() {
             let approved = self.approved_guardian.take().ok_or("tcc_denied")?;
@@ -1134,6 +1283,9 @@ impl Session {
         {
             return Err("stale_context");
         }
+        if let Some(epoch) = requested {
+            self.record_lease_epoch(b, epoch);
+        }
         let snapshot = self
             .history
             .iter()
@@ -1150,8 +1302,13 @@ impl Session {
         {
             return Err("stale_context");
         }
-        if self.window_only && cmds.iter().any(|item| item["verb"] == "open") {
-            return Err("window_restricted");
+        if cmds.iter().any(|item| item["verb"] == "open") {
+            if self.window_only {
+                return Err("window_restricted");
+            }
+            if cmds.len() != 1 {
+                return Err("open_requires_single_command");
+            }
         }
         if !self.driving {
             b.set_driving(true)?;
@@ -1244,9 +1401,24 @@ impl Session {
                 }
             }
             c.check()?;
-            b.execute(item, expected, c)?;
+            let proof = b.execute(item, expected, c).map_err(|error| match error {
+                "ambiguous_application" => "open_target_ambiguous",
+                other => other,
+            })?;
+            if item["verb"] == "open" {
+                let target = item["args"][0].as_str().ok_or("effect_unknown")?;
+                let expected_kind = if target.contains(':') {
+                    OpenKind::Url
+                } else {
+                    OpenKind::App
+                };
+                let proof = proof
+                    .filter(|p| p.kind == expected_kind && p.pid > 1 && p.window_id != 0)
+                    .ok_or("effect_unknown")?;
+                return Ok(Some(proof));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1268,6 +1440,8 @@ pub fn run(
         "safety_guardian_v1",
         "private_stdio",
         "turn_cancel",
+        "turn_cancel_ack",
+        "open_verified_v1",
         "hold_epoch",
         "speech_hold_v2",
         "speech_gate_ts_v1",
@@ -1310,7 +1484,7 @@ pub fn run(
             Ok((inbound, c, received)) => {
                 let msg = match inbound {
                     Inbound::Binary { kind, payload } => {
-                        if s.ready && kind == 3 {
+                        if s.ready && !s.host_disabled && kind == 3 {
                             b.push_tts_pcm(&payload);
                         }
                         continue;
@@ -1318,21 +1492,12 @@ pub fn run(
                     Inbound::Json(v) => v,
                 };
                 let d = &msg["data"];
+                s.capture_token = Some(c.clone());
                 match msg["type"].as_str().unwrap_or("") {
                     "session.stop" => {
-                        if s.mic_streaming || s.live_listening {
-                            let _ = b.mic_control("stop");
-                            s.live_listening = false;
-                            if std::mem::replace(&mut s.mic_streaming, false) {
-                                w.send(
-                                    "input.audio.end",
-                                    json!({"sample_rate": 24000, "commit": false}),
-                                )?;
-                                w.send("mic.state", json!({"state": "off"}))?;
-                            }
-                        }
+                        let stopped = s.stop_mic(b, &mut w, false);
                         s.cancel_pending_confirm(b, &mut w, false)?;
-                        return Ok(());
+                        return stopped;
                     }
                     "session.created" if !s.ready => {
                         s.ready = true;
@@ -1355,28 +1520,26 @@ pub fn run(
                         interval = Duration::from_millis(
                             1000 / d["frame_rate"].as_u64().unwrap_or(4).clamp(1, 10),
                         );
-                        let _ = b.shortcut(
-                            d["launcher_shortcut"]
-                                .as_str()
-                                .unwrap_or("CommandOrControl+Shift+Space"),
-                        );
+                        s.launcher_shortcut = d["launcher_shortcut"]
+                            .as_str()
+                            .unwrap_or("CommandOrControl+Shift+Space")
+                            .to_owned();
                         if let Some(speed) = d["pointer_speed_mode"].as_str() {
                             b.set_pointer_speed_mode(speed);
                         }
                         b.hud_event("session.created", d);
-                        if d["visible"] == true {
+                        if d["enabled"] == false {
+                            s.disable_host(b, &mut w)?;
+                            s.hibernated = true;
+                        } else {
+                            s.enable_host(b, &c);
+                        }
+                        if !s.host_disabled && d["visible"] == true {
                             s.launcher_visible = true;
                             b.hud_event(
                                 "capsule.visibility",
                                 &json!({"visible": true, "open_composer": true, "focus_composer": true}),
                             );
-                        }
-                        b.begin_task();
-                        if b.activate(true, &c).is_ok() {
-                            s.active = true;
-                        } else {
-                            s.active = false;
-                            let _ = b.active(false);
                         }
                         w.permissions(&b.capabilities())?;
                         w.send(
@@ -1391,9 +1554,22 @@ pub fn run(
                         next = Instant::now();
                     }
                     _ if !s.ready => return Err("not_ready"),
+                    "activity.state"
+                    | "session.lease"
+                    | "computer.hold"
+                    | "computer.label.updated"
+                    | "computer.inspect.request"
+                    | "ui.visibility"
+                    | "say"
+                    | "user.caption"
+                    | "ink.draw"
+                        if s.host_disabled => {}
                     "launcher.configure" => {
                         let shortcut = d["launcher_shortcut"].as_str().ok_or("invalid_shortcut")?;
-                        let _ = b.shortcut(shortcut);
+                        s.launcher_shortcut = shortcut.to_owned();
+                        if !s.host_disabled {
+                            let _ = b.shortcut(shortcut);
+                        }
                         b.hud_event("settings.response", d);
                     }
                     "settings.response" => {
@@ -1406,9 +1582,11 @@ pub fn run(
                                     s.driving = false;
                                     s.standalone_drive_deadline = None;
                                 }
-                                if s.mode == "guide" {
+                                if s.mode != "drive" {
+                                    s.has_held_inputs = false;
+                                    let revoked = s.cancel_pending_confirm(b, &mut w, true);
                                     b.release_checked()?;
-                                    s.cancel_pending_confirm(b, &mut w, true)?;
+                                    revoked?;
                                 }
                             }
                         }
@@ -1420,16 +1598,27 @@ pub fn run(
                         }
                     }
                     "capture.power" => {
-                        let want_hibernate = d["state"] == "hibernate";
+                        // Idle wakeups never remove the host's explicit disable fence.
+                        if d["enabled"] == false && !s.host_disabled {
+                            s.disable_host(b, &mut w)?;
+                            transition = None;
+                        } else if d["enabled"] == true && d["state"] == "active" && s.host_disabled
+                        {
+                            s.poll_events(b, &mut w)?;
+                            s.enable_host(b, &c);
+                        }
+                        let want_hibernate = s.host_disabled || d["state"] == "hibernate";
                         if s.hibernated != want_hibernate {
                             s.hibernated = want_hibernate;
                             s.capture_gen += 1;
-                            if !want_hibernate {
+                            if want_hibernate {
+                                b.pause_capture();
+                            } else {
                                 next = Instant::now();
                             }
                         }
                         let mut state_msg = json!({
-                            "state": if s.hibernated { "hibernated" } else { "active" },
+                            "state": if s.active && !s.hibernated { "active" } else { "hibernated" },
                             "generation": s.capture_gen,
                             "drained_commands": 0,
                             "drained_inspects": 0
@@ -1450,8 +1639,12 @@ pub fn run(
                     }
                     "mic.control" => {
                         let action = d["action"].as_str().unwrap_or("");
-                        if matches!(action, "reserve_for_host" | "release_from_host") {
-                            let _ = b.mic_control("stop");
+                        if s.host_disabled
+                            && !matches!(action, "stop" | "reserve_for_host" | "release_from_host")
+                        {
+                            w.send("mic.state", json!({"state":"off"}))?;
+                        } else if matches!(action, "reserve_for_host" | "release_from_host") {
+                            b.mic_control("stop")?;
                             s.live_listening = false;
                             if s.mic_streaming {
                                 s.mic_streaming = false;
@@ -1571,24 +1764,49 @@ pub fn run(
                         w.permissions(&b.capabilities())?
                     }
                     "turn.cancel" => {
-                        if s.driving {
+                        let cancel_id = d["cancel_id"].as_str();
+                        let stopped = if s.driving {
                             b.finish_driving_pointer();
-                            let _ = b.set_driving(false);
                             s.driving = false;
-                        }
+                            b.set_driving(false)
+                        } else {
+                            Ok(())
+                        };
                         b.set_peek_display(None);
-                        b.set_locked_display(None);
-                        s.display_locked = false;
-                        s.locked_display_id = None;
+                        if cancel_id.is_some() {
+                            // A delayed heartbeat or command cannot revive the cancelled grant.
+                            s.revoked_lease_epoch = s.lease_epoch;
+                            s.clear_lease(b);
+                            s.retire_observations();
+                            s.generation += 1;
+                            next = Instant::now();
+                        } else {
+                            b.set_locked_display(None);
+                            s.display_locked = false;
+                            s.locked_display_id = None;
+                        }
                         s.turn_active = false;
                         s.standalone_drive_deadline = None;
-                        b.release_checked()?;
-                        s.cancel_pending_confirm(b, &mut w, false)?;
                         s.held = false;
                         s.pinned = None;
                         s.label_turn_active = false;
                         s.command_executing = false;
                         s.has_held_inputs = false;
+                        let revoked = s.cancel_pending_confirm(b, &mut w, false);
+                        let released = b.release_checked();
+                        revoked?;
+                        if let Some(id) = cancel_id {
+                            let cleaned = stopped.is_ok() && released.is_ok();
+                            let ack = if d["verify_neutral"] == true {
+                                let neutral = cleaned && b.verify_neutral();
+                                json!({"cancel_id": id, "ok": neutral, "neutral": neutral})
+                            } else {
+                                json!({"cancel_id": id, "ok": cleaned})
+                            };
+                            w.send("turn.cancelled", ack)?;
+                            stopped?;
+                        }
+                        released?;
                     }
                     "review.pause" if s.active && !s.reviewing && d["epoch"] == s.epoch => {
                         s.reviewing = true;
@@ -1700,10 +1918,61 @@ pub fn run(
                         }
                         s.command_executing = is_drive_action;
                         let started = monotonic_ms();
-                        let mut result = s.apply(b, d, &c);
+                        let applied = s.apply(b, d, &c);
+                        // The verified frame is captured after the launch and sent
+                        // before its receipt. Timestamp the action, not that send.
+                        let applied_at = monotonic_ms();
                         s.poll_events(b, &mut w)?;
+                        // A key held before arming the hook has no new key-down.
+                        // An interrupt already emitted by poll_events cleared
+                        // command_executing, so it cannot be reported twice.
+                        if applied == Err("user_takeover") && s.command_executing {
+                            s.emit_input_nack(
+                                b,
+                                &mut w,
+                                json!({"reason":"user_takeover","scope":"all","held_released":[]}),
+                            )?;
+                        }
+                        let mut open_privacy = false;
+                        let mut result = match applied {
+                            Ok(Some(proof)) if s.command_executing && c.check().is_ok() => {
+                                // Capture after native verification even when idle. Never
+                                // infer the settled sequence from a pre-command frame.
+                                let before = s.seq;
+                                let cmd_id = d["cmd_id"].as_str().ok_or("invalid_command")?;
+                                let sent =
+                                    s.publish_frame(b, &mut w, &Value::Null, Some((proof, cmd_id)));
+                                if s.hibernated {
+                                    b.pause_capture();
+                                }
+                                if sent == Err("closed") {
+                                    return Err("closed");
+                                }
+                                s.poll_events(b, &mut w)?;
+                                match sent {
+                                    Ok(Some(seq)) if seq > before => Ok(Some((proof, seq))),
+                                    Err("release_unverified") => Err("release_unverified"),
+                                    Err(
+                                        "privacy_suppressed" | "protected_app" | "secure_input",
+                                    ) => {
+                                        open_privacy = true;
+                                        Err("effect_unknown")
+                                    }
+                                    _ => Err("effect_unknown"),
+                                }
+                            }
+                            Ok(Some(_)) => Err("effect_unknown"),
+                            Ok(None) => Ok(None),
+                            Err(reason) => Err(reason),
+                        };
                         let interrupted_during_cmd = is_drive_action && !s.command_executing;
                         s.command_executing = false;
+                        if is_drive_action
+                            && result.is_ok()
+                            && (interrupted_during_cmd || c.check().is_err())
+                        {
+                            result = Err("effect_unknown");
+                        }
                         if result.is_ok() && !interrupted_during_cmd {
                             if let Some(cmds) = d["cmds"].as_array() {
                                 if cmds.len() == 1
@@ -1716,10 +1985,10 @@ pub fn run(
                                         match item["verb"].as_str() {
                                             Some("hold") => s.has_held_inputs = true,
                                             Some("steer") => {
-                                                s.has_held_inputs = item["args"]
-                                                    .as_array()
-                                                    .is_some_and(|arr| {
-                                                        arr.iter().any(|a| a.as_str() != Some("none"))
+                                                s.has_held_inputs =
+                                                    item["args"].as_array().is_some_and(|arr| {
+                                                        arr.iter()
+                                                            .any(|a| a.as_str() != Some("none"))
                                                     });
                                             }
                                             Some("release") => s.has_held_inputs = false,
@@ -1732,16 +2001,27 @@ pub fn run(
                             s.has_held_inputs = false;
                         }
                         let mut receipt = json!({"cmd_id":d["cmd_id"],"ok":true,"status":"succeeded","code":"ok","applied_at":now()});
-                        if result.is_err() && b.release_checked().is_err() {
-                            result = Err("release_unverified");
+                        if let Ok(Some((proof, seq))) = result {
+                            receipt["post_state"] = json!({"settled_frame_seq": seq});
+                            receipt["observed"] = json!({
+                                "open_verified": match proof.kind { OpenKind::App => "app", OpenKind::Url => "url" },
+                                "open_pid": proof.pid.to_string(),
+                                "open_window_id": proof.window_id.to_string(),
+                            });
                         }
                         if let Err(reason) = result {
-                            if matches!(reason, "user_takeover" | "escape_killswitch") && s.driving {
+                            if b.release_after_error(reason).is_err() {
+                                result = Err("release_unverified");
+                            }
+                        }
+                        if let Err(reason) = result {
+                            if matches!(reason, "user_takeover" | "escape_killswitch") && s.driving
+                            {
                                 let _ = b.set_driving(false);
                                 s.driving = false;
                                 s.standalone_drive_deadline = None;
                             }
-                            if reason == "privacy_suppressed" && !s.window_only {
+                            if (open_privacy || reason == "privacy_suppressed") && !s.window_only {
                                 s.cancel_pending_confirm(b, &mut w, true)?;
                                 if !s.history.is_empty() {
                                     s.retire_observations();
@@ -1751,7 +2031,7 @@ pub fn run(
                                     s.privacy_suppressed = true;
                                     w.send(
                                         "privacy.suppressed",
-                                        json!({"active":true,"reason":reason}),
+                                        json!({"active":true,"reason":"privacy_suppressed"}),
                                     )?;
                                 }
                             } else if !s.history.is_empty()
@@ -1761,6 +2041,7 @@ pub fn run(
                                 && matches!(
                                     reason,
                                     "stale_context"
+                                        | "effect_unknown"
                                         | "stale_display_frame"
                                         | "foreground_transition"
                                         | "unknown_focus"
@@ -1792,7 +2073,12 @@ pub fn run(
                         }
                         receipt["received_monotonic_ms"] = json!(received);
                         receipt["started_monotonic_ms"] = json!(started);
-                        receipt["completed_monotonic_ms"] = json!(monotonic_ms());
+                        receipt["completed_monotonic_ms"] =
+                            json!(if matches!(result, Ok(Some(_))) {
+                                applied_at
+                            } else {
+                                monotonic_ms()
+                            });
                         w.send("computer.command.results", receipt)?;
                         if result == Err("release_unverified") {
                             w.send(
@@ -1802,7 +2088,9 @@ pub fn run(
                             return Err("release_unverified");
                         }
                         next = Instant::now()
-                            + if result.is_ok() {
+                            + if matches!(applied, Ok(Some(_))) {
+                                interval
+                            } else if result.is_ok() {
                                 paint_delay(d)
                             } else {
                                 Duration::ZERO
@@ -1824,15 +2112,17 @@ pub fn run(
             s.driving = false;
         }
         for chunk in b.poll_mic() {
-            if s.mic_streaming && !s.privacy_suppressed {
+            if s.mic_streaming && s.can_capture() && !s.privacy_suppressed {
                 s.mic_seq = s.mic_seq.wrapping_add(1);
                 write_image(w.out, 2, now(), s.mic_seq, &chunk)?;
             }
         }
         s.check_pending_confirm_expiry(b, &mut w)?;
         s.check_lease_expiry(b, now());
-        let should_capture =
-            s.active && !s.reviewing && (!s.hibernated || !request.is_null()) && Instant::now() >= next;
+        let should_capture = s.active
+            && !s.reviewing
+            && (!s.hibernated || !request.is_null())
+            && Instant::now() >= next;
         if should_capture {
             if let Err(reason) = s.observe(b, &mut w, &request) {
                 s.poll_events(b, &mut w)?;
@@ -1841,7 +2131,10 @@ pub fn run(
                     continue;
                 }
                 if !s.window_only
-                    && matches!(reason, "privacy_suppressed" | "protected_app" | "secure_input")
+                    && matches!(
+                        reason,
+                        "privacy_suppressed" | "protected_app" | "secure_input"
+                    )
                 {
                     b.release_checked()?;
                     s.cancel_pending_confirm(b, &mut w, true)?;
@@ -1851,10 +2144,7 @@ pub fn run(
                     }
                     if !s.privacy_suppressed {
                         s.privacy_suppressed = true;
-                        w.send(
-                            "privacy.suppressed",
-                            json!({"active":true,"reason":reason}),
-                        )?;
+                        w.send("privacy.suppressed", json!({"active":true,"reason":reason}))?;
                     }
                     next = Instant::now() + interval;
                     continue;
@@ -1906,7 +2196,21 @@ mod tests {
         peek_display: Option<u32>,
         locked_display: Option<u32>,
         static_peek_count: usize,
+        capture_calls: usize,
+        static_screen: bool,
+        cached_at: Option<Instant>,
+        disable_during_capture: Option<Arc<AtomicU64>>,
+        shortcuts: Vec<String>,
+        mic_actions: Vec<String>,
+        mic_stop_fails: bool,
         confirm_pending: bool,
+        release_fails: bool,
+        execute_error: Option<&'static str>,
+        neutral: bool,
+        neutral_checks: usize,
+        release_count: usize,
+        open_proof: Option<OpenEvidence>,
+        after_open: Option<fn(&mut MockDesktopBackend, &Cancel)>,
         suppress_capture: bool,
         app_id: String,
         pid: u32,
@@ -1924,7 +2228,21 @@ mod tests {
                 peek_display: None,
                 locked_display: None,
                 static_peek_count: 0,
+                capture_calls: 0,
+                static_screen: false,
+                cached_at: None,
+                disable_during_capture: None,
+                shortcuts: Vec::new(),
+                mic_actions: Vec::new(),
+                mic_stop_fails: false,
                 confirm_pending: false,
+                release_fails: false,
+                execute_error: None,
+                neutral: false,
+                neutral_checks: 0,
+                release_count: 0,
+                open_proof: None,
+                after_open: None,
                 suppress_capture: false,
                 app_id: "chrome.exe".to_owned(),
                 pid: 100,
@@ -1969,6 +2287,9 @@ mod tests {
         }
         fn capture_static_display(&mut self, display_id: u32) -> Result<Frame> {
             self.static_peek_count += 1;
+            if let Some(epoch) = self.disable_during_capture.take() {
+                epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let (rect, scale) = if display_id == 2 {
                 ([1280, 0, 1920, 1080], 1.25)
             } else {
@@ -1983,6 +2304,7 @@ mod tests {
                 scale,
                 cursor: [100, 100],
                 pid: self.pid,
+                window_id: None,
                 app_id: "static-peek.exe".to_owned(),
                 focus: format!("static-focus-{display_id}"),
                 elements: Vec::new(),
@@ -2009,10 +2331,37 @@ mod tests {
         fn set_confirm_pending(&mut self, pending: bool) {
             self.confirm_pending = pending;
         }
+        fn shortcut(&mut self, accelerator: &str) -> Result<()> {
+            self.shortcuts.push(accelerator.to_owned());
+            Ok(())
+        }
+        fn mic_control(&mut self, action: &str) -> Result<&'static str> {
+            self.mic_actions.push(action.to_owned());
+            if action == "stop" && self.mic_stop_fails {
+                return Err("mic_stop_unverified");
+            }
+            Ok(if action == "start" {
+                "listening"
+            } else {
+                "off"
+            })
+        }
         fn poll(&mut self) -> Vec<(&'static str, Value)> {
             self.queued_events.drain(..).collect()
         }
+        fn pause_capture(&mut self) {
+            self.cached_at = None;
+        }
         fn capture(&mut self) -> Result<Frame> {
+            self.capture_calls += 1;
+            if self.static_screen {
+                let fresh = self.cached_at.is_none();
+                let stamp = *self.cached_at.get_or_insert_with(Instant::now);
+                TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((fresh, stamp))));
+            }
+            if let Some(epoch) = self.disable_during_capture.take() {
+                epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if self.suppress_capture {
                 return Err("privacy_suppressed");
             }
@@ -2031,6 +2380,7 @@ mod tests {
                 scale,
                 cursor: [100, 100],
                 pid: self.pid,
+                window_id: Some(42),
                 app_id: self.app_id.clone(),
                 focus: format!("focus-{}", self.pid),
                 elements: vec![json!({
@@ -2045,12 +2395,43 @@ mod tests {
                 truncated: false,
             })
         }
-        fn execute(&mut self, item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
+        fn capture_for_open(&mut self, _proof: OpenEvidence, _command: &str) -> Result<Frame> {
+            self.capture()
+        }
+        fn execute(
+            &mut self,
+            item: &Value,
+            _expected: &Frame,
+            cancel: &Cancel,
+        ) -> Result<Option<OpenEvidence>> {
             self.executed_verbs
                 .push(item["verb"].as_str().unwrap_or("").to_owned());
-            Ok(())
+            if let Some(reason) = self.execute_error {
+                return Err(reason);
+            }
+            if item["verb"] == "open" {
+                if let Some(callback) = self.after_open.take() {
+                    callback(self, cancel);
+                }
+            }
+            Ok(self.open_proof.take())
         }
-        fn release(&mut self) {}
+        fn release(&mut self) {
+            self.release_count += 1;
+        }
+        fn verify_neutral(&mut self) -> bool {
+            assert!(self.release_count > 0 && !self.driving && !self.confirm_pending);
+            self.neutral_checks += 1;
+            self.neutral
+        }
+        fn release_checked(&mut self) -> Result<()> {
+            self.release();
+            if self.release_fails {
+                Err("release_unverified")
+            } else {
+                Ok(())
+            }
+        }
     }
 
     fn parse_wire_messages(buf: &[u8]) -> Vec<Value> {
@@ -2078,6 +2459,895 @@ mod tests {
             }
         }
         out
+    }
+
+    fn run_messages(
+        backend: &mut MockDesktopBackend,
+        messages: &[Value],
+    ) -> (Result<()>, Vec<Value>) {
+        let mut wire = Vec::new();
+        let result = run_to(backend, messages, &mut wire);
+        (result, parse_wire_messages(&wire))
+    }
+
+    fn run_to(
+        backend: &mut MockDesktopBackend,
+        messages: &[Value],
+        wire: &mut impl Write,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Cancel(Arc::new(AtomicU64::new(1)), 1);
+        for msg in messages {
+            tx.send((Inbound::Json(msg.clone()), cancel.clone(), 1.0))
+                .unwrap();
+        }
+        drop(tx);
+        run(backend, "test", rx, wire)
+    }
+
+    #[test]
+    fn host_disabled_on_connect_refuses_wakes_shortcuts_and_input_without_first_capture() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.queued_events.extend([
+            ("launcher.event", json!({"action":"tap"})),
+            ("capsule.toggle_mic", json!({})),
+            ("input.text", json!({"text":"old"})),
+        ]);
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","enabled":false,"visible":true}}),
+                json!({"type":"capture.power","data":{"state":"hibernate","enabled":false,"reason":"host_disabled"}}),
+                json!({"type":"capture.power","data":{"state":"active","reason":"late_activity"}}),
+                json!({"type":"activity.state","data":{"active":true,"epoch":2}}),
+                json!({"type":"ui.visibility","data":{"visible":true}}),
+                json!({"type":"launcher.configure","data":{"launcher_shortcut":"Ctrl+Space"}}),
+                json!({"type":"mic.control","data":{"action":"start"}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"late"}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"peek","peek_static":true,"peek_display_id":2}}),
+                json!({"type":"session.lease","data":{"epoch":1,"owner":"skydive","lease_id":"l","expires_at_ms":now()+10000.0,"lock_display":true}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"blocked","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+                json!({"type":"permissions.get","data":{}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"release","mode":"drive","cmds":[{"verb":"release","args":["all"]}]}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"cleanup"}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!((backend.capture_calls, backend.static_peek_count), (0, 0));
+        assert!(!backend.active && !backend.driving && backend.locked_display.is_none());
+        assert!(backend.executed_verbs.is_empty());
+        assert!(backend
+            .shortcuts
+            .iter()
+            .all(|a| a == "none" || a.is_empty()));
+        assert!(!backend.mic_actions.iter().any(|a| a == "start"));
+        assert!(messages.iter().all(|m| m["type"] != "media.frame.meta"
+            && m["type"] != "input.text"
+            && m["type"] != "input.audio.start"
+            && m["data"]["visible"] != true));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["type"] == "capture.state" && m["data"]["state"] == "hibernated")
+                .count(),
+            3
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["type"] == "permissions.status")
+                .count(),
+            2
+        );
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "blocked" && m["data"]["error"] == "disabled"));
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "release" && m["data"]["ok"] == true));
+        assert!(messages
+            .iter()
+            .any(|m| m["type"] == "turn.cancelled" && m["data"]["ok"] == true));
+    }
+
+    #[test]
+    fn host_disabled_releases_resources_and_requires_explicit_enable_and_fresh_frame() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1,"launcher_shortcut":"Ctrl+Space"}}),
+                json!({"type":"mic.control","data":{"action":"start"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"held","mode":"drive","lease_epoch":3,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"hold","args":["shift"]}]}}),
+                json!({"type":"confirm.request","data":{"confirm_id":"cf","cmd_id":"pending","check_id":"check","mode":"drive","frame_seq":2,"frame_gen":1}}),
+                json!({"type":"capture.power","data":{"state":"hibernate","enabled":false,"reason":"host_disabled"}}),
+                json!({"type":"capture.power","data":{"state":"active","reason":"late_activity"}}),
+                json!({"type":"launcher.configure","data":{"launcher_shortcut":"Alt+Space"}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"late"}}),
+                json!({"type":"capture.power","data":{"state":"active","enabled":true,"reason":"host_enabled"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"stale","mode":"drive","lease_epoch":3,"frame_seq":2,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"fresh","mode":"drive","lease_epoch":4,"frame_seq":3,"frame_gen":2,"cmds":[{"verb":"type","args":["new"]}]}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(backend.executed_verbs, ["hold", "type"]);
+        assert_eq!(backend.mic_actions, ["start", "stop"]);
+        assert_eq!(backend.shortcuts, ["Ctrl+Space", "none", "Alt+Space"]);
+        assert!(backend.active && !backend.confirm_pending && backend.release_count >= 1);
+        let stopped = messages
+            .iter()
+            .position(|m| m["data"]["reason"] == "host_disabled")
+            .unwrap();
+        let resumed = messages
+            .iter()
+            .position(|m| m["data"]["reason"] == "host_enabled")
+            .unwrap();
+        assert!(messages[stopped..resumed]
+            .iter()
+            .all(|m| m["type"] != "media.frame.meta"));
+        assert!(messages
+            .iter()
+            .any(|m| m["type"] == "confirm.response" && m["data"]["approved"] == false));
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "fresh" && m["data"]["ok"] == true));
+    }
+
+    #[test]
+    fn host_disabled_cannot_acknowledge_a_failed_device_stop() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.mic_stop_fails = true;
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive"}}),
+                json!({"type":"mic.control","data":{"action":"start"}}),
+                json!({"type":"confirm.request","data":{"confirm_id":"cf","cmd_id":"pending","check_id":"check","mode":"drive","frame_seq":1,"frame_gen":1}}),
+                json!({"type":"capture.power","data":{"state":"hibernate","enabled":false,"reason":"host_disabled"}}),
+            ],
+        );
+        assert_eq!(result, Err("mic_stop_unverified"));
+        assert!(messages
+            .iter()
+            .all(|m| m["data"]["reason"] != "host_disabled" && m["data"]["state"] != "off"));
+        assert!(!backend.active && !backend.confirm_pending && backend.release_count > 0);
+        assert!(messages
+            .iter()
+            .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "unavailable"));
+    }
+
+    #[test]
+    fn failed_mic_stop_still_brakes_the_turn_without_false_off() {
+        let mut b = MockDesktopBackend::new_ready();
+        b.mic_stop_fails = true;
+        let mut s = Session {
+            active: true,
+            driving: true,
+            mic_streaming: true,
+            ..Default::default()
+        };
+        b.queued_events
+            .push_back(("computer.input.nack", json!({"reason":"escape_killswitch"})));
+        let mut out = Vec::new();
+        let result = s.poll_events(
+            &mut b,
+            &mut Wire {
+                out: &mut out,
+                seq: 0,
+            },
+        );
+        let msgs = parse_wire_messages(&out);
+        assert!(msgs.iter().all(|m| m["data"]["state"] != "off"));
+        assert!(msgs
+            .iter()
+            .any(|m| m["data"]["reason"] == "escape_killswitch"));
+        assert_eq!(result, Err("mic_stop_unverified"));
+        assert!(!s.driving && b.release_count > 0);
+    }
+
+    #[test]
+    fn host_disabled_during_capture_discards_pixels_before_publishing_or_updating_state() {
+        for static_peek in [false, true] {
+            let epoch = Arc::new(AtomicU64::new(1));
+            let mut b = MockDesktopBackend::new_ready();
+            b.disable_during_capture = Some(epoch.clone());
+            let mut s = Session {
+                active: true,
+                privacy_suppressed: true,
+                capture_token: Some(Cancel(epoch, 1)),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut w = Wire {
+                out: &mut out,
+                seq: 0,
+            };
+            if static_peek {
+                s.observe_static_peek(
+                    &mut b,
+                    &mut w,
+                    &json!({"peek_display_id":2,"request_id":"peek"}),
+                )
+                .unwrap();
+            } else {
+                s.observe(&mut b, &mut w, &Value::Null).unwrap();
+            }
+            assert_eq!(s.seq, 0);
+            assert!(out.is_empty() && s.privacy_suppressed && s.history.is_empty());
+        }
+    }
+
+    #[test]
+    fn frame_window_id_is_never_inferred_from_cached_pixels_or_a_crop() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let mut session = Session {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut w = Wire {
+            out: &mut out,
+            seq: 0,
+        };
+        let instant = Instant::now();
+        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, instant))));
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(
+            session.seq, 0,
+            "an unsolicited cached tick must not replace the active window"
+        );
+        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, instant))));
+        session
+            .observe(&mut backend, &mut w, &json!({"request_id":"cached"}))
+            .unwrap();
+        session
+            .observe(&mut backend, &mut w, &json!({"rect":[0,0,640,360]}))
+            .unwrap();
+        let messages = parse_wire_messages(&out);
+        let metas: Vec<_> = messages
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .collect();
+        assert_eq!(metas.len(), 2);
+        assert!(metas
+            .iter()
+            .all(|m| m["data"].get("capture_window_id").is_none()));
+    }
+
+    fn open_fixture() -> (MockDesktopBackend, [Value; 4]) {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.pid = 41;
+        backend.open_proof = Some(OpenEvidence {
+            kind: OpenKind::App,
+            pid: 41,
+            window_id: 42,
+        });
+        (
+            backend,
+            [
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"intermediate"}}),
+                json!({"type":"capture.power","data":{"state":"hibernate","reason":"idle"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"open","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":["Calculator"]}]}}),
+            ],
+        )
+    }
+
+    #[derive(Default)]
+    struct OpenWire {
+        pending: Vec<u8>,
+        records: Vec<Value>,
+        fail_frame: Option<u32>,
+    }
+
+    impl Write for OpenWire {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.pending.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let record = std::mem::take(&mut self.pending);
+            if record[0] == b'{' {
+                self.records.push(serde_json::from_slice(&record).unwrap());
+            } else {
+                assert_eq!(
+                    u32::from_be_bytes(record[..4].try_into().unwrap()) as usize,
+                    record.len() - 4
+                );
+                assert_eq!(record[4], 1);
+                assert!(record[17..].starts_with(&[0xff, 0xd8]) && record.ends_with(&[0xff, 0xd9]));
+                let seq = u32::from_be_bytes(record[13..17].try_into().unwrap());
+                if self.fail_frame == Some(seq) {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.records.push(json!({"jpeg_seq":seq}));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn open_capture_returns_open_target_ambiguous_for_conflicting_app_names() {
+        let (mut backend, input) = open_fixture();
+        backend.execute_error = Some("ambiguous_application");
+        let (result, messages) = run_messages(&mut backend, &input);
+        result.unwrap();
+        let receipt = &messages
+            .iter()
+            .find(|m| m["data"]["cmd_id"] == "open")
+            .unwrap()["data"];
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["error"], "open_target_ambiguous");
+        assert!(receipt["post_state"].is_null() && receipt["observed"].is_null());
+    }
+
+    #[test]
+    fn open_settled_receipt_follows_matching_full_jpeg_even_when_hibernated() {
+        let (mut backend, input) = open_fixture();
+        let mut wire = OpenWire::default();
+        run_to(&mut backend, &input, &mut wire).unwrap();
+        let records = wire.records;
+        let receipt = records
+            .iter()
+            .position(|m| m["data"]["cmd_id"] == "open" && m["data"]["ok"] == true)
+            .unwrap();
+        assert_eq!(backend.capture_calls, 3);
+        // Frame 2 was captured before dispatch on the very same window.
+        assert_eq!(
+            records[receipt]["data"]["post_state"]["settled_frame_seq"],
+            3
+        );
+        let meta = &records[receipt - 3];
+        assert_eq!(meta["type"], "media.frame.meta");
+        assert_eq!(meta["data"]["seq"], 3);
+        assert_eq!(meta["data"]["capture_pid"], 41);
+        assert_eq!(meta["data"]["capture_window_id"], 42);
+        assert_eq!(meta["data"]["verification_cmd_id"], "open");
+        let data = &records[receipt]["data"];
+        let started = data["started_monotonic_ms"].as_f64().unwrap();
+        let completed = data["completed_monotonic_ms"].as_f64().unwrap();
+        let captured = meta["data"]["capture_monotonic_ms"].as_f64().unwrap();
+        assert!(
+            started <= completed && completed <= captured,
+            "open started={started} completed={completed} captured={captured}"
+        );
+        assert_eq!(records[receipt - 2]["jpeg_seq"], 3);
+        assert_eq!(records[receipt - 1]["data"]["frame_seq"], 3);
+    }
+
+    #[test]
+    fn open_settled_broken_jpeg_pipe_cannot_emit_success() {
+        let (mut backend, input) = open_fixture();
+        let mut wire = OpenWire {
+            fail_frame: Some(3),
+            ..Default::default()
+        };
+        let result = run_to(&mut backend, &input, &mut wire);
+        assert!(wire
+            .records
+            .iter()
+            .all(|m| m["data"]["cmd_id"] != "open" || m["data"]["ok"] != true));
+        assert_eq!(result, Err("closed"));
+    }
+
+    #[test]
+    fn open_settled_rejects_missing_unfresh_mismatched_or_cancelled_capture() {
+        for fault in [
+            "no_capture",
+            "cached",
+            "wrong_pid",
+            "wrong_window",
+            "disabled",
+        ] {
+            let (mut backend, input) = open_fixture();
+            match fault {
+                "wrong_window" => backend.open_proof.as_mut().unwrap().window_id = 43,
+                "wrong_pid" => backend.after_open = Some(|b, _| b.pid = 101),
+                "no_capture" => backend.after_open = Some(|b, _| b.suppress_capture = true),
+                "cached" => {
+                    backend.after_open = Some(|_, _| {
+                        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, Instant::now()))))
+                    })
+                }
+                "disabled" => {
+                    backend.after_open =
+                        Some(|b, cancel| b.disable_during_capture = Some(cancel.0.clone()))
+                }
+                _ => unreachable!(),
+            }
+            let (result, messages) = run_messages(&mut backend, &input);
+            result.unwrap();
+            let receipt = &messages
+                .iter()
+                .find(|m| m["data"]["cmd_id"] == "open")
+                .unwrap()["data"];
+            assert_eq!(receipt["code"], "effect_unknown", "{fault}");
+            assert_eq!(receipt["ok"], false);
+            assert!(receipt["observed"].is_null() && receipt["post_state"].is_null());
+        }
+    }
+
+    #[test]
+    fn launcher_escape_stops_a_pending_submission_or_playback_alone_once() {
+        for (submitted, speaking) in [(true, false), (false, true)] {
+            let mut backend = MockDesktopBackend::new_ready();
+            let mut session = Session {
+                active: true,
+                launcher_visible: true,
+                tts_speaking: speaking,
+                mic_streaming: true,
+                ..Default::default()
+            };
+            backend.queued_events.extend([
+                (
+                    "launcher.event",
+                    json!({"action":"escape","submitted":submitted}),
+                ),
+                ("launcher.event", json!({"action":"escape"})),
+            ]);
+            let mut out = Vec::new();
+            session
+                .poll_events(
+                    &mut backend,
+                    &mut Wire {
+                        out: &mut out,
+                        seq: 0,
+                    },
+                )
+                .unwrap();
+            let messages = parse_wire_messages(&out);
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m["type"] == "computer.input.nack"
+                        && m["data"]["reason"] == "user_stop")
+                    .count(),
+                1
+            );
+            assert!(session.mic_streaming && !session.tts_speaking);
+        }
+    }
+
+    #[test]
+    fn visible_launcher_escape_cancels_the_active_turn_and_keeps_dictation() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let mut session = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            driving: true,
+            turn_active: true,
+            label_turn_active: true,
+            launcher_visible: true,
+            live_listening: true,
+            mic_streaming: true,
+            has_held_inputs: true,
+            ..Session::default()
+        };
+        let mut wire = Vec::new();
+        let mut w = Wire {
+            out: &mut wire,
+            seq: 0,
+        };
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        session.handle_confirm_request(&mut backend, &mut w, &json!({
+            "confirm_id":"cf","cmd_id":"cmd","check_id":"check","mode":"drive","frame_seq":1,"frame_gen":0
+        })).unwrap();
+        backend
+            .queued_events
+            .push_back(("launcher.event", json!({"action":"escape"})));
+        session.poll_events(&mut backend, &mut w).unwrap();
+        assert!(!session.launcher_visible && !session.is_turn_active());
+        assert!(session.live_listening && session.mic_streaming);
+        assert!(!backend.confirm_pending && !backend.driving);
+        assert_eq!(backend.release_count, 1);
+        let msgs = parse_wire_messages(&wire);
+        assert!(msgs.iter().any(|m| m["type"] == "confirm.response"
+            && m["data"]["approved"] == false
+            && m["data"]["code"].is_null()));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "computer.input.nack" && m["data"]["reason"] == "user_stop"));
+    }
+
+    #[test]
+    fn turn_cancel_ack_revokes_confirmation_lease_and_old_frame_before_more_input() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"session.lease","data":{"epoch":5,"owner":"skydive","lease_id":"l","expires_at_ms":now()+10000.0,"lock_display":true}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"hold","mode":"drive","lease_epoch":5,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"hold","args":["shift"]}]}}),
+                json!({"type":"confirm.request","data":{"confirm_id":"cf","cmd_id":"open","check_id":"check","mode":"drive","frame_seq":1,"frame_gen":1,"command":{"verb":"open","args":["Calculator"]}}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"cancel-1","turn_id":"turn-1"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"stale","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":["Calculator"]}]}}),
+                json!({"type":"session.lease","data":{"epoch":5,"owner":"skydive","lease_id":"l","expires_at_ms":now()+20000.0,"lock_display":true}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(backend.executed_verbs, ["hold"]);
+        assert!(!backend.driving && !backend.confirm_pending);
+        assert!(backend.locked_display.is_none());
+        assert!(backend.release_count >= 1);
+        assert!(messages[0]["data"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("turn_cancel_ack")));
+        let denied = messages
+            .iter()
+            .find(|m| m["type"] == "confirm.response")
+            .unwrap();
+        assert_eq!(denied["data"]["approved"], false);
+        let ack = messages
+            .iter()
+            .find(|m| m["type"] == "turn.cancelled")
+            .unwrap();
+        assert_eq!(ack["data"], json!({"cancel_id":"cancel-1","ok":true}));
+        assert!(denied["seq"].as_u64() < ack["seq"].as_u64());
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "stale" && m["data"]["ok"] == false));
+    }
+
+    #[test]
+    fn static_screen_after_cancel_and_inspect_gets_fresh_window_and_ax() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.static_screen = true;
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"confirmed"}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"after-cancel"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"fresh","mode":"drive","lease_epoch":6,"frame_seq":3,"frame_gen":2,"cmds":[{"verb":"type","args":["new"]}]}}),
+            ],
+        );
+        result.unwrap();
+        let frames: Vec<_> = messages
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .map(|m| &m["data"])
+            .collect();
+        assert!(frames.len() >= 3);
+        assert_eq!(frames[1]["frame_gen"], 2);
+        assert_eq!(frames[2]["request_id"], "after-cancel");
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1]["capture_monotonic_ms"].as_f64().unwrap()
+                    > pair[0]["capture_monotonic_ms"].as_f64().unwrap()
+            );
+            assert_eq!(pair[1]["capture_window_id"], 42);
+            assert!(messages
+                .iter()
+                .any(|m| m["type"] == "ax.elements" && m["data"]["frame_seq"] == pair[1]["seq"]));
+        }
+        assert_eq!(backend.executed_verbs, ["type"]);
+    }
+
+    #[test]
+    fn static_screen_after_privacy_waits_for_an_actual_new_sample() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.static_screen = true;
+        let mut session = Session {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut w = Wire {
+            out: &mut out,
+            seq: 0,
+        };
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(session.seq, 1);
+        session.retire_observations();
+        session.privacy_suppressed = true;
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(session.seq, 2);
+        assert!(!session.privacy_suppressed);
+        assert_eq!(session.history.back().unwrap().frame.window_id, Some(42));
+    }
+
+    #[test]
+    fn turn_cancel_ack_allows_new_lease_and_frame_without_replaying_old_input() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"session.lease","data":{"epoch":5}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"confirmed"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"old-lease","mode":"drive","lease_epoch":5,"frame_seq":2,"frame_gen":2,"cmds":[{"verb":"press","args":["right"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"old-frame","mode":"drive","lease_epoch":6,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"fresh","mode":"drive","lease_epoch":6,"frame_seq":2,"frame_gen":2,"cmds":[{"verb":"type","args":["new"]}]}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(backend.executed_verbs, ["type"]);
+        for (id, code) in [
+            ("old-lease", "stale_lease_epoch"),
+            ("old-frame", "stale_display_frame"),
+            ("fresh", "ok"),
+        ] {
+            assert!(messages
+                .iter()
+                .any(|m| m["data"]["cmd_id"] == id && m["data"]["code"] == code));
+        }
+    }
+
+    #[test]
+    fn turn_cancel_ack_revokes_the_last_input_even_if_lease_snapshot_lagged() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"session.lease","data":{"epoch":5,"owner":"skydive","lease_id":"l","expires_at_ms":now()+10000.0}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"first","mode":"drive","lease_epoch":6,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"hold","args":["shift"]}]}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"cancel"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"replay","mode":"drive","lease_epoch":6,"frame_seq":3,"frame_gen":2,"cmds":[{"verb":"press","args":["right"]}]}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(backend.executed_verbs, ["hold"]);
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "replay" && m["data"]["code"] == "stale_lease_epoch"));
+    }
+
+    #[test]
+    fn turn_cancel_verify_neutral_requires_fresh_desktop_check_only_when_requested() {
+        for (verify, neutral, release_fails) in [
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let mut backend = MockDesktopBackend::new_ready();
+            backend.neutral = neutral;
+            backend.release_fails = release_fails;
+            let (result, messages) = run_messages(
+                &mut backend,
+                &[
+                    json!({"type":"session.created","data":{"mode":"drive"}}),
+                    json!({"type":"turn.cancel","data":{"reason":"reconnect","cancel_id":"recover","verify_neutral":verify}}),
+                ],
+            );
+            let ack = &messages
+                .iter()
+                .find(|m| m["type"] == "turn.cancelled")
+                .unwrap()["data"];
+            assert_eq!(ack["cancel_id"], "recover");
+            assert_eq!(ack["ok"], !release_fails && (!verify || neutral));
+            if verify {
+                assert_eq!(ack["neutral"], !release_fails && neutral);
+            } else {
+                assert!(ack.get("neutral").is_none());
+            }
+            assert_eq!(
+                backend.neutral_checks,
+                usize::from(verify && !release_fails)
+            );
+            assert_eq!(backend.release_count, 1);
+            assert_eq!(result.is_err(), release_fails);
+        }
+    }
+
+    #[test]
+    fn turn_cancel_ack_reports_release_failure_and_never_acks_legacy_cancellation() {
+        for (cancel, fail) in [
+            (json!({}), false),
+            (json!({"cancel_id":1}), false),
+            (json!({"cancel_id":"c"}), true),
+        ] {
+            let mut backend = MockDesktopBackend::new_ready();
+            backend.release_fails = fail;
+            let (result, messages) = run_messages(
+                &mut backend,
+                &[
+                    json!({"type":"session.created","data":{"mode":"drive"}}),
+                    json!({"type":"confirm.request","data":{"confirm_id":"cf","cmd_id":"cmd","check_id":"check","mode":"drive","frame_seq":1,"frame_gen":1}}),
+                    json!({"type":"turn.cancel","data":cancel}),
+                ],
+            );
+            assert_eq!(
+                result,
+                if fail {
+                    Err("release_unverified")
+                } else {
+                    Ok(())
+                }
+            );
+            assert!(!backend.confirm_pending);
+            assert_eq!(backend.release_count, 1);
+            let acks: Vec<_> = messages
+                .iter()
+                .filter(|m| m["type"] == "turn.cancelled")
+                .collect();
+            if fail {
+                assert_eq!(acks.len(), 1);
+                assert_eq!(acks[0]["data"], json!({"cancel_id":"c","ok":false}));
+            } else {
+                assert!(acks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn background_mode_rejects_single_and_batched_writes_but_allows_cleanup() {
+        for (session_mode, command_mode) in [("drive", "background"), ("background", "drive")] {
+            let mut backend = MockDesktopBackend::new_ready();
+            let (result, messages) = run_messages(
+                &mut backend,
+                &[
+                    json!({"type":"session.created","data":{"mode":session_mode}}),
+                    json!({"type":"computer.commands","data":{"cmd_id":"single","mode":command_mode,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"type","args":["demo"]}]}}),
+                    json!({"type":"computer.commands","data":{"cmd_id":"batch","mode":command_mode,"frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]},{"verb":"click"}]}}),
+                    json!({"type":"computer.commands","data":{"cmd_id":"cleanup","mode":"background","cmds":[{"verb":"release","args":["all"]}]}}),
+                ],
+            );
+            result.unwrap();
+            assert!(backend.executed_verbs.is_empty());
+            assert!(!backend.driving);
+            for id in ["single", "batch"] {
+                assert!(messages.iter().any(|m| m["data"]["cmd_id"] == id
+                    && m["data"]["ok"] == false
+                    && m["data"]["error"] == "background_unsupported"));
+            }
+            assert!(messages
+                .iter()
+                .any(|m| m["data"]["cmd_id"] == "cleanup" && m["data"]["ok"] == true));
+        }
+    }
+
+    #[test]
+    fn background_mode_switch_releases_drive_keys_and_cancels_confirmation() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"hold","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"hold","args":["shift"]}]}}),
+                json!({"type":"confirm.request","data":{"confirm_id":"cf","cmd_id":"cmd","check_id":"check","mode":"drive","frame_seq":1,"frame_gen":1}}),
+                json!({"type":"settings.response","data":{"mode":"background"}}),
+            ],
+        );
+        result.unwrap();
+        assert_eq!(backend.executed_verbs, ["hold"]);
+        assert_eq!(backend.release_count, 1);
+        assert!(!backend.driving && !backend.confirm_pending);
+        assert!(messages
+            .iter()
+            .any(|m| m["type"] == "confirm.response" && m["data"]["approved"] == false));
+    }
+
+    #[test]
+    fn open_target_cancelled_before_dispatch_never_reaches_backend() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let mut session = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        let mut wire = Vec::new();
+        session
+            .observe(
+                &mut backend,
+                &mut Wire {
+                    out: &mut wire,
+                    seq: 0,
+                },
+                &Value::Null,
+            )
+            .unwrap();
+        let stale = Cancel(Arc::new(AtomicU64::new(2)), 1);
+        let command = json!({"cmd_id":"cancelled","mode":"drive","frame_seq":1,"frame_gen":0,"cmds":[{"verb":"open","args":["Calculator"]}]});
+        assert_eq!(
+            session.apply(&mut backend, &command, &stale),
+            Err("user_stop")
+        );
+        assert!(backend.executed_verbs.is_empty());
+    }
+
+    #[test]
+    fn open_target_app_evidence_cannot_authorize_a_url_receipt() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.open_proof = Some(OpenEvidence {
+            kind: OpenKind::App,
+            pid: 41,
+            window_id: 42,
+        });
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"open","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":["https://example.test"]}]}}),
+            ],
+        );
+        result.unwrap();
+        assert!(messages.iter().any(|m| m["data"]["cmd_id"] == "open"
+            && m["data"]["code"] == "effect_unknown"
+            && m["data"]["observed"].is_null()));
+    }
+
+    #[test]
+    fn open_target_without_proof_cannot_succeed_or_be_batched_with_input() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"mixed","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":["Calculator"]},{"verb":"type","args":["hello"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"no-evidence","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":["https://example.test/NoEvidence?private=1"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"stale","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+            ],
+        );
+        result.unwrap();
+        assert!(messages.iter().any(|m| m["data"]["cmd_id"] == "no-evidence"
+            && m["data"]["ok"] == false
+            && m["data"]["code"] == "effect_unknown"));
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "mixed" && m["data"]["ok"] == false));
+        assert!(messages
+            .iter()
+            .any(|m| m["data"]["cmd_id"] == "stale" && m["data"]["ok"] == false));
+        assert_eq!(backend.executed_verbs, ["open"]);
+        assert!(messages
+            .iter()
+            .all(|m| !m.to_string().contains("private=1")));
+    }
+
+    #[test]
+    fn open_target_verified_receipt_only_contains_local_proof_for_its_command() {
+        for (target, kind) in [
+            ("Calculator", "app"),
+            ("https://example.test/Path?private=2#part", "url"),
+        ] {
+            let mut backend = MockDesktopBackend::new_ready();
+            backend.pid = 41;
+            backend.open_proof = Some(OpenEvidence {
+                kind: if kind == "app" {
+                    OpenKind::App
+                } else {
+                    OpenKind::Url
+                },
+                pid: 41,
+                window_id: 42,
+            });
+            let (result, messages) = run_messages(
+                &mut backend,
+                &[
+                    json!({"type":"session.created","data":{"mode":"drive"}}),
+                    json!({"type":"computer.commands","data":{"cmd_id":"open","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"open","args":[target]}]}}),
+                    json!({"type":"computer.commands","data":{"cmd_id":"next","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+                ],
+            );
+            result.unwrap();
+            assert!(messages[0]["data"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("open_verified_v1")));
+            let opened = messages
+                .iter()
+                .find(|m| m["data"]["cmd_id"] == "open")
+                .unwrap();
+            assert_eq!(opened["data"]["ok"], true);
+            assert_eq!(opened["data"]["post_state"]["settled_frame_seq"], 2);
+            assert_eq!(
+                opened["data"]["observed"],
+                json!({"open_verified":kind,"open_pid":"41","open_window_id":"42"})
+            );
+            assert!(messages
+                .iter()
+                .all(|m| !m.to_string().contains("private=2")));
+            let next = messages
+                .iter()
+                .find(|m| m["data"]["cmd_id"] == "next")
+                .unwrap();
+            assert!(next["data"]["observed"].is_null());
+        }
     }
 
     #[test]
@@ -2114,6 +3384,7 @@ mod tests {
                     scale: 1.,
                     cursor: [0, 0],
                     pid: 42,
+                    window_id: None,
                     app_id: "demo".into(),
                     focus: "original".into(),
                     elements: vec![json!({"name":"sample"})],
@@ -2297,12 +3568,12 @@ mod tests {
                 && m["data"]["source"] == "tab"
                 && m["data"]["session_id"] == "s-1"
         }));
-        assert!(msgs.iter().any(|m| {
-            m["type"] == "privacy.suppressed" && m["data"]["active"] == true
-        }));
-        assert!(msgs.iter().any(|m| {
-            m["type"] == "privacy.suppressed" && m["data"]["active"] == false
-        }));
+        assert!(msgs
+            .iter()
+            .any(|m| { m["type"] == "privacy.suppressed" && m["data"]["active"] == true }));
+        assert!(msgs
+            .iter()
+            .any(|m| { m["type"] == "privacy.suppressed" && m["data"]["active"] == false }));
     }
 
     fn b_activate(b: &mut MockDesktopBackend, s: &mut Session, c: &Cancel) {
@@ -2335,7 +3606,15 @@ mod tests {
             "windows"
         }
         fn capabilities(&self) -> Vec<&'static str> {
-            vec!["capture", "ax", "input", "takeover", "mic", "mic_control", "playback_state"]
+            vec![
+                "capture",
+                "ax",
+                "input",
+                "takeover",
+                "mic",
+                "mic_control",
+                "playback_state",
+            ]
         }
         fn active(&mut self, _enabled: bool) -> Result<()> {
             Ok(())
@@ -2346,8 +3625,13 @@ mod tests {
         fn capture(&mut self) -> Result<Frame> {
             Err("privacy_suppressed")
         }
-        fn execute(&mut self, _item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
-            Ok(())
+        fn execute(
+            &mut self,
+            _item: &Value,
+            _expected: &Frame,
+            _cancel: &Cancel,
+        ) -> Result<Option<OpenEvidence>> {
+            Ok(None)
         }
         fn release(&mut self) {}
         fn mic_control(&mut self, action: &str) -> Result<&'static str> {
@@ -2385,13 +3669,24 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-audio", "mode": "drive", "frame_rate": 1}})),
+            Inbound::Json(
+                json!({"type": "session.created", "data": {"session_id": "s-audio", "mode": "drive", "frame_rate": 1}}),
+            ),
             Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
-            Inbound::Binary { kind: 3, payload: vec![10, 20, 30, 40] },
+            Inbound::Binary {
+                kind: 3,
+                payload: vec![10, 20, 30, 40],
+            },
             Inbound::Json(json!({"type": "audio.clear", "data": {"reason": "user_barge_in"}})),
-            Inbound::Json(json!({"type": "ink.draw", "data": {"shape": "circle", "rect": [100, 100, 80, 80], "ttl_ms": 3000}})),
-            Inbound::Json(json!({"type": "say", "data": {"text": "Drawing indicator", "speak": true}})),
-            Inbound::Json(json!({"type": "mic.control", "data": {"action": "stop", "commit": true}})),
+            Inbound::Json(
+                json!({"type": "ink.draw", "data": {"shape": "circle", "rect": [100, 100, 80, 80], "ttl_ms": 3000}}),
+            ),
+            Inbound::Json(
+                json!({"type": "say", "data": {"text": "Drawing indicator", "speak": true}}),
+            ),
+            Inbound::Json(
+                json!({"type": "mic.control", "data": {"action": "stop", "commit": true}}),
+            ),
             Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
@@ -2404,13 +3699,25 @@ mod tests {
         assert_eq!(backend.tts_cleared, 1);
         assert_eq!(
             backend.hud_events,
-            vec!["session.created", "mic.state", "ink.draw", "say", "mic.state"]
+            vec![
+                "session.created",
+                "mic.state",
+                "ink.draw",
+                "say",
+                "mic.state"
+            ]
         );
 
         let msgs = parse_wire_messages(&wire_buf);
-        assert!(msgs.iter().any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
-        assert!(msgs.iter().any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
-        assert!(msgs.iter().any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
     }
 
     #[test]
@@ -2455,7 +3762,9 @@ mod tests {
             assert!(!s.mic_streaming);
             assert!(!s.launcher_visible);
         }
-        assert!(backend.hud_events.contains(&"capsule.visibility".to_owned()));
+        assert!(backend
+            .hud_events
+            .contains(&"capsule.visibility".to_owned()));
         assert!(backend.hud_events.contains(&"mic.state".to_owned()));
         let msgs = parse_wire_messages(&out);
         assert!(msgs
@@ -2487,10 +3796,16 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}})),
+            Inbound::Json(
+                json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}}),
+            ),
             // Pre-actuation thinking must NOT arm mouse/key takeover yet
-            Inbound::Json(json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}})),
-            Inbound::Json(json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}})),
+            Inbound::Json(
+                json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}}),
+            ),
+            Inbound::Json(
+                json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}}),
+            ),
             Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
@@ -2502,7 +3817,7 @@ mod tests {
         assert_eq!(backend.pointer_finishes, 0);
 
         // Now verify full Drive turn -> finish_driving_pointer on terminal "done" label,
-        // single Esc -> clears TTS without nack, double Esc killswitch -> emits ui.action stop.
+        // Single Esc clears TTS without a nack. Double Esc emits a single stop signal.
         let mut backend2 = MockDesktopBackend::new_ready();
         let mut s = Session {
             ready: true,
@@ -2556,7 +3871,7 @@ mod tests {
             assert_eq!(backend2.tts_clears, 1);
             assert!(!s.launcher_visible);
 
-            // Double Esc killswitch emits both computer.input.nack and ui.action stop:
+            // Double Esc must not also send a second global stop via ui.action.
             backend2.queued_events.push_back((
                 "computer.input.nack",
                 json!({"reason": "escape_killswitch", "scope": "all", "held_released": []}),
@@ -2568,7 +3883,15 @@ mod tests {
         assert!(msgs2
             .iter()
             .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == false));
-        assert!(msgs2
+        assert_eq!(
+            msgs2
+                .iter()
+                .filter(|m| m["type"] == "computer.input.nack"
+                    && m["data"]["reason"] == "escape_killswitch")
+                .count(),
+            1
+        );
+        assert!(!msgs2
             .iter()
             .any(|m| m["type"] == "ui.action" && m["data"]["action"] == "stop"));
     }
@@ -2582,8 +3905,12 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}})),
-            Inbound::Json(json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}})),
+            Inbound::Json(
+                json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}}),
+            ),
+            Inbound::Json(
+                json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}}),
+            ),
             Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
@@ -2604,10 +3931,7 @@ mod tests {
         assert_eq!(peeked["data"]["display_id"], 2);
         assert!(peeked["data"]["frame_gen"].as_u64().unwrap_or(0) >= 1);
         assert_eq!(peeked["data"]["displays"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            peeked["data"]["other_display_windows"][0]["app"],
-            "chrome"
-        );
+        assert_eq!(peeked["data"]["other_display_windows"][0]["app"], "chrome");
     }
 
     #[test]
@@ -2643,8 +3967,13 @@ mod tests {
             fn capture(&mut self) -> Result<Frame> {
                 Err("privacy_suppressed")
             }
-            fn execute(&mut self, _item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
-                Ok(())
+            fn execute(
+                &mut self,
+                _item: &Value,
+                _expected: &Frame,
+                _cancel: &Cancel,
+            ) -> Result<Option<OpenEvidence>> {
+                Ok(None)
             }
             fn release(&mut self) {}
             fn mic_control(&mut self, action: &str) -> Result<&'static str> {
@@ -2723,7 +4052,9 @@ mod tests {
         let off_idx = msgs
             .iter()
             .enumerate()
-            .find(|(idx, m)| *idx > end_idx && m["type"] == "mic.state" && m["data"]["state"] == "off")
+            .find(|(idx, m)| {
+                *idx > end_idx && m["type"] == "mic.state" && m["data"]["state"] == "off"
+            })
             .map(|(idx, _)| idx)
             .expect("expected mic.state off after input.audio.end");
         let nack_idx = msgs
@@ -2781,6 +4112,37 @@ mod tests {
     }
 
     #[test]
+    fn takeover_reported_only_by_input_backend_also_revokes_before_receipt_once() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.execute_error = Some("user_takeover");
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"tap","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["right"]}]}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"later","mode":"drive","frame_seq":1,"frame_gen":1,"cmds":[{"verb":"press","args":["left"]}]}}),
+            ],
+        );
+        result.unwrap();
+        let nacks = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m["type"] == "computer.input.nack" && m["data"]["reason"] == "user_takeover"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(nacks.len(), 1);
+        assert!(
+            nacks[0].0
+                < messages
+                    .iter()
+                    .position(|m| m["data"]["cmd_id"] == "tap")
+                    .unwrap()
+        );
+        assert_eq!(backend.executed_verbs, ["press"]);
+    }
+
+    #[test]
     fn physical_takeover_during_computer_commands_emits_nack_before_receipt_without_label_turn() {
         struct TakeoverDuringExecuteBackend {
             inner: MockDesktopBackend,
@@ -2809,67 +4171,77 @@ mod tests {
             fn capture(&mut self) -> Result<Frame> {
                 self.inner.capture()
             }
-            fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()> {
+            fn execute(
+                &mut self,
+                item: &Value,
+                expected: &Frame,
+                cancel: &Cancel,
+            ) -> Result<Option<OpenEvidence>> {
                 let res = self.inner.execute(item, expected, cancel);
                 if self.inject_takeover_on_execute {
                     self.inner
                         .queued_events
                         .push_back(("input.takeover", json!({"scope": "pointer"})));
-                    return Err("user_takeover");
+                    // The OS accepted the command but the user took over
+                    // before we could report success to the host.
+                    if item["verb"] != "hold" {
+                        return Err("user_takeover");
+                    }
                 }
                 res
             }
             fn release(&mut self) {}
         }
 
-        let mut backend = TakeoverDuringExecuteBackend::new().unwrap();
-        let epoch = Arc::new(AtomicU64::new(1));
-        let cancel = || Cancel(epoch.clone(), 1);
-        let (tx, rx) = mpsc::channel();
-        let mut wire_buf = Vec::new();
+        for hold in [false, true] {
+            let mut backend = TakeoverDuringExecuteBackend::new().unwrap();
+            let epoch = Arc::new(AtomicU64::new(1));
+            let cancel = || Cancel(epoch.clone(), 1);
+            let (tx, rx) = mpsc::channel();
+            let mut wire_buf = Vec::new();
 
-        tx.send((
-            Inbound::Json(json!({
-                "type": "session.created",
-                "data": {"session_id": "s-takeover-cmd", "mode": "drive", "frame_rate": 10}
-            })),
-            cancel(),
-            1.0,
-        ))
-        .unwrap();
-        // Deliberately do NOT send `computer.label.updated` (`label_turn_active == false`)!
-        tx.send((
-            Inbound::Json(json!({
-                "type": "computer.commands",
-                "data": {
-                    "cmd_id": "cmd-takeover-1",
-                    "mode": "drive",
-                    "frame_seq": 1,
-                    "frame_gen": 1,
-                    "batch_seq": 1,
-                    "cmds": [{
-                        "verb": "click",
-                        "args": [100, 92],
-                        "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
-                    }]
-                }
-            })),
-            cancel(),
-            2.0,
-        ))
-        .unwrap();
-        tx.send((
-            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
-            cancel(),
-            3.0,
-        ))
-        .unwrap();
-        drop(tx);
+            tx.send((
+                Inbound::Json(json!({
+                    "type": "session.created",
+                    "data": {"session_id": "s-takeover-cmd", "mode": "drive", "frame_rate": 10}
+                })),
+                cancel(),
+                1.0,
+            ))
+            .unwrap();
+            // Deliberately do NOT send `computer.label.updated` (`label_turn_active == false`)!
+            tx.send((
+                Inbound::Json(json!({
+                    "type": "computer.commands",
+                    "data": {
+                        "cmd_id": "cmd-takeover-1",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_gen": 1,
+                        "batch_seq": 1,
+                        "cmds": [if hold { json!({"verb":"hold","args":["shift"]}) } else { json!({
+                            "verb": "click",
+                            "args": [100, 92],
+                            "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+                        }) }]
+                    }
+                })),
+                cancel(),
+                2.0,
+            ))
+            .unwrap();
+            tx.send((
+                Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
+                cancel(),
+                3.0,
+            ))
+            .unwrap();
+            drop(tx);
 
-        run(&mut backend, &"c".repeat(64), rx, &mut wire_buf).unwrap();
+            run(&mut backend, &"c".repeat(64), rx, &mut wire_buf).unwrap();
 
-        let msgs = parse_wire_messages(&wire_buf);
-        let nack_pos = msgs
+            let msgs = parse_wire_messages(&wire_buf);
+            let nack_pos = msgs
             .iter()
             .position(|m| {
                 m["type"] == "computer.input.nack"
@@ -2877,17 +4249,29 @@ mod tests {
                     && m["data"]["scope"] == "pointer"
             })
             .expect("expected user_takeover computer.input.nack even when label_turn_active == false");
-        let receipt_pos = msgs
-            .iter()
-            .position(|m| {
-                m["type"] == "computer.command.results"
-                    && m["data"]["cmd_id"] == "cmd-takeover-1"
-            })
-            .expect("expected computer.command.results receipt");
-        assert!(
+            let receipt_pos = msgs
+                .iter()
+                .position(|m| {
+                    m["type"] == "computer.command.results"
+                        && m["data"]["cmd_id"] == "cmd-takeover-1"
+                })
+                .expect("expected computer.command.results receipt");
+            assert_eq!(
+                msgs.iter()
+                    .filter(|m| m["type"] == "computer.input.nack"
+                        && m["data"]["reason"] == "user_takeover")
+                    .count(),
+                1
+            );
+            assert!(
             nack_pos < receipt_pos,
             "user_takeover NACK ({nack_pos}) must be emitted BEFORE computer.command.results ({receipt_pos})"
         );
+            assert_eq!(msgs[receipt_pos]["data"]["ok"], false);
+            if hold {
+                assert_eq!(msgs[receipt_pos]["data"]["code"], "effect_unknown");
+            }
+        }
     }
 
     #[test]
@@ -3069,29 +4453,17 @@ mod tests {
 
     #[test]
     fn compute_capture_monotonic_ms_preserves_stale_cached_timestamp() {
-        let now_inst = Instant::now();
-        let now_ms = 2_000.0;
-        let fallback = 1_990.0;
-
-        // No stamp -> falls back to capture_started, treated as fresh
+        let fallback = monotonic_ms();
+        let captured = Instant::now();
         assert_eq!(
-            compute_capture_monotonic_ms(fallback, None, now_ms, now_inst),
+            compute_capture_monotonic_ms(fallback, None),
             (fallback, true)
         );
-
-        // Stale cached frame captured 450 ms earlier -> preserves ~1_550.0 ms and is_fresh=false
-        let stale_inst = now_inst - Duration::from_millis(450);
-        let (ts, is_fresh) =
-            compute_capture_monotonic_ms(fallback, Some((false, stale_inst)), now_ms, now_inst);
-        assert!(!is_fresh);
-        assert!((ts - 1_550.0).abs() < 0.01, "expected ~1550ms, got {ts}");
-
-        // Fresh frame captured 2 ms earlier -> ~1_998.0 ms and is_fresh=true
-        let fresh_inst = now_inst - Duration::from_millis(2);
-        let (ts2, is_fresh2) =
-            compute_capture_monotonic_ms(fallback, Some((true, fresh_inst)), now_ms, now_inst);
-        assert!(is_fresh2);
-        assert!((ts2 - 1_998.0).abs() < 0.01, "expected ~1998ms, got {ts2}");
+        let fresh = compute_capture_monotonic_ms(fallback, Some((true, captured)));
+        assert!(fresh.1 && fresh.0 >= fallback);
+        let cached = compute_capture_monotonic_ms(monotonic_ms(), Some((false, captured)));
+        assert_eq!(cached, (fresh.0, false));
+        assert!(monotonic_ms() >= fresh.0);
     }
 
     #[cfg(windows)]
@@ -3126,7 +4498,8 @@ mod tests {
 
             // 2. Stale cached fallback (is_fresh=false, captured 80ms earlier): preserves older timestamp and omits vision_shm
             TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, stale_inst))));
-            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            s.observe(&mut backend, &mut w, &json!({"request_id":"inspect"}))
+                .unwrap();
         }
 
         let msgs = parse_wire_messages(&wire_buf);
@@ -3138,7 +4511,9 @@ mod tests {
 
         let m_fresh = &metas[0]["data"];
         let shm = &m_fresh["vision_shm"];
-        let shm_name = shm["name"].as_str().expect("fresh frame must attach vision_shm.name");
+        let shm_name = shm["name"]
+            .as_str()
+            .expect("fresh frame must attach vision_shm.name");
         assert!(skydive_win::capture::is_valid_win_shm_name(shm_name));
         assert!(shm_name.starts_with("Local\\sv_in_"));
         assert_eq!(shm["fmt"], "jpeg");
@@ -3147,7 +4522,10 @@ mod tests {
         assert_eq!(shm["height"], m_fresh["height"]);
 
         let m_stale = &metas[1]["data"];
-        assert!(m_stale.get("vision_shm").is_none(), "stale cached frame must not re-stage vision_shm");
+        assert!(
+            m_stale.get("vision_shm").is_none(),
+            "stale cached frame must not re-stage vision_shm"
+        );
         let fresh_ts = m_fresh["capture_monotonic_ms"].as_f64().unwrap();
         let stale_ts = m_stale["capture_monotonic_ms"].as_f64().unwrap();
         assert!(
@@ -3417,7 +4795,10 @@ mod tests {
             "static peek must never stage live vision_shm slots"
         );
         let ax_count = msgs.iter().filter(|m| m["type"] == "ax.elements").count();
-        assert_eq!(ax_count, 1, "only initial live observe should emit ax.elements");
+        assert_eq!(
+            ax_count, 1,
+            "only initial live observe should emit ax.elements"
+        );
     }
 
     #[test]

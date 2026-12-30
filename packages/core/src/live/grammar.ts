@@ -10,6 +10,7 @@
  */
 
 import { isProtectedInstantAppTarget } from "../voice/speculative-preact.js";
+import { normalizedHttpUrl, isOpen } from "./open-target.js";
 import { normalizeLiveTargetOs, type LiveTargetOs } from "./prompts.js";
 
 export { isProtectedInstantAppTarget };
@@ -2377,7 +2378,7 @@ const STANDALONE_OPEN_EN_RE =
   /^(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me(?:\s+to)?)\s+)*(?:open|launch|start|switch\s+to|go\s+to|visit)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page|please))?$/iu;
 
 const STANDALONE_OPEN_ZH_RE =
-  /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
+  /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|(?<!\.)app))?[吧啊呢哦呀嘛]?$/iu;
 
 const STANDALONE_OPEN_BA_ZH_RE =
   /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*把\s*(.+?)\s*(?:打开|启动)(?:一下)?[吧啊呢哦呀嘛]?$/iu;
@@ -2575,13 +2576,15 @@ function normalizeStandaloneHttpUrl(rawTarget: string): string | undefined {
     if (!parsed.hostname || !parsed.hostname.includes(".")) {
       return undefined;
     }
-    return parsed.toString().replace(/\/$/, "");
+    return normalizedHttpUrl(candidate);
   } catch {
     return undefined;
   }
 }
 
 function stripStandaloneFillers(raw: string): string {
+  if (/https?:\/\//iu.test(raw))
+    return raw.trim().replace(STANDALONE_LEADING_FILLER_RE, "").trim();
   let current = raw.replace(STANDALONE_EDGE_PUNCT_RE, "").trim();
   for (let i = 0; i < 8; i += 1) {
     const next = current
@@ -2609,7 +2612,50 @@ export function matchStandaloneInstantCommand(
   const clear = matchInstantLiveClear(trimmed);
   if (clear) return clear;
 
+  // A verb in a URL path is data. Do not strip a trailing "app" or "?"
+  // as a spoken filler before comparing a user's explicit target.
+  const explicitUrl =
+    /^(?:(?:please|can you|could you|help me)\s+|请|帮我|麻烦|给我)*(?:open(?:_url)?|launch|visit|go\s+to|打开|启动|进入|切换到)\s*["']?(https?:\/\/[^\s"']+)["']?$/iu.exec(
+      trimmed,
+    );
+  if (explicitUrl) {
+    const url = normalizedHttpUrl(explicitUrl[1]!);
+    if (url)
+      return {
+        verb: "open_url",
+        kind: "gui",
+        args: { url },
+        raw: `open_url ${quoteLiveArg(url)}`,
+      };
+    return undefined;
+  }
   if (DESTRUCTIVE_PARTIAL_RE.test(trimmed)) return undefined;
+
+  // Explicitly quoted application names also constrain the full turn when
+  // they are outside the catalog used for speculative speech.
+  const quoted =
+    /^(?:(?:please|can you|could you)\s+|请|帮我|麻烦|给我)*(?:open|launch|打开|启动)\s*(?:"([^"]+)"|'([^']+)'|“([^”]+)”)$/iu.exec(
+      trimmed,
+    );
+  if (quoted) {
+    const app = (quoted[1] ?? quoted[2] ?? quoted[3] ?? "").trim();
+    if (!app || isProtectedInstantAppTarget(app) || app.includes("://"))
+      return undefined;
+    const url = normalizeStandaloneHttpUrl(app);
+    if (url && !/\.(?:app|exe)$/iu.test(app))
+      return {
+        verb: "open_url",
+        kind: "gui",
+        args: { url },
+        raw: `open_url ${quoteLiveArg(url)}`,
+      };
+    return {
+      verb: "open_app",
+      kind: "gui",
+      args: { app },
+      raw: `open_app ${quoteLiveArg(app)}`,
+    };
+  }
 
   if (/^(?:open_app|open_url)\s+/i.test(trimmed)) {
     const direct = parseLiveCommand(trimmed);
@@ -2633,7 +2679,7 @@ export function matchStandaloneInstantCommand(
   }
 
   const cleaned = stripStandaloneFillers(trimmed);
-  if (!cleaned || STANDALONE_COMPOUND_CLAUSE_RE.test(cleaned)) {
+  if (!cleaned) {
     return undefined;
   }
 
@@ -2643,6 +2689,26 @@ export function matchStandaloneInstantCommand(
     STANDALONE_OPEN_ZH_RE.exec(cleaned);
   if (!openMatch?.[1]) return undefined;
 
+  // Match explicit URLs before interpreting words like "search" in a path
+  // as instructions, or stripping punctuation from a query or fragment.
+  const resolvedTarget =
+    target !== undefined ? normalizeLiveTargetOs(target) : "macos";
+  const catalog = STANDALONE_APPS_BY_TARGET[resolvedTarget];
+  const executable = openMatch[1].toLowerCase();
+  const appKey =
+    resolvedTarget === "macos" ? executable.replace(/\.app$/u, "") : executable;
+  const isCatalogApp =
+    Object.hasOwn(catalog, appKey) && !/^(?:visit|go\s+to)\s+/iu.test(cleaned);
+  const url = isCatalogApp
+    ? undefined
+    : normalizeStandaloneHttpUrl(openMatch[1]);
+  if (url)
+    return {
+      verb: "open_url",
+      kind: "gui",
+      args: { url },
+      raw: `open_url ${quoteLiveArg(url)}`,
+    };
   const rawTarget = openMatch[1]
     .replace(STANDALONE_EDGE_PUNCT_RE, "")
     .replace(/\s+/gu, " ")
@@ -2656,9 +2722,11 @@ export function matchStandaloneInstantCommand(
     return undefined;
   }
 
-  const resolvedTarget =
-    target !== undefined ? normalizeLiveTargetOs(target) : "macos";
-  const app = STANDALONE_APPS_BY_TARGET[resolvedTarget][lowerTarget];
+  const app = isCatalogApp
+    ? catalog[appKey]
+    : Object.hasOwn(catalog, lowerTarget)
+      ? catalog[lowerTarget]
+      : undefined;
   if (app && !isProtectedInstantAppTarget(app)) {
     return {
       verb: "open_app",
@@ -2668,7 +2736,9 @@ export function matchStandaloneInstantCommand(
     };
   }
 
-  const site = STANDALONE_SITE_ALIASES[lowerTarget];
+  const site = Object.hasOwn(STANDALONE_SITE_ALIASES, lowerTarget)
+    ? STANDALONE_SITE_ALIASES[lowerTarget]
+    : undefined;
   if (site) {
     return {
       verb: "open_url",
@@ -2678,15 +2748,158 @@ export function matchStandaloneInstantCommand(
     };
   }
 
-  const explicitUrl = normalizeStandaloneHttpUrl(rawTarget);
-  if (explicitUrl) {
-    return {
-      verb: "open_url",
-      kind: "gui",
-      args: { url: explicitUrl },
-      raw: `open_url ${quoteLiveArg(explicitUrl)}`,
-    };
-  }
-
   return undefined;
+}
+
+// A name outside the speculative catalog can constrain a planned launch.
+// This is a comparison only. It never grants permission to open the app.
+function namedApplication(clause: string): LiveCommand | "surface" | undefined {
+  const text = stripStandaloneFillers(clause);
+  // Switching to a tab or a labelled control is not an application launch.
+  // Known app and site names have already been checked by the catalog.
+  if (!/(?:\b(?:open|launch|start)\s+|打开|启动)/iu.test(text)) return;
+  const match =
+    STANDALONE_OPEN_EN_RE.exec(text) ??
+    STANDALONE_OPEN_ZH_RE.exec(text) ??
+    STANDALONE_OPEN_BA_ZH_RE.exec(text);
+  const app = match?.[1]?.trim();
+  // "Open bookmarks in the browser" describes an existing surface. Allow
+  // a click there, but do not let the model substitute a local app or URL.
+  // Quoted names and the exact app catalog still take precedence.
+  if (
+    app &&
+    (/(?:\s(?:of|in|on|inside|within|from)\s+(?:the|this|that|my|your|a|an)\s+\S|(?:里|中)的\S)/iu.test(
+      app,
+    ) ||
+      /(?:\b(?:panel|button|icon|dropdown|checkbox|sidebar|tab|menu|dialog|view)|面板|按钮|图标|下拉框|侧边栏|菜单|对话框|标签页)$/iu.test(
+        app,
+      )) &&
+    !/^["'“‘]/u.test(app)
+  )
+    return "surface";
+  if (
+    !app ||
+    !/^[\p{L}\p{N}][\p{L}\p{N} .+_-]{0,79}$/u.test(app) ||
+    STANDALONE_COMPOUND_CLAUSE_RE.test(app) ||
+    /(?:\b(?:url|link|page|file|folder|directory|window|document|editor)|页面|主页|首页|文件|目录|文件夹|窗口|编辑器|链接|网页|文档|报表|图表)$/iu.test(
+      app,
+    ) ||
+    /^(?:a |an |new |this |that |my |your |the |一个|一个新的|这个|我的|新的|当前|上一个|下一个)/iu.test(
+      app,
+    )
+  )
+    return;
+  return {
+    verb: "open_app",
+    kind: "gui",
+    args: { app },
+    raw: "open_app " + quoteLiveArg(app),
+  };
+}
+
+// In "open Notes and Calendar" only a known app can inherit the verb.
+// Keep compounds such as app names containing 和 intact if any part misses.
+function requestedDestinations(
+  head: string,
+  os: LiveTargetOs,
+  followsApp: boolean,
+): LiveCommand[] | "surface" {
+  const direct = matchStandaloneInstantCommand(head, os);
+  if (direct && isOpen(direct)) return [direct];
+  const parts = head.split(/[和与及、]/u);
+  const apps: LiveCommand[] = [];
+  if (parts.length > 1 || followsApp) {
+    for (const part of parts) {
+      const name = part.trim();
+      const inherit =
+        (followsApp || apps.length > 0) &&
+        Object.hasOwn(STANDALONE_APPS_BY_TARGET[os], name.toLowerCase());
+      const app = matchStandaloneInstantCommand(
+        inherit ? "open " + name : name,
+        os,
+      );
+      if (app?.verb !== "open_app") break;
+      apps.push(app);
+    }
+    if (apps.length === parts.length) return apps;
+  }
+  const named = namedApplication(head);
+  return named === "surface" ? named : named ? [named] : [];
+}
+
+/** Only user-authored clauses constrain a launch. A model plan cannot grant
+ * itself a different destination. Keep unknown multi-step requests usable. */
+export function requestedOpens(
+  text: string,
+  os: LiveTargetOs,
+): {
+  readonly targets: readonly LiveCommand[];
+  readonly standalone: boolean;
+  /** All non-empty clauses are launches. No follow-up writes are requested. */
+  readonly opensOnly: boolean;
+  /** An explicit in-app operation cannot be substituted with a host launch. */
+  readonly surfaceOnly: boolean;
+  readonly ambiguous: boolean;
+  /** How many named destinations precede the first non-launch instruction. */
+  readonly leadingCount: number;
+} {
+  // Corrections constrain the full turn, without authorizing a speculative
+  // launch on a partial transcript. Never strip words inside the target.
+  text = text
+    .trim()
+    .replace(
+      /^(?:(?:改成|改为|换成|换为)[\s，,]*(?=打开|启动|进入|切换到)|instead[\s,]+(?=open\b|launch\b|visit\b|go\s+to\b))/iu,
+      "",
+    );
+  const single = matchStandaloneInstantCommand(text, os);
+  if (single && isOpen(single))
+    return {
+      targets: [single],
+      standalone: true,
+      opensOnly: true,
+      surfaceOnly: false,
+      ambiguous: false,
+      leadingCount: 1,
+    };
+  const targets: LiveCommand[] = [];
+  let ambiguous = false;
+  let surface = false;
+  let leading = true,
+    leadingCount = 0;
+  const clauses = text.split(
+    /\s+(?:and(?:\s+then)?|then|afterwards)\s+|(?:然后|并且|接着|再(?=打开|启动|切换)|[，。；\n]|[,;](?=\s))/iu,
+  );
+  for (const clause of clauses) {
+    const trimmed = clause.trim();
+    if (!trimmed) continue;
+    const choices = trimmed.split(/\s+or\s+|或者|还是|或(?=\S)/iu);
+    const head = choices[0]!
+      .replace(
+        /(?:帮我算|算一下|计算一下|算\s*(?=[\d(（])|搜索|查一下|输入|点击|点一下|发送|看个|看看).+$/u,
+        "",
+      )
+      .trim();
+    const destinations = requestedDestinations(
+      head,
+      os,
+      leading && targets.at(-1)?.verb === "open_app",
+    );
+    if (destinations === "surface") {
+      surface = true;
+      leading = false;
+    } else if (destinations.length) {
+      targets.push(...destinations);
+      if (leading) leadingCount += destinations.length;
+      if (head !== trimmed) leading = false;
+      if (choices.length > 1) ambiguous = true;
+    } else leading = false;
+  }
+  return {
+    targets,
+    standalone: leading && targets.length === 1 && clauses.length === 1,
+    opensOnly: leading && targets.length > 0,
+    surfaceOnly: surface && targets.length === 0,
+    ambiguous,
+    leadingCount,
+  };
 }

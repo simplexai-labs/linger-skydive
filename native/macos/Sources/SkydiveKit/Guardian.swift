@@ -433,7 +433,8 @@ final class NativeGuardian: @unchecked Sendable {
                ifUnchanged expectedEpoch: UInt64? = nil,
                now: Double = SkydiveProtocolConstants.monotonicNowMs()) -> Bool {
         let target = evidence.target
-        guard let points = Self.points(for: request.command),
+        guard request.mode != .background || request.backgroundBinding != nil,
+              let points = Self.points(for: request.command),
               !Self.isMail(request.targetBundleId) || evidence.mail != nil,
               (points.count == 2) == (evidence.destination != nil),
               points.isEmpty || (request.frameSeq ?? 0) > 0,
@@ -525,6 +526,7 @@ final class NativeGuardian: @unchecked Sendable {
                   payload.cmdId == request.cmdId, payload.cmds == [request.command],
                   payload.streamUpdates?.isEmpty != false, payload.mode == request.mode,
                   payload.inputCapturePID == request.inputCapturePID,
+                  payload.mode != .background || payload.backgroundBinding == request.backgroundBinding,
                   payload.targetBundleId == request.targetBundleId,
                   request.frameSeq == nil || payload.frameSeq == request.frameSeq,
                   payload.frameGen == request.frameGen else { return nil }

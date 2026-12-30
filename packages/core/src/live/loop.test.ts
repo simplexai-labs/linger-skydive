@@ -5,6 +5,9 @@ import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { resolveLiveParams } from "./params.js";
+import { matchStandaloneInstantCommand } from "./grammar.js";
+import { LiveTriggerRouter, matchInstantLiveCommand } from "./triggers.js";
+import { resolveMacAppName } from "./open-target.js";
 import { ContextOverflowError } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
@@ -138,7 +141,16 @@ interface ExecutedCall {
   readonly at: number;
 }
 
+const calcProof = {
+  commandId: "cmd-calc",
+  kind: "app" as const,
+  pid: 4242,
+  windowId: 456,
+  frameSeq: 10,
+};
+
 class FakeExecutor implements LiveExecutor {
+  isOpenCurrent = () => true;
   readonly #clock: FakeClock;
   readonly calls: ExecutedCall[] = [];
   beginTaskCalls = 0;
@@ -182,6 +194,7 @@ class FakeExecutor implements LiveExecutor {
     return {
       command: cmd,
       ok: custom?.ok ?? true,
+      ...(custom?.openProof ? { openProof: custom.openProof } : {}),
       ...(custom?.error !== undefined ? { error: custom.error } : {}),
       startedAt,
       finishedAt,
@@ -707,6 +720,85 @@ describe("LiveLoop & SlowGear", () => {
       await loop.close();
     }
   });
+
+  it.each(["probe", "frame", "cleanup"])(
+    "a stop while replacing a task at %s cancels the replacement before it starts",
+    async (phase) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const frames = new FakeFrameSource(clock);
+      const executor = new FakeExecutor(clock);
+      const started: string[] = [];
+      let enter!: () => void;
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let probeSignal: AbortSignal | undefined;
+      const pause = async () => {
+        enter();
+        await gate;
+      };
+      if (phase === "probe") {
+        model.detectMaxModelLen = async (signal?: AbortSignal) => {
+          model.detectMaxModelLenCalls++;
+          if (model.detectMaxModelLenCalls === 1) {
+            probeSignal = signal;
+            await pause();
+          }
+          return undefined;
+        };
+      } else if (phase === "frame") {
+        frames.capture = async () => {
+          await pause();
+          return makeFrame(2, clock.now);
+        };
+      } else {
+        executor.endTask = pause;
+      }
+      model.enqueueFast(['done "ok"\n'], ['done "ok"\n']);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      loop.on((e) => {
+        if (e.type === "task.started") started.push(e.text);
+      });
+      try {
+        const first = loop.submitTask("first");
+        await blocked;
+        const replacement = loop.submitTask("replacement");
+        const stop = loop.stop("user_esc");
+        release();
+        const [, result] = await Promise.all([first, replacement, stop]);
+        expect(result).toMatchObject({
+          status: "cancelled",
+          steps: 0,
+          reason: "user_esc",
+        });
+        expect(started).toEqual(["first"]);
+        expect(executor.beginTaskCalls).toBe(1);
+        expect(model.fastRequests).toHaveLength(phase === "cleanup" ? 1 : 0);
+        expect(executor.calls).toHaveLength(0);
+        const fresh = await loop.submitTask("fresh");
+        expect(fresh.status).toBe("completed");
+        expect(started).toEqual(["first", "fresh"]);
+        if (phase === "probe") {
+          expect(probeSignal?.aborted).toBe(true);
+          expect(model.detectMaxModelLenCalls).toBe(2);
+        }
+      } finally {
+        release();
+        await loop.close();
+      }
+    },
+  );
 
   it.each([
     ["Click Export", 'done "not sure"', true],
@@ -2045,6 +2137,8 @@ describe("LiveLoop & SlowGear", () => {
     expect(executor.calls).toHaveLength(1);
     expect(executor.calls[0]?.command.verb).toBe("clear");
 
+    executor.onExecute = (cmd) =>
+      cmd.verb === "open_app" ? { openProof: calcProof } : undefined;
     // 2. Speculative run: executes safe `open_app`, defers unsafe `click`.
     model.enqueueFast(['open_app "Calculator"\nclick 80 90\n']);
     const specRes = await loop.submitPartial("open calculator and click");
@@ -2405,7 +2499,9 @@ describe("LiveLoop & SlowGear", () => {
     const permExec = new FakeExecutor(permClock);
     permExec.onExecute = () => ({ ok: false, error: "tcc_denied" });
     const permModel = new FakeModel();
-    permModel.enqueueFast(['click 120 140\ntype "55+55"\npress return\n']);
+    permModel.enqueueFast([
+      'open_app "Calculator"\nclick 120 140\ntype "55+55"\npress return\n',
+    ]);
 
     const permLoop = new LiveLoop({
       model: permModel,
@@ -2463,6 +2559,980 @@ describe("LiveLoop & SlowGear", () => {
     await blindLoop.close();
   });
 
+  it.each([
+    ["打开计算器", 'open_app "Notes"'],
+    ["改成打开备忘录", 'open_app "Calculator"'],
+    [
+      "换成打开 https://example.test/Case",
+      'open_url "https://example.test/case"',
+    ],
+    ["Instead, open TextEdit", 'open_app "Notes"'],
+    ["打开企业微信", 'open_app "WeChat"'],
+    ["Open TextEdit", 'open_app "Notes"'],
+    ["Open Acme Studio", 'open_app "Notes"'],
+    [
+      "Open the Settings tab, turn on Auto-Sync, click Save Changes",
+      'open_app "Calculator"',
+    ],
+    ["打开账户菜单", 'open_app "Notes"'],
+    ["Open preferences of the device", 'open_app "Notes"'],
+    ["Open the details panel", 'open_url "https://example.com"'],
+    ["Open Age of Empires", 'open_app "Notes"'],
+    ["Open PowerPoint", 'open_app "wpsoffice"'],
+    ["Open Notes and type hello", 'type "hello"'],
+    ["打开备忘录然后输入你好", 'type "你好"'],
+    ['Open "Acme Studio"', 'open_app "Notes"'],
+    ['打开 "Acme Studio"', 'open_app "Notes"'],
+    ["Open Calculator.app", 'open_app "Notes"'],
+    ["open calculator", 'open_url "https://example.com"'],
+    ["打开计算器算 55+55", 'open_app "Notes"'],
+    ["打开计算器算 55+55", "click 120 140"],
+    ["Open Calculator and type 22", 'open_app "Notes"'],
+    ["打开计算器或者备忘录", 'open_app "Calculator"'],
+    ["打开计算器或备忘录", 'type "x"'],
+    ["打开计算器", "press return"],
+    ["打开计算器", 'type "Calculator"'],
+    [
+      "open https://example.com/delete?q=Open",
+      'open_url "https://example.com/delete?q=Closed"',
+    ],
+    ["打开 https://example.com/App", 'open_url "https://example.com/"'],
+    ["open https://example.com/A?", 'open_url "https://example.com/A"'],
+    ["open https://example.com/A#", 'open_url "https://example.com/A"'],
+    [
+      "open https://example.com/a?tag=Open and type hi",
+      'open_url "https://example.com/a?tag=open"',
+    ],
+    ["open https://example.com/A", 'open_url "https://example.com/a"'],
+    ["open https://example.com/A/", 'open_url "https://example.com/A"'],
+    [
+      "open https://example.com/A?x=B#TAG",
+      'open_url "https://example.com/A?x=b#TAG"',
+    ],
+    ["open https://example.com:443/A", 'open_url "https://example.com/A"'],
+    ["open https://example.com/A#One", 'open_url "https://example.com/A#Two"'],
+    [
+      "open https://example.com/search?q=test",
+      'open_url "https://example.com/search?q=wrong"',
+    ],
+  ])(
+    "checks the requested open target before dispatch for %s",
+    async (goal, line) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      const sent: string[] = [];
+      loop.on((e) => {
+        if (e.type === "command.dispatched") sent.push(e.command.raw);
+      });
+      model.enqueueFast([
+        line + '\npress return\nsay "opened"\ndone "opened"\n',
+      ]);
+      try {
+        const result = await loop.submitTask(goal);
+        expect(sent).toEqual([]);
+        expect(executor.calls).toHaveLength(0);
+        expect(result).toMatchObject({
+          status: "paused",
+          reason: goal.includes("或")
+            ? "open_target_ambiguous"
+            : "open_target_mismatch",
+        });
+        expect(JSON.stringify(loop.ledger.messages())).not.toContain(
+          'done \\"opened',
+        );
+        expect(model.slowRequests).toHaveLength(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["unverified", "false done", "unknown instant", "wrong partial"])(
+    "does not complete or repeat an %s open",
+    async (scenario) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      const wrong = scenario === "wrong partial";
+      const line = wrong ? 'open_app "Notes"' : 'open_app "Calculator"';
+      model.enqueueFast([
+        (scenario === "false done" ? "" : line + "\n") + 'done "opened"\n',
+      ]);
+      if (scenario === "unknown instant")
+        loop.recordInstantCommand(
+          "打开计算器",
+          matchStandaloneInstantCommand("打开计算器", "macos")!,
+          { ok: false, error: "effect_unknown" },
+        );
+      try {
+        const result = wrong
+          ? await loop.submitPartial("打开计算器")
+          : await loop.submitTask("打开计算器", "voice");
+        expect(executor.calls).toHaveLength(scenario === "unverified" ? 1 : 0);
+        expect(result).toMatchObject({
+          status: "paused",
+          reason: wrong
+            ? "open_target_mismatch"
+            : scenario === "false done"
+              ? "open_not_observed"
+              : "effect_unknown",
+        });
+        expect(model.slowRequests).toHaveLength(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["instant", "in flight", "failed receipt", "verified"] as const)(
+    "avoids replaying a compound voice open after %s",
+    async (scenario) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      const target = matchStandaloneInstantCommand("打开计算器", "macos")!;
+      const final = "打开计算器算 55+55";
+      let partial: Promise<unknown> | undefined;
+      let started!: () => void;
+      const active = new Promise<void>((res) => {
+        started = res;
+      });
+      if (scenario === "in flight") {
+        executor.onExecute = async (cmd, _, signal) => {
+          if (cmd.verb === "open_app" && executor.calls.length === 1) {
+            started();
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+            return { ok: false, error: "aborted" };
+          }
+        };
+        model.enqueueFast(['open_app "Calculator"\n']);
+        partial = loop.submitPartial("打开计算器");
+        await active;
+      } else if (scenario === "failed receipt") {
+        executor.onExecute = (cmd) =>
+          cmd.verb === "open_app"
+            ? { ok: false, error: "activation_unverified" }
+            : undefined;
+      } else {
+        loop.recordInstantCommand(
+          "打开计算器",
+          target,
+          scenario === "verified"
+            ? { ok: true, openProof: calcProof }
+            : { ok: false, error: "effect_unknown" },
+        );
+      }
+      model.enqueueFast(['open_app "Calculator"\ntype "55+55"\ndone "ok"\n']);
+      model.enqueueSlow({
+        content:
+          '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+        elapsedMs: 1,
+      });
+      try {
+        const result = await loop.submitTask(final, "voice");
+        await partial;
+        if (scenario === "verified") {
+          expect(result.status).toBe("completed");
+          expect(executor.calls.map((c) => c.command.verb)).toContain("type");
+        } else expect(result.status).toBe("paused");
+        const sent = executor.calls
+          .filter((c) => c.command.kind === "gui")
+          .map((c) => c.command.verb);
+        expect(sent).toEqual(
+          scenario === "verified"
+            ? ["type"]
+            : scenario === "instant"
+              ? []
+              : ["open_app"],
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    ["app", "打开计算器", 'open_app "Calculator"'],
+    [
+      "url",
+      "打开 https://example.test/Case",
+      'open_url "https://example.test/Case"',
+    ],
+  ] as const)(
+    "finishes a verified %s on the arrival frame without another model call",
+    async (kind, goal, command) => {
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        os: "windows",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      executor.onExecute = () => {
+        const frame = makeFrame(calcProof.frameSeq, clock.now);
+        frames.setLatest(frame);
+        loop.pushLive({ frame, ratio: 0.18 });
+        return { openProof: { ...calcProof, kind } };
+      };
+      model.enqueueFast([command + "\n"], [command + "\n"]);
+      try {
+        expect(await loop.submitTask(goal)).toMatchObject({
+          status: "completed",
+          steps: 1,
+        });
+        expect(model.fastRequests).toHaveLength(1);
+        expect(model.slowRequests).toHaveLength(0);
+        expect(executor.calls).toHaveLength(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["smart", "always"] as const)(
+    "rejects a stale standalone open before %s completion",
+    async (reflectMode) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { reflectMode },
+      });
+      executor.onExecute = () => ({ openProof: calcProof });
+      executor.isOpenCurrent = () => false;
+      model.enqueueFast(['open_app "Calculator"\ndone "ok"\n']);
+      model.enqueueSlow({
+        content: '{"task_completed":true,"should_continue":false}',
+        elapsedMs: 5,
+      });
+      try {
+        expect(await loop.submitTask("打开计算器")).toMatchObject({
+          status: "paused",
+          reason: "open_not_observed",
+        });
+        expect(executor.calls).toHaveLength(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    ["app", "打开计算器", 'open_app "Calculator"'],
+    [
+      "url",
+      "打开 https://example.test/Case",
+      'open_url "https://example.test/Case"',
+    ],
+  ] as const)(
+    "checks the final %s intent and arrival after asynchronous cleanup",
+    async (kind, goal, command) => {
+      for (const change of ["releaseAll", "endTask", "amend"] as const) {
+        const clock = new FakeClock();
+        const executor = new FakeExecutor(clock);
+        const model = new FakeModel();
+        const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+        const loop = new LiveLoop({
+          model,
+          executor,
+          frames,
+          os: "macos",
+          clock: clock.fn,
+          sleep: fastSleep(clock),
+        });
+        executor.onExecute = () => ({ openProof: { ...calcProof, kind } });
+        let changed = false;
+        executor[change === "amend" ? "releaseAll" : change] = async () => {
+          await Promise.resolve();
+          if (changed) return;
+          if (change === "amend") {
+            changed = loop.amendActiveTask("打开备忘录");
+          } else {
+            const frame = makeFrame(calcProof.frameSeq + 1, clock.now);
+            frames.setLatest(frame);
+            loop.pushLive({ frame, ratio: 0.2 });
+            executor.isOpenCurrent = () => false;
+            changed = true;
+          }
+        };
+        model.enqueueFast([command + "\n"]);
+        try {
+          const result = await loop.submitTask(goal);
+          expect(changed).toBe(true);
+          expect.soft(result, change).toMatchObject({
+            status: "paused",
+            reason: "open_not_observed",
+          });
+          expect(executor.calls).toHaveLength(1);
+        } finally {
+          await loop.close();
+        }
+      }
+    },
+  );
+
+  it.each([
+    ["打开计算器", 'open_app "Calculator"', "改成打开备忘录"],
+    ["打开计算器", 'open_app "Calculator"', "还是换另一个吧"],
+    [
+      "打开 https://example.test/Case",
+      'open_url "https://example.test/Case"',
+      "换成打开 https://example.test/NEW",
+    ],
+  ])(
+    "does not reuse the previous launch after steering: %s → %s → %s",
+    async (goal, command, update) => {
+      for (const change of ["dispatch", "repeat", "done"] as const) {
+        const clock = new FakeClock();
+        const executor = new FakeExecutor(clock);
+        const model = new FakeModel();
+        const loop = new LiveLoop({
+          model,
+          executor,
+          frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+          os: "macos",
+          clock: clock.fn,
+          sleep: fastSleep(clock),
+        });
+        let amended = false;
+        if (change === "dispatch") {
+          loop.on((e) => {
+            if (e.type === "command.dispatched" && !amended)
+              amended = loop.amendActiveTask(update);
+          });
+        }
+        executor.onExecute = () => {
+          if (!amended) amended = loop.amendActiveTask(update);
+          return {
+            openProof: {
+              ...calcProof,
+              kind: command.startsWith("open_url") ? "url" : "app",
+            },
+          };
+        };
+        model.enqueueFast(
+          [command + "\n"],
+          [change === "repeat" ? command + "\n" : 'done "ok"\n'],
+        );
+        model.enqueueSlow({
+          content: '{"goal_met":true,"keep_running":false}',
+          elapsedMs: 5,
+        });
+        try {
+          const result = await loop.submitTask(goal);
+          expect(amended).toBe(true);
+          expect.soft(result.status, change).toBe("paused");
+          expect
+            .soft(executor.calls, change)
+            .toHaveLength(change === "dispatch" ? 0 : 1);
+        } finally {
+          await loop.close();
+        }
+      }
+    },
+  );
+
+  it.each([
+    ["打开计算器", "还是换另一个吧", 'open_app "Calculator"', false],
+    ["打开计算器", "改成另一个", 'done "ok"', false],
+    [
+      "打开 https://example.test/Case",
+      "换一个",
+      'open_url "https://example.test/Case"',
+      false,
+    ],
+    ["打开计算器", "改成打开备忘录", 'open_app "Notes"', true],
+  ] as const)(
+    "preserves the target before planning %s / %s",
+    async (goal, update, command, allowed) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      let amended = false;
+      model.detectMaxModelLen = async () => {
+        amended = loop.amendActiveTask(update);
+        return undefined;
+      };
+      executor.onExecute = () => ({
+        openProof: {
+          ...calcProof,
+          kind: command.startsWith("open_url") ? "url" : "app",
+        },
+      });
+      model.enqueueFast([command + "\n"], ['done "ok"\n']);
+      model.enqueueSlow({
+        content: '{"goal_met":true,"keep_running":false}',
+        elapsedMs: 5,
+      });
+      try {
+        const result = await loop.submitTask(goal);
+        expect(amended).toBe(true);
+        expect
+          .soft(executor.calls.map((c) => c.command.raw))
+          .toEqual(allowed ? [command] : []);
+        expect(result.status).toBe(allowed ? "completed" : "paused");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    [
+      "Open Calculator",
+      "Instead, open Notes then open Calendar",
+      ['open_app "Notes"', 'open_app "Calendar"'],
+      "completed",
+    ],
+    [
+      "打开计算器",
+      "改成打开备忘录然后打开日历",
+      ['open_app "Notes"', 'open_app "Calendar"'],
+      "completed",
+    ],
+    [
+      "打开计算器",
+      "改成打开备忘录然后打开日历。",
+      ['open_app "Notes"', 'open_app "Calendar"', 'type "22"'],
+      "paused",
+      ['open_app "Notes"', 'open_app "Calendar"'],
+    ],
+    [
+      "Open Calculator",
+      "Instead, open Notes and Calendar",
+      ['open_app "Notes"', 'type "22"'],
+      "paused",
+      ['open_app "Notes"'],
+    ],
+    [
+      "Open Calculator",
+      "Instead, open Notes and Calendar",
+      ['open_app "Notes"', 'open_app "Calendar"'],
+      "completed",
+    ],
+    [
+      "打开计算器",
+      "改成打开备忘录和日历",
+      ['open_app "Notes"', 'open_app "Calendar"', 'type "22"'],
+      "paused",
+      ['open_app "Notes"', 'open_app "Calendar"'],
+    ],
+    [
+      "打开计算器",
+      "改成打开备忘录、日历然后输入 22",
+      ['open_app "Notes"', 'open_app "Calendar"', 'type "22"'],
+      "completed",
+    ],
+    [
+      "Open Calculator",
+      "Instead, open Notes then open Calendar and type 22",
+      ['open_app "Notes"', 'open_app "Calendar"', 'type "22"'],
+      "completed",
+    ],
+    [
+      "打开计算器",
+      "改成打开备忘录然后输入 22",
+      ['open_app "Notes"', 'type "22"'],
+      "completed",
+    ],
+    [
+      "Open Calculator",
+      "Instead, open Notes then open Calendar",
+      ['open_app "Notes"'],
+      "paused",
+    ],
+    ["Open Calculator then open Notes", "还是换另一个吧", [], "paused"],
+    ["Open Calculator and type 22", "换一个吧", [], "paused"],
+  ] as const)(
+    "checks every requested launch after an early correction: %s / %s",
+    async (goal, update, commands, expected, allowed?: readonly string[]) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      let amended = false;
+      model.detectMaxModelLen = async () => {
+        amended = loop.amendActiveTask(update);
+        return undefined;
+      };
+      executor.onExecute = (cmd) =>
+        cmd.verb === "open_app"
+          ? {
+              openProof: {
+                ...calcProof,
+                commandId: cmd.raw,
+                frameSeq: 10 + executor.calls.length,
+              },
+            }
+          : undefined;
+      model.enqueueFast(...commands.map((command) => [command + "\n"]), [
+        'done "ok"\n',
+      ]);
+      model.enqueueSlow({
+        content: '{"goal_met":true,"keep_running":false}',
+        elapsedMs: 5,
+      });
+      try {
+        const result = await loop.submitTask(goal);
+        expect(amended).toBe(true);
+        expect
+          .soft(executor.calls.map((c) => c.command.raw))
+          .toEqual(allowed ?? commands);
+        expect(result.status).toBe(expected);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["dispatch", "hover", "input barrier"] as const)(
+    "rechecks the window after opening an app at %s",
+    async (point) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      let changed = false;
+      const move = point === "hover";
+      executor.isOpenCurrent = () => !changed;
+      executor.onExecute = (cmd) => {
+        if (cmd.verb === "open_app") return { openProof: calcProof };
+        if (move && cmd.verb === "move") changed = true;
+      };
+      if (point === "dispatch") {
+        loop.on((event) => {
+          if (
+            event.type === "command.dispatched" &&
+            event.command.verb === "type"
+          )
+            changed = true;
+        });
+      }
+      if (point === "input barrier") {
+        const base = executor.execute.bind(executor);
+        const guarded: LiveExecutor["execute"] = async (
+          command,
+          frame,
+          signal,
+          current,
+        ) => {
+          if (command.verb === "type") {
+            await Promise.resolve();
+            changed = true;
+            if (current?.() === false)
+              return {
+                command,
+                ok: false,
+                notDispatched: true,
+                error: "open_not_observed",
+                startedAt: clock.now,
+                finishedAt: clock.now,
+              };
+          }
+          return base(command, frame, signal);
+        };
+        executor.execute = guarded;
+      }
+      model.enqueueFast(
+        ['open_app "Calculator"\n'],
+        ...(move ? [["move 10 10\n"]] : []),
+        ['type "22"\n'],
+        ['done "ok"\n'],
+      );
+      model.enqueueSlow({
+        content: '{"goal_met":true,"keep_running":false}',
+        elapsedMs: 5,
+      });
+      try {
+        const r = await loop.submitTask("Open Calculator and type 22");
+        expect(changed).toBe(true);
+        expect
+          .soft(executor.calls.map((c) => c.command.verb))
+          .toEqual(move ? ["open_app", "move"] : ["open_app"]);
+        expect(r).toMatchObject({
+          status: "paused",
+          reason: "open_not_observed",
+        });
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["last receipt", "dependent write"] as const)(
+    "does not trust stale multi-step launch state at %s",
+    async (change) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      let changed = false;
+      const write = change === "dependent write";
+      executor.onExecute = (cmd) =>
+        cmd.verb === "open_app"
+          ? {
+              openProof: {
+                ...calcProof,
+                commandId: cmd.raw,
+                frameSeq: 10 + executor.calls.length,
+              },
+            }
+          : undefined;
+      if (write) {
+        loop.on((event) => {
+          if (
+            event.type === "command.dispatched" &&
+            event.command.verb === "type"
+          )
+            changed = loop.amendActiveTask("改成打开备忘录");
+        });
+      } else {
+        executor.endTask = async () => {
+          changed = true;
+          executor.isOpenCurrent = () => false;
+        };
+      }
+      model.enqueueFast(
+        ['open_app "Calculator"\n'],
+        [write ? 'type "22"\n' : 'open_app "Notes"\n'],
+        ['done "ok"\n'],
+      );
+      model.enqueueSlow({
+        content: '{"goal_met":true,"keep_running":false}',
+        elapsedMs: 5,
+      });
+      try {
+        const result = await loop.submitTask(
+          write
+            ? "Open Calculator and type 22"
+            : "Open Calculator then open Notes",
+        );
+        expect(changed).toBe(true);
+        expect
+          .soft(executor.calls.map((c) => c.command.raw))
+          .toEqual(
+            write
+              ? ['open_app "Calculator"']
+              : ['open_app "Calculator"', 'open_app "Notes"'],
+          );
+        expect(result.status).toBe("paused");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["state", "two amendments"] as const)(
+    "does not lose the launch constraint on %s",
+    async (path) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      let amended = false;
+      loop.on((event) => {
+        if (amended) return;
+        if (
+          path === "state" &&
+          event.type === "state" &&
+          event.state === "running"
+        )
+          amended = loop.amendActiveTask("改成打开备忘录");
+        if (path === "two amendments" && event.type === "task.started")
+          amended =
+            loop.amendActiveTask("打开计算器") &&
+            loop.amendActiveTask("还是换另一个吧");
+      });
+      executor.onExecute = () => ({ openProof: calcProof });
+      model.enqueueFast([
+        path === "state" ? 'open_app "Calculator"\n' : 'done "ok"\n',
+      ]);
+      model.enqueueSlow({
+        content: '{"goal_met":true,"keep_running":false}',
+        elapsedMs: 5,
+      });
+      try {
+        const result = await loop.submitTask(
+          path === "state" ? "打开计算器" : "看看桌面",
+        );
+        expect(amended).toBe(true);
+        expect.soft(executor.calls).toHaveLength(0);
+        expect(result.status).toBe("paused");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("does not dispatch an unrelated write after a verified standalone open", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      os: "macos",
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    executor.onExecute = (cmd) =>
+      cmd.verb === "open_app" ? { openProof: calcProof } : undefined;
+    model.enqueueFast(['open_app "Calculator"\ntype "test"\ndone "Opened"\n']);
+    try {
+      expect(await loop.submitTask("打开计算器")).toMatchObject({
+        status: "paused",
+        reason: "open_target_mismatch",
+      });
+      expect(executor.calls.map((c) => c.command.verb)).toEqual(["open_app"]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each(["say", "noop"])(
+    "prevents false success from Slow after only %s on an explicit launch",
+    async (verb) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      model.enqueueFast([verb === "say" ? 'say "Opened"\n' : "noop\n"]);
+      model.enqueueSlow({
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"Opened"}',
+        elapsedMs: 1,
+      });
+      try {
+        const result = await loop.submitTask("打开计算器");
+        expect(result).toMatchObject({
+          status: "paused",
+          reason: "open_not_observed",
+        });
+        expect(
+          executor.calls.filter((c) => c.command.verb === "say"),
+        ).toHaveLength(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("keeps named apps distinct in speech preparation and macOS dispatch", () => {
+    expect
+      .soft(matchInstantLiveCommand("打开企业微信", "macos"))
+      .toBeUndefined();
+    expect.soft(resolveMacAppName("PowerPoint")).toBe("Microsoft PowerPoint");
+    expect.soft(resolveMacAppName("WPS")).toBe("wpsoffice");
+  });
+  it.each(["-", "?", "!", "#x-"])(
+    "preserves the URL ending %s from the voice partial",
+    async (tail) => {
+      const commands: LiveCommand[] = [];
+      const router = new LiveTriggerRouter({
+        platform: "macos",
+        instantExecutor: (cmd) => {
+          commands.push(cmd);
+        },
+      });
+      const url = "https://example.com/A" + tail;
+      await router.onPartialTranscript("um, open " + url);
+      expect(commands.map((c) => c.args.url)).toEqual([url]);
+    },
+  );
+  it.each(["done", "slow", "second", "focus"])(
+    "does not complete or write after skipping a required launch (%s)",
+    async (path) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      executor.onExecute = (cmd) =>
+        cmd.verb === "open_app" ? { openProof: calcProof } : undefined;
+      if (path === "focus") executor.isOpenCurrent = () => false;
+      const goal =
+        path === "second"
+          ? "Open Calculator then open Notes"
+          : "Open Calculator and type 22";
+      model.enqueueFast([
+        path === "slow"
+          ? "noop\n"
+          : path === "second"
+            ? 'open_app "Calculator"\ndone "both opened"\n'
+            : path === "focus"
+              ? 'open_app "Calculator"\ntype "22"\ndone "done"\n'
+              : 'say "success"\ndone "success"\n',
+      ]);
+      model.enqueueSlow({
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"ok"}',
+        elapsedMs: 1,
+      });
+      try {
+        const result = await loop.submitTask(goal);
+        expect(result.status).toBe("paused");
+        expect(executor.calls.map((c) => c.command.verb)).toEqual(
+          path === "second" || path === "focus" ? ["open_app"] : [],
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each(["newer partial", "lost focus", "same target after expiry"])(
+    "discards an earlier partial proof on %s",
+    async (scenario) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        os: "macos",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      loop.recordInstantCommand(
+        "打开计算器",
+        matchStandaloneInstantCommand("打开计算器")!,
+        { ok: true, openProof: calcProof },
+      );
+      if (scenario === "newer partial")
+        loop.recordInstantCommand(
+          "打开备忘录",
+          matchStandaloneInstantCommand("打开备忘录")!,
+          {
+            ok: true,
+            openProof: {
+              ...calcProof,
+              commandId: "other",
+              pid: 888,
+              frameSeq: 11,
+            },
+          },
+        );
+      if (scenario === "lost focus") executor.isOpenCurrent = () => false;
+      if (scenario === "same target after expiry") clock.advance(60_000);
+      model.enqueueFast(['open_app "Calculator"\ntype "22"\ndone "ok"\n']);
+      executor.onExecute = (cmd) =>
+        cmd.verb === "open_app" ? { openProof: calcProof } : undefined;
+      try {
+        const result = await loop.submitTask("打开计算器算 22+22", "voice");
+        expect(result.status).toBe("paused");
+        expect(executor.calls).toEqual([]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("preserves explicit URL components in grammar and voice deduplication", () => {
+    const url = "https://example.com:443/Path/?Key=One#Section";
+    expect(matchStandaloneInstantCommand("open " + url)?.args.url).toBe(url);
+    const target = matchInstantLiveCommand("open " + url, "macos")!;
+    expect(target.command.args.url).toBe(url);
+    expect(target.key).not.toBe(
+      matchInstantLiveCommand("open " + url.toLowerCase(), "macos")?.key,
+    );
+    expect(target.key).toBe(
+      matchInstantLiveCommand(
+        "open " + url.replace("https://example.com", "HTTPS://EXAMPLE.COM"),
+        "macos",
+      )?.key,
+    );
+    expect(
+      matchInstantLiveCommand("open constructor", "macos"),
+    ).toBeUndefined();
+  });
+
   it("completes standalone open_app requests without Slow reflection overhead and deduplicates pre-executed speculative instant opens while keeping compound tasks multi-step", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
@@ -2478,6 +3548,8 @@ describe("LiveLoop & SlowGear", () => {
       sleep: fastSleep(clock),
     });
 
+    executor.onExecute = (cmd) =>
+      cmd.verb === "open_app" ? { openProof: calcProof } : undefined;
     // 1. Standalone typed "打开计算器": completes right after Step 1 `open_app` with 0 Slow calls and 0 post-action waitFresh sleeps.
     model.enqueueFast(['open_app "Calculator"\ndone "Calculator opened"\n']);
     const standaloneRes = await loop.submitTask("打开计算器", "text");
@@ -2491,12 +3563,16 @@ describe("LiveLoop & SlowGear", () => {
     //    completes in 0 VLM calls and 0 duplicate `open_app` dispatches.
     const fastBeforeVoice = model.fastRequests.length;
     const execBeforeVoice = executor.calls.length;
-    loop.recordInstantCommand("打开计算器", {
-      verb: "open_app",
-      kind: "gui",
-      args: { app: "Calculator" },
-      raw: 'open_app "Calculator"',
-    });
+    loop.recordInstantCommand(
+      "打开计算器",
+      {
+        verb: "open_app",
+        kind: "gui",
+        args: { app: "Calculator" },
+        raw: 'open_app "Calculator"',
+      },
+      { ok: true, openProof: calcProof },
+    );
     const dedupRes = await loop.submitTask("打开计算器", "voice");
     expect(dedupRes.status).toBe("completed");
     expect(dedupRes.steps).toBe(0);
@@ -2511,6 +3587,7 @@ describe("LiveLoop & SlowGear", () => {
       if (cmd.verb === "open_app") {
         clock.advance(20);
         frames.setLatest(makeFrame(10, clock.now));
+        return { openProof: calcProof };
       }
     };
     model.enqueueFast(

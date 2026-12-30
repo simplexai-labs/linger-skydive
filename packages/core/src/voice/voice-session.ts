@@ -1,4 +1,6 @@
 import type { LiveHostTurnResult as TurnRunResult } from "../live/host/types.js";
+import type { LiveTargetOs } from "../live/prompts.js";
+import type { GeminiActionResult } from "./gemini-live-provider.js";
 import type {
   SkydiveAudioClearReason,
   SkydiveLogger,
@@ -7,10 +9,7 @@ import type {
 } from "../protocol/types.js";
 import { createNoopLogger } from "../protocol/types.js";
 import { isSpokenStop } from "./voice-intent-router.js";
-import {
-  EnergyVAD,
-  type VadEvent,
-} from "./energy-vad.js";
+import { EnergyVAD, type VadEvent } from "./energy-vad.js";
 import {
   SileroVAD,
   tryLoadSileroVadBinding,
@@ -95,6 +94,7 @@ export interface VoiceSpeculativePauseMetrics {
 }
 
 export interface VoiceSessionControllerOptions {
+  readonly targetOs?: LiveTargetOs;
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
   readonly voiceMode?: SkydiveVoiceMode;
@@ -142,7 +142,8 @@ export interface VoiceSessionControllerOptions {
   readonly onExecuteDirectActionLine?: (
     rawLine: string,
     mode: SkydiveMode,
-  ) => Promise<void>;
+    openCurrent?: () => boolean,
+  ) => Promise<GeminiActionResult>;
   readonly onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly onBargeIn?: () => void;
   readonly onVoiceError?: (code: string) => void;
@@ -252,6 +253,7 @@ export class VoiceSessionController {
   readonly #slidingWindowPartialSttMs: number;
   readonly #logger: SkydiveLogger;
   readonly #watchdogMs: number;
+  readonly #targetOs: LiveTargetOs | undefined;
   readonly #getUserMode: () => SkydiveMode;
   readonly #getPlayedMs: (() => number | undefined) | undefined;
   readonly #isMicSuppressed: () => boolean;
@@ -283,9 +285,7 @@ export class VoiceSessionController {
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
-  readonly #onExecuteDirectActionLine:
-    | ((rawLine: string, mode: SkydiveMode) => Promise<void>)
-    | undefined;
+  readonly #onExecuteDirectActionLine: VoiceSessionControllerOptions["onExecuteDirectActionLine"];
   readonly #onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
@@ -370,6 +370,7 @@ export class VoiceSessionController {
     });
     this.#watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
     this.#logger = options.logger ?? createNoopLogger();
+    this.#targetOs = options.targetOs;
     this.#getUserMode = options.getUserMode ?? (() => "dry-run");
     this.#getPlayedMs = options.getPlayedMs;
     this.#isMicSuppressed = options.isMicSuppressed ?? (() => false);
@@ -1136,9 +1137,7 @@ export class VoiceSessionController {
           frameDb >= echoBoostThresholdDb &&
           (crossedThreshold ||
             (started && this.#consecutiveVoicedSamples >= bargeSamples))
-        : busyNow &&
-          silero.isActive &&
-          (started || crossedThreshold));
+        : busyNow && silero.isActive && (started || crossedThreshold));
 
     if (shouldBargeIn) {
       this.#xaiBargeInLatched = true;
@@ -2001,6 +2000,7 @@ export class VoiceSessionController {
       provider = createRealtimeVoiceProvider(effectiveCfg, {
         sessionId: this.#sessionId,
         generation: expectedGen,
+        targetOs: this.#targetOs,
         logger: this.#logger,
         getUserMode: this.#getUserMode,
         getPlayedMs: this.#getPlayedMs,
@@ -2088,9 +2088,10 @@ export class VoiceSessionController {
                 ) {
                   return;
                 }
-                await this.#onExecuteDirectActionLine!(
+                return this.#onExecuteDirectActionLine!(
                   event.rawLine,
                   this.#getUserMode(),
+                  event.openCurrent,
                 );
               },
             }

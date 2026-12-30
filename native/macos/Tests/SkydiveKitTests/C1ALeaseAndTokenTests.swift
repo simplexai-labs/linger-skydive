@@ -308,7 +308,24 @@ final class C1ALeaseAndTokenTests: XCTestCase {
         var up = true
         XCTAssertFalse(probe.verifyIdle(allowed: { true }, quiet: { up }, pause: { up = false }))
         XCTAssertTrue(probe.verifyIdle(allowed: { true }, quiet: quiet, pause: { XCTAssertFalse(other.acquire()) }))
+        func neutral(granted: Bool = true, buttons: UInt = 0,
+                     modifier: CGEventSourceStateID? = nil, key: CGEventSourceStateID? = nil,
+                     button: CGEventSourceStateID? = nil) -> Bool {
+            probe.verifyNeutral(allowed: { granted }, buttons: { buttons },
+                                flags: { $0 == modifier ? [.maskSecondaryFn] : [] },
+                                keyDown: { $0 == key && $1 == 127 },
+                                buttonDown: { $0 == button && $1 == .center })
+        }
+        XCTAssertFalse(neutral(granted: false))
+        XCTAssertFalse(neutral(buttons: 1 << 5))
+        for source in [CGEventSourceStateID.hidSystemState, .combinedSessionState] {
+            XCTAssertFalse(neutral(modifier: source))
+            XCTAssertFalse(neutral(key: source))
+            XCTAssertFalse(neutral(button: source))
+        }
+        XCTAssertTrue(neutral())
         XCTAssertTrue(other.acquire())
+        XCTAssertFalse(neutral())
         other.release()
     }
 

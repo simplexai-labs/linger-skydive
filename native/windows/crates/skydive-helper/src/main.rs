@@ -1,7 +1,7 @@
 mod runtime;
 use runtime::Inbound;
 use serde_json::{json, Value};
-use skydive_proto::{Backend, Cancel, Frame, Result};
+use skydive_proto::{Backend, Cancel, Frame, OpenEvidence, Result};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -32,7 +32,7 @@ impl Backend for Headless {
     fn capture(&mut self) -> Result<Frame> {
         Err("no_display")
     }
-    fn execute(&mut self, _: &Value, _: &Frame, _: &Cancel) -> Result<()> {
+    fn execute(&mut self, _: &Value, _: &Frame, _: &Cancel) -> Result<Option<OpenEvidence>> {
         Err("no_display")
     }
     fn release(&mut self) {}
@@ -161,6 +161,7 @@ fn start<B: Backend>() -> Result<()> {
                         kind,
                         "review.pause" | "turn.cancel" | "session.stop" | "computer.hold"
                     ) || (kind == "activity.state" && m["data"]["active"] != true)
+                        || (kind == "capture.power" && m["data"]["enabled"] == false)
                     {
                         epoch.fetch_add(1, Ordering::SeqCst);
                     }

@@ -564,14 +564,15 @@ final class InputOwnershipTests: XCTestCase {
             modifierTracker: ModifierTracker(), inputTap: UserInputTap()
         )
         for via in ["ax-confirm", "ax-cancel", "ax-select-all", "ax-delete"] {
-            let timeout = try XCTUnwrap(AXSnapshotBuilder.keyActionResult(.cannotComplete, via: via))
+            let timeout = try XCTUnwrap(AXSnapshotBuilder.backgroundMutationResult(.cannotComplete, via: via))
             let outcome = try XCTUnwrap(executor.backgroundAXOutcome(
                 timeout, pid: 42, generation: executor.currentCancellationGeneration()
             ))
             XCTAssertFalse(outcome.ok)
             XCTAssertEqual(outcome.code, .effectUnknown)
-            XCTAssertEqual(AXSnapshotBuilder.keyActionResult(.success, via: via), .handled(via))
-            XCTAssertNil(AXSnapshotBuilder.keyActionResult(.actionUnsupported, via: via))
+            XCTAssertEqual(AXSnapshotBuilder.backgroundMutationResult(.success, via: via), .handled(via))
+            XCTAssertEqual(AXSnapshotBuilder.backgroundMutationResult(.actionUnsupported, via: via), .failed(.effectUnknown))
+            XCTAssertEqual(AXSnapshotBuilder.backgroundMutationResult(.failure, via: via), .failed(.effectUnknown))
         }
     }
 
@@ -673,6 +674,24 @@ final class InputOwnershipTests: XCTestCase {
             XCTAssertNil(executor.backgroundAXOutcome(
                 .unsupported, pid: 42, generation: executor.currentCancellationGeneration()
             ))
+        }
+    }
+
+    func testAttemptedBackgroundEditNeverWritesTwiceAfterAnAmbiguousReply() {
+        for error in [AXError.failure, .attributeUnsupported, .cannotComplete] {
+            var field = "A"
+            var writes = [String]()
+            let result = AXSnapshotBuilder.insertText(
+                "x", background: true, canAct: { true }, isSettable: { _ in true },
+                value: { field }, selection: { CFRange(location: field.utf16.count, length: 0) },
+                write: { key, text in
+                    writes.append(key)
+                    field = key == kAXSelectedTextAttribute ? field + text : text
+                    return writes.count == 1 ? error : .success
+                })
+            XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? AXExecutionError, .effectUnknown) }
+            XCTAssertEqual(field, "Ax")
+            XCTAssertEqual(writes, [kAXSelectedTextAttribute])
         }
     }
 
@@ -914,6 +933,66 @@ final class InputOwnershipTests: XCTestCase {
         XCTAssertEqual(tracker.takePress(.modifier("cmd"), consume: false)?.targetPID, 41)
         XCTAssertEqual(tracker.takePress(.modifier("cmd"), preferredPID: 51)?.targetPID, 41)
         XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
+    func testEmergencyReleaseDoesNotLatchFnOnArrowOrFunctionKeyUp() {
+        for code: CGKeyCode in [123, 124, 125, 126, 115, 120] {
+            var events: [CGEvent] = []
+            let tracker = ModifierTracker(releasePermission: { true }) { event, _ in events.append(event) }
+            tracker.markKeyDown("held", code: code)
+            XCTAssertEqual(tracker.releaseIfPermitted(at: .zero), ["key:held"])
+            XCTAssertEqual(events.count, 1)
+            XCTAssertEqual(events.first?.type, .keyUp)
+            XCTAssertEqual(events.first?.getIntegerValueField(.keyboardEventKeycode), Int64(code))
+            XCTAssertFalse(events.first?.flags.contains(.maskSecondaryFn) ?? true)
+            XCTAssertEqual(events.first?.getIntegerValueField(.eventSourceStateID),
+                           Int64(CGEventSourceStateID.combinedSessionState.rawValue))
+        }
+        var chord: [CGEvent] = []
+        let tracker = ModifierTracker(releasePermission: { true }) { event, _ in chord.append(event) }
+        tracker.markModifierDown("fn")
+        tracker.markKeyDown("right", code: 124)
+        XCTAssertEqual(tracker.releaseIfPermitted(at: .zero), ["key:right", "fn"])
+        XCTAssertTrue(chord.first?.flags.contains(.maskSecondaryFn) ?? false)
+        XCTAssertFalse(chord.last?.flags.contains(.maskSecondaryFn) ?? true)
+    }
+
+    func testEmergencyReleasePreservesSuppliedSourceForBackgroundAndOrdinaryKeys() throws {
+        // Non-console runners can return nil for privateState. A tagged
+        // session source still distinguishes reuse from creating a new one.
+        let privateSource = CGEventSource(stateID: .privateState)
+        let source = try XCTUnwrap(privateSource ?? CGEventSource(stateID: .combinedSessionState))
+        source.userData = 0x51A7
+        func release(_ code: CGKeyCode, pid: pid_t?) throws -> Int64 {
+            let event = try XCTUnwrap(ModifierTracker.keyUpEvent(
+                code: code, source: source, targetPID: pid, fnHeld: false))
+            return event.getIntegerValueField(.eventSourceUserData)
+        }
+        XCTAssertEqual(try release(0, pid: nil), source.userData)
+        XCTAssertEqual(try release(124, pid: 9876), source.userData)
+        XCTAssertNotEqual(try release(124, pid: nil), source.userData)
+
+        var events: [CGEvent] = []
+        var targets: [pid_t?] = []
+        let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
+            events.append(event)
+            targets.append(pid)
+        }
+        tracker.markKeyDown("a", code: 0)
+        tracker.markKeyDown("right", code: 124, targetPID: 9876)
+        XCTAssertEqual(tracker.releaseIfPermitted(at: .zero), ["key:a", "key:right"])
+        XCTAssertEqual(targets, [nil, 9876])
+        if privateSource != nil {
+            for event in events {
+                XCTAssertNotEqual(event.getIntegerValueField(.eventSourceStateID),
+                                  Int64(CGEventSourceStateID.combinedSessionState.rawValue))
+            }
+        }
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [0, 124])
+        for event in events {
+            XCTAssertEqual(event.type, .keyUp)
+            XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), SkydiveProtocolConstants.syntheticEventMagic)
+        }
     }
 
     func testEmergencyReleaseUsesEachOriginalTargetAndNeverMovesTheRealCursorForBackground() {

@@ -392,6 +392,7 @@ mod tests {
             display_id: 1,
             cursor: [0, 0],
             pid: 10,
+            window_id: None,
             app_id: "fixture".into(),
             focus: "1".into(),
             elements: vec![],

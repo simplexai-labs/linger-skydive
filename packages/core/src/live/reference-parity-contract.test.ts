@@ -198,9 +198,9 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
     await new Promise((r) => setTimeout(r, 20));
     controller.handleAudioClear("stop");
     await new Promise((r) => setTimeout(r, 25));
-    expect(
-      logs.some((l) => l.event === "skydive.voice.final_discarded"),
-    ).toBe(true);
+    expect(logs.some((l) => l.event === "skydive.voice.final_discarded")).toBe(
+      true,
+    );
 
     controller.dispose();
     expect(stripSenseVoiceTags("<|BGM|>你好<|Laughter|>")).toBe("你好");
@@ -543,13 +543,13 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
       kind: "overlay",
       args: { x: 100, y: 200, w: 300, h: 120, color: "gold", ttlMs: 2_500 },
     });
-    expect(
-      parseLiveCommand("arrow 100 100 400 300 color=coral"),
-    ).toMatchObject({
-      verb: "arrow",
-      kind: "overlay",
-      args: { x1: 100, y1: 100, x2: 400, y2: 300, color: "coral" },
-    });
+    expect(parseLiveCommand("arrow 100 100 400 300 color=coral")).toMatchObject(
+      {
+        verb: "arrow",
+        kind: "overlay",
+        args: { x1: 100, y1: 100, x2: 400, y2: 300, color: "coral" },
+      },
+    );
 
     // Up-left arrow wire seam: rect[0..1] MUST preserve start (x1,y1) while end holds (x2,y2)
     // so macOS OverlayUI and Windows overlay.rs never collapse x2 < x1 / y2 < y1 arrows.
@@ -765,7 +765,8 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
       undefined,
       new AbortController().signal,
     );
-    expect(winOpenRes.ok).toBe(true);
+    // A legacy acknowledgement proves dispatch only.
+    expect(winOpenRes).toMatchObject({ ok: false, error: "effect_unknown" });
     const sentCmdMsg = winSent.find((m) => m.type === "computer.commands") as
       | { data: { cmds: Array<{ verb: string; args: unknown[] }> } }
       | undefined;
@@ -776,8 +777,12 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
     winExec.dispose();
 
     // 3. EpisodicTimelineVault 1-digit hour + cross-midnight recall + history.ts invalid range rejection:
-    const vault = new EpisodicTimelineVault({ dbPath: ":memory:" });
     const t915 = new Date(2026, 3, 19, 9, 15, 0, 0).getTime();
+    const refAfterMidnight = new Date(2026, 3, 20, 0, 10, 0, 0).getTime();
+    const vault = new EpisodicTimelineVault({
+      dbPath: ":memory:",
+      now: () => refAfterMidnight,
+    });
     vault.recordUserInput("morning standup note", "text", t915);
     const morningRecall = vault.recallWindow({
       start: "2026-04-19T9:00",
@@ -787,7 +792,6 @@ describe("Reference Architecture 1:1 Parity & Regression Contracts", () => {
 
     const latePrevDay = new Date(2026, 3, 19, 23, 58, 0, 0).getTime();
     const earlyCurrDay = new Date(2026, 3, 20, 0, 3, 0, 0).getTime();
-    const refAfterMidnight = new Date(2026, 3, 20, 0, 10, 0, 0).getTime();
     vault.recordUserInput("before midnight", "text", latePrevDay);
     vault.recordUserInput("after midnight", "text", earlyCurrDay);
     const crossMidnight = vault.recallWindow({

@@ -96,7 +96,10 @@ function makeSmallEditJpeg(
     rgba[i * 4 + 3] = 255;
   }
   const px = 8 + ((patchIndex * 16) % Math.max(16, width - 24));
-  const py = 6 + (Math.floor((patchIndex * 16) / Math.max(16, width - 24)) * 12) % Math.max(12, height - 18);
+  const py =
+    6 +
+    ((Math.floor((patchIndex * 16) / Math.max(16, width - 24)) * 12) %
+      Math.max(12, height - 18));
   for (let y = py; y < Math.min(height, py + 10); y += 1) {
     for (let x = px; x < Math.min(width, px + 12); x += 1) {
       const idx = (y * width + x) * 4;
@@ -1785,6 +1788,17 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
     const companion = pair.createCompanionClient();
     companion.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.commands") {
+        // Distinguish proof that the keyboard and mouse are idle from the
+        // unknown effect of the original click on the web application.
+        if (msg.data.cmds[0]?.line === "release all") {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+          return;
+        }
         cmdCount += 1;
         companion.sendEnvelope("computer.command.results", {
           cmd_id: msg.data.cmd_id,

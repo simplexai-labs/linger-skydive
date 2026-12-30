@@ -165,7 +165,8 @@ extension ComputerCommandsPayload {
     // identify the original hold, but cannot select a recipient for the up.
     var isHeldInputCleanup: Bool {
         (mode == .drive || mode == .background) && !cmdId.isEmpty &&
-        checkId == nil && inputCapturePID == nil && inputCaptureMonotonicMs == nil &&
+        checkId == nil && inputCapturePID == nil && inputCaptureWindowID == nil && displayID == nil &&
+        inputCaptureMonotonicMs == nil &&
         inputCaptureNtpMs == nil && sleepMode == nil && streamUpdates?.isEmpty != false &&
         cmds == [ComputerCommand(line: "release all", verb: "release", args: [.string("all")])]
     }
@@ -180,6 +181,8 @@ public final class DisplayFrameFence: @unchecked Sendable {
     private var frameWidth: Int = 0
     private var frameHeight: Int = 0
     private var scale: Double = 1.0
+    private var backgroundWindow: ObservedInputWindow?
+    private var backgroundSequences: [UInt64] = []
 
     public init() {}
 
@@ -202,6 +205,8 @@ public final class DisplayFrameFence: @unchecked Sendable {
         let switched = (activeDisplayID != 0 && activeDisplayID != displayID) || rectChanged || currentGen == 0
         if switched {
             currentGen += 1
+            backgroundWindow = nil
+            backgroundSequences.removeAll()
         }
         activeDisplayID = displayID
         activeDisplayRect = displayRect
@@ -224,7 +229,50 @@ public final class DisplayFrameFence: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         currentGen += 1
+        backgroundWindow = nil
+        backgroundSequences.removeAll()
         return currentGen
+    }
+
+    // Only an uninterrupted run of frames from the same process, window and
+    // focus can authorize a write. Retain sequence numbers, never frame pixels.
+    func recordBackground(_ window: ObservedInputWindow?, seq: UInt64,
+                          beforeCapture: ObservedInputWindow? = nil) -> CGWindowID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let window, beforeCapture == window, seq > 0, activeDisplayID > 0,
+              activeDisplayRect.intersects(window.bounds) else {
+            backgroundWindow = nil
+            backgroundSequences.removeAll()
+            return nil
+        }
+        if backgroundWindow != window {
+            backgroundSequences.removeAll()
+            backgroundWindow = window
+        }
+        if backgroundSequences.count >= 512 { backgroundSequences.removeFirst() }
+        backgroundSequences.append(seq)
+        return window.id
+    }
+
+    func backgroundTarget(_ binding: BackgroundInputBinding) -> ObservedInputWindow? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let window = backgroundWindow, currentGen == binding.frameGen,
+              activeDisplayID == binding.displayID, backgroundSequences.contains(binding.frameSeq),
+              window.id == binding.windowID, window.pid == binding.pid, window.bundleID == binding.bundleID
+        else { return nil }
+        return window
+    }
+
+    // A live check can detect a switch before the next frame arrives. Never
+    // restore that frame's authority if the original window comes back.
+    func discardBackground(_ binding: BackgroundInputBinding) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard currentGen == binding.frameGen, backgroundSequences.contains(binding.frameSeq) else { return }
+        backgroundWindow = nil
+        backgroundSequences.removeAll()
     }
 
     public func currentSnapshot() -> DisplayFrameSnapshot {

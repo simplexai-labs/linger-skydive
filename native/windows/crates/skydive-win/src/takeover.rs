@@ -3,6 +3,18 @@
 //! `SharedPointer` parity).
 use std::time::{Duration, Instant};
 
+/// Verify every virtual key, including all mouse buttons. This routine can
+/// only read input state. The release path owns its own per-process ledger.
+pub fn inputs_neutral(
+    mut desktop: impl FnMut() -> Option<(usize, u32)>,
+    down: impl FnMut(u16) -> bool,
+) -> bool {
+    let Some(before) = desktop() else {
+        return false;
+    };
+    !(1..=0xfe).any(down) && desktop() == Some(before)
+}
+
 /// Small cursor jitter / DPI rounding / Remote-Desktop sub-pixel sync radius
 /// ignored unconditionally around the last synthetic or anchored point.
 pub const POINTER_TOLERANCE_PX: f64 = 12.0;
@@ -16,7 +28,7 @@ pub const POINTER_MOVE_WINDOW: Duration = Duration::from_millis(250);
 pub const POINTER_MIN_EVENTS: usize = 2;
 
 /// Time window within which two distinct `Esc` presses trigger `escape_killswitch`.
-pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_secs(1);
+pub use skydive_proto::DOUBLE_ESCAPE_WINDOW;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeOutcome {
@@ -234,6 +246,41 @@ mod tests {
         // Physical drag > 12px triggers immediate takeover on a single sample
         filter.reset(Some((100, 100)));
         assert!(filter.evaluate_move((118, 100), true, t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn inputs_neutral_fails_closed_on_inaccessible_or_changed_desktop_or_any_held_key() {
+        let ready = || Some((22, 41));
+        assert!(inputs_neutral(ready, |_| false));
+        for held in [1, 2, 4, 5, 6, 0x10, 0x41, 0x5b, 0xa0, 0xfe] {
+            assert!(
+                !inputs_neutral(ready, |vk| vk == held),
+                "held virtual key {held}"
+            );
+        }
+        assert!(!inputs_neutral(|| None, |_| panic!("inaccessible")));
+        let mut samples = [Some((22, 41)), Some((23, 41))].into_iter();
+        assert!(!inputs_neutral(|| samples.next().flatten(), |_| false));
+    }
+
+    #[test]
+    fn default_double_escape_window_matches_runtime_and_rejects_a_later_tap() {
+        for (elapsed, expected) in [
+            (450, EscapeOutcome::DoubleEscapeKillswitch),
+            (451, EscapeOutcome::SingleEscape),
+        ] {
+            let mut detector = EscKillswitchDetector::default();
+            let now = Instant::now();
+            assert_eq!(
+                detector.on_escape_key(false, now),
+                EscapeOutcome::SingleEscape
+            );
+            detector.on_escape_key(true, now + Duration::from_millis(10));
+            assert_eq!(
+                detector.on_escape_key(false, now + Duration::from_millis(elapsed)),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -139,6 +139,8 @@ impl UiLayout {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct CapsuleOps {
+    /// Some(true) also stops a submitted turn before the host sends its label.
+    pub escape: Option<bool>,
     pub clear_edit: bool,
     pub show: Option<bool>,
     pub focus_edit: bool,
@@ -235,6 +237,17 @@ impl CapsuleModel {
         } else {
             CapsuleOps::default()
         }
+    }
+
+    pub fn escape(&mut self) -> CapsuleOps {
+        if self.ime_composing || !self.visible {
+            return CapsuleOps::default();
+        }
+        let mut ops = self.hide();
+        ops.escape = Some(std::mem::take(&mut self.working));
+        self.state = "idle".to_owned();
+        self.status_text.clear();
+        ops
     }
 
     pub fn apply_event(&mut self, kind: &str, d: &Value) -> CapsuleOps {
@@ -402,6 +415,28 @@ mod tests {
         assert_eq!(hide_ops.show, Some(false));
         assert!(hide_ops.clear_drag);
         assert!(!m.visible);
+    }
+
+    #[test]
+    fn capsule_escape_after_submit_interrupts_even_before_a_host_label_only_once() {
+        let mut model = CapsuleModel {
+            visible: true,
+            ..Default::default()
+        };
+        model.submit_text("open".to_owned());
+        let escape = model.escape();
+        assert_eq!(escape.escape, Some(true));
+        assert_eq!(escape.show, Some(false));
+        assert!(!model.working);
+        assert_eq!(model.escape().escape, None);
+        model.visible = true;
+        model.ime_composing = true;
+        assert_eq!(model.escape(), CapsuleOps::default());
+        assert!(model.visible);
+        model.ime_composing = false;
+        assert_eq!(model.escape().escape, Some(false));
+        model.visible = true;
+        assert_eq!(model.hide().escape, None);
     }
 
     #[test]

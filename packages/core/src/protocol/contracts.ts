@@ -75,6 +75,9 @@ export const SKYDIVE_CAPABILITIES = [
   "mic_control",
   "playback_state",
   "turn_cancel",
+  "turn_cancel_ack",
+  "background_target_v1",
+  "open_verified_v1",
   "post_state",
   "ax_delta_stable_ids",
   "ax.unchanged_v1",
@@ -119,6 +122,9 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "mic_control",
   "playback_state",
   "turn_cancel",
+  "turn_cancel_ack",
+  "background_target_v1",
+  "open_verified_v1",
   "post_state",
   "ax_delta_stable_ids",
   "ax.unchanged_v1",
@@ -530,7 +536,8 @@ export class DesktopActuatorLeaseManager {
   // Losing an epoch stops new commands. It never proves that the previous
   // owner's physical inputs are up. Keep that barrier across forced expiry.
   #inputOwner?: DesktopActuatorLease;
-  #inputReservations = 0;
+  readonly #inputReservations = new Set<() => void>();
+  readonly #orphanedInputs = new Set<() => void>();
 
   constructor(options: DesktopActuatorLeaseManagerOptions = {}) {
     this.#defaultTtlMs = clampLeaseTtlMs(options.defaultTtlMs);
@@ -563,17 +570,42 @@ export class DesktopActuatorLeaseManager {
     return this.#active;
   }
 
-  /** Reserve the device before dispatch and release only on a settled receipt. */
+  /** A hold receipt confirms key-down. Only verified cleanup frees the device. */
   reserveInput(lease: DesktopActuatorLease): (() => void) | undefined {
     const current = this.validateEpoch(lease.owner, lease.epoch);
     if (!current.ok || current.lease.leaseId !== lease.leaseId) return;
     this.#inputOwner = current.lease;
-    this.#inputReservations++;
-    let settled = false;
+    const release = () => {
+      this.#orphanedInputs.delete(release);
+      this.#inputReservations.delete(release);
+      if (!this.#inputReservations.size) this.#inputOwner = undefined;
+    };
+    this.#inputReservations.add(release);
+    return release;
+  }
+
+  /** Transfer only this executor's outstanding reservations when it exits. */
+  orphanInput(release: () => void): void {
+    if (this.#inputReservations.has(release)) this.#orphanedInputs.add(release);
+  }
+
+  get hasOrphanedInput(): boolean {
+    return this.#orphanedInputs.size > 0;
+  }
+
+  /** Capture before requesting native idle verification. A stale response
+   * cannot free a subsequent task, even if it reuses the same lease ID. */
+  createOrphanedInputRecoveryConfirm(): (() => boolean) | undefined {
+    if (!this.hasOrphanedInput) return;
+    const pending = [...this.#orphanedInputs];
     return () => {
-      if (settled) return;
-      settled = true;
-      if (--this.#inputReservations === 0) this.#inputOwner = undefined;
+      let recovered = false;
+      for (const release of pending) {
+        if (!this.#orphanedInputs.has(release)) continue;
+        release();
+        recovered = true;
+      }
+      return recovered;
     };
   }
 
@@ -597,12 +629,9 @@ export class DesktopActuatorLeaseManager {
 
     const ttlMs = clampLeaseTtlMs(options.ttlMs ?? this.#defaultTtlMs);
     const existing = this.#active;
-    if (
-      this.#inputOwner &&
-      (existing?.epoch !== this.#inputOwner.epoch ||
-        options.owner !== this.#inputOwner.owner ||
-        options.leaseId !== this.#inputOwner.leaseId)
-    ) {
+    // The current owner can heartbeat its epoch. A new executor cannot
+    // acquire it by presenting the same stable session ID.
+    if (this.#inputOwner) {
       return {
         ok: false,
         code: "LEASE_HELD_BY_OTHER",

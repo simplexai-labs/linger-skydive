@@ -3,13 +3,14 @@
 //! - Microphone capture (`IAudioCaptureClient`, `BINARY_KIND_MIC_PCM16` 20ms chunks)
 //! - Low-latency TTS render queue (`IAudioRenderClient`, `BINARY_KIND_TTS_PCM16`, `< 5ms` `audio.clear`)
 use crate::aec::{SpeakerAec3, FRAME_24K_SAMPLES};
+use crate::mic_session::MicSession;
 use serde_json::{json, Value};
 use skydive_proto::Result;
 use std::{
     collections::VecDeque,
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -21,9 +22,6 @@ use windows::Win32::{Media::Audio::*, System::Com::*};
 pub const TARGET_SAMPLE_RATE: u32 = 24_000;
 /// 20ms at 24 kHz mono PCM16 = 480 samples = 960 bytes.
 const MIC_CHUNK_BYTES: usize = 960;
-const MIC_STATE_OFF: u8 = 0;
-const MIC_STATE_LISTENING: u8 = 1;
-const MIC_STATE_MUTED: u8 = 2;
 const SILENT_BUFFER_WARN_THRESHOLD: u32 = 75;
 
 #[derive(Default)]
@@ -114,11 +112,11 @@ enum RenderRefCmd {
 }
 
 pub struct AudioEngine {
-    mic_mode: Arc<AtomicU8>,
+    mic_mode: Arc<MicSession>,
     mic_available: Arc<AtomicBool>,
     aec_initialized: Arc<AtomicBool>,
     aec_healthy: Arc<AtomicBool>,
-    mic_rx: Receiver<Vec<u8>>,
+    mic_rx: Receiver<(u64, Vec<u8>)>,
     tts_queue: Arc<Mutex<TtsQueue>>,
     aec_tx: SyncSender<RenderRefCmd>,
     speaker_route: Arc<AtomicBool>,
@@ -129,9 +127,9 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        let mic_mode = Arc::new(AtomicU8::new(MIC_STATE_OFF));
+        let mic_mode = Arc::new(MicSession::default());
         let mic_available = Arc::new(AtomicBool::new(unsafe { probe_capture_endpoint() }));
-        let (mic_tx, mic_rx) = sync_channel::<Vec<u8>>(64);
+        let (mic_tx, mic_rx) = sync_channel(64);
         let (aec_tx, aec_rx) = sync_channel::<RenderRefCmd>(128);
         let tts_queue = Arc::new(Mutex::new(TtsQueue::default()));
         let aec_initialized = Arc::new(AtomicBool::new(false));
@@ -224,30 +222,28 @@ impl AudioEngine {
                 let avail = unsafe { probe_capture_endpoint() };
                 self.mic_available.store(avail, Ordering::SeqCst);
                 if !avail {
-                    self.mic_mode.store(MIC_STATE_OFF, Ordering::SeqCst);
+                    self.mic_mode.stop()?;
                     return Ok("unavailable");
                 }
-                self.mic_mode.store(MIC_STATE_LISTENING, Ordering::SeqCst);
+                self.mic_mode.request_start()?;
                 Ok("listening")
             }
-            "mute" => {
-                if !self.mic_available.load(Ordering::SeqCst) {
-                    return Ok("unavailable");
-                }
-                self.mic_mode.store(MIC_STATE_MUTED, Ordering::SeqCst);
-                Ok("muted")
-            }
-            "stop" => {
-                self.mic_mode.store(MIC_STATE_OFF, Ordering::SeqCst);
+            "mute" | "stop" => {
+                self.mic_mode.stop()?;
                 while self.mic_rx.try_recv().is_ok() {}
-                Ok("off")
+                Ok(if action == "mute" { "muted" } else { "off" })
             }
             _ => Err("invalid_mic_action"),
         }
     }
 
     pub fn poll_mic(&mut self) -> Vec<Vec<u8>> {
-        self.mic_rx.try_iter().take(32).collect()
+        let generation = self.mic_mode.generation();
+        self.mic_rx
+            .try_iter()
+            .filter_map(|(tag, samples)| (generation == Some(tag)).then_some(samples))
+            .take(32)
+            .collect()
     }
 
     pub fn poll_events(&mut self) -> Vec<(&'static str, Value)> {
@@ -291,7 +287,7 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        self.mic_mode.store(MIC_STATE_OFF, Ordering::SeqCst);
+        let _ = self.mic_mode.stop();
         self.clear_tts();
     }
 }
@@ -323,9 +319,9 @@ fn apply_aec_cmd(local_aec: &mut Option<SpeakerAec3>, cmd: RenderRefCmd) {
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn mic_worker(
-    mode: Arc<AtomicU8>,
+    mode: Arc<MicSession>,
     avail: Arc<AtomicBool>,
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<(u64, Vec<u8>)>,
     aec_rx: Receiver<RenderRefCmd>,
     speaker_route: Arc<AtomicBool>,
     aec_initialized: Arc<AtomicBool>,
@@ -344,7 +340,7 @@ unsafe fn mic_worker(
     }
 
     while !shutdown.load(Ordering::SeqCst) {
-        if mode.load(Ordering::SeqCst) == MIC_STATE_OFF {
+        let Some(generation) = mode.generation() else {
             let mut drained_any = false;
             while aec_rx.try_recv().is_ok() {
                 drained_any = true;
@@ -356,45 +352,55 @@ unsafe fn mic_worker(
             }
             thread::sleep(Duration::from_millis(15));
             continue;
-        }
+        };
         while let Ok(cmd) = aec_rx.try_recv() {
             apply_aec_cmd(&mut local_aec, cmd);
         }
 
-        let session_res = (|| -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
-            let devices: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let endpoint = devices.GetDefaultAudioEndpoint(eCapture, eMultimedia)?;
-            let client: IAudioClient = endpoint.Activate(CLSCTX_INPROC_SERVER, None)?;
-            let fmt = pcm16_mono_24k_format();
-            // 40ms shared buffer (in 100-ns units = 400_000) with OS SRC to 24 kHz mono PCM16.
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                STREAMFLAGS_AUTOCONVERT_24K,
-                400_000,
-                0,
-                &fmt,
-                None,
-            )?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
-            Ok((client, capture))
-        })();
-
-        let Ok((client, capture)) = session_res else {
-            avail.store(false, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(200));
+        let current = || !shutdown.load(Ordering::SeqCst) && mode.generation() == Some(generation);
+        let session = mode.initialize(
+            generation,
+            || {
+                current().then_some(())?;
+                let devices: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).ok()?;
+                current().then_some(())?;
+                let endpoint = devices
+                    .GetDefaultAudioEndpoint(eCapture, eMultimedia)
+                    .ok()?;
+                current().then_some(())?;
+                let client: IAudioClient = endpoint.Activate(CLSCTX_INPROC_SERVER, None).ok()?;
+                current().then_some(())?;
+                let fmt = pcm16_mono_24k_format();
+                // 40ms shared buffer (in 100-ns units) with OS SRC to 24 kHz mono PCM16.
+                client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        STREAMFLAGS_AUTOCONVERT_24K,
+                        400_000,
+                        0,
+                        &fmt,
+                        None,
+                    )
+                    .ok()?;
+                current().then_some(())?;
+                let capture: IAudioCaptureClient = client.GetService().ok()?;
+                Some((client, capture))
+            },
+            |(client, _)| current() && client.Start().is_ok(),
+        );
+        let Some((client, capture)) = session else {
+            if current() {
+                avail.store(false, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(200));
+            }
             continue;
         };
         avail.store(true, Ordering::SeqCst);
 
         let mut staging: Vec<u8> = Vec::with_capacity(MIC_CHUNK_BYTES * 2);
         let mut silent_detector = SilentMicDetector::default();
-        while !shutdown.load(Ordering::SeqCst) {
-            let cur_mode = mode.load(Ordering::SeqCst);
-            if cur_mode == MIC_STATE_OFF {
-                break;
-            }
+        while !shutdown.load(Ordering::SeqCst) && mode.generation() == Some(generation) {
             let Ok(mut packet_frames) = capture.GetNextPacketSize() else {
                 break;
             };
@@ -402,7 +408,7 @@ unsafe fn mic_worker(
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            while packet_frames > 0 {
+            while packet_frames > 0 && mode.generation() == Some(generation) {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
@@ -413,18 +419,7 @@ unsafe fn mic_worker(
                     break;
                 }
                 let byte_count = (num_frames as usize) * size_of::<i16>();
-                if cur_mode != MIC_STATE_LISTENING {
-                    staging.clear();
-                    let mut drained_any = false;
-                    while aec_rx.try_recv().is_ok() {
-                        drained_any = true;
-                    }
-                    if drained_any {
-                        if let Some(ref mut proc) = local_aec {
-                            proc.reset();
-                        }
-                    }
-                } else if byte_count > 0 {
+                if byte_count > 0 && mode.generation() == Some(generation) {
                     let flagged_silent =
                         (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
                     let warned = if flagged_silent {
@@ -440,7 +435,8 @@ unsafe fn mic_worker(
                             "[skydive-audio] warning: 75 consecutive silent microphone capture buffers detected (check Windows microphone privacy settings or hardware mute)"
                         );
                     }
-                    while staging.len() >= MIC_CHUNK_BYTES {
+                    while staging.len() >= MIC_CHUNK_BYTES && mode.generation() == Some(generation)
+                    {
                         while let Ok(cmd) = aec_rx.try_recv() {
                             apply_aec_cmd(&mut local_aec, cmd);
                         }
@@ -451,14 +447,22 @@ unsafe fn mic_worker(
                                 proc.process_capture_pcm16_le(&mut chunk, true);
                             }
                         }
-                        let _ = tx.try_send(chunk);
+                        if mode.generation() == Some(generation) {
+                            let _ = tx.try_send((generation, chunk));
+                        }
                     }
                 }
                 let _ = capture.ReleaseBuffer(num_frames);
                 packet_frames = capture.GetNextPacketSize().unwrap_or(0);
             }
         }
-        let _ = client.Stop();
+        let stopped = client.Stop().is_ok();
+        drop(capture);
+        drop(client);
+        mode.stopped(generation, stopped);
+        if let Some(proc) = local_aec.as_mut() {
+            proc.reset();
+        }
     }
 
     CoUninitialize();

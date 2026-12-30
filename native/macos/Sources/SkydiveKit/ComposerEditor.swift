@@ -71,6 +71,7 @@ final class ComposerEditor: NSTextView {
     private var history = ComposerHistory()
     var submit: ((Bool) -> Void)?
     var dismiss: (() -> Void)?
+    var onEscape: ((TimeInterval) -> Void)?
     var resized: (() -> Void)?
     var focusGained: (() -> Void)?
     var clicked: (() -> Void)?
@@ -88,9 +89,13 @@ final class ComposerEditor: NSTextView {
         return accepted
     }
 
-    static func key(_ keyCode: UInt16, flags: NSEvent.ModifierFlags, marked: Bool, repeated: Bool) -> Key {
-        guard !marked else { return .system }
+    nonisolated static func key(_ keyCode: UInt16, flags: NSEvent.ModifierFlags, marked: Bool, repeated: Bool,
+                                onEscape: (() -> Void)? = nil) -> Key {
         let modifiers = flags.intersection([.command, .control, .option, .shift])
+        // Stop work even when the input method needs this same Escape to
+        // dismiss its candidate list. Leave the marked text to TextKit.
+        if keyCode == kVK_Escape, !repeated, modifiers.isEmpty { onEscape?() }
+        guard !marked else { return .system }
         switch Int(keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if modifiers.contains(.shift) { return .lineBreak }
@@ -116,7 +121,12 @@ final class ComposerEditor: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        switch Self.key(event.keyCode, flags: event.modifierFlags, marked: hasMarkedText(), repeated: event.isARepeat) {
+        let action = Self.key(event.keyCode, flags: event.modifierFlags, marked: hasMarkedText(), repeated: event.isARepeat) {
+            let cg = event.cgEvent
+            guard cg?.getIntegerValueField(.eventSourceUserData) != SkydiveProtocolConstants.syntheticEventMagic else { return }
+            self.onEscape?(cg.map { TimeInterval($0.timestamp) / 1_000_000_000 } ?? event.timestamp)
+        }
+        switch action {
         case .system: super.keyDown(with: event)
         case .send(let reopen): submit?(reopen)
         case .lineBreak: insertNewline(nil)

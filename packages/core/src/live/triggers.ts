@@ -2,13 +2,19 @@
  * Trigger router connecting continuous companion frames and streaming ASR
  * transcripts to the live loop (spec §11).
  */
+import { randomUUID } from "node:crypto";
 import {
   isDestructiveOrIrreversibleUtterance,
   isProtectedInstantAppTarget,
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
-import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
+import {
+  matchInstantPartialPrep,
+  quoteLiveArg,
+  requestedOpens,
+} from "./grammar.js";
+import { openCommandKey, openUrlKey } from "./open-target.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -42,6 +48,7 @@ export interface LiveTriggerTarget {
 }
 
 export interface LiveTriggerRouterOptions {
+  readonly executionGate?: import("./types.js").ExecutionGate;
   readonly loop?: LiveTriggerTarget;
   readonly target?: LiveTriggerTarget;
   readonly platform?: SpeculativePlatform;
@@ -81,6 +88,7 @@ export interface LiveFrameRouteOutcome {
 }
 
 export type LivePartialRouteAction =
+  | "cancelled"
   | "ignored_filler_or_short"
   | "throttled_delta"
   | "pushed_live_note"
@@ -236,12 +244,14 @@ export function isIncompletePartialLeadIn(cleaned: string): boolean {
  * and surrounding punctuation from a partial transcript.
  */
 export function stripVoiceFillers(raw: string): string {
-  let current = raw.replace(EDGE_NOISE_RE, "").trim();
+  // Never strip valid URL punctuation from a partial before comparison.
+  const trimEdges = (text: string) =>
+    /https?:\/\//iu.test(text)
+      ? text.trim()
+      : text.replace(EDGE_NOISE_RE, "").trim();
+  let current = trimEdges(raw);
   for (let i = 0; i < 8; i += 1) {
-    const next = current
-      .replace(VOICE_FILLER_TOKEN_RE, "")
-      .replace(EDGE_NOISE_RE, "")
-      .trim();
+    const next = trimEdges(current.replace(VOICE_FILLER_TOKEN_RE, ""));
     if (next === current) break;
     current = next;
   }
@@ -325,6 +335,9 @@ export function matchInstantLiveCommand(
     ? "windows"
     : "macos",
 ): { readonly key: string; readonly command: LiveCommand } | undefined {
+  const intent = requestedOpens(text, platform);
+  if (intent.ambiguous || intent.surfaceOnly || intent.targets.length > 1)
+    return undefined;
   const match = matchSpeculativeTier0(text, platform);
   if (match) {
     switch (match.kind) {
@@ -341,6 +354,14 @@ export function matchInstantLiveCommand(
       case "open_app": {
         const app = match.action.target ?? match.action.args?.[0];
         if (!app || isProtectedInstantAppTarget(app)) return undefined;
+        if (
+          intent.targets[0] &&
+          openCommandKey(
+            { verb: "open_app", kind: "gui", args: { app }, raw: text },
+            platform,
+          ) !== openCommandKey(intent.targets[0], platform)
+        )
+          return undefined;
         return {
           key: match.key,
           command: {
@@ -354,6 +375,14 @@ export function matchInstantLiveCommand(
       case "open_url": {
         const url = match.action.target ?? match.action.args?.[0];
         if (!url) return undefined;
+        if (
+          intent.targets[0] &&
+          openCommandKey(
+            { verb: "open_url", kind: "gui", args: { url }, raw: text },
+            platform,
+          ) !== openCommandKey(intent.targets[0], platform)
+        )
+          return undefined;
         return {
           key: match.key,
           command: {
@@ -374,6 +403,12 @@ export function matchInstantLiveCommand(
   }
   const prep = matchInstantPartialPrep(text, platform);
   if (!prep) return undefined;
+  if (
+    intent.targets[0] &&
+    openCommandKey(prep, platform) !==
+      openCommandKey(intent.targets[0], platform)
+  )
+    return undefined;
   if (prep.verb === "clear") {
     return { key: "clear:overlay", command: prep };
   }
@@ -390,7 +425,7 @@ export function matchInstantLiveCommand(
   }
   if (prep.verb === "open_url" && typeof prep.args.url === "string") {
     return {
-      key: `open_url:${prep.args.url.toLowerCase()}`,
+      key: `open_url:${openUrlKey(prep.args.url)}`,
       command: prep,
     };
   }
@@ -404,6 +439,7 @@ export class LiveTriggerRouter {
   readonly #metrics?: LiveMetricsSink;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
+  readonly #gate?: import("./types.js").ExecutionGate;
   readonly #instantExecutor?: (
     command: LiveCommand,
     partialText: string,
@@ -425,6 +461,7 @@ export class LiveTriggerRouter {
   #inputGeneration = 0;
 
   #utteranceId = 0;
+  #stopGeneration = 0;
   #speculativeCount = 0;
   #speculativeInFlight = false;
   #queuedPartial: string | undefined;
@@ -441,6 +478,7 @@ export class LiveTriggerRouter {
     this.#metrics = options.metrics;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
+    this.#gate = options.executionGate;
     this.#instantExecutor = options.instantExecutor;
     this.#onArchiveOnlyFrame = options.onArchiveOnlyFrame;
     this.#queryUserSpeaking = options.isUserSpeaking;
@@ -500,6 +538,8 @@ export class LiveTriggerRouter {
    * explicit session stop or Esc killswitch so stale partials never re-fire.
    */
   onStop(): void {
+    this.#stopGeneration += 1;
+    this.#inFlightInstantPromise = undefined;
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.onUtteranceStart();
@@ -511,6 +551,7 @@ export class LiveTriggerRouter {
     readonly diffRatio: number;
     readonly prevFrame?: LiveFrame;
   }): LiveFrameRouteOutcome {
+    if (this.#gate?.executionBlockedReason) return { action: "ignored" };
     if (ingest.deduplicated) {
       return { action: "skipped_threshold" };
     }
@@ -638,6 +679,7 @@ export class LiveTriggerRouter {
   }
 
   async onPartialTranscript(text: string): Promise<LivePartialRouteOutcome> {
+    if (this.#gate?.executionBlockedReason) return { action: "cancelled" };
     if (text.trim().length > 0) {
       this.resetWatchBackoff();
     }
@@ -665,7 +707,8 @@ export class LiveTriggerRouter {
             };
           }
           this.#instantExecutedKeys.add(instant.key);
-          await this.#runInstantTracked(instant.command, cleaned);
+          if (!(await this.#runInstantTracked(instant.command, cleaned)))
+            return { action: "cancelled" };
           return { action: "executed_instant", command: instant.command };
         }
       }
@@ -701,7 +744,8 @@ export class LiveTriggerRouter {
           result: "instant",
           verb: instant.command.verb,
         });
-        await this.#runInstantTracked(instant.command, cleaned);
+        if (!(await this.#runInstantTracked(instant.command, cleaned)))
+          return { action: "cancelled" };
         return { action: "executed_instant", command: instant.command };
       }
     }
@@ -750,18 +794,21 @@ export class LiveTriggerRouter {
   async #runInstantTracked(
     command: LiveCommand,
     cleanedPartial: string,
-  ): Promise<void> {
-    if (!this.#instantExecutor) return;
+  ): Promise<boolean> {
+    if (!this.#instantExecutor) return false;
+    const generation = this.#stopGeneration;
     const prev = this.#inFlightInstantPromise;
     const run = (async () => {
       if (prev) {
         await prev.catch(() => undefined);
       }
-      await this.#instantExecutor!(command, cleanedPartial);
+      if (generation === this.#stopGeneration)
+        await this.#instantExecutor!(command, cleanedPartial);
     })();
     this.#inFlightInstantPromise = run;
     try {
       await run;
+      return generation === this.#stopGeneration;
     } finally {
       if (this.#inFlightInstantPromise === run) {
         this.#inFlightInstantPromise = undefined;
@@ -772,35 +819,66 @@ export class LiveTriggerRouter {
   async onFinalTranscript(
     text: string,
     maxTurns?: number,
+    current?: () => boolean,
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
-    this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
-      await this.#inFlightInstantPromise.catch(() => undefined);
-    }
-    this.onUtteranceStart();
-    const trimmed = text.trim();
-    if (!trimmed || !this.#loop) return undefined;
-    return maxTurns === undefined
-      ? this.#loop.submitTask(trimmed, "voice")
-      : this.#loop.submitTask(trimmed, "voice", maxTurns);
+    return this.#submitAfterInstant(text, "voice", maxTurns, current);
   }
 
   async onTypedText(
     text: string,
     maxTurns?: number,
+    current?: () => boolean,
   ): Promise<LiveTaskCompletedEvent | undefined> {
+    return this.#submitAfterInstant(text, "text", maxTurns, current);
+  }
+
+  async #submitAfterInstant(
+    text: string,
+    source: LiveTaskSource,
+    maxTurns?: number,
+    current?: () => boolean,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
+    const generation = this.#stopGeneration;
     this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
+    while (
+      this.#inFlightInstantPromise &&
+      generation === this.#stopGeneration
+    ) {
       await this.#inFlightInstantPromise.catch(() => undefined);
+    }
+    // Undefined asks the host to submit a new task. Cancellation is terminal.
+    if (generation !== this.#stopGeneration) {
+      return {
+        type: "task.completed",
+        taskId: randomUUID(),
+        kind: "task",
+        status: "cancelled",
+        reason: "user_stop",
+        steps: 0,
+        totalMs: 0,
+        cacheHitRatio: 0,
+      };
+    }
+    if (current?.() === false) {
+      return {
+        type: "task.completed",
+        taskId: randomUUID(),
+        kind: "task",
+        status: "superseded",
+        reason: "superseded_by_newer_task",
+        steps: 0,
+        totalMs: 0,
+        cacheHitRatio: 0,
+      };
     }
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
     return maxTurns === undefined
-      ? this.#loop.submitTask(trimmed, "text")
-      : this.#loop.submitTask(trimmed, "text", maxTurns);
+      ? this.#loop.submitTask(trimmed, source)
+      : this.#loop.submitTask(trimmed, source, maxTurns);
   }
 
   #launchSpeculative(

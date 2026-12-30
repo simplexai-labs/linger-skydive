@@ -281,7 +281,7 @@ export class FailoverModelAdapter implements ModelAdapter {
       this.activateFallback(err);
     }
 
-    yield* this.fallback.planStream(input, signal);
+    yield* this.fallback.planStream(input.refreshForRetry?.() ?? input, signal);
   }
 
   private async decideWithFailover(

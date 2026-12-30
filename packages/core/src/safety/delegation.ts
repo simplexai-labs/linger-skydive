@@ -186,6 +186,7 @@ export interface SkydiveDelegationHandler {
     context: {
       readonly resolvedPiTools: readonly string[];
       readonly grantedWorkspaceRoots: readonly string[];
+      readonly signal?: AbortSignal;
     },
   ): Promise<DelegationExecutionResult>;
 }
@@ -528,6 +529,11 @@ export class DelegationAuthorizer {
   >();
   readonly #registeredGrants = new Map<string, RegisteredDelegationGrant>();
   readonly #issuedConfirmations = new Map<string, IssuedConfirmationToken>();
+
+  revokePending(): void {
+    this.#issuedConfirmations.clear();
+    this.#registeredGrants.clear();
+  }
 
   registerVerifiedDelegationGrant(params: {
     readonly sessionId: string;

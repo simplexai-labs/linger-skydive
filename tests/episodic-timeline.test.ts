@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -8,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CapturedFrame } from "../packages/core/src/perception/temporal-frame-pipeline.js";
 import {
   DEFAULT_TIMELINE_RETENTION_MS,
@@ -58,6 +59,24 @@ function createTempDir(prefix: string): string {
     rmSync(dir, { recursive: true, force: true });
   });
   return dir;
+}
+
+// Only these synthetic on-disk fixtures inspect rows hidden by the Vault.
+function pendingRows(vault: EpisodicTimelineVault, cutoff: number) {
+  const sqlite = process.getBuiltinModule("node:sqlite");
+  const db = new sqlite.DatabaseSync(vault.path, { readOnly: true });
+  try {
+    return db
+      .prepare(
+        `SELECT COUNT(*) AS entryCount, COUNT(b.entry_id) AS blobCount,
+      COALESCE(SUM(b.byte_count), 0) AS totalBlobBytes
+      FROM entries e LEFT JOIN frame_blobs b ON b.entry_id = e.id
+      WHERE e.timestamp_ms <= ?`,
+      )
+      .get(cutoff)!;
+  } finally {
+    db.close();
+  }
 }
 
 describe("EpisodicTimelineVault persistence, encryption, and zero-plaintext invariant", () => {
@@ -212,7 +231,7 @@ describe("EpisodicTimelineVault persistence, encryption, and zero-plaintext inva
 
     // Restore original key and verify exact decryption still works
     writeFileSync(keyPath, originalKey, { mode: 0o600 });
-    const reopened = new EpisodicTimelineVault({ dbPath });
+    const reopened = new EpisodicTimelineVault({ dbPath, now: () => t0 + 500 });
     onTestFinished(() => reopened.close());
     const recalled = reopened.recallWindow({});
     expect(recalled.frames).toHaveLength(1);
@@ -437,6 +456,204 @@ describe("EpisodicTimelineVault recallWindow queries and evenly sampled frames",
 });
 
 describe("EpisodicTimelineVault retention (72h TTL), byte cap, and clearAll", () => {
+  it.each(["read-only", "writer-lock"])(
+    "opens a %s legacy vault without relying on a cleanup write",
+    (mode) => {
+      const storagePath = createTempDir("skydive-readonly-legacy-");
+      const dbPath = path.join(storagePath, "episodic-timeline.sqlite");
+      const key = new Uint8Array(32);
+      let now = 1_000;
+      const config = { storagePath, key, now: () => now, retentionMs: 100 };
+      const seed = new EpisodicTimelineVault({ ...config, dbPath });
+      seed.recordUserInput("expired", "text");
+      seed.recordFrame(makeFrame(1, now), "expired");
+      seed.recordUserInput("retained", "text", now + 1);
+      seed.close();
+      now += 100;
+      const sqlite = process.getBuiltinModule("node:sqlite");
+      const lock =
+        mode === "writer-lock" ? new sqlite.DatabaseSync(dbPath) : undefined;
+      let reader: EpisodicTimelineVault | undefined;
+      try {
+        if (lock) lock.exec("BEGIN IMMEDIATE");
+        else chmodSync(dbPath, 0o400);
+        reader = new EpisodicTimelineVault(config);
+        expect(reader.path).toBe(dbPath);
+        expect(reader.getStats().entryCount).toBe(1);
+        expect(reader.buildStartupDigest()).toContain("retained");
+        expect(reader.buildStartupDigest()).not.toContain("expired");
+        expect(reader.recallWindow().frames).toEqual([]);
+        if (lock || (process.getuid && process.getuid() !== 0))
+          expect(pendingRows(reader, now - 100).entryCount).toBe(2);
+      } finally {
+        lock?.close();
+        reader?.close();
+        // SQLite may also create read-only WAL and SHM files beside the test database.
+        for (const name of readdirSync(storagePath))
+          chmodSync(path.join(storagePath, name), 0o600);
+      }
+      const recovered = new EpisodicTimelineVault(config);
+      onTestFinished(() => recovered.close());
+      expect(pendingRows(recovered, now - 100).entryCount).toBe(0);
+      expect(recovered.getStats().entryCount).toBe(1);
+    },
+  );
+
+  it("filters expired rows before recall, indexing and decryption without a new write", () => {
+    const t0 = Date.UTC(2026, 5, 1);
+    let now = t0;
+    const clock = vi.fn(() => now);
+    const vault = new EpisodicTimelineVault({
+      storagePath: createTempDir("skydive-boundary-"),
+      now: clock,
+    });
+    onTestFinished(() => vault.close());
+    vault.recordUserInput("stale", "typed", t0 - 1);
+    vault.recordAssistantReply("boundary", t0);
+    vault.recordFrame(makeFrame(1, t0), "stale frame");
+    const id = vault.recordUserInput("fresh", "typed", t0 + 1);
+    vault.recordFrame(makeFrame(2, t0 + 1), "fresh frame");
+    expect(vault.recallWindow().totalMatchedEntries).toBe(5);
+    expect(vault.buildStartupDigest()).toContain("boundary");
+
+    now += DEFAULT_TIMELINE_RETENTION_MS;
+    clock.mockClear();
+    const read = vault.recallWindow({ nowMs: t0, entryRange: [1, 5] });
+    expect(read.entries.map((e) => e.id)).toEqual([id, id + 1]);
+    expect(clock).toHaveBeenCalledTimes(1);
+    expect(read.frames.map((f) => f.seq)).toEqual([2]);
+    expect(vault.recallWindow({ seqRange: [1, 1] }).frames).toEqual([]);
+    expect(vault.recallWindow({ keyword: "stale" }).entries).toEqual([]);
+    expect(vault.recallWindow({ keyword: "fresh" }).frames).toHaveLength(1);
+    expect(vault.recallWindow({ nowMs: t0, lastSeconds: 10 }).entries).toEqual(
+      [],
+    );
+    expect(
+      vault.recallWindow({ sinceMs: t0 - 1, untilMs: t0 }).entries,
+    ).toEqual([]);
+    expect(vault.buildStartupDigest()).toContain("fresh");
+    expect(vault.buildStartupDigest()).not.toMatch(/stale|boundary/);
+    expect(vault.getStats()).toEqual({
+      entryCount: 2,
+      blobCount: 1,
+      totalBlobBytes: 128,
+    });
+    expect(pendingRows(vault, t0)).toEqual({
+      entryCount: 3,
+      blobCount: 1,
+      totalBlobBytes: 128,
+    });
+    expect(vault.getTimelineHydrationBounds()).toEqual({
+      firstTs: t0 + 1,
+      lastTs: t0 + 1,
+      maxEntryId: id + 1,
+      userInputCount: 1,
+      turnSpans: [{ startEntryId: id, endEntryId: id + 1 }],
+    });
+    now++;
+    expect(vault.getTimelineHydrationBounds()).toEqual({
+      maxEntryId: 0,
+      userInputCount: 0,
+      turnSpans: [],
+    });
+  });
+
+  it("uses storage time at insert 199 and 200 even for future and backdated events", () => {
+    let now = 1_000;
+    const vault = new EpisodicTimelineVault({
+      storagePath: createTempDir("skydive-insert-"),
+      now: () => now,
+      retentionMs: 100,
+    });
+    onTestFinished(() => vault.close());
+    vault.recordFrame(makeFrame(1, now), "expired");
+    now += 100;
+    for (let i = 2; i <= 199; i++) vault.recordProbe("demo", "kept");
+    expect(vault.getStats().entryCount).toBe(198);
+    expect(vault.getStats().blobCount).toBe(0);
+    expect(pendingRows(vault, now - 100).blobCount).toBe(1);
+    vault.recordProbe("demo", "future", now + 10_000);
+    expect(vault.getStats().entryCount).toBe(199);
+    expect(pendingRows(vault, now - 100).entryCount).toBe(0);
+    for (let i = 1; i < 200; i++) vault.recordProbe("demo", "kept");
+    now += 100;
+    vault.recordProbe("demo", "backdated", now - 1_000);
+    expect(vault.getStats().entryCount).toBe(1);
+    expect(pendingRows(vault, now - 100).entryCount).toBe(0);
+  });
+
+  it("keeps reads safe during a blocked cleanup and retries cascading deletes while idle", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
+    const dbPath = path.join(
+      createTempDir("skydive-idle-prune-"),
+      "test.sqlite3",
+    );
+    let now = 1_000;
+    const config = { dbPath, now: () => now, retentionMs: 100 };
+    const vault = new EpisodicTimelineVault(config);
+    vault.recordUserInput("stale", "text", now);
+    vault.recordFrame(makeFrame(1, now), "stale");
+    vault.recordUserInput("kept", "text", now + 1);
+    vault.recordFrame(makeFrame(2, now + 1), "kept");
+    vault.close();
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    const db = new sqlite.DatabaseSync(dbPath);
+    onTestFinished(() => db.close());
+    // An expired corrupt row would break startup if decryption preceded filtering.
+    db.exec(`UPDATE entries SET payload_sealed = X'00' WHERE id = 1;
+      CREATE TRIGGER pause_cleanup BEFORE DELETE ON entries
+      BEGIN SELECT RAISE(ABORT, 'paused'); END;`);
+    now += 100;
+    const reopened = new EpisodicTimelineVault(config);
+    onTestFinished(() => reopened.close());
+    expect(reopened.buildStartupDigest()).toContain("kept");
+    expect(reopened.recallWindow().frames.map((f) => f.seq)).toEqual([2]);
+    expect(pendingRows(reopened, now - 100).entryCount).toBe(2);
+    vi.advanceTimersByTime(60_000);
+    expect(pendingRows(reopened, now - 100).entryCount).toBe(2);
+    db.exec("DROP TRIGGER pause_cleanup");
+    vi.advanceTimersByTime(60_000);
+    expect(pendingRows(reopened, now - 100).entryCount).toBe(0);
+    expect(reopened.getStats().entryCount).toBe(2);
+    expect(db.prepare("SELECT entry_id FROM frame_blobs").all()).toEqual([
+      { entry_id: 4 },
+    ]);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    reopened.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("drains a large expired backlog in bounded batches with no further writes", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
+    let now = 1_000;
+    const config = {
+      storagePath: createTempDir("skydive-prune-batch-"),
+      now: () => now,
+      retentionMs: 100,
+    };
+    const writer = new EpisodicTimelineVault(config);
+    for (let i = 0; i < 1_200; i++) writer.recordProbe("demo", "stale");
+    writer.recordFrame(makeFrame(1, now), "stale");
+    writer.recordFrame(makeFrame(2, now + 1), "kept");
+    writer.close();
+    now += 100;
+    const reader = new EpisodicTimelineVault(config);
+    onTestFinished(() => reader.close());
+    expect(reader.getStats().entryCount).toBe(1);
+    const pending = pendingRows(reader, now - 100).entryCount;
+    expect(pending).toBeGreaterThan(0);
+    expect(pending).toBeLessThan(1_201);
+    vi.advanceTimersByTime(1_000);
+    expect(pendingRows(reader, now - 100)).toEqual({
+      entryCount: 0,
+      blobCount: 0,
+      totalBlobBytes: 0,
+    });
+    expect(reader.recallWindow().frames.map((f) => f.seq)).toEqual([2]);
+  });
+
   it("prunes entries and cascading blobs older than the 72h TTL", () => {
     const t0 = Date.UTC(2026, 5, 1, 0, 0, 0);
     let now = t0;

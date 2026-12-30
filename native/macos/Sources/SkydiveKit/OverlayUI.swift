@@ -1311,6 +1311,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     public var onCancelConfirmation: ((String) -> Void)?
     public var onSpeakText: ((String) -> Void)?
     public var onComposerCaptureStateChanged: ((Bool) -> Void)?
+    var onNativeEditorEscape: ((TimeInterval) -> Void)?
     public var onRequestDismissCapsule: (() -> Void)?
     var onAutoRevealedForConfirmation: (() -> Void)?
     var onFinishedHiding: (() -> Void)?
@@ -3329,6 +3330,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             self?.refreshStatusAppearance()
             self?.layoutCapsuleContents(animated: false)
         }
+        field.onEscape = { [weak self] time in self?.onNativeEditorEscape?(time) }
         field.dismiss = { [weak self] in
             guard let self else { return }
             if !Self.shouldShowStopButton(for: self.currentState, micStatus: self.micStatus),

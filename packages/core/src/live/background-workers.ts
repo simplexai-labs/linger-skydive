@@ -681,13 +681,51 @@ export class PlaywrightBackgroundWorkerPool {
       }
     };
 
+    const signal = options?.signal;
     let context: PlaywrightBrowserContextLike | undefined;
-    let page: PlaywrightPageLike | undefined;
+    let worker: PlaywrightBackgroundWorker | undefined;
+    let closingContext: Promise<void> | undefined;
+    let releasing: Promise<void> | undefined;
+    let workerClosed = false;
+    let latestFrame: LiveFrame | undefined;
+    const freshWaiters = new Set<() => void>();
+    let releaseOnClose: (() => Promise<void>) | undefined;
+    const checkActive = (actionSignal?: AbortSignal): void => {
+      if (signal?.aborted || actionSignal?.aborted) throw new Error("aborted");
+      if (workerClosed || this.#closed)
+        throw new Error("playwright_worker_closed");
+    };
+    const closeContext = (): Promise<void> => {
+      if (closingContext) return closingContext;
+      signal?.removeEventListener("abort", onAbort);
+      closingContext = (context?.close() ?? Promise.resolve())
+        .catch(() => undefined)
+        .finally(() => this.#releaseSlot());
+      return closingContext;
+    };
+    const close = (): Promise<void> => {
+      if (!workerClosed) {
+        workerClosed = true;
+        latestFrame = undefined;
+        for (const notify of freshWaiters) notify();
+        if (worker) this.#openWorkers.delete(worker);
+      }
+      // Revocation must interrupt even a pending graceful input release.
+      if (signal?.aborted || !releaseOnClose) return closeContext();
+      return (releasing ??= releaseOnClose().finally(closeContext));
+    };
+    const onAbort = (): void => {
+      void close();
+    };
     try {
       const browser = await this.#ensureBrowser();
+      checkActive();
       context = await browser.newContext({ viewport });
+      checkActive();
+      signal?.addEventListener("abort", onAbort, { once: true });
       if (typeof context.route === "function") {
         await context.route("**/*", async (route) => {
+          if (workerClosed || this.#closed) return;
           const reqUrl = route.request().url();
           if (reqUrl === "about:blank" && allowBlankPage) {
             await route.continue();
@@ -698,6 +736,7 @@ export class PlaywrightBackgroundWorkerPool {
             urlPolicy,
             resolver,
           );
+          if (workerClosed || this.#closed) return;
           if (!checked.ok) {
             await route.abort("blockedbyclient");
             return;
@@ -705,29 +744,11 @@ export class PlaywrightBackgroundWorkerPool {
           await route.continue();
         });
       }
-      page = await context.newPage();
+      checkActive();
+      const page = await context.newPage();
+      checkActive();
 
-      if (options?.initialUrl) {
-        const checked = await validateBackgroundBrowserUrlWithDns(
-          options.initialUrl,
-          urlPolicy,
-          resolver,
-        );
-        if (!checked.ok) {
-          throw new Error(`PLAYWRIGHT_URL_BLOCKED: ${checked.error}`);
-        }
-        await page.goto(checked.url, {
-          waitUntil: "domcontentloaded",
-          timeout: this.#navigationTimeoutMs,
-        });
-        await assertAllowedPageUrl(page.url());
-      } else if (options?.initialHtml !== undefined) {
-        await page.setContent(options.initialHtml, { waitUntil: "load" });
-      }
-
-      let latestFrame: LiveFrame | undefined;
       let lastFrameTs = 0;
-      const freshWaiters = new Set<() => void>();
       const pushFrame = (frame: LiveFrame): void => {
         latestFrame = frame;
         lastFrameTs = frame.ts;
@@ -741,16 +762,21 @@ export class PlaywrightBackgroundWorkerPool {
       const heldMouseButtons = new Set<"left" | "right" | "middle">();
       const heldKeys = new Set<string>();
       let anyHeld = false;
-      let workerClosed = false;
 
-      const captureFrame = async (): Promise<LiveFrame | undefined> => {
-        if (workerClosed || !page) return latestFrame;
+      const captureFrame = async (
+        actionSignal?: AbortSignal,
+      ): Promise<LiveFrame | undefined> => {
+        const cancelled = () =>
+          workerClosed || this.#closed || actionSignal?.aborted;
+        if (cancelled()) return undefined;
         try {
           await assertAllowedPageUrl(page.url());
+          if (cancelled()) return undefined;
           const raw = await page.screenshot({
             type: "jpeg",
             quality: this.#jpegQuality,
           });
+          if (cancelled()) return undefined;
           const jpeg =
             raw instanceof Uint8Array ? raw : new Uint8Array(Buffer.from(raw));
           frameSeq += 1;
@@ -770,6 +796,7 @@ export class PlaywrightBackgroundWorkerPool {
           pushFrame(frame);
           return frame;
         } catch (err) {
+          if (cancelled()) return undefined;
           this.#logger?.warn?.("skydive.bg_playwright.screenshot_failed", {
             workerId,
             error: err instanceof Error ? err.message : String(err),
@@ -785,43 +812,48 @@ export class PlaywrightBackgroundWorkerPool {
       };
 
       const releaseAllInputs = async (force = false): Promise<void> => {
-        if (!page || (workerClosed && !force)) {
-          heldMouseButtons.clear();
-          heldKeys.clear();
-          return;
-        }
         for (const button of [...heldMouseButtons]) {
+          if (signal?.aborted || (workerClosed && !force)) break;
           await page.mouse.up({ button }).catch(() => undefined);
         }
         heldMouseButtons.clear();
         for (const key of [...heldKeys]) {
+          if (signal?.aborted || (workerClosed && !force)) break;
           await page.keyboard.up(key).catch(() => undefined);
         }
         heldKeys.clear();
       };
+      releaseOnClose = () => releaseAllInputs(true);
 
       const frames: LiveFrameSource = {
         latest: () => latestFrame,
-        waitFresh: async (afterTs, timeoutMs) => {
+        waitFresh: async (afterTs, timeoutMs, actionSignal) => {
+          const cancelled = () =>
+            workerClosed || this.#closed || actionSignal?.aborted;
+          if (cancelled()) return { frame: undefined, fresh: false };
           if (latestFrame && latestFrame.ts > afterTs) {
             return { frame: latestFrame, fresh: true };
           }
-          if (!workerClosed && page) {
-            const pulled = await captureFrame().catch(() => latestFrame);
-            if (pulled && pulled.ts > afterTs) {
-              return { frame: pulled, fresh: true };
-            }
+          const pulled = await captureFrame(actionSignal).catch(
+            () => latestFrame,
+          );
+          if (cancelled()) return { frame: undefined, fresh: false };
+          if (pulled && pulled.ts > afterTs) {
+            return { frame: pulled, fresh: true };
           }
           await new Promise<void>((resolve) => {
             const onDone = (): void => {
               clearTimeout(timer);
               freshWaiters.delete(onDone);
+              actionSignal?.removeEventListener("abort", onDone);
               resolve();
             };
             const timer = setTimeout(onDone, Math.max(0, timeoutMs));
             timer.unref?.();
             freshWaiters.add(onDone);
+            actionSignal?.addEventListener("abort", onDone, { once: true });
           });
+          if (cancelled()) return { frame: undefined, fresh: false };
           return {
             frame: latestFrame,
             fresh: latestFrame !== undefined && latestFrame.ts > afterTs,
@@ -830,35 +862,48 @@ export class PlaywrightBackgroundWorkerPool {
         capture: captureFrame,
       };
 
-      const navigate = async (rawUrl: string): Promise<void> => {
+      const navigate = async (
+        rawUrl: string,
+        actionSignal?: AbortSignal,
+      ): Promise<void> => {
+        checkActive(actionSignal);
         const checked = await validateBackgroundBrowserUrlWithDns(
           rawUrl,
           urlPolicy,
           resolver,
         );
+        checkActive(actionSignal);
         if (!checked.ok) {
           throw new Error(`PLAYWRIGHT_URL_BLOCKED: ${checked.error}`);
         }
         allowBlankPage = false;
-        await page!.goto(checked.url, {
+        await page.goto(checked.url, {
           waitUntil: "domcontentloaded",
           timeout: this.#navigationTimeoutMs,
         });
-        await assertAllowedPageUrl(page!.url());
-        await captureFrame();
+        checkActive(actionSignal);
+        await assertAllowedPageUrl(page.url());
+        checkActive(actionSignal);
+        await captureFrame(actionSignal);
+        checkActive(actionSignal);
       };
 
       const setContent = async (html: string): Promise<void> => {
+        checkActive();
         allowBlankPage = true;
-        await page!.setContent(html, { waitUntil: "load" });
+        await page.setContent(html, { waitUntil: "load" });
+        checkActive();
         await captureFrame();
+        checkActive();
       };
 
       const readPageSummary =
         async (): Promise<PlaywrightBackgroundPageSummary> => {
-          const url = page!.url();
+          checkActive();
+          const url = page.url();
           await assertAllowedPageUrl(url);
-          const summary = await page!.evaluate(() => {
+          checkActive();
+          const summary = await page.evaluate(() => {
             const doc = (
               globalThis as unknown as {
                 document?: {
@@ -874,6 +919,7 @@ export class PlaywrightBackgroundWorkerPool {
               .slice(0, 1200);
             return { title, textPreview };
           });
+          checkActive();
           return {
             url,
             title: summary.title,
@@ -904,33 +950,24 @@ export class PlaywrightBackgroundWorkerPool {
         execute: async (
           cmd: LiveCommand,
           _frame: LiveFrame | undefined,
-          signal: AbortSignal,
+          commandSignal: AbortSignal,
         ): Promise<LiveActionResult> => {
           const startedAt = this.#clock();
-          if (workerClosed) {
-            return {
-              command: cmd,
-              ok: false,
-              error: "playwright_worker_closed",
-              startedAt,
-              finishedAt: this.#clock(),
-            };
-          }
-          if (signal.aborted) {
-            return {
-              command: cmd,
-              ok: false,
-              error: "aborted",
-              startedAt,
-              finishedAt: this.#clock(),
-            };
-          }
-
+          const activePage = (): PlaywrightPageLike => {
+            checkActive(commandSignal);
+            return page;
+          };
+          const wait = (ms: number) =>
+            sleepWithAbort(
+              ms,
+              signal ? AbortSignal.any([signal, commandSignal]) : commandSignal,
+            );
           try {
+            checkActive(commandSignal);
             switch (cmd.verb) {
               case "open_url": {
                 const rawUrl = String(cmd.args.url ?? "");
-                await navigate(rawUrl);
+                await navigate(rawUrl, commandSignal);
                 actionLog.push(`open_url(${rawUrl})`);
                 break;
               }
@@ -941,7 +978,7 @@ export class PlaywrightBackgroundWorkerPool {
                   viewport,
                   coordSpace,
                 );
-                await page!.mouse.move(x, y, {
+                await activePage().mouse.move(x, y, {
                   steps: heldMouseButtons.size > 0 ? 6 : 1,
                 });
                 actionLog.push(`move(${String(x)},${String(y)})`);
@@ -959,8 +996,8 @@ export class PlaywrightBackgroundWorkerPool {
                   cmd.verb === "right_click"
                     ? "right"
                     : normalizeMouseButton(cmd.args.button);
-                await page!.mouse.move(x, y);
-                await page!.mouse.click(x, y, { button });
+                await activePage().mouse.move(x, y);
+                await activePage().mouse.click(x, y, { button });
                 actionLog.push(`click(${String(x)},${String(y)},${button})`);
                 break;
               }
@@ -971,8 +1008,8 @@ export class PlaywrightBackgroundWorkerPool {
                   viewport,
                   coordSpace,
                 );
-                await page!.mouse.move(x, y);
-                await page!.mouse.dblclick(x, y);
+                await activePage().mouse.move(x, y);
+                await activePage().mouse.dblclick(x, y);
                 actionLog.push(`double(${String(x)},${String(y)})`);
                 break;
               }
@@ -989,12 +1026,12 @@ export class PlaywrightBackgroundWorkerPool {
                   viewport,
                   coordSpace,
                 );
-                await page!.mouse.move(x1, y1);
-                await page!.mouse.down({ button: "left" });
+                await activePage().mouse.move(x1, y1);
+                await activePage().mouse.down({ button: "left" });
                 heldMouseButtons.add("left");
                 anyHeld = true;
-                await page!.mouse.move(x2, y2, { steps: 10 });
-                await page!.mouse.up({ button: "left" });
+                await activePage().mouse.move(x2, y2, { steps: 10 });
+                await activePage().mouse.up({ button: "left" });
                 heldMouseButtons.delete("left");
                 actionLog.push(
                   `drag(${String(x1)},${String(y1)}->${String(x2)},${String(y2)})`,
@@ -1009,8 +1046,8 @@ export class PlaywrightBackgroundWorkerPool {
                   coordSpace,
                 );
                 const button = normalizeMouseButton(cmd.args.button);
-                await page!.mouse.move(x, y);
-                await page!.mouse.down({ button });
+                await activePage().mouse.move(x, y);
+                await activePage().mouse.down({ button });
                 heldMouseButtons.add(button);
                 anyHeld = true;
                 actionLog.push(`mouse_down(${String(x)},${String(y)})`);
@@ -1024,10 +1061,10 @@ export class PlaywrightBackgroundWorkerPool {
                   coordSpace,
                 );
                 const button = normalizeMouseButton(cmd.args.button);
-                await page!.mouse.move(x, y, {
+                await activePage().mouse.move(x, y, {
                   steps: heldMouseButtons.size > 0 ? 6 : 1,
                 });
-                await page!.mouse.up({ button });
+                await activePage().mouse.up({ button });
                 heldMouseButtons.delete(button);
                 actionLog.push(`mouse_up(${String(x)},${String(y)})`);
                 break;
@@ -1050,15 +1087,15 @@ export class PlaywrightBackgroundWorkerPool {
                 };
                 const dx = normDelta(cmd.args.dx);
                 const dy = normDelta(cmd.args.dy);
-                await page!.mouse.move(x, y);
-                await page!.mouse.wheel(dx, dy);
+                await activePage().mouse.move(x, y);
+                await activePage().mouse.wheel(dx, dy);
                 actionLog.push(`scroll(${String(dx)},${String(dy)})`);
                 break;
               }
               case "type": {
                 const text = String(cmd.args.text ?? "");
                 if (text) {
-                  await page!.keyboard.type(text);
+                  await activePage().keyboard.type(text);
                   actionLog.push(`type(${JSON.stringify(text).slice(0, 32)})`);
                 }
                 break;
@@ -1068,7 +1105,7 @@ export class PlaywrightBackgroundWorkerPool {
                   String(cmd.args.key ?? ""),
                 );
                 if (key) {
-                  await page!.keyboard.press(key);
+                  await activePage().keyboard.press(key);
                   actionLog.push(`press(${key})`);
                 }
                 break;
@@ -1078,7 +1115,7 @@ export class PlaywrightBackgroundWorkerPool {
                   String(cmd.args.keys ?? ""),
                 );
                 if (keys) {
-                  await page!.keyboard.press(keys);
+                  await activePage().keyboard.press(keys);
                   actionLog.push(`hotkey(${keys})`);
                 }
                 break;
@@ -1086,7 +1123,7 @@ export class PlaywrightBackgroundWorkerPool {
               case "key_down": {
                 const key = normalizePlaywrightKey(String(cmd.args.key ?? ""));
                 if (key) {
-                  await page!.keyboard.down(key);
+                  await activePage().keyboard.down(key);
                   heldKeys.add(key);
                   anyHeld = true;
                   actionLog.push(`key_down(${key})`);
@@ -1096,7 +1133,7 @@ export class PlaywrightBackgroundWorkerPool {
               case "key_up": {
                 const key = normalizePlaywrightKey(String(cmd.args.key ?? ""));
                 if (key) {
-                  await page!.keyboard.up(key);
+                  await activePage().keyboard.up(key);
                   heldKeys.delete(key);
                   actionLog.push(`key_up(${key})`);
                 }
@@ -1110,13 +1147,14 @@ export class PlaywrightBackgroundWorkerPool {
                   5_000,
                 );
                 if (key) {
-                  await page!.keyboard.down(key);
+                  await activePage().keyboard.down(key);
                   heldKeys.add(key);
                   anyHeld = true;
                   try {
-                    await sleepWithAbort(ms, signal);
+                    await wait(ms);
                   } finally {
-                    await page!.keyboard.up(key).catch(() => undefined);
+                    if (!workerClosed)
+                      await page.keyboard.up(key).catch(() => undefined);
                     heldKeys.delete(key);
                   }
                   actionLog.push(`hold_key(${key},${String(ms)})`);
@@ -1129,7 +1167,7 @@ export class PlaywrightBackgroundWorkerPool {
                   0,
                   2_500,
                 );
-                await sleepWithAbort(ms, signal);
+                await wait(ms);
                 actionLog.push(`wait(${String(ms)})`);
                 break;
               }
@@ -1149,9 +1187,11 @@ export class PlaywrightBackgroundWorkerPool {
                 };
             }
 
+            checkActive(commandSignal);
             let postFrame: LiveFrame | undefined;
             if (cmd.kind === "gui" && cmd.verb !== "open_url") {
-              postFrame = await captureFrame();
+              postFrame = await captureFrame(commandSignal);
+              checkActive(commandSignal);
             }
             const finishedAt =
               postFrame?.ts ?? Math.max(this.#clock(), startedAt);
@@ -1174,9 +1214,13 @@ export class PlaywrightBackgroundWorkerPool {
       };
 
       // Seed initial frame so step 1 has an immediate virtual screenshot.
-      await captureFrame();
+      if (options?.initialUrl) await navigate(options.initialUrl);
+      else if (options?.initialHtml !== undefined)
+        await setContent(options.initialHtml);
+      else await captureFrame();
 
-      const worker: PlaywrightBackgroundWorker = {
+      checkActive();
+      worker = {
         workerId,
         page,
         context,
@@ -1187,23 +1231,12 @@ export class PlaywrightBackgroundWorkerPool {
         setContent,
         readPageSummary,
         getActionLog: () => actionLog.slice(),
-        close: async () => {
-          if (workerClosed) return;
-          workerClosed = true;
-          this.#openWorkers.delete(worker);
-          try {
-            await releaseAllInputs(true);
-            await context?.close().catch(() => undefined);
-          } finally {
-            this.#releaseSlot();
-          }
-        },
+        close,
       };
       this.#openWorkers.add(worker);
       return worker;
     } catch (err) {
-      await context?.close().catch(() => undefined);
-      this.#releaseSlot();
+      await close();
       throw err;
     }
   }

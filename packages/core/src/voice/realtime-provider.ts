@@ -1,4 +1,5 @@
 import type { LiveHostTurnResult as TurnRunResult } from "../live/host/types.js";
+import type { LiveTargetOs } from "../live/prompts.js";
 import {
   createNoopLogger,
   type SkydiveLogger,
@@ -27,6 +28,7 @@ import {
 } from "./xai-realtime.js";
 import {
   GeminiLiveVoiceProvider,
+  type GeminiActionResult,
   type GeminiGatedActionLineEvent,
   type GeminiLiveEndpointConfig,
   type GeminiLiveProviderCallbacks,
@@ -214,6 +216,7 @@ export function summarizeVoiceTurnResult(result: TurnRunResult): string {
 export interface RealtimeVoiceProviderCallbacks {
   readonly sessionId: string;
   readonly generation: number;
+  readonly targetOs?: LiveTargetOs;
   readonly logger?: SkydiveLogger;
   readonly getUserMode: () => SkydiveMode;
   readonly getPlayedMs?: () => number | undefined;
@@ -237,7 +240,7 @@ export interface RealtimeVoiceProviderCallbacks {
   /** Direct 1-hop DSL command execution hook (avoids routing raw DSL through a 2nd VLM turn). */
   readonly onExecuteDirectActionLine?: (
     event: GeminiGatedActionLineEvent,
-  ) => Promise<void>;
+  ) => Promise<GeminiActionResult>;
   readonly onApprovedActionLine?: GeminiLiveProviderCallbacks["onApprovedActionLine"];
   readonly onInterrupted?: GeminiLiveProviderCallbacks["onInterrupted"];
   readonly onTurnComplete?: GeminiLiveProviderCallbacks["onTurnComplete"];
@@ -1905,11 +1908,10 @@ export function createRealtimeVoiceProvider(
           return;
         }
         if (callbacks.onExecuteDirectActionLine) {
-          await callbacks.onExecuteDirectActionLine(event);
-          return;
+          return callbacks.onExecuteDirectActionLine(event);
         }
         callCounter += 1;
-        await callbacks.onExecuteTurn({
+        return callbacks.onExecuteTurn({
           callId: `gemini-action-${String(callCounter)}`,
           instruction: event.rawLine,
           mode: callbacks.getUserMode(),
@@ -1943,6 +1945,7 @@ export function createRealtimeVoiceProvider(
       {
         sessionId: callbacks.sessionId,
         generation: callbacks.generation,
+        targetOs: callbacks.targetOs,
         logger: callbacks.logger,
         getUserMode: callbacks.getUserMode,
         onAudioDelta: callbacks.onAudioDelta,

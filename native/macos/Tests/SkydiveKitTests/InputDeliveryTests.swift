@@ -223,6 +223,74 @@ final class InputDeliveryTests: XCTestCase {
         _ = tracker.releaseAIHeldOnly(postEvents: false)
     }
 
+    func testUnsentDragReleaseSurvivesNormalAndRollbackPathsUntilCleanupSucceeds() {
+        for drop in [true, false] {
+            var allowed = true
+            var released = [pid_t?]()
+            let tracker = ModifierTracker(releasePermission: { allowed }) { event, pid in
+                if event.type == .leftMouseUp { released.append(pid) }
+            }
+            let driver = executor(tracker: tracker)
+            let hold = compositeHold(driver, from: CGPoint(x: 45, y: 55))
+            let delivery = driver.postMouseDrag(hold, to: CGPoint(x: 120, y: 120), duration: 0.15,
+                validate: { true }, validatePoint: { _ in true }, validateDrop: { drop }
+            ) { event, _, _ in
+                if event.type == .leftMouseDown { allowed = false }
+                if event.type == .leftMouseUp { XCTFail("release after loss of permission") }
+            }
+            XCTAssertEqual(delivery, .partial)
+            XCTAssertEqual(tracker.currentMouseHold(), hold)
+            XCTAssertFalse(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            XCTAssertFalse(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            allowed = true
+            XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+            XCTAssertEqual(released, [42])
+        }
+    }
+
+    func testFailedMousePostRemainsTrackedForOnlyOneEmergencyRetry() {
+        var released: [pid_t?] = []
+        let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
+            if event.type == .leftMouseUp { released.append(pid) }
+        }
+        let driver = executor(tracker: tracker)
+        let hold = compositeHold(driver, from: CGPoint(x: 45, y: 55))
+        XCTAssertTrue(driver.postHeldDown(hold))
+        for _ in 0..<2 {
+            XCTAssertFalse(tracker.finishMouseHold(hold) { false })
+            XCTAssertEqual(tracker.currentMouseHold(), hold)
+        }
+        XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+        XCTAssertTrue(SkydiveCoordinator.releasePendingInputs(tracker, state: .working, strict: true))
+        XCTAssertEqual(released, [42])
+    }
+
+    func testBackgroundDragChecksTheDropWindowBeforeAnyHover() {
+        let driver = executor()
+        let hold = compositeHold(driver, from: CGPoint(x: 45, y: 55))
+        var events = [CGEventType]()
+        let result = driver.postMouseDrag(hold, to: CGPoint(x: 120, y: 120), validate: { true },
+            validatePoint: { $0 == hold.origin }) { event, _, _ in events.append(event.type) }
+        XCTAssertEqual(result, .notStarted)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testDispatchedAXClickFailureCannotFallThroughToMouseEvents() {
+        let driver = executor()
+        let generation = driver.currentCancellationGeneration()
+        for via in ["ax-focus", "ax-press"] {
+            for error in [AXError.failure, .actionUnsupported, .attributeUnsupported, .cannotComplete, .invalidUIElement] {
+                let result = AXSnapshotBuilder.backgroundMutationResult(error, via: via)
+                let terminal = driver.backgroundAXOutcome(result, pid: 42, generation: generation)
+                XCTAssertEqual(terminal?.code, .effectUnknown)
+                XCTAssertEqual(terminal?.ok, false)
+            }
+            XCTAssertEqual(AXSnapshotBuilder.backgroundMutationResult(.success, via: via), .handled(via))
+        }
+        XCTAssertNil(driver.backgroundAXOutcome(.unsupported, pid: 42, generation: generation))
+    }
+
     func testSpeechCannotReleaseAfterLosingPermission() {
         let tracker = ModifierTracker(releasePermission: { false }) { _, _ in XCTFail("lost lease") }
         let exec = executor(tracker: tracker)
@@ -341,7 +409,7 @@ final class InputDeliveryTests: XCTestCase {
         for (button, down, drag, up) in cases {
             for mode in [SkydiveMode.drive, .background] {
                 var events: [CGEvent] = []
-                let tracker = ModifierTracker { event, pid in
+                let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
                     XCTAssertEqual(pid, mode == .background ? 42 : nil)
                     XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), SkydiveProtocolConstants.syntheticEventMagic)
                     for raw: UInt32 in [91, 92] where mode == .background {
@@ -375,7 +443,7 @@ final class InputDeliveryTests: XCTestCase {
     func testInterruptedSplitDragDrainsOnlyOnceAndCannotPostAnotherMove() {
         for emergencyFirst in [false, true] {
             var events: [CGEvent] = []
-            let tracker = ModifierTracker { event, pid in
+            let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
                 XCTAssertEqual(pid, 42)
                 events.append(event)
             }
@@ -397,7 +465,7 @@ final class InputDeliveryTests: XCTestCase {
     }
 
     func testCompositeDragChecksTheWindowAgainAfterMouseDown() {
-        let tracker = ModifierTracker()
+        let tracker = ModifierTracker(releasePermission: { true }) { _, _ in XCTFail("unexpected release") }
         let executor = executor(tracker: tracker)
         var events: [CGEventType] = []
         let result = executor.postMouseDrag(
@@ -418,7 +486,7 @@ final class InputDeliveryTests: XCTestCase {
         for (stop, drain, expected) in cases {
             var events: [CGEventType] = []
             var releases: [CGPoint] = []
-            let tracker = ModifierTracker { event, pid in
+            let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
                 XCTAssertEqual(pid, 42)
                 XCTAssertEqual(event.type, .leftMouseUp)
                 releases.append(event.location)
@@ -459,7 +527,7 @@ final class InputDeliveryTests: XCTestCase {
     func testRevocationOrReplacementDuringDragReleasesOnceWithoutDroppingOnTheNewControl() {
         let start = CGPoint(x: 70, y: 70), end = CGPoint(x: 120, y: 120)
         for cancelAtDown in [true, false] {
-            let tracker = ModifierTracker { _, _ in }
+            let tracker = ModifierTracker(releasePermission: { true }) { _, _ in }
             let driver = executor(tracker: tracker)
             var active = true
             var releases = [CGPoint]()
@@ -480,7 +548,7 @@ final class InputDeliveryTests: XCTestCase {
     }
 
     func testDragUsesOnlyTheReceivingApplicationsHeldModifiers() {
-        let tracker = ModifierTracker { _, _ in }
+        let tracker = ModifierTracker(releasePermission: { true }) { _, _ in }
         tracker.markModifierDown("shift", targetPID: 42)
         tracker.markModifierDown("cmd", targetPID: 99)
         let driver = executor(tracker: tracker)

@@ -140,11 +140,6 @@ export function applyLiveHostSettingUpdate(
   let canonicalValue = rawValue;
 
   switch (id) {
-    case "mode":
-      if (rawValue.trim().toLowerCase() === "background") {
-        canonicalValue = "drive";
-      }
-      break;
     case "voiceChoice":
       if (VOICE_MODE_VALUES.has(rawValue.trim())) {
         canonicalId = "voiceMode";

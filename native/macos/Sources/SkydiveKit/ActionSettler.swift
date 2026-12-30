@@ -426,6 +426,7 @@ public struct ActionSettlerStateMachine: Sendable {
     public let fastSettleQuietMs: Double?
 
     public private(set) var sawBaselineChange: Bool = false
+    fileprivate var verifiedOpenWindow = false
     public private(set) var sawRelevantAXEvent: Bool = false
     public private(set) var observedWindowOpened: Bool = false
     public private(set) var observedFocusChanged: Bool = false
@@ -442,7 +443,7 @@ public struct ActionSettlerStateMachine: Sendable {
 
     /// Quiet silence alone NEVER proves an action succeeded (`quiet != success`).
     public var verifiedActionEffect: Bool {
-        sawBaselineChange || sawRelevantAXEvent
+        sawBaselineChange || sawRelevantAXEvent || verifiedOpenWindow
     }
 
     /// True when at least one valid post-action frame has shown a verified action
@@ -622,18 +623,19 @@ public struct ActionSettlerStateMachine: Sendable {
                         settleMs: elapsed
                     )
                 }
-            } else if sawRelevantAXEvent {
-                // Relevant AX event arrived; still require stability across frames unless 1-frame settle requested.
+            } else if sawRelevantAXEvent || verifiedOpenWindow {
+                // An already active, verified window can be visually unchanged.
+                let reason: SettleReason = sawRelevantAXEvent ? .axAndFrames : .framesStable
                 if let prev = previousFrameGrid, isStepStable(from: prev, to: grid) {
                     stableCount += 1
                     if stableCount >= requiredStableFrames {
-                        return .settled(reason: .axAndFrames, settledFrameSeq: frameSeq, settleMs: elapsed)
+                        return .settled(reason: reason, settledFrameSeq: frameSeq, settleMs: elapsed)
                     }
                 } else {
                     previousFrameGrid = grid
                     stableCount = 1
                     if requiredStableFrames <= 1 {
-                        return .settled(reason: .axAndFrames, settledFrameSeq: frameSeq, settleMs: elapsed)
+                        return .settled(reason: reason, settledFrameSeq: frameSeq, settleMs: elapsed)
                     }
                 }
             }
@@ -815,6 +817,10 @@ public struct PreArmedActionSettler: Sendable {
 
     fileprivate mutating func startWebPair() {
         stateMachine.startWebPair()
+    }
+
+    mutating func markVerifiedOpenWindow() {
+        stateMachine.verifiedOpenWindow = true
     }
 
     public mutating func markExecutionCompleted(at completedAtMs: Double) {

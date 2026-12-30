@@ -1913,6 +1913,14 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         tableId != "latest" && lookupElement(tableId: tableId, index: index)?.0 == pid
     }
 
+    func ownsElement(_ ref: ElementRef, in binding: BackgroundInputBinding) -> Bool {
+        guard ref.tableId != "latest",
+              let (pid, bundle, stored) = lookupElement(tableId: ref.tableId, index: ref.index),
+              pid == binding.pid, bundle == binding.bundleID, stored.frameSeq == binding.frameSeq
+        else { return false }
+        return currentWindowAccess.ownedWindowID(of: stored.element, pid: pid) == binding.windowID
+    }
+
     public func elementTargetInfo(tableId: String, index: Int) -> (pid: pid_t, bundleID: String, center: CGPoint)? {
         guard let (pid, bundleID, stored) = lookupElement(tableId: tableId, index: index) else {
             return nil
@@ -2615,6 +2623,42 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return (address as? URL) ?? (address as? String).flatMap(URL.init(string:))
     }
 
+    /// Read only document identity from the handler's focused window. Do not
+    /// inspect links or address fields, which can contain an uncommitted edit.
+    func openDocument(_ target: OpenTargetKind, in window: ObservedInputWindow) -> URL? {
+        if case .app = target { return nil }
+        let access = currentWindowAccess
+        guard access.permits(pid: window.pid, windowID: window.id) else { return nil }
+        AXUIElementSetMessagingTimeout(window.window, 0.08)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(window.window, kAXDocumentAttribute as CFString, &value)
+        let document = (value as? URL) ?? (value as? String).flatMap(URL.init(string:))
+        guard case .webURL(let expected) = target else { return currentWindowAccess == access ? document : nil }
+        if status == .success {
+            guard let document, WorkspaceOpenVerification.samePage(expected, document) else { return nil }
+        }
+        let deadline = DispatchTime.now() + .milliseconds(200)
+        return WorkspaceOpenVerification.topLevelPage(in: window.window) { node in
+            guard DispatchTime.now() < deadline, currentWindowAccess == access,
+                  access.permits(node, pid: window.pid) else { return nil }
+            AXUIElementSetMessagingTimeout(node, 0.06)
+            guard let role = copyStringAttribute(node, kAXRoleAttribute as CFString) else { return nil }
+            if role == "AXWebArea" {
+                let load = attributes(of: node, ["AXLoaded", "AXLoadingProgress"])
+                guard (load[0] as? Bool) ?? ((load[1] as? Double) == 1),
+                      access.ownedWindowID(of: node, pid: window.pid) == window.id,
+                      let address = Self.webURL(node), currentWindowAccess == access else { return nil }
+                return .page(address)
+            }
+            if ["AXToolbar", "AXMenuBar", "AXTab", "AXButton", "AXLink", "AXTextField"].contains(role) {
+                return .children([])
+            }
+            let children = copyElementArrayAttribute(node, kAXVisibleChildrenAttribute as CFString)
+                ?? copyElementArrayAttribute(node, kAXChildrenAttribute as CFString)
+            return .children(children ?? [])
+        }
+    }
+
     private func webActionState(of target: ValidatedElement, area: AXUIElement) -> WebActionState? {
         let access = currentWindowAccess
         guard stillAllowed(target), access.permits(area, pid: target.pid),
@@ -2904,10 +2948,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         guard canAct() else { return .failure(.cancelled) }
         guard stillTargeted(beforeFocus: true) else { return .failure(.staleTarget("focus_changed")) }
         let focus = AXUIElementSetAttributeValue(stored.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        if focus == .cannotComplete { return .failure(.effectUnknown) }
+        if focus == .cannotComplete || (background && focus != .success) { return .failure(.effectUnknown) }
         guard canAct() else { return .failure(.cancelled) }
         guard stillTargeted() else { return .failure(.staleTarget("focus_changed")) }
-        return insertTextIntoAXElement(stored.element, role: stored.role, text: text) { canAct() && stillTargeted() }
+        return insertTextIntoAXElement(stored.element, role: stored.role, text: text, background: background) {
+            canAct() && stillTargeted()
+        }
     }
 
     public func performFocus(
@@ -2990,14 +3036,17 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             guard !isCancelled() else { return .failed(.cancelled) }
             if Self.textRoles.contains(identity.role) {
                 let focus = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if focus == .cannotComplete { return .failed(.effectUnknown) }
-                guard focus == .success else { return .unsupported }
-                return .handled("ax-focus")
+                return Self.backgroundMutationResult(focus, via: "ax-focus")
             }
             let result = AXUIElementPerformAction(el, kAXPressAction as CFString)
-            if result == .cannotComplete { return .failed(.effectUnknown) }
-            return result == .success ? .handled("ax-press") : .unsupported
+            return Self.backgroundMutationResult(result, via: "ax-press")
         }
+    }
+
+    static func backgroundMutationResult(_ result: AXError, via: String) -> AXBackgroundActionResult {
+        // The handler may already have changed the document or control.
+        // Only a failure before the AX call permits another delivery method.
+        result == .success ? .handled(via) : .failed(.effectUnknown)
     }
 
     private func windowID(of element: AXUIElement) -> CGWindowID? {
@@ -3048,16 +3097,16 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     public func performAXTypeFocused(
         pid: pid_t, text: String, canAct: () -> Bool = { true }
     ) -> AXBackgroundActionResult {
-        performAXTypeFocused(focus: focusedControl(pid: pid), text: text, canAct: canAct)
+        performAXTypeFocused(focus: focusedControl(pid: pid), text: text, background: true, canAct: canAct)
     }
 
     func performAXTypeFocused(focus: FocusedControl?, text: String, emptyEditorOnly: Bool = false,
-                              canAct: () -> Bool) -> AXBackgroundActionResult {
+                              background: Bool = false, canAct: () -> Bool) -> AXBackgroundActionResult {
         guard let focus else { return .failed(.staleTarget("missing_focus")) }
         if focus.target.secure { return .secureElement }
         guard !text.isEmpty, Self.textRoles.contains(focus.target.role) else { return .unsupported }
         let result = insertTextIntoAXElement(focus.target.element, role: focus.target.role, text: text,
-                                             emptyEditorOnly: emptyEditorOnly) {
+                                             emptyEditorOnly: emptyEditorOnly, background: background) {
             canAct() && focus.current()
         }
         switch result {
@@ -3068,17 +3117,53 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
     }
 
-    // The app can apply a mutation before its reply times out. Only a
-    // definitive failure permits trying another target or posting a key.
-    static func keyActionResult(_ result: AXError, via: String) -> AXBackgroundActionResult? {
-        switch result {
-        case .success: return .handled(via)
-        case .cannotComplete: return .failed(.effectUnknown)
+    /// Move within this editor only. Vertical movement uses the control's
+    /// rendered lines, which can wrap before an explicit newline.
+    static func arrowDestination(_ key: String, text: String, selected: CFRange,
+                                 lines: (Int, Int) -> (CFRange, CFRange)? = { _, _ in nil }) -> Int? {
+        let value = text as NSString
+        guard selected.location >= 0, selected.location <= value.length,
+              selected.length >= 0, selected.length <= value.length - selected.location else { return nil }
+        let lower = selected.location, upper = lower + selected.length
+        switch key {
+        case "left":
+            if selected.length > 0 || lower == 0 { return lower }
+            return value.rangeOfComposedCharacterSequence(at: lower - 1).location
+        case "right":
+            if selected.length > 0 || upper == value.length { return upper }
+            return NSMaxRange(value.rangeOfComposedCharacterSequence(at: upper))
+        case "up", "down":
+            let index = key == "up" ? lower : upper
+            guard let (current, adjacent) = lines(index, key == "up" ? -1 : 1),
+                  current.location >= 0, current.location <= index, current.length >= index - current.location,
+                  adjacent.location >= 0, adjacent.location <= value.length,
+                  adjacent.length >= 0, adjacent.length <= value.length - adjacent.location else { return nil }
+            var end = adjacent.location + adjacent.length
+            while end > adjacent.location && [10, 13].contains(value.character(at: end - 1)) { end -= 1 }
+            let position = adjacent.location + min(end - adjacent.location, index - current.location)
+            return position == value.length ? position : value.rangeOfComposedCharacterSequence(at: position).location
         default: return nil
         }
     }
 
-    /// Background-mode helper: handle Return/Escape/Cmd+A/Delete via AX when supported.
+    private func adjacentLines(in field: AXUIElement, at index: Int, offset: Int) -> (CFRange, CFRange)? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(field, kAXLineForIndexParameterizedAttribute as CFString,
+                  NSNumber(value: index), &raw) == .success,
+              let line = raw as? Int, line >= 0, line < Int.max, line + offset >= 0 else { return nil }
+        func range(_ line: Int) -> CFRange? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(field, kAXRangeForLineParameterizedAttribute as CFString,
+                      NSNumber(value: line), &raw) == .success, let raw, CFGetTypeID(raw) == AXValueGetTypeID()
+            else { return nil }
+            var range = CFRange()
+            return AXValueGetValue(raw as! AXValue, .cfRange, &range) ? range : nil
+        }
+        guard let current = range(line), let next = range(line + offset) else { return nil }
+        return (current, next)
+    }
+
+    /// Background-mode helper: execute keys through the bound AX control.
     public func performAXKeyCombo(
         pid: pid_t, combo: String, canAct: () -> Bool = { true }
     ) -> AXBackgroundActionResult {
@@ -3097,13 +3182,26 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let el = focus.target.element
         let role = focus.target.role
         switch normalized {
+        case "left", "right", "up", "down":
+            guard Self.textRoles.contains(role), isAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString),
+                  let selected = copySelectedTextRange(el), let text = copyStringAttribute(el, kAXValueAttribute as CFString),
+                  let next = Self.arrowDestination(normalized, text: text, selected: selected, lines: {
+                      self.adjacentLines(in: el, at: $0, offset: $1)
+                  }) else { return .unsupported }
+            var range = CFRange(location: next, length: 0)
+            guard let value = AXValueCreate(.cfRange, &range), let current = copySelectedTextRange(el),
+                  current.location == selected.location, current.length == selected.length
+            else { return .failed(.staleTarget("selection_changed")) }
+            if let invalid = checkFocus() { return invalid }
+            let result = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, value)
+            return Self.backgroundMutationResult(result, via: "ax-arrow")
         case "return", "enter", "escape", "esc":
             let confirm = normalized == "return" || normalized == "enter"
             let action = confirm ? kAXConfirmAction : kAXCancelAction
             guard copyActionNames(el).contains(action) else { return .unsupported }
             if let invalid = checkFocus() { return invalid }
             let result = AXUIElementPerformAction(el, action as CFString)
-            if let outcome = Self.keyActionResult(result, via: confirm ? "ax-confirm" : "ax-cancel") { return outcome }
+            return Self.backgroundMutationResult(result, via: confirm ? "ax-confirm" : "ax-cancel")
         case "cmd+a":
             guard Self.textRoles.contains(role) else { return .unsupported }
             guard isAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString) else { return .unsupported }
@@ -3112,7 +3210,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if let invalid = checkFocus() { return invalid }
             if let axRange = AXValueCreate(.cfRange, &range) {
                 let result = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axRange)
-                if let outcome = Self.keyActionResult(result, via: "ax-select-all") { return outcome }
+                return Self.backgroundMutationResult(result, via: "ax-select-all")
             }
         case "delete", "backspace", "forwarddelete", "del":
             guard Self.textRoles.contains(role) else { return .unsupported }
@@ -3122,13 +3220,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if isAttributeSettable(el, kAXSelectedTextAttribute as CFString) {
                     if let invalid = checkFocus() { return invalid }
                     let result = AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, "" as CFTypeRef)
-                    if let outcome = Self.keyActionResult(result, via: "ax-delete") { return outcome }
+                    return Self.backgroundMutationResult(result, via: "ax-delete")
                 }
                 if sel.location == 0 && sel.length == before.utf16.count,
                    isAttributeSettable(el, kAXValueAttribute as CFString) {
                     if let invalid = checkFocus() { return invalid }
                     let result = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, "" as CFTypeRef)
-                    if let outcome = Self.keyActionResult(result, via: "ax-delete") { return outcome }
+                    return Self.backgroundMutationResult(result, via: "ax-delete")
                 }
             } else if (normalized == "delete" || normalized == "backspace"),
                       let sel = copySelectedTextRange(el),
@@ -3139,11 +3237,10 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if let invalid = checkFocus() { return invalid }
                 if let axRange = AXValueCreate(.cfRange, &delRange) {
                     let selected = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axRange)
-                    if selected == .cannotComplete { return .failed(.effectUnknown) }
-                    guard selected == .success else { return .unsupported }
+                    guard selected == .success else { return .failed(.effectUnknown) }
                     guard checkFocus() == nil else { return .failed(.effectUnknown) }
                     let result = AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, "" as CFTypeRef)
-                    if let outcome = Self.keyActionResult(result, via: "ax-delete") { return outcome }
+                    return Self.backgroundMutationResult(result, via: "ax-delete")
                 }
             }
         default:
@@ -3182,12 +3279,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     private func insertTextIntoAXElement(
-        _ element: AXUIElement, role: String, text: String, emptyEditorOnly: Bool = false, canAct: () -> Bool
+        _ element: AXUIElement, role: String, text: String, emptyEditorOnly: Bool = false,
+        background: Bool = false, canAct: () -> Bool
     ) -> Result<Void, AXExecutionError> {
         Self.insertText(
             text, singleLine: role == "AXTextField" || role == "AXSearchField",
             webEditor: Self.textRoles.contains(role) && isInWebArea(element),
-            emptyEditorOnly: emptyEditorOnly, canAct: canAct,
+            emptyEditorOnly: emptyEditorOnly, background: background, canAct: canAct,
             isSettable: { isAttributeSettable(element, $0 as CFString) },
             value: { copyStringAttribute(element, kAXValueAttribute as CFString) },
             selection: { copySelectedTextRange(element) },
@@ -3197,7 +3295,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
     static func insertText(
         _ text: String, singleLine: Bool = false, webEditor: Bool = false, emptyEditorOnly: Bool = false,
-        canAct: () -> Bool, isSettable: (String) -> Bool,
+        background: Bool = false, canAct: () -> Bool, isSettable: (String) -> Bool,
         value: () -> String?, selection: () -> CFRange?, write: (String, String) -> AXError
     ) -> Result<Void, AXExecutionError> {
         guard canAct() else { return .failure(.cancelled) }
@@ -3209,7 +3307,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             case .success:
                 return awaitValue(text, canAct: canAct, read: value) ? .success(()) : .failure(.effectUnknown)
             case .cannotComplete: return .failure(.effectUnknown)
-            default: return .failure(.actionUnsupported("AXType"))
+            default: return .failure(background ? .effectUnknown : .actionUnsupported("AXType"))
             }
         }
         // Browser textareas can acknowledge AXSelectedText without editing
@@ -3219,7 +3317,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             guard canAct() else { return .failure(.cancelled) }
             let result = write(kAXSelectedTextAttribute, text)
             if result == .success { return .success(()) }
-            if result == .cannotComplete { return .failure(.effectUnknown) }
+            if background || result == .cannotComplete { return .failure(.effectUnknown) }
         }
 
         // AXValue replaces the entire field. Never rebuild it from a display
@@ -3263,7 +3361,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             }
             return .failure(.effectUnknown)
         case .cannotComplete: return .failure(.effectUnknown)
-        default: return .failure(.actionUnsupported("AXType"))
+        default: return .failure(background ? .effectUnknown : .actionUnsupported("AXType"))
         }
     }
 

@@ -2135,6 +2135,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       const vaultNew = new EpisodicTimelineVault({
         storagePath: tmpDirA,
         retentionMs: 1_000,
+        now: () => 5_000,
       });
       expect(path.basename(vaultNew.path)).toBe("episodic-timeline.sqlite3");
       // Insert 10 expired entries at ts=1000, then 190 entries at ts=5000 -> 200th insert auto-prunes the 10 expired entries!
@@ -2153,11 +2154,17 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
 
       // Legacy fallback: if an existing episodic-timeline.sqlite exists, open it seamlessly.
       const legacyFile = path.join(tmpDirB, "episodic-timeline.sqlite");
-      const seedLegacy = new EpisodicTimelineVault({ dbPath: legacyFile });
+      const seedLegacy = new EpisodicTimelineVault({
+        dbPath: legacyFile,
+        now: () => 10_000,
+      });
       seedLegacy.recordUserInput("legacy-record", "text", 10_000);
       seedLegacy.close();
 
-      const reopenedLegacy = new LiveHistory({ storagePath: tmpDirB });
+      const reopenedLegacy = new LiveHistory({
+        storagePath: tmpDirB,
+        clock: () => 10_000,
+      });
       expect(path.basename(reopenedLegacy.vault.path)).toBe(
         "episodic-timeline.sqlite",
       );

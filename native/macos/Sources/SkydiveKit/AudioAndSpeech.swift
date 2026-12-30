@@ -470,6 +470,22 @@ struct HeldDictation {
     }
 }
 
+// The permission dialog belongs to a listening session. Pausing for
+// playback rotates the recognizer generation but does not end that session.
+struct SpeechPrompt {
+    enum Decision: Equatable { case ignore, denied, waitForResume, start(UInt64) }
+    var pending: UInt64?
+
+    mutating func resolve(_ id: UInt64, authorized: Bool, listening: Bool,
+                          paused: Bool, generation: UInt64) -> Decision {
+        guard pending == id else { return .ignore }
+        pending = nil
+        guard listening else { return .ignore }
+        guard authorized else { return .denied }
+        return paused ? .waitForResume : .start(generation)
+    }
+}
+
 public final class NativeSpeechTranscriber: @unchecked Sendable {
     public typealias TranscriptHandler = @Sendable (String) -> Void
     public typealias UnavailableHandler = @Sendable (String) -> Void
@@ -482,6 +498,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isListening = false
     private var isPausedForTTS = false
+    private var prompt = SpeechPrompt()
     private var generation: UInt64 = 0 {
         didSet { discardAlternateStop() }
     }
@@ -528,16 +545,41 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         return Locale(identifier: "en-US")
     }
 
+    static func startupFailure(for status: SFSpeechRecognizerAuthorizationStatus,
+                               canPrompt: @autoclosure () -> Bool) -> String? {
+        switch status {
+        case .authorized: return nil
+        case .notDetermined: return canPrompt() ? nil : "missing_speech_usage_description"
+        case .denied, .restricted: return "speech_recognition_denied"
+        @unknown default: return "speech_recognition_unavailable"
+        }
+    }
+
+    static var startupFailure: String? {
+        guard hasSpeechUsageDescription() else { return "missing_speech_usage_description" }
+        return startupFailure(for: SFSpeechRecognizer.authorizationStatus(), canPrompt: AudioPrivacyPrompt.speech.canPrompt)
+    }
+
     public func startListening(untilRelease: Bool = false) {
+        startListening(untilRelease: untilRelease, onAuthorized: nil)
+    }
+
+    func startListening(untilRelease: Bool = false, onAuthorized: (@Sendable () -> Void)?) {
         cancelPendingRelease()
         guard Self.hasSpeechUsageDescription() else {
             onUnavailable?("missing_speech_usage_description")
+            return
+        }
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        if let failure = Self.startupFailure(for: authStatus, canPrompt: AudioPrivacyPrompt.speech.canPrompt) {
+            onUnavailable?(failure)
             return
         }
 
         lock.lock()
         generation &+= 1
         let started = generation
+        prompt.pending = authStatus == .notDetermined ? started : nil
         dictationLocale = nil
         dictation = HeldDictation(untilRelease: untilRelease)
         isListening = true
@@ -545,27 +587,27 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         errorRecovery.reset()
         lock.unlock()
 
-        let authStatus = SFSpeechRecognizer.authorizationStatus()
-        switch authStatus {
-        case .authorized:
-            beginRecognitionTask()
-        case .notDetermined:
+        if authStatus == .authorized {
+            beginRecognitionTask(ifCurrent: started)
+            onAuthorized?()
+        } else {
             SFSpeechRecognizer.requestAuthorization { [weak self] status in
-                guard let self else { return }
-                let stillListening = self.lock.withLock {
-                    self.generation == started && self.isListening && !self.isPausedForTTS
-                }
-                guard stillListening else { return }
-                if status == .authorized {
-                    self.beginRecognitionTask(ifCurrent: started)
-                } else {
-                    self.onUnavailable?("speech_recognition_denied")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let decision = self.lock.withLock {
+                        self.prompt.resolve(started, authorized: status == .authorized, listening: self.isListening,
+                                            paused: self.isPausedForTTS, generation: self.generation)
+                    }
+                    switch decision {
+                    case .ignore: return
+                    case .denied: self.onUnavailable?("speech_recognition_denied")
+                    case .waitForResume: onAuthorized?()
+                    case .start(let current):
+                        self.beginRecognitionTask(ifCurrent: current)
+                        onAuthorized?()
+                    }
                 }
             }
-        case .denied, .restricted:
-            onUnavailable?("speech_recognition_denied")
-        @unknown default:
-            onUnavailable?("speech_recognition_unavailable")
         }
     }
 
@@ -710,13 +752,13 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     }
 
     public func resumeAfterTTS() {
-        let shouldRestart = lock.withLock { () -> Bool in
-            guard isPausedForTTS else { return false }
+        let restart = lock.withLock { () -> UInt64? in
+            guard isPausedForTTS else { return nil }
             isPausedForTTS = false
-            return isListening
+            return isListening && prompt.pending == nil ? generation : nil
         }
-        if shouldRestart && Self.hasSpeechUsageDescription() && SFSpeechRecognizer.authorizationStatus() == .authorized {
-            beginRecognitionTask()
+        if let restart, Self.hasSpeechUsageDescription(), SFSpeechRecognizer.authorizationStatus() == .authorized {
+            beginRecognitionTask(ifCurrent: restart)
         }
     }
 
@@ -850,6 +892,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
             isListening = false
             isPausedForTTS = false
+            prompt.pending = nil
             generation &+= 1
             latestTranscript = ""
             submittedForGeneration = true

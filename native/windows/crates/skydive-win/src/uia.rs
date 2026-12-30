@@ -39,11 +39,21 @@ struct Query {
     reply: SyncSender<Result<Scan>>,
 }
 
-pub struct Automation(SyncSender<Query>);
+enum Request {
+    Scan(Query),
+    ActivePage {
+        window: usize,
+        pid: u32,
+        requested: String,
+        reply: SyncSender<bool>,
+    },
+}
+
+pub struct Automation(SyncSender<Request>);
 
 impl Automation {
     pub fn new() -> Result<Self> {
-        let (send, recv) = sync_channel::<Query>(1);
+        let (send, recv) = sync_channel::<Request>(1);
         thread::Builder::new()
             .name("automation".into())
             .spawn(move || unsafe {
@@ -53,7 +63,21 @@ impl Automation {
                 if let Ok(client) = Client::new() {
                     let mut last = None;
                     let mut heavy = None;
-                    for query in recv {
+                    for request in recv {
+                        let query = match request {
+                            Request::Scan(query) => query,
+                            Request::ActivePage {
+                                window,
+                                pid,
+                                requested,
+                                reply,
+                            } => {
+                                let matched =
+                                    client.active_page_matches(HWND(window as _), pid, &requested);
+                                let _ = reply.send(matched.unwrap_or(false));
+                                continue;
+                            }
+                        };
                         let now = Instant::now();
                         let scan = query.tree
                             && last.is_none_or(|(window, time)| {
@@ -83,7 +107,7 @@ impl Automation {
     pub fn inspect(&self, target: &Target, point: Option<POINT>, tree: bool) -> Result<Scan> {
         let (reply, recv) = sync_channel(1);
         self.0
-            .try_send(Query {
+            .try_send(Request::Scan(Query {
                 window: target.hwnd.0 as usize,
                 pid: target.pid,
                 bounds: target.window,
@@ -91,7 +115,7 @@ impl Automation {
                 point,
                 tree,
                 reply,
-            })
+            }))
             .map_err(|_| "accessibility_unavailable")?;
         match recv.recv_timeout(Duration::from_millis(200)) {
             Ok(res) => res,
@@ -105,6 +129,26 @@ impl Automation {
             Err(_) => Err("accessibility_timeout"),
         }
     }
+
+    pub fn active_page_matches(
+        &self,
+        window: HWND,
+        pid: u32,
+        requested: &str,
+        timeout: Duration,
+    ) -> bool {
+        let (reply, recv) = sync_channel(1);
+        let request = Request::ActivePage {
+            window: window.0 as usize,
+            pid,
+            requested: requested.to_owned(),
+            reply,
+        };
+        self.0.try_send(request).is_ok()
+            && recv
+                .recv_timeout(timeout.min(Duration::from_millis(150)))
+                .unwrap_or(false)
+    }
 }
 
 struct Client {
@@ -116,6 +160,71 @@ struct Client {
 }
 
 impl Client {
+    // Query only the browser's visible document. An edit box, page text, title,
+    // or a pending address-bar edit cannot prove the active navigation.
+    unsafe fn active_page_matches(
+        &self,
+        hwnd: HWND,
+        pid: u32,
+        requested: &str,
+    ) -> windows::core::Result<bool> {
+        if GetForegroundWindow() != hwnd {
+            return Ok(false);
+        }
+        let root = self.automation.ElementFromHandle(hwnd)?;
+        if root.CurrentProcessId()? as u32 != pid {
+            return Ok(false);
+        }
+        let document = self.automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_DocumentControlTypeId.0),
+        )?;
+        let visible_document = self
+            .automation
+            .CreateAndCondition(&self.visible, &document)?;
+        let pages = root.FindAll(TreeScope_Descendants, &visible_document)?;
+        let count = pages.Length()?;
+        if !(1..=128).contains(&count) {
+            return Ok(false);
+        }
+        // A browser can expose visible iframe documents. Walk to the nearest
+        // document or window root, avoiding a COM round trip for each DOM node.
+        let window = self.automation.CreatePropertyCondition(
+            UIA_NativeWindowHandlePropertyId,
+            &VARIANT::from(hwnd.0 as i32),
+        )?;
+        let ancestors = self.automation.CreateOrCondition(&window, &document)?;
+        let walker = self.automation.CreateTreeWalker(&ancestors)?;
+        let candidates = (0..count).map(|index| {
+            let page = pages.GetElement(index).ok()?;
+            let parent = walker.GetParentElement(&page).ok()?;
+            let top_level = self
+                .automation
+                .CompareElements(&parent, &root)
+                .ok()?
+                .as_bool();
+            if !top_level && parent.CurrentControlType().ok()? != UIA_DocumentControlTypeId {
+                return None;
+            }
+            Some((page, top_level))
+        });
+        let Some(page) = crate::open_check::unique_top_document(candidates) else {
+            return Ok(false);
+        };
+        let value = page
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|pattern| pattern.CurrentValue())
+            .or_else(|_| {
+                page.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )?
+                .CurrentValue()
+            })?;
+        Ok(GetForegroundWindow() == hwnd
+            && !page.CurrentIsOffscreen()?.as_bool()
+            && crate::open_check::same_page(requested, &value.to_string()))
+    }
+
     unsafe fn new() -> windows::core::Result<Self> {
         let automation: IUIAutomation2 =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;

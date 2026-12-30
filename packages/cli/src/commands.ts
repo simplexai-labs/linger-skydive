@@ -801,7 +801,7 @@ export async function runServe(
               : ":memory:",
           speech: { enabled: false },
           preferences: {
-            mode: opts.mode === "background" ? "drive" : opts.mode,
+            mode: opts.mode,
             launcherShortcut:
               opts.launcherShortcut ?? "CommandOrControl+Shift+Space",
             proactiveWatch: opts.proactiveWatch,

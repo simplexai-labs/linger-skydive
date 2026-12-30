@@ -161,6 +161,27 @@ function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function validBackgroundBinding(data: Record<string, unknown>): boolean {
+  return (
+    isNonNegativeSafeInt(data.frame_seq) &&
+    data.frame_seq > 0 &&
+    isNonNegativeSafeInt(data.frame_gen) &&
+    data.frame_gen > 0 &&
+    isNonNegativeSafeInt(data.lease_epoch) &&
+    data.lease_epoch > 0 &&
+    isNonNegativeSafeInt(data.display_id) &&
+    data.display_id > 0 &&
+    data.display_id <= 0xffffffff &&
+    isNonNegativeSafeInt(data.input_capture_pid) &&
+    data.input_capture_pid > 1 &&
+    data.input_capture_pid <= 0x7fffffff &&
+    isNonNegativeSafeInt(data.input_capture_window_id) &&
+    data.input_capture_window_id > 0 &&
+    data.input_capture_window_id <= 0xffffffff &&
+    isNonEmptyString(data.target_bundle_id)
+  );
+}
+
 function isWindowIdList(value: unknown): value is readonly number[] {
   return (
     Array.isArray(value) &&
@@ -692,12 +713,29 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.verified_page_cmd_id === undefined ||
+            (isNonEmptyString(d.verified_page_cmd_id) &&
+              d.verified_page_cmd_id.length <= 256 &&
+              isNonNegativeSafeInt(d.capture_window_id) &&
+              d.capture_window_id > 0 &&
+              isNonNegativeSafeInt(d.capture_pid) &&
+              d.capture_pid > 1 &&
+              !d.secure_input)) &&
           ((d.verification_cmd_id === undefined &&
             d.screen_unchanged_after_action === undefined) ||
             (d.tile_budget_tier === "standard" &&
               isNonEmptyString(d.verification_cmd_id) &&
               d.verification_cmd_id.length <= 256 &&
-              isBoolean(d.screen_unchanged_after_action))) &&
+              (isBoolean(d.screen_unchanged_after_action) ||
+                (d.screen_unchanged_after_action === undefined &&
+                  isNonNegativeSafeInt(d.capture_window_id) &&
+                  d.capture_window_id > 0 &&
+                  isNonNegativeSafeInt(d.capture_pid) &&
+                  d.capture_pid > 1 &&
+                  isNonEmptyString(d.capture_bundle_id) &&
+                  !d.peek_static &&
+                  !d.roi_rect &&
+                  !d.roi_native_1x)))) &&
           (d.replaced_surface_seq === undefined ||
             (isFiniteNumber(d.replaced_surface_seq) &&
               Number.isSafeInteger(d.replaced_surface_seq) &&
@@ -745,6 +783,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&
           isFiniteNumber(d.cursor.y) &&
+          (d.capture_window_id === undefined ||
+            (isNonNegativeSafeInt(d.capture_window_id) &&
+              d.capture_window_id > 0 &&
+              d.capture_window_id <= 0xffffffff)) &&
           (d.capture_pid === undefined ||
             (isFiniteNumber(d.capture_pid) &&
               Number.isInteger(d.capture_pid) &&
@@ -880,6 +922,15 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       };
     }
 
+    case "turn.cancelled":
+      assertFields(
+        isNonEmptyString(d.cancel_id) &&
+          isBoolean(d.ok) &&
+          (d.neutral === undefined || isBoolean(d.neutral)),
+        env.type,
+        "requires cancel_id and ok",
+      );
+      return env as unknown as CompanionToHostMessage;
     case "computer.command.results":
       assertFields(
         isNonEmptyString(d.cmd_id) &&
@@ -1051,6 +1102,7 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "session.created":
       assertFields(
         isNonEmptyString(d.session_id) &&
+          (d.enabled === undefined || isBoolean(d.enabled)) &&
           (d.host_mic_reservation_id === undefined ||
             (isNonEmptyString(d.host_mic_reservation_id) &&
               d.host_mic_reservation_id.length <= 128)) &&
@@ -1138,6 +1190,16 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.lease_epoch === undefined ||
             isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds) &&
+          (d.mode !== "background" ||
+            validBackgroundBinding(d) ||
+            (d.cmds.length === 1 &&
+              isRecord(d.cmds[0]) &&
+              d.cmds[0].verb === "release" &&
+              d.cmds[0].line === "release all" &&
+              Array.isArray(d.cmds[0].args) &&
+              d.cmds[0].args.length === 1 &&
+              d.cmds[0].args[0] === "all" &&
+              d.stream_updates === undefined)) &&
           validClickPacing(d, d.cmds) &&
           validCommandWaypoints(d.cmds),
         env.type,
@@ -1233,6 +1295,7 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           d.target_patch_hash === undefined &&
           isNonNegativeSafeInt(d.frame_gen) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
+          (d.mode !== "background" || validBackgroundBinding(d)) &&
           (d.input_capture_pid === undefined ||
             (isNonNegativeSafeInt(d.input_capture_pid) &&
               d.input_capture_pid > 0)) &&
@@ -1340,6 +1403,9 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "turn.cancel":
       assertFields(
         isNonEmptyString(d.reason) &&
+          (d.cancel_id === undefined || isNonEmptyString(d.cancel_id)) &&
+          (d.verify_neutral === undefined ||
+            (isBoolean(d.verify_neutral) && isNonEmptyString(d.cancel_id))) &&
           (d.turn_id === undefined || typeof d.turn_id === "string"),
         env.type,
         "requires non-empty reason",
@@ -1388,6 +1454,7 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "capture.power":
       assertFields(
         (d.state === "active" || d.state === "hibernate") &&
+          (d.enabled === undefined || d.enabled === (d.state === "active")) &&
           (d.reason === undefined || typeof d.reason === "string") &&
           (d.request_id === undefined ||
             (isNonEmptyString(d.request_id) && d.request_id.length <= 128)) &&

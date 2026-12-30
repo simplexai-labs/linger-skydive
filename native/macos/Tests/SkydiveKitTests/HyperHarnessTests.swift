@@ -846,20 +846,27 @@ final class HyperHarnessTests: XCTestCase {
 
     func testWorkspaceOpenUsesTheReturnedProcessWithoutInventingAWindow() {
         let browser = WorkspaceOpenReceipt(application: "browser", pid: 527, bundleID: "com.google.Chrome")
-        let opened = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: "browser")
-        XCTAssertEqual(opened.observed, ["via": "workspace", "open_pid": "527", "open": "com.google.Chrome"])
+        let appURL = URL(fileURLWithPath: "/fixture/Browser.app")
+        let proof = WorkspaceOpenVerification(target: .app(appURL), expectedBundle: browser.bundleID,
+            pid: browser.pid, bundleID: browser.bundleID, windowID: 71, applicationURL: appURL, document: nil)
+        let opened = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: "browser",
+                                     verification: proof)
+        XCTAssertEqual(opened.observed, ["via": "workspace", "open_pid": "527", "open": "com.google.Chrome",
+                                         "open_window_id": "71", "open_verified": "app"])
         XCTAssertEqual(opened.postState?.appActivated, "com.google.Chrome")
         XCTAssertEqual(opened.postState?.focusChanged, true)
         XCTAssertNil(opened.postState?.windowOpened)
         for prior in ["browser", nil] {
-            let same = browser.outcome(currentPID: 527, activate: true, previous: prior, foreground: "browser")
+            let same = browser.outcome(currentPID: 527, activate: true, previous: prior, foreground: "browser",
+                                       verification: proof)
             XCTAssertEqual(same.postState?.appActivated, "com.google.Chrome")
             XCTAssertNil(same.postState?.focusChanged)
             XCTAssertNil(same.postState?.windowOpened)
         }
         // Another instance with the same bundle name is not this callback's process.
         for foreground in ["second browser", "other", nil] {
-            let other = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: foreground)
+            let other = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: foreground,
+                                        verification: proof)
             XCTAssertFalse(other.ok)
             XCTAssertEqual(other.status, .error)
             XCTAssertEqual(other.code, .effectUnknown)
@@ -867,11 +874,12 @@ final class HyperHarnessTests: XCTestCase {
             XCTAssertTrue(other.observed.isEmpty)
         }
         for foreground in ["browser", "other", nil] {
-            let background = browser.outcome(currentPID: 527, activate: false, previous: "other", foreground: foreground)
-            XCTAssertTrue(background.ok)
-            XCTAssertEqual(background.observed, opened.observed)
+            let background = browser.outcome(currentPID: 527, activate: false, previous: "other", foreground: foreground,
+                                             verification: proof)
+            XCTAssertEqual(background.code, .effectUnknown)
+            XCTAssertTrue(background.observed.isEmpty)
             XCTAssertNil(background.postState)
-            XCTAssertTrue(background.changesBatchSurface(verb: "open"))
+            XCTAssertFalse(background.changesBatchSurface(verb: "open"))
         }
         XCTAssertFalse(CommandExecutionOutcome(ok: true).changesBatchSurface(verb: "press"))
     }
@@ -879,7 +887,8 @@ final class HyperHarnessTests: XCTestCase {
     func testWorkspaceOpenDoesNotSubstituteTheRequestedNameOrReuseADeadPID() {
         let unnamed = WorkspaceOpenReceipt(application: 3, pid: 71, bundleID: nil)
         let result = unnamed.outcome(currentPID: 71, activate: true, previous: 3, foreground: 3)
-        XCTAssertEqual(result.observed, ["via": "workspace", "open_pid": "71"])
+        XCTAssertEqual(result.code, .effectUnknown)
+        XCTAssertTrue(result.observed.isEmpty)
         XCTAssertNil(result.postState)
         for pid: pid_t? in [nil, 0, 72] {
             let stale = unnamed.outcome(currentPID: pid, activate: true, previous: nil, foreground: 3)
@@ -901,12 +910,17 @@ final class HyperHarnessTests: XCTestCase {
                                     inputCapturePID: 41, cmds: [ComputerCommand(line: "open", verb: "open", args: [.string(name)])])
         }
         let app = WorkspaceOpenReceipt(application: 2, pid: 74, bundleID: "com.apple.calculator")
-        let launch = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 2)
+        let appURL = URL(fileURLWithPath: "/fixture/Calculator.app")
+        let proof = WorkspaceOpenVerification(target: .app(appURL), expectedBundle: app.bundleID, pid: app.pid,
+            bundleID: app.bundleID, windowID: 91, applicationURL: appURL, document: nil)
+        let launch = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 2, verification: proof)
         let target = try XCTUnwrap(WorkspaceOpenTarget(payload: payload(), outcome: launch))
         XCTAssertEqual(target.pid, 74)
-        XCTAssertTrue(target.accepts(74))
-        XCTAssertFalse(target.accepts(41))
-        XCTAssertFalse(target.accepts(nil))
+        XCTAssertTrue(target.accepts(74, windowID: 91))
+        XCTAssertFalse(target.accepts(74, windowID: 92))
+        XCTAssertFalse(target.accepts(74, windowID: nil))
+        XCTAssertFalse(target.accepts(41, windowID: 91))
+        XCTAssertFalse(target.accepts(nil, windowID: nil))
         let waiter = try XCTUnwrap(target.waiter(baseline: baseline, generation: 1))
         let time = launch.completedMonotonicMs
         waiter.observe(.init(pid: 41, kind: .windowCreated, timestampMs: time + 1))
@@ -914,13 +928,13 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertNil(waiter.enrich(launch.postState, decision: .pending).windowOpened)
         waiter.observe(.init(pid: 74, kind: .windowCreated, timestampMs: time + 2))
         XCTAssertEqual(waiter.enrich(launch.postState, decision: .pending).windowOpened, true)
-        let inactive = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 1)
+        let inactive = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 1, verification: proof)
         XCTAssertNil(WorkspaceOpenTarget(payload: payload(), outcome: inactive))
         XCTAssertNil(WorkspaceOpenTarget(payload: payload(.dryRun), outcome: launch))
         let url = WorkspaceOpenReceipt(application: 3, pid: 88, bundleID: "com.apple.Safari")
         let browser = url.outcome(currentPID: 88, activate: false, previous: nil, foreground: nil)
         let urlRequest = payload(.background, "https://example.com")
-        XCTAssertEqual(WorkspaceOpenTarget(payload: urlRequest, outcome: browser)?.pid, 88)
+        XCTAssertNil(WorkspaceOpenTarget(payload: urlRequest, outcome: browser))
         XCTAssertNil(browser.postState)
     }
 

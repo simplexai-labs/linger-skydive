@@ -3380,20 +3380,25 @@ export class LiveFrameStore implements LiveFrameSource {
     return this.waitFresh(afterTs, timeoutMs);
   }
 
-  async capture(): Promise<LiveFrame | undefined> {
+  async capture(signal?: AbortSignal): Promise<LiveFrame | undefined> {
+    if (signal?.aborted) return undefined;
     if (this.#captureFrame) {
       return this.#captureFrame();
     }
     if (this.#requestCompanionCapture) {
       const { promise, cancel } = this.#waitNextArrival(this.#captureTimeoutMs);
-      const requested = await this.#requestCompanionCapture();
-      if (requested === false) {
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        const requested = await this.#requestCompanionCapture();
+        if (signal?.aborted) return undefined;
+        if (requested !== false) {
+          const fresh = await promise;
+          if (signal?.aborted) return undefined;
+          if (fresh.frame) return fresh.frame;
+        }
+      } finally {
+        signal?.removeEventListener("abort", cancel);
         cancel();
-        if (this.#latestFrame) return this.#latestFrame;
-      } else {
-        const fresh = await promise;
-        const resolved = fresh.frame ?? this.#latestFrame;
-        if (resolved) return resolved;
       }
     }
     if (this.#latestFrame) {
@@ -3401,6 +3406,7 @@ export class LiveFrameStore implements LiveFrameSource {
     }
     if (this.#fallbackCaptureFrame) {
       const local = await this.#fallbackCaptureFrame().catch(() => undefined);
+      if (signal?.aborted) return undefined;
       if (local) {
         this.#latestFrame = local;
         this.#notifyFreshWaiters(local);

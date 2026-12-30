@@ -5,6 +5,7 @@
 //! - Native Win32 `EDIT` control with full Windows & third-party IME composition tracking, `Enter` to send, `Esc` to hide
 //! - Interactive `[Drive / Guide]` mode toggle pill, `[Mic]` live voice toggle, `[Send / Stop]` action button, and live status/caption bar
 use crate::capsule_state::{CapsuleModel, CapsuleOps, HitZone, PaintModel, RectI32, UiLayout};
+use crate::hooks::CapsuleKeys;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -81,6 +82,7 @@ pub enum CapsuleCmd {
 type OutEvent = (&'static str, Value);
 
 struct CapsuleWindowState {
+    keys: CapsuleKeys,
     hwnd: HWND,
     edit_hwnd: HWND,
     orig_edit_proc: WNDPROC,
@@ -108,7 +110,7 @@ pub struct CapsuleUi {
 }
 
 impl CapsuleUi {
-    pub fn new() -> Self {
+    pub fn new(keys: CapsuleKeys) -> Self {
         let (cmd_tx, cmd_rx) = sync_channel::<CapsuleCmd>(64);
         let (out_tx, out_rx) = sync_channel::<OutEvent>(64);
         let (ready_tx, ready_rx) = sync_channel::<()>(1);
@@ -121,7 +123,9 @@ impl CapsuleUi {
         let worker = thread::Builder::new()
             .name("capsule-ui".into())
             .spawn(move || unsafe {
-                run_capsule_thread(cmd_rx, out_tx, hwnd_slot, excl_slot, stop_flag, ready_tx);
+                run_capsule_thread(
+                    cmd_rx, out_tx, hwnd_slot, excl_slot, stop_flag, ready_tx, keys,
+                );
             })
             .ok();
         if worker.is_some() {
@@ -280,6 +284,9 @@ struct PaintSnapshot {
 }
 
 fn translate_model_ops(st: &mut CapsuleWindowState, ops: CapsuleOps) -> PendingWin32Ops {
+    if let Some(submitted) = ops.escape {
+        st.keys.escape(submitted);
+    }
     for ev in ops.out_events {
         let _ = st.out_tx.try_send(ev);
     }
@@ -367,6 +374,18 @@ unsafe fn execute_win32_ops(ops: PendingWin32Ops) {
     }
 }
 
+unsafe fn escape_capsule() {
+    let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .map(|st| {
+                let ops = st.model.escape();
+                translate_model_ops(st, ops)
+            })
+            .unwrap_or_default()
+    });
+    execute_win32_ops(ops);
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -378,6 +397,7 @@ unsafe extern "system" fn edit_subclass_proc(
             CAPSULE_STATE.with_borrow_mut(|slot| {
                 if let Some(st) = slot.as_mut() {
                     st.model.ime_composing = true;
+                    st.keys.composing(true);
                 }
             });
         }
@@ -385,6 +405,7 @@ unsafe extern "system" fn edit_subclass_proc(
             CAPSULE_STATE.with_borrow_mut(|slot| {
                 if let Some(st) = slot.as_mut() {
                     st.model.ime_composing = false;
+                    st.keys.composing(false);
                 }
             });
         }
@@ -407,15 +428,9 @@ unsafe extern "system" fn edit_subclass_proc(
                     return LRESULT(0);
                 }
                 if vk == VK_ESCAPE.0 {
-                    let ops = CAPSULE_STATE.with_borrow_mut(|slot| {
-                        slot.as_mut()
-                            .map(|st| {
-                                let m_ops = st.model.hide();
-                                translate_model_ops(st, m_ops)
-                            })
-                            .unwrap_or_default()
-                    });
-                    execute_win32_ops(ops);
+                    if lparam.0 & (1 << 30) == 0 {
+                        escape_capsule();
+                    }
                     return LRESULT(0);
                 }
             }
@@ -666,6 +681,10 @@ unsafe extern "system" fn capsule_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 && lparam.0 & (1 << 30) == 0 => {
+            escape_capsule();
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -886,6 +905,7 @@ unsafe fn run_capsule_thread(
     excl_slot: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     ready_tx: SyncSender<()>,
+    keys: CapsuleKeys,
 ) {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let class_name = w!("LingerSkydiveCapsuleWnd");
@@ -1001,6 +1021,7 @@ unsafe fn run_capsule_thread(
     }
 
     CAPSULE_STATE.set(Some(CapsuleWindowState {
+        keys,
         hwnd,
         edit_hwnd,
         orig_edit_proc,
@@ -1098,7 +1119,7 @@ mod tests {
 
     #[test]
     fn capsule_ui_survives_reentrant_win32_show_focus_paint_click_enter_and_escape() {
-        let ui = CapsuleUi::new();
+        let ui = CapsuleUi::new(CapsuleKeys::default());
         let raw_hwnd = ui.hwnd();
         assert_ne!(raw_hwnd, 0, "CapsuleUi should create a real Win32 HWND");
         let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
@@ -1244,7 +1265,7 @@ mod tests {
 
     #[test]
     fn capsule_ui_drop_completes_promptly_even_when_command_channel_is_saturated() {
-        let ui = CapsuleUi::new();
+        let ui = CapsuleUi::new(CapsuleKeys::default());
         assert_ne!(ui.hwnd(), 0);
         // Saturate all 64 slots of cmd_tx before immediately dropping.
         for i in 0..80 {

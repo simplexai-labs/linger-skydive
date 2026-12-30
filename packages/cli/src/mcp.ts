@@ -280,6 +280,17 @@ export class SkydiveMcpSession {
     readonly content: ReadonlyArray<Record<string, unknown>>;
     readonly isError?: boolean;
   }> {
+    const unavailable = this.#host.executionBlockedReason;
+    if (unavailable)
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, error: unavailable }),
+          },
+        ],
+      };
     switch (name) {
       case "computer_screenshot": {
         let roi: readonly [number, number, number, number] | undefined;
@@ -465,6 +476,7 @@ export class SkydiveMcpSession {
       }
 
       case "computer_delegate": {
+        const execution = this.#host.executionSignal;
         if (!this.#allowShellDelegate) {
           return {
             isError: true,
@@ -495,8 +507,24 @@ export class SkydiveMcpSession {
         const execRes = await this.#shellRunner(script, {
           ...(this.#shellCwd ? { cwd: this.#shellCwd } : {}),
           timeoutMs,
-          signal: AbortSignal.timeout(timeoutMs + 500),
+          signal: AbortSignal.any([
+            execution,
+            AbortSignal.timeout(timeoutMs + 500),
+          ]),
         });
+        if (execution.aborted)
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  error: this.#host.executionBlockedReason ?? "user_stop",
+                }),
+              },
+            ],
+          };
         return {
           ...(execRes.ok ? {} : { isError: true }),
           content: [
@@ -648,6 +676,29 @@ export function attachMcpStdioStream(
   };
 }
 
+async function stopOwnedCompanion(child: ChildProcess): Promise<void> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null)
+    return;
+  await new Promise<void>((resolveExit, reject) => {
+    const finish = (error?: Error): void => {
+      clearTimeout(timer);
+      child.off("exit", onExit);
+      child.off("error", finish);
+      if (error) reject(error);
+      else resolveExit();
+    };
+    const onExit = (): void => finish();
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }, 500);
+    child.once("exit", onExit);
+    child.once("error", finish);
+    child.kill("SIGTERM");
+  });
+}
+
 export async function runMcpServer(
   argv: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -720,17 +771,36 @@ export async function runMcpServer(
     process.stdout,
   );
 
-  await new Promise<void>((resolveDone) => {
-    const shutdown = (): void => {
+  await new Promise<void>((resolveDone, reject) => {
+    let stopping = false;
+    const shutdown = (error?: Error): void => {
+      if (stopping) return;
+      stopping = true;
       streamBinding.close();
-      if (macChild && macChild.exitCode === null) {
-        macChild.kill("SIGTERM");
-      }
-      void host.stop().finally(() => resolveDone());
+      process.stdin.pause();
+      const stop = async () => {
+        try {
+          await host.stop();
+        } finally {
+          if (macChild) await stopOwnedCompanion(macChild);
+        }
+        if (error) throw error;
+      };
+      void stop()
+        .finally(() => {
+          process.stdin.off("end", shutdown);
+          process.stdin.off("close", shutdown);
+          process.off("SIGINT", onSignal);
+          process.off("SIGTERM", onSignal);
+          macChild?.off("error", shutdown);
+        })
+        .then(resolveDone, reject);
     };
+    const onSignal = (): void => shutdown();
     process.stdin.once("end", shutdown);
     process.stdin.once("close", shutdown);
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    macChild?.on("error", shutdown);
   });
 }

@@ -87,7 +87,7 @@ export interface SkydiveHostProvisionSpeech {
 export const DEFAULT_IDLE_CAPTURE_HIBERNATE_MS = 15_000;
 
 export interface SkydiveHostProvisionPreferences {
-  readonly mode: "drive" | "guide" | "dry-run";
+  readonly mode: SkydiveMode;
   readonly launcherShortcut: string;
   readonly pointerSpeedMode?: SkydivePointerSpeedMode;
   readonly customInstructions?: string;
@@ -115,6 +115,7 @@ export interface SkydiveHostProvisionPayload {
 }
 
 export interface HostIpcStatusSnapshot {
+  readonly inputCleanup?: "pending" | "unverified";
   readonly hostIpcProtocolVersion: typeof HOST_IPC_PROTOCOL_VERSION;
   readonly hostIpcFeatures: readonly HostIpcFeature[];
   readonly state: string;
@@ -320,6 +321,7 @@ export function parseHostProvisionPayload(
   const rawPrefs = isRecord(raw.preferences) ? raw.preferences : {};
   const mode =
     rawPrefs.mode === "drive" ||
+    rawPrefs.mode === "background" ||
     rawPrefs.mode === "guide" ||
     rawPrefs.mode === "dry-run"
       ? rawPrefs.mode
@@ -599,6 +601,7 @@ export function buildHostIpcStatusSnapshot(
     state: status.state,
     buddyState: engine.getBuddyState(),
     enabled: status.enabled,
+    ...(status.inputCleanup ? { inputCleanup: status.inputCleanup } : {}),
     companionConnected: status.companionConnected,
     mode: settings.mode,
     launcherShortcut: settings.launcherShortcut,
@@ -657,6 +660,9 @@ export interface StartHostIpcOptions {
 //    sync requests (including `host.client_hello`) that preserve strict FIFO
 //    ordering relative to each other while never blocking behind `session.run_turn`.
 const EMERGENCY_OOB_HOST_IPC_METHODS = new Set<string>([
+  "host.set_enabled",
+  "host.get_status",
+  "session.inject_background_note",
   "session.stop",
   "host.shutdown",
   "confirm.respond",
@@ -703,6 +709,7 @@ export async function startHostIpcServer(
     options.delegationAckTimeoutMs ?? 15_000,
   );
   let cachedLeaseExpiresAtMs = 0;
+  let cachedLeaseExecution: AbortSignal | undefined;
 
   const pendingDelegations = new Map<
     string,
@@ -795,78 +802,90 @@ export async function startHostIpcServer(
   engine.on("globalBrake", onGlobalBrake);
 
   if (enableHybridHostBridge) {
-    engine.setBeforePhysicalInputHook(async ({ summary, signal }) => {
-      if (signal.aborted) return { allowed: false, reason: "aborted" };
-      if (!active || active.destroyed) return { allowed: true };
-      if (!activeClientFeatures.has("foreground_lease_barrier_v1")) {
-        return { allowed: true };
-      }
-      const bg = engine.getBackgroundState();
-      if (bg.activeCount <= 0) return { allowed: true };
-      if (Date.now() < cachedLeaseExpiresAtMs - 1_000) {
-        return { allowed: true };
-      }
+    engine.setBeforePhysicalInputHook(
+      async ({ summary, signal: actionSignal }) => {
+        const execution = engine.executionSignal;
+        const signal = AbortSignal.any([actionSignal, execution]);
+        if (signal.aborted) return { allowed: false, reason: "aborted" };
+        if (!active || active.destroyed) return { allowed: true };
+        if (!activeClientFeatures.has("foreground_lease_barrier_v1")) {
+          return { allowed: true };
+        }
+        const bg = engine.getBackgroundState();
+        if (bg.activeCount <= 0) return { allowed: true };
+        if (
+          execution === cachedLeaseExecution &&
+          Date.now() < cachedLeaseExpiresAtMs - 1_000
+        ) {
+          return { allowed: true };
+        }
 
-      const requestId = `lease_${randomUUID()}`;
-      const leaseReq: HostForegroundLeaseRequestEvent = {
-        requestId,
-        mode: "drive",
-        reason: summary,
-        timestampMs: Date.now(),
-      };
-      const res = await new Promise<HostForegroundLeaseResolution>(
-        (resolve) => {
-          let settled = false;
-          const finish = (outcome: HostForegroundLeaseResolution): void => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            signal.removeEventListener("abort", onAbort);
-            pendingLeaseRequests.delete(requestId);
-            resolve(outcome);
-          };
-          const onAbort = (): void => {
-            finish({ requestId, granted: false, error: "aborted" });
-          };
-          const timer = setTimeout(() => {
-            finish({
-              requestId,
-              granted: false,
-              error: "lease_barrier_timeout",
-            });
-          }, leaseBarrierTimeoutMs);
-          timer.unref?.();
-          signal.addEventListener("abort", onAbort, { once: true });
-          pendingLeaseRequests.set(requestId, { resolve: finish, timer });
-          if (
-            !sendLine(active, {
-              event: "event.request_foreground_lease",
-              data: leaseReq,
-            })
-          ) {
-            finish({ requestId, granted: false, error: "ipc_send_failed" });
-          }
-        },
-      );
-      if (res.granted) {
-        const now = Date.now();
-        const capped = Math.min(
-          now + MAX_CACHED_LEASE_TTL_MS,
-          Math.max(now, res.expiresAtMs ?? now + 10_000),
+        const requestId = `lease_${randomUUID()}`;
+        const leaseReq: HostForegroundLeaseRequestEvent = {
+          requestId,
+          mode: "drive",
+          reason: summary,
+          timestampMs: Date.now(),
+        };
+        const res = await new Promise<HostForegroundLeaseResolution>(
+          (resolve) => {
+            let settled = false;
+            const finish = (outcome: HostForegroundLeaseResolution): void => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              signal.removeEventListener("abort", onAbort);
+              pendingLeaseRequests.delete(requestId);
+              resolve(outcome);
+            };
+            const onAbort = (): void => {
+              finish({ requestId, granted: false, error: "aborted" });
+            };
+            const timer = setTimeout(() => {
+              finish({
+                requestId,
+                granted: false,
+                error: "lease_barrier_timeout",
+              });
+            }, leaseBarrierTimeoutMs);
+            timer.unref?.();
+            signal.addEventListener("abort", onAbort, { once: true });
+            pendingLeaseRequests.set(requestId, { resolve: finish, timer });
+            if (
+              !sendLine(active, {
+                event: "event.request_foreground_lease",
+                data: leaseReq,
+              })
+            ) {
+              finish({ requestId, granted: false, error: "ipc_send_failed" });
+            }
+          },
         );
-        cachedLeaseExpiresAtMs = Math.max(cachedLeaseExpiresAtMs, capped);
-        return { allowed: true };
-      }
-      if (res.error === "lease_barrier_timeout") {
-        // Bounded Fail-Safe on timeout so a hung host never bricks foreground input.
-        return { allowed: true };
-      }
-      cachedLeaseExpiresAtMs = 0;
-      return {
-        allowed: false,
-        reason: res.error ?? "foreground_lease_denied",
-      };
-    });
+        if (signal.aborted) return { allowed: false, reason: "aborted" };
+        if (res.granted) {
+          const now = Date.now();
+          const capped = Math.min(
+            now + MAX_CACHED_LEASE_TTL_MS,
+            Math.max(now, res.expiresAtMs ?? now + 10_000),
+          );
+          cachedLeaseExpiresAtMs =
+            cachedLeaseExecution === execution
+              ? Math.max(cachedLeaseExpiresAtMs, capped)
+              : capped;
+          cachedLeaseExecution = execution;
+          return { allowed: true };
+        }
+        if (res.error === "lease_barrier_timeout") {
+          // Bounded Fail-Safe on timeout so a hung host never bricks foreground input.
+          return { allowed: true };
+        }
+        cachedLeaseExpiresAtMs = 0;
+        return {
+          allowed: false,
+          reason: res.error ?? "foreground_lease_denied",
+        };
+      },
+    );
 
     engine.setBackgroundDelegationBridge(
       async (
@@ -900,9 +919,26 @@ export async function startHostIpcServer(
             : delegationAckTimeoutMs;
         return await new Promise<HostDelegateBackgroundResolution>(
           (resolve) => {
-            const timer = setTimeout(() => {
+            const signal = engine.executionSignal;
+            const finish = (
+              outcome: HostDelegateBackgroundResolution,
+            ): void => {
+              signal.removeEventListener("abort", onAbort);
+              clearTimeout(timer);
               pendingDelegations.delete(event.requestId);
-              resolve({
+              resolve(outcome);
+            };
+            const onAbort = (): void =>
+              finish({
+                requestId: event.requestId,
+                ok: false,
+                accepted: false,
+                handoffId: event.packet.handoffId,
+                rejectionCode: "CANCELLED",
+                error: "Stopped waiting for background delegation",
+              });
+            const timer = setTimeout(() => {
+              finish({
                 requestId: event.requestId,
                 ok: false,
                 accepted: false,
@@ -912,16 +948,15 @@ export async function startHostIpcServer(
               });
             }, timeoutMs);
             timer.unref?.();
-            pendingDelegations.set(event.requestId, { resolve, timer });
+            signal.addEventListener("abort", onAbort, { once: true });
+            pendingDelegations.set(event.requestId, { resolve: finish, timer });
             if (
               !sendLine(active, {
                 event: "event.delegate_background_task",
                 data: event,
               })
             ) {
-              clearTimeout(timer);
-              pendingDelegations.delete(event.requestId);
-              resolve({
+              finish({
                 requestId: event.requestId,
                 ok: false,
                 accepted: false,
@@ -1005,6 +1040,7 @@ export async function startHostIpcServer(
         }
         case "host.set_enabled": {
           const enabled = params.enabled === true;
+          if (!enabled) cachedLeaseExpiresAtMs = 0;
           engine.setEnabled(enabled);
           sendLine(sock, {
             id,
@@ -1028,6 +1064,14 @@ export async function startHostIpcServer(
           return;
         }
         case "session.inject_background_note": {
+          if (engine.executionBlockedReason) {
+            sendLine(sock, {
+              id,
+              ok: false,
+              error: engine.executionBlockedReason,
+            });
+            return;
+          }
           const note = parseHostBackgroundNotePayload(params);
           const outcome = engine.injectBackgroundNote(note);
           sendLine(sock, { id, ok: true, result: outcome });
@@ -1089,14 +1133,7 @@ export async function startHostIpcServer(
                 )
               : now + 10_000
             : undefined;
-          if (granted && expiresAtMs !== undefined) {
-            cachedLeaseExpiresAtMs = Math.max(
-              cachedLeaseExpiresAtMs,
-              expiresAtMs,
-            );
-          } else {
-            cachedLeaseExpiresAtMs = 0;
-          }
+          // Cache only in the waiting hook, after its cancellation check.
           clearTimeout(waiter.timer);
           pendingLeaseRequests.delete(requestId);
           const holderId = sanitizeSingleLine(params.holderId, 128);
@@ -1290,6 +1327,8 @@ export async function startHostIpcServer(
           return;
         }
         case "host.shutdown": {
+          // Retire synchronously. The actual transport shutdown runs after the reply.
+          engine.stopSession("shutdown", { emitGlobalBrake: false });
           sendLine(sock, {
             id,
             ok: true,
@@ -1337,12 +1376,86 @@ export async function startHostIpcServer(
     let controlBusy = 0;
     let turnChain: Promise<void> = Promise.resolve();
     let inFlightDelegations = 0;
+    // Bind work at receipt, not when the previous turn/control operation settles.
+    // Only queued work owns this listener. Once started, the host owns cancellation
+    // and sends its normal result, including receipts for any effects already sent.
+    const prepare = (req: Record<string, unknown>): (() => Promise<void>) => {
+      const invoke = () => handleParsedRequest(socket, req);
+      if (
+        req.method !== "session.run_turn" &&
+        req.method !== "timeline.recall" &&
+        req.method !== "permissions.request" &&
+        req.method !== "session.accept_handoff" &&
+        req.method !== "session.open_launcher"
+      )
+        return invoke;
+      const signal = engine.executionSignal;
+      const blocked = engine.executionBlockedReason;
+      if (
+        blocked &&
+        !(
+          blocked === "input_cleanup_pending" &&
+          req.method === "session.run_turn"
+        )
+      ) {
+        const id =
+          typeof req.id === "string" || typeof req.id === "number"
+            ? req.id
+            : null;
+        sendLine(
+          socket,
+          req.method === "session.run_turn"
+            ? {
+                id,
+                ok: true,
+                result: {
+                  ok: false,
+                  status: "paused",
+                  errorCode: blocked,
+                  error: blocked,
+                  recordCount: 0,
+                },
+              }
+            : { id, ok: false, error: blocked },
+        );
+        return async () => {};
+      }
+      const cancel = (): void => {
+        if (active !== socket) return;
+        const id =
+          typeof req.id === "string" || typeof req.id === "number"
+            ? req.id
+            : null;
+        const reason = signal.reason === "shutdown" ? "shutdown" : "user_stop";
+        sendLine(
+          socket,
+          req.method === "session.run_turn"
+            ? {
+                id,
+                ok: true,
+                result: {
+                  ok: false,
+                  status: "cancelled",
+                  cancelledReason: reason,
+                  recordCount: 0,
+                },
+              }
+            : { id, ok: false, error: reason },
+        );
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      return async () => {
+        signal.removeEventListener("abort", cancel);
+        if (!signal.aborted) await invoke();
+      };
+    };
     const enqueueControl = (req: Record<string, unknown>): void => {
+      const invoke = prepare(req);
       if (controlBusy === 0) {
         controlBusy += 1;
         let done: Promise<void>;
         try {
-          done = handleParsedRequest(socket, req);
+          done = invoke();
         } catch {
           controlBusy -= 1;
           return;
@@ -1355,7 +1468,7 @@ export async function startHostIpcServer(
       } else {
         controlBusy += 1;
         controlChain = controlChain
-          .then(() => handleParsedRequest(socket, req))
+          .then(invoke)
           .catch(() => undefined)
           .finally(() => {
             controlBusy -= 1;
@@ -1428,7 +1541,7 @@ export async function startHostIpcServer(
             }
           } else if (LONG_TURN_HOST_IPC_METHODS.has(methodName)) {
             turnChain = turnChain
-              .then(() => handleParsedRequest(socket, captured))
+              .then(prepare(captured))
               .catch(() => undefined);
           } else {
             enqueueControl(captured);
