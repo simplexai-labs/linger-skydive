@@ -131,6 +131,10 @@ export class ObservationStore {
     );
   }
 
+  resetTask(): void {
+    this.#pinnedRefs.length = 0;
+  }
+
   hasCapture(
     seq: number,
     minimumGen: number,

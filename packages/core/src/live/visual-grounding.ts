@@ -779,9 +779,66 @@ export function refineStaticClickPoint(
 
   // Only nudge inward when enclosed on BOTH axes (proving the point lies inside a bounded
   // control rather than inside an open inter-button gap or outside a wide control border).
+  const sampleAt = (x: number, y: number): number | undefined => {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix < 0 || ix >= img.width || iy < 0 || iy >= img.height) {
+      return undefined;
+    }
+    return lumaAt(img, ix, iy);
+  };
+
+  const looksLikeInterControlGap = (
+    axisName: "x" | "y",
+    axis: AxisProfileAnalysis,
+    orthoAxis: AxisProfileAnalysis,
+  ): boolean => {
+    if (
+      axis.negEdgeDist === undefined ||
+      axis.posEdgeDist === undefined ||
+      orthoAxis.negEdgeDist === undefined ||
+      orthoAxis.posEdgeDist === undefined
+    ) {
+      return false;
+    }
+    const centerLum = sampleAt(cx, cy);
+    if (centerLum === undefined) return false;
+    const flankNeg =
+      axisName === "x"
+        ? sampleAt(cx - axis.negEdgeDist - 3, cy)
+        : sampleAt(cx, cy - axis.negEdgeDist - 3);
+    const flankPos =
+      axisName === "x"
+        ? sampleAt(cx + axis.posEdgeDist + 3, cy)
+        : sampleAt(cx, cy + axis.posEdgeDist + 3);
+    if (flankNeg === undefined || flankPos === undefined) return false;
+    // In a gap between two filled controls, both flanks diverge from the gap luminance
+    // while the outer background past the orthogonal span matches the gap luminance.
+    if (
+      Math.abs(flankNeg - centerLum) < 10 ||
+      Math.abs(flankPos - centerLum) < 10
+    ) {
+      return false;
+    }
+    const orthoNeg =
+      axisName === "x"
+        ? sampleAt(cx, cy - orthoAxis.negEdgeDist - 3)
+        : sampleAt(cx - orthoAxis.negEdgeDist - 3, cy);
+    const orthoPos =
+      axisName === "x"
+        ? sampleAt(cx, cy + orthoAxis.posEdgeDist + 3)
+        : sampleAt(cx + orthoAxis.posEdgeDist + 3, cy);
+    const matchesOuterNeg =
+      orthoNeg !== undefined && Math.abs(orthoNeg - centerLum) < 10;
+    const matchesOuterPos =
+      orthoPos !== undefined && Math.abs(orthoPos - centerLum) < 10;
+    return matchesOuterNeg || matchesOuterPos;
+  };
+
   const computeNudge = (
     axisName: "x" | "y",
     axis: AxisProfileAnalysis,
+    orthoAxis: AxisProfileAnalysis,
     axisRadius: number,
     orthoAvail: number,
     orthoEnclosed: boolean,
@@ -792,6 +849,9 @@ export function refineStaticClickPoint(
       if (span < 12 || span > axisRadius * 2 - 2) return 0;
       const minEdge = Math.min(axis.negEdgeDist, axis.posEdgeDist);
       if (minEdge > 4) return 0;
+      if (looksLikeInterControlGap(axisName, axis, orthoAxis)) {
+        return 0;
+      }
       const nearSignedOffset =
         axis.negEdgeDist <= axis.posEdgeDist
           ? -axis.negEdgeDist
@@ -815,8 +875,8 @@ export function refineStaticClickPoint(
     return 0;
   };
 
-  const nudgeX = computeNudge("x", xAxis, radiusX, availY, yEnclosed);
-  const nudgeY = computeNudge("y", yAxis, radiusY, availX, xEnclosed);
+  const nudgeX = computeNudge("x", xAxis, yAxis, radiusX, availY, yEnclosed);
+  const nudgeY = computeNudge("y", yAxis, xAxis, radiusY, availX, xEnclosed);
 
   if (nudgeX !== 0 || nudgeY !== 0) {
     const nextX = Math.max(0, Math.min(img.width - 1, point[0] + nudgeX));

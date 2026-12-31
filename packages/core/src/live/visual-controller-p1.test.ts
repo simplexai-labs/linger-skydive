@@ -168,6 +168,12 @@ describe("P1 ObservationStore reference frame pinning", () => {
     expect(store.contains(f0)).toBe(true);
     expect(store.pinnedReference(1)).toBe(f0);
 
+    // Task boundary reset unpins old planning reference without clearing active frames.
+    store.resetTask();
+    expect(store.pinnedReference(1)).toBeUndefined();
+    store.pinReference(store.latest());
+    expect(store.pinnedReference(22)).toBe(store.latest());
+
     // Scope change (new bundle) clears pinned references immediately.
     const nextBundleMeta: MediaFrameMetaData = {
       ...makeMeta(23),
@@ -176,7 +182,7 @@ describe("P1 ObservationStore reference frame pinning", () => {
     };
     store.record(makeFrame(23, new Uint8Array([0xff, 0xd8, 23, 2])), nextBundleMeta);
     expect(store.contains(f0)).toBe(false);
-    expect(store.pinnedReference(1)).toBeUndefined();
+    expect(store.pinnedReference(22)).toBeUndefined();
   });
 });
 
@@ -512,7 +518,8 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
     expect(outsideLeft.verdict).toBe("ok");
     expect(outsideLeft.point).toEqual([98, 107]);
 
-    // 3) Click 2px inside a 20px gap between two 34px-tall buttons -> must NOT push into gap center.
+    // 3) Click 2px inside a 20px gap between two 34px-tall buttons (with or without a
+    // vertically bounded toolbar bar) -> must NOT nudge into the empty gap center.
     const wideGapButtons = encodeGrayCanvas(320, 240, (setPx) => {
       drawRect(setPx, 50, 90, 40, 34, 180);
       drawRect(setPx, 110, 90, 40, 34, 180);
@@ -520,6 +527,18 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
     const insideWideGap = refineStaticClickPoint(wideGapButtons, [92, 107]);
     expect(insideWideGap.verdict).toBe("ok");
     expect(insideWideGap.point).toEqual([92, 107]);
+
+    const toolbarWideGap = encodeGrayCanvas(320, 240, (setPx) => {
+      // Vertically bounded toolbar strip (1px borders at y=84 and y=130) enclosing two filled buttons
+      // with a 20px background-colored gap between x=90 and x=110.
+      drawRect(setPx, 40, 84, 120, 1, 140);
+      drawRect(setPx, 40, 130, 120, 1, 140);
+      drawRect(setPx, 50, 90, 40, 34, 180);
+      drawRect(setPx, 110, 90, 40, 34, 180);
+    });
+    const insideToolbarGap = refineStaticClickPoint(toolbarWideGap, [92, 107]);
+    expect(insideToolbarGap.verdict).toBe("ok");
+    expect(insideToolbarGap.point).toEqual([92, 107]);
 
     // 4) Non-finite coordinates never throw.
     expect(refineStaticClickPoint(thinSlider, [Number.NaN, 107]).verdict).toBe("ok");

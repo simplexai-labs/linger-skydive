@@ -3830,7 +3830,9 @@ export class LiveLoop {
         isLiveGuiCommand(r.command),
       );
       const uncertainType = guiResults.some(isUncertainTyping);
-      const succeededGuiResults = guiResults.filter((r) => r.ok);
+      const succeededGuiResults = guiResults.filter(
+        (r) => r.ok && !r.preempted && !r.notDispatched,
+      );
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
         stepRes.results.some((r) => !r.ok) ||
@@ -4908,8 +4910,11 @@ export class LiveLoop {
         Number.isFinite(heldKeyMs) &&
         heldKeyMs > 600
       ) {
-        const msg =
-          "Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving, or hold_until/trigger_once.";
+        const visualHint =
+          (this.#visualPrimitives?.operations.length ?? 0) > 0
+            ? ", or hold_until/trigger_once"
+            : "";
+        const msg = `Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving${visualHint}.`;
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
@@ -7266,10 +7271,10 @@ export class LiveLoop {
         executedInfos.push({
           raw: effectiveCmd.raw,
           ok: executedOk,
-          ...(res.error !== undefined
-            ? { error: res.error }
-            : !executedOk
-              ? { error: "preempted" }
+          ...(res.preempted || res.notDispatched
+            ? { skipped: res.error ?? "preempted" }
+            : res.error !== undefined
+              ? { error: res.error }
               : {}),
           at: res.finishedAt,
         });
