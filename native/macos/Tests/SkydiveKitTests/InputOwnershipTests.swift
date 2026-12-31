@@ -1002,12 +1002,30 @@ final class InputOwnershipTests: XCTestCase {
         XCTAssertEqual(sumY, -255)
     }
 
-    func testForegroundTypeSkipsAXInsertForWebRichTextAreasOnly() {
+    func testForegroundTypeSkipsAXInsertForWebEditorsOnly() {
         XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextArea", webEditor: true))
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextField", webEditor: true))
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXSearchField", webEditor: true))
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXComboBox", webEditor: true))
         XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextArea", webEditor: false))
-        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextField", webEditor: true))
-        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXSearchField", webEditor: true))
-        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXComboBox", webEditor: true))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextField", webEditor: false))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXSearchField", webEditor: false))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXComboBox", webEditor: false))
+        XCTAssertTrue(AXSnapshotBuilder.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: true, foregroundBundle: "com.google.Chrome", text: "陈东东"
+        ))
+        XCTAssertTrue(AXSnapshotBuilder.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: true, foregroundBundle: "com.apple.Safari", text: "NBA 赛程"
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: false, foregroundBundle: "com.google.Chrome", text: "陈东东"
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: true, foregroundBundle: nil, text: "陈东东"
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: true, foregroundBundle: "com.google.Chrome", text: "line1\nline2"
+        ))
     }
 
     func testRichTextWebEditorReadbackToleratesEmptyParagraphAndTrailingNewline() {

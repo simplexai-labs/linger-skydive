@@ -4099,9 +4099,10 @@ public final class CommandExecutor: @unchecked Sendable {
                 ) else {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
-                // Feishu drops HID Unicode events and can duplicate physical ASCII.
-                // Send literal UTF-16 (including spaces) to the bound process while
-                // retaining foreground ownership checks before every chunk.
+                // Chromium/Electron/WebKit web controls can drop HID Unicode
+                // events or duplicate physical ASCII. Send literal UTF-16 to
+                // the bound foreground process while verifying ownership and
+                // focus before every chunk.
                 let direct = editor.useProcessUnicode
                 if direct && (editor.verify == nil || !held.isEmpty) {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
@@ -4110,7 +4111,12 @@ public final class CommandExecutor: @unchecked Sendable {
                 let delivery = postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? owner,
                                                generation: generation, groupForIME: !direct && Self.isIMEInputModeActive(),
                                                unicodeOnly: direct, validate: {
-                    if direct { return self.frontmostPIDProvider() == owner && canDeliver() && editor.current() }
+                    if direct {
+                        return !self.inputTap.ownsKeyboard &&
+                            self.frontmostPIDProvider() == owner &&
+                            canDeliver() &&
+                            editor.current()
+                    }
                     return canAct() && (permit == nil || canDeliver()) && editor.current()
                 })
                 if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) {
@@ -4242,9 +4248,10 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, emptyEditorOnly: true, canAct: canDeliver)
                 return backgroundAXOutcome(result, pid: owner, generation: generation) ?? staleInput()
             }
-            // Multi-line web/Electron rich-text editors (ProseMirror/Slate/Lark)
-            // frequently acknowledge kAXValueAttribute writes with .success while
-            // dropping the mutation. Send foreground Unicode key events directly.
+            // Web/Electron editors (rich-text areas, ARIA comboboxes, controlled
+            // web inputs) frequently acknowledge kAXValueAttribute writes with
+            // .success while dropping or reverting the DOM edit. Deliver
+            // foreground Unicode key events to the bound web process instead.
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
                Self.shouldUseAXInsertForForegroundType(
                    role: focus.target.role,
@@ -6377,7 +6384,7 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     static func shouldUseAXInsertForForegroundType(role: String, webEditor: Bool) -> Bool {
-        !(webEditor && role == "AXTextArea")
+        !webEditor
     }
 
     public static func shouldTemporarilySwitchToASCIIInputSource(

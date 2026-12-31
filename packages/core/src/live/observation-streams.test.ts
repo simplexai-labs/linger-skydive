@@ -326,6 +326,110 @@ describe("admitted observations", () => {
       }
     },
   );
+  it.each([
+    ["distinct click", "click 430 97", "completed"],
+    ["address bar hotkey", "hotkey cmd+l", "completed"],
+    ["same click", "click 470 453", "failed"],
+  ] as const)(
+    "scopes uncertain typing guard to the active input target (%s)",
+    async (_label, pivotLine, expectedStatus) => {
+      let now = 1000;
+      const clock = () => now;
+      const frames = new LiveFrameStore({ clock });
+      const observations = new ObservationStore(clock);
+      let seq = 1;
+      const ingest = (extra?: Partial<MediaFrameMetaData>) => {
+        const data = {
+          ...meta(seq),
+          capture_monotonic_ms: seq * 100,
+          ...extra,
+        };
+        seq += 1;
+        const { frame } = frames.ingestCompanionFrame(
+          data,
+          Uint8Array.of(255, 216, seq & 0xff, 255, 217),
+        );
+        observations.record(frame, data);
+        return frame;
+      };
+      ingest();
+      const executed: string[] = [];
+      let typeCalls = 0;
+      let fastTurn = 0;
+      const loop = new LiveLoop({
+        clock,
+        frames,
+        observations,
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => {
+            executed.push(command.raw);
+            now += 100;
+            const startedAt = now;
+            const completedMonotonicMs = seq * 100 - 10;
+            if (command.verb === "type") {
+              typeCalls += 1;
+              if (typeCalls === 1) {
+                ingest();
+                return {
+                  command,
+                  ok: false,
+                  error: "effect_unknown",
+                  startedAt,
+                  finishedAt: now,
+                  completedMonotonicMs,
+                };
+              }
+            }
+            ingest();
+            return {
+              command,
+              ok: true,
+              startedAt,
+              finishedAt: now,
+              completedMonotonicMs,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            fastTurn += 1;
+            if (fastTurn === 1) yield "click 470 453\n";
+            else if (fastTurn === 2) yield 'type "黄文勋"\n';
+            else if (fastTurn === 3) yield `${pivotLine}\n`;
+            else if (fastTurn === 4) yield 'type "黄文勋"\n';
+            else yield 'done "typed"\n';
+          },
+          async completeSlow() {
+            return {
+              content:
+                typeCalls >= 2
+                  ? '{"task_completed":true,"should_continue":false,"next_action_plan":""}'
+                  : '{"task_completed":false,"should_continue":true,"next_action_plan":"switch input field"}',
+              elapsedMs: 1,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const turn = await loop.submitTask("search name");
+        expect(turn.status).toBe(expectedStatus);
+        if (expectedStatus === "completed") {
+          expect(typeCalls).toBe(2);
+          expect(executed).toContain(pivotLine);
+        } else {
+          expect(typeCalls).toBe(1);
+          expect(turn.reason).toBe("type_effect_unknown");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it("can use hints from a scan spanning a later image without treating it as an action table", () => {
     const store = new ObservationStore(() => 1100);
     store.record(frame(1), meta(1));

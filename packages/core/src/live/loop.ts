@@ -325,6 +325,16 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<unknown>;
 }
 
+interface TypingTargetContext {
+  readonly app?: string;
+  readonly clickPoint?: {
+    readonly x: number;
+    readonly y: number;
+    readonly coordSpace: "norm1000" | "pixels";
+    readonly frameWidth?: number;
+  };
+}
+
 interface ActiveRunHandle {
   readonly taskId: string;
   readonly kind: LiveTaskKind;
@@ -332,8 +342,11 @@ interface ActiveRunHandle {
   // One per Slow request, scoped to the speech it has already seen.
   reflection?: AbortController;
   pendingIntent?: Promise<void>;
-  // Only retained during this run. An unknown effect is not a failed write.
+  // Only retained while input focus stays on the same field. An unknown effect
+  // blocks blind retyping into that field, not pivoting to a different target.
   uncertainText?: Set<string>;
+  uncertainTypingTarget?: TypingTargetContext;
+  lastClickTarget?: TypingTargetContext["clickPoint"];
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -545,6 +558,25 @@ function isUncertainTyping(result: LiveActionResult): boolean {
       result.error === "receipt_timeout" ||
       result.error === "command_result_timeout")
   );
+}
+
+function isFocusSwitchingHotkey(cmd: LiveCommand): boolean {
+  if (cmd.verb !== "hotkey" || typeof cmd.args.keys !== "string") return false;
+  const parts = cmd.args.keys
+    .toLowerCase()
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length !== 2) return false;
+  const mod = parts[0];
+  const key = parts[1];
+  const hasPrimaryMod =
+    mod === "cmd" ||
+    mod === "command" ||
+    mod === "meta" ||
+    mod === "ctrl" ||
+    mod === "control";
+  return hasPrimaryMod && ["l", "t", "k", "n", "f"].includes(key ?? "");
 }
 
 function isStaleContextError(error: string | undefined): boolean {
@@ -6742,6 +6774,15 @@ export class LiveLoop {
         }
 
         if (
+          handle.uncertainText &&
+          handle.uncertainTypingTarget?.app !== undefined &&
+          input.executionFrame?.frontmostApp !== undefined &&
+          input.executionFrame.frontmostApp !== handle.uncertainTypingTarget.app
+        ) {
+          handle.uncertainText = undefined;
+          handle.uncertainTypingTarget = undefined;
+        }
+        if (
           cmd.verb === "type" &&
           typeof cmd.args.text === "string" &&
           handle.uncertainText?.has(cmd.args.text)
@@ -7230,6 +7271,47 @@ export class LiveLoop {
               ]
             : rawInferred);
         if (res.ok && aligned) input.onLabelAligned?.();
+        if (res.ok) {
+          const succeededClick = parsePointerClickAction(effectiveCmd);
+          const isFocusClick =
+            succeededClick !== undefined &&
+            succeededClick.verb !== "right_click" &&
+            (succeededClick.button === undefined ||
+              succeededClick.button === "left");
+          if (isFocusClick) {
+            const clickCoordSpace = this.#getCoordinateSpace();
+            const clickFrameWidth = input.executionFrame?.width;
+            const prevClick = handle.uncertainTypingTarget?.clickPoint;
+            if (
+              handle.uncertainText &&
+              prevClick &&
+              prevClick.coordSpace === clickCoordSpace &&
+              Math.hypot(
+                succeededClick.x - prevClick.x,
+                succeededClick.y - prevClick.y,
+              ) > rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth)
+            ) {
+              handle.uncertainText = undefined;
+              handle.uncertainTypingTarget = undefined;
+            }
+            handle.lastClickTarget = {
+              x: succeededClick.x,
+              y: succeededClick.y,
+              coordSpace: clickCoordSpace,
+              ...(clickFrameWidth !== undefined
+                ? { frameWidth: clickFrameWidth }
+                : {}),
+            };
+          } else if (
+            effectiveCmd.verb === "open_app" ||
+            effectiveCmd.verb === "open_url" ||
+            isFocusSwitchingHotkey(effectiveCmd)
+          ) {
+            handle.uncertainText = undefined;
+            handle.uncertainTypingTarget = undefined;
+            handle.lastClickTarget = undefined;
+          }
+        }
         if (res.ok && targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
         }
@@ -7281,6 +7363,14 @@ export class LiveLoop {
           if (isUncertainTyping(res)) {
             if (typeof effectiveCmd.args.text === "string") {
               (handle.uncertainText ??= new Set()).add(effectiveCmd.args.text);
+              handle.uncertainTypingTarget = {
+                ...(input.executionFrame?.frontmostApp !== undefined
+                  ? { app: input.executionFrame.frontmostApp }
+                  : {}),
+                ...(handle.lastClickTarget !== undefined
+                  ? { clickPoint: handle.lastClickTarget }
+                  : {}),
+              };
             }
             // Do not drain queued commands such as Enter on an unverified field.
             stopStepCommands = true;

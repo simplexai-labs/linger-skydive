@@ -2786,6 +2786,15 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return nil
     }
 
+    static func shouldUseProcessUnicodeForForegroundWebEditor(
+        webEditor: Bool,
+        foregroundBundle: String?,
+        text: String
+    ) -> Bool {
+        guard webEditor, foregroundBundle != nil, !text.isEmpty else { return false }
+        return !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" })
+    }
+
     static func needsValueReadback(role: String, webEditor: Bool) -> Bool {
         role == "AXTextField" || role == "AXSearchField" || (webEditor && textRoles.contains(role))
     }
@@ -2831,6 +2840,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             text: text,
             allowRichTextEmptyPlaceholder: allowRichTextNormalization
         ) else { return KeyboardTarget(current: current, verify: nil, requiresReadback: true) }
+        let useProcessUnicode = Self.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: webEditor,
+            foregroundBundle: foregroundBundle,
+            text: text
+        )
         return KeyboardTarget(current: current, verify: {
             Self.awaitValue(
                 expected,
@@ -2838,7 +2852,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 read: read,
                 allowRichTextNormalization: allowRichTextNormalization
             )
-        }, requiresReadback: true)
+        }, requiresReadback: true, useProcessUnicode: useProcessUnicode)
     }
 
     // Feishu exposes the placeholder as a read-only child, not AXPlaceholderValue.
