@@ -36,6 +36,15 @@ jobs:
         with:
           node-version: "22"
       - uses: pnpm/action-setup@v4
+      - name: Configure persistent pnpm store (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          store_dir="${SKYDIVE_PNPM_STORE_DIR:-${pnpm_config_store_dir:-$HOME/Library/pnpm/store}}"
+          mkdir -p "$store_dir"
+          echo "pnpm_config_store_dir=$store_dir" >> "$GITHUB_ENV"
+          echo "Resolved pnpm store: $(pnpm_config_store_dir="$store_dir" pnpm store path)"
       - run: pnpm install --frozen-lockfile
       - name: Determine release version
         id: ver
