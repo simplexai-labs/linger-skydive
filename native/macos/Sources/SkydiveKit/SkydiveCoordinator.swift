@@ -3879,6 +3879,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "state": .string(state.rawValue),
             ])
         case "start":
+            guard stateLock.withLock({ hostMicrophone.inputEnabled }) else {
+                socketClient.sendText(type: "mic.state", data: ["state": .string("off"), "reason": .string("voice_input_disabled")])
+                return
+            }
             guard stateLock.withLock({ isStarted && isVisible }), micAllowed() else {
                 socketClient.sendText(type: "mic.state", data: ["state": .string("unavailable"), "reason": .string("privacy_paused")])
                 return

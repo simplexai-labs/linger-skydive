@@ -1120,6 +1120,20 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
 
   it.each([
     {
+      goal: "Use WASD to dodge obstacles",
+      actions: ["press s", "hold_key s 500"],
+      reviewAt: 3,
+      warnedAt: [],
+      hint: "A tap may barely move",
+    },
+    {
+      goal: "Scroll down a document",
+      actions: ["hold_key down 300", "hold_key down 800"],
+      reviewAt: 3,
+      warnedAt: [],
+      stationary: true,
+    },
+    {
       goal: "Dodge obstacles",
       actions: ["hold_key w 500", "hold_key W 800", "hold_key w 600"],
       reviewAt: 3,
@@ -1177,7 +1191,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
   ])(
     "reviews repeated movement on live frames for $goal",
-    async ({ goal, actions, reviewAt, warnedAt, hint }) => {
+    async ({ goal, actions, reviewAt, warnedAt, hint, stationary }) => {
       const clock = new FakeClock();
       let seq = 1;
       const frames = new SimpleFrameSource(
@@ -1205,7 +1219,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
               const frame = makeRealJpegFrame(
                 seq,
                 clock.advance(100),
-                (seq * 20) % 120,
+                stationary ? 0 : (seq * 20) % 120,
               );
               const ratio = computeFrameLumaDiffRatio(frames.latest(), frame)!;
               frames.setCurrent(frame);

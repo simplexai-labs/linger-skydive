@@ -1861,8 +1861,10 @@ export class LiveSkydiveHost extends EventEmitter {
     ) {
       this.#requestImmediateCompanionFrame("capsule_open");
     }
-    this.#voice.prewarmRealtimeSession();
+    const inputEnabled = this.#voiceInputEnabled?.() !== false;
+    if (inputEnabled) this.#voice.prewarmRealtimeSession();
     const opensWithVoice =
+      inputEnabled &&
       !this.#hostMic &&
       !this.#privacyHoldActive &&
       this.#settings.opensWithVoice &&
@@ -2611,7 +2613,8 @@ export class LiveSkydiveHost extends EventEmitter {
     if (
       ((this.#privacyHoldActive || !this.#launcher.visible) &&
         action === "start") ||
-      (this.#hostMic && (action === "start" || action === "unmute")) ||
+      ((action === "start" || action === "unmute") &&
+        (this.#hostMic || this.#voiceInputEnabled?.() === false)) ||
       !this.#server.isClientConnected ||
       !this.#companionCapabilities.has("mic_control")
     ) {
@@ -7710,6 +7713,14 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           break;
         }
+        // A late listening acknowledgement cannot reopen a disabled input.
+        if (
+          msg.data.state === "listening" &&
+          this.#voiceInputEnabled?.() === false
+        ) {
+          this.controlCompanionMic("stop", false);
+          break;
+        }
         const prevMicState = this.#companionMicState;
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
@@ -7722,6 +7733,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (this.#micSuppressed()) this.#cancelIntent(true);
         const userClosedMic =
+          this.#voiceInputEnabled?.() !== false &&
           prevMicState === "listening" &&
           (msg.data.state === "off" || msg.data.state === "muted") &&
           !this.#privacyHoldActive &&
@@ -9120,6 +9132,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #micSuppressed(): boolean {
     return (
       this.#retiring ||
+      this.#voiceInputEnabled?.() === false ||
       Boolean(this.#hostMic) ||
       this.#companionMicState === "muted" ||
       this.#companionMicState === "paused" ||

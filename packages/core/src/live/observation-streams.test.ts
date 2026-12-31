@@ -103,8 +103,37 @@ describe("admitted observations", () => {
     ac.abort();
     expect(await cancelled).toEqual({ fresh: false });
   });
+  it("refreshes a paused stream after a missed preflight and skips older arrivals", async () => {
+    let requests = 0;
+    const store: LiveFrameStore = new LiveFrameStore({
+      clock: () => 1000,
+      requestPreflightCapture: () => {
+        if (++requests !== 2) return;
+        for (const seq of [2, 3]) {
+          store.ingestCompanionFrame(
+            { ...meta(seq), capture_monotonic_ms: seq },
+            Uint8Array.of(255, 216, 1, 255, 217),
+          );
+        }
+      },
+    });
+    const signal = new AbortController().signal;
+    await store.captureForPreflight({ signal, timeoutMs: 5 });
+    const fresh = await store.captureAfterAction({
+      signal,
+      timeoutMs: 100,
+      accept: (f) => f.captureMonotonicMs === 3,
+    });
+    expect(fresh?.companionSeq).toBe(3);
+    await store.captureForPreflight({ signal, timeoutMs: 5 });
+    expect(requests).toBe(2);
+  });
+
   it.each([
     ["fresh", "Dodge obstacles", "hold_key d 500", 1, "completed"],
+    ["evict on probe", "Dodge obstacles", "hold_key d 500", 1, "completed"],
+    ["evict before probe", "Dodge obstacles", "hold_key d 500", 1, "completed"],
+    ["scope reset", "Dodge obstacles", "hold_key d 500", 0, "paused"],
     ["old", "Dodge obstacles", "hold_key d 500", 1, "paused"],
     ["app changed", "Dodge obstacles", "hold_key d 500", 1, "paused"],
     ["secure", "Dodge obstacles", "hold_key d 500", 1, "paused"],
@@ -139,15 +168,15 @@ describe("admitted observations", () => {
           capture: async () => current,
           waitFresh: async () =>
             settled ? { frame: current, fresh: true } : { fresh: false },
-          captureForPreflight: async () => {
+          captureAfterAction: async () => {
             probes++;
             current = {
-              ...frame(3),
+              ...frame(current.companionSeq + 1),
               secureInput: scenario === "secure",
               captureMonotonicMs: scenario === "old" ? 105 : 120,
             };
             observations.record(current, {
-              ...meta(3),
+              ...meta(current.companionSeq),
               capture_pid: scenario === "app changed" ? 22 : 21,
             });
             return current;
@@ -159,8 +188,23 @@ describe("admitted observations", () => {
           async releaseAll() {},
           async execute(command) {
             sent.push(command.verb);
-            current = frame(scenario === "sliding tiles" ? 12 : 2);
-            observations.record(current, meta(current.companionSeq));
+            const last =
+              scenario === "evict on probe"
+                ? 16
+                : scenario === "evict before probe" ||
+                    scenario === "scope reset"
+                  ? 24
+                  : 2;
+            for (let i = 2; i <= last; i++) {
+              current =
+                scenario === "sliding tiles"
+                  ? frame(12)
+                  : { ...frame(i), captureMonotonicMs: 102 };
+              observations.record(current, {
+                ...meta(current.companionSeq),
+                display_id: scenario === "scope reset" && i === 3 ? 2 : 1,
+              });
+            }
             return {
               command,
               ok: true,

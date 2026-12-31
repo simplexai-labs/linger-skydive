@@ -3454,6 +3454,11 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      // The observation ring can roll over during a long hold. A scope
+      // revision survives eviction but changes on display/app/privacy resets.
+      const executionScope = executionFrame
+        ? this.#observations?.scopeOf(executionFrame)
+        : undefined;
       // The input barrier can yield after planning. Direct executors need
       // the same live-intent check as the host wrapper at dispatch time.
       const permitted = () =>
@@ -4137,22 +4142,27 @@ export class LiveLoop {
               lastGui.command.verb === "press") &&
             (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
               GAME_SELECTION_GOAL_RE.test(effectiveGoal));
+          const latestObs = this.#observations?.latest();
           if (
             !postFrame &&
             (movement || gameSelection) &&
-            executionFrame &&
-            this.#observations?.contains(executionFrame) &&
-            this.#frames.captureForPreflight &&
+            executionScope !== undefined &&
+            latestObs &&
+            this.#observations?.scopeOf(latestObs) === executionScope &&
+            this.#frames.captureAfterAction &&
             !stepHadPreempted
           ) {
             const probe = await this.#frames
-              .captureForPreflight({ signal, timeoutMs: 200 })
+              .captureAfterAction({
+                signal,
+                timeoutMs: 200,
+                accept: isPostAction,
+              })
               .catch(() => undefined);
             if (signal.aborted) break;
             if (
               !probe ||
-              !this.#observations.contains(executionFrame) ||
-              !this.#observations.contains(probe) ||
+              this.#observations.scopeOf(probe) !== executionScope ||
               !isPostAction(probe)
             ) {
               return {
@@ -4430,11 +4440,17 @@ export class LiveLoop {
         }
 
         if (!repeatRequested) {
-          const stepSig = direction
-            ? `movement ${direction}`
-            : guiResults
-                .map((r) => commandSignature(r.command.raw))
-                .join(" | ");
+          // Switching from a tap to a hold follows the movement hint. On
+          // static non-game surfaces a different hold duration is also new.
+          const stepSig =
+            direction &&
+            (screenMovedDuringAction ||
+              GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
+              GAME_SELECTION_GOAL_RE.test(effectiveGoal))
+              ? `movement ${lastGui.command.verb} ${direction}`
+              : guiResults
+                  .map((r) => commandSignature(r.command.raw))
+                  .join(" | ");
           // A full loop around a square takes four moves. Never extend
           // detection to four-step workflows involving clicks or typing.
           const movementOnly =

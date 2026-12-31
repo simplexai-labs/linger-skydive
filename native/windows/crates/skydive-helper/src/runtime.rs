@@ -269,6 +269,8 @@ struct Session {
     audio_route: Option<String>,
     mic_seq: u32,
     mic_streaming: bool,
+    // Missing on legacy hosts and partial settings updates.
+    voice_input_disabled: bool,
     live_listening: bool,
     label_turn_active: bool,
     command_executing: bool,
@@ -281,6 +283,32 @@ struct Session {
 }
 
 impl Session {
+    fn update_voice_input(
+        &mut self,
+        data: &Value,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+    ) -> Result<()> {
+        let Some(enabled) = data["voice_input_enabled"].as_bool() else {
+            return Ok(());
+        };
+        self.voice_input_disabled = !enabled;
+        if !enabled && (self.mic_streaming || self.live_listening) {
+            b.mic_control("stop")?;
+            self.live_listening = false;
+            if std::mem::take(&mut self.mic_streaming) {
+                w.send(
+                    "input.audio.end",
+                    json!({"sample_rate": 24000, "commit": false}),
+                )?;
+            }
+            let state = json!({"state": "off", "reason": "voice_input_disabled"});
+            b.hud_event("mic.state", &state);
+            w.send("mic.state", state)?;
+        }
+        Ok(())
+    }
+
     fn is_turn_active(&self) -> bool {
         self.label_turn_active || self.command_executing || self.has_held_inputs
     }
@@ -683,6 +711,13 @@ impl Session {
                     }
                 }
                 "capsule.toggle_mic" => {
+                    if self.voice_input_disabled {
+                        b.hud_event(
+                            "mic.state",
+                            &json!({"state": "off", "reason": "voice_input_disabled"}),
+                        );
+                        continue;
+                    }
                     let target_action = if self.mic_streaming { "stop" } else { "start" };
                     if let Ok(state) = b.mic_control(target_action) {
                         if state == "listening" && !self.mic_streaming {
@@ -1335,6 +1370,7 @@ pub fn run(
                         return Ok(());
                     }
                     "session.created" if !s.ready => {
+                        s.update_voice_input(d, b, &mut w)?;
                         s.ready = true;
                         if s.generation == 0 {
                             s.generation = 1;
@@ -1397,6 +1433,7 @@ pub fn run(
                         b.hud_event("settings.response", d);
                     }
                     "settings.response" => {
+                        s.update_voice_input(d, b, &mut w)?;
                         b.hud_event("settings.response", d);
                         if let Some(new_mode) = d["mode"].as_str() {
                             if new_mode != s.mode {
@@ -1471,6 +1508,11 @@ pub fn run(
                                     }),
                                 )?;
                             }
+                        } else if s.voice_input_disabled && matches!(action, "start" | "unmute") {
+                            w.send(
+                                "mic.state",
+                                json!({"state": "off", "reason": "voice_input_disabled"}),
+                            )?;
                         } else if let Ok(state) = b.mic_control(action) {
                             s.live_listening = state == "listening";
                             if state == "listening" && !s.mic_streaming {
@@ -1824,7 +1866,7 @@ pub fn run(
             s.driving = false;
         }
         for chunk in b.poll_mic() {
-            if s.mic_streaming && !s.privacy_suppressed {
+            if s.mic_streaming && !s.voice_input_disabled && !s.privacy_suppressed {
                 s.mic_seq = s.mic_seq.wrapping_add(1);
                 write_image(w.out, 2, now(), s.mic_seq, &chunk)?;
             }
@@ -2374,6 +2416,75 @@ mod tests {
         fn hud_event(&mut self, kind: &str, _data: &Value) {
             self.hud_events.push(kind.to_owned());
         }
+    }
+
+    #[test]
+    fn voice_policy_blocks_start_and_unmute_and_stops_without_committing() {
+        let mut backend = MockAudioHudBackend::new().unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = mpsc::channel();
+        let mut out = Vec::new();
+        for msg in [
+            json!({"type":"session.created", "data":{"session_id":"test","voice_input_enabled":false}}),
+            json!({"type":"mic.control","data":{"action":"start"}}),
+            json!({"type":"settings.response","data":{"mode":"guide"}}),
+            json!({"type":"mic.control","data":{"action":"unmute"}}),
+            json!({"type":"settings.response","data":{"voice_input_enabled":true}}),
+            json!({"type":"mic.control","data":{"action":"start"}}),
+            json!({"type":"settings.response","data":{"voice_input_enabled":false}}),
+            json!({"type":"mic.control","data":{"action":"start"}}),
+            json!({"type":"session.stop","data":{}}),
+        ] {
+            tx.send((Inbound::Json(msg), Cancel(epoch.clone(), 1), 1.0))
+                .unwrap();
+        }
+        drop(tx);
+        run(&mut backend, &"a".repeat(64), rx, &mut out).unwrap();
+        let msgs = parse_wire_messages(&out);
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m["type"] == "input.audio.start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == false)
+                .count(),
+            1
+        );
+        assert_eq!(
+            msgs.iter()
+                .filter(
+                    |m| m["type"] == "mic.state" && m["data"]["reason"] == "voice_input_disabled"
+                )
+                .count(),
+            4
+        );
+        assert_eq!(backend.mic_state, "off");
+    }
+
+    #[test]
+    fn disabled_capsule_mic_cannot_restart_capture() {
+        let mut backend = MockAudioHudBackend::new().unwrap();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            ..Session::default()
+        };
+        let mut out = Vec::new();
+        let mut w = Wire {
+            out: &mut out,
+            seq: 0,
+        };
+        s.update_voice_input(&json!({"voice_input_enabled":false}), &mut backend, &mut w)
+            .unwrap();
+        backend
+            .queued_events
+            .push_back(("capsule.toggle_mic", json!({})));
+        s.poll_events(&mut backend, &mut w).unwrap();
+        assert!(!s.mic_streaming);
+        assert_eq!(backend.mic_state, "off");
     }
 
     #[test]

@@ -1554,6 +1554,7 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
     const host = new LiveSkydiveHost({
       transport: hostTransport,
       dbPath: ":memory:",
+      settings: { opensWithVoice: true },
       voiceInputEnabled: () => enabled,
       voiceConfigResolver: () => ({ voiceMode: "off" }),
     });
@@ -1569,7 +1570,11 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         protocol_minor: 1,
         app_version: "1.0.0-test",
         pid: 7070,
-        capabilities: ["lease.actuator_epoch", "capture.idle_hibernate"],
+        capabilities: [
+          "lease.actuator_epoch",
+          "capture.idle_hibernate",
+          "mic_control",
+        ],
       });
       await vi.waitFor(() => {
         expect(
@@ -1579,6 +1584,34 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
           voice_input_enabled: false,
         });
       });
+      host.open();
+      expect(host.controlCompanionMic("start")).toBe(false);
+      expect(host.controlCompanionMic("unmute")).toBe(false);
+      await vi.waitFor(() => {
+        expect(
+          messages.some((m) => m.type === "ui.visibility" && m.data.visible),
+        ).toBe(true);
+      });
+      expect(
+        messages.some(
+          (m) => m.type === "ui.visibility" && m.data.focus_composer === false,
+        ),
+      ).toBe(false);
+      expect(
+        messages.some(
+          (m) => m.type === "mic.control" && m.data.action === "start",
+        ),
+      ).toBe(false);
+      client.sendEnvelope("mic.state", { state: "listening" });
+      await vi.waitFor(() => {
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            type: "mic.control",
+            data: { action: "stop", commit: false },
+          }),
+        );
+      });
+      expect(host.getCompanionMicState()).not.toBe("listening");
       enabled = true;
       await host.reconfigureVoice({ voiceMode: "off" });
       await vi.waitFor(() => {
@@ -1589,6 +1622,10 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
           }),
         );
       });
+      expect(host.controlCompanionMic("start")).toBe(true);
+      enabled = false;
+      await host.reconfigureVoice({ voiceMode: "off" });
+      expect(host.controlCompanionMic("unmute")).toBe(false);
     } finally {
       await host.stop("shutdown");
     }
@@ -3361,12 +3398,11 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       const result = await task;
       expect(result.ok, result.error).toBe(!cancel);
       expect(result.command.args.key).toBe("d+w");
-      expect(directLines).toEqual([
-        "hold d",
-        "hold w",
-        "release w",
-        "release d",
-      ]);
+      expect(directLines).toEqual(
+        cancel
+          ? ["hold d", "hold w", "release all"]
+          : ["hold d", "hold w", "release w", "release d"],
+      );
       expect(executor.hasActiveHeldInput).toBe(false);
       await executor.endTask();
     }

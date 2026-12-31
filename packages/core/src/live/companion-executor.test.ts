@@ -88,6 +88,7 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
 
   it.each([
     "click 420 310",
+    "hold_key d+w 100",
     "hold_key space 100",
     "key_down space",
     "mouse_down 420 310",
@@ -135,6 +136,101 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
         await executor.endTask();
       }
       expect(sent).not.toContain("computer.commands");
+    },
+  );
+
+  it.each([
+    "timeout",
+    "effect_unknown",
+    "abort",
+    "user_takeover",
+    "stale_lease_epoch",
+    "background",
+    "focus",
+    "mode_change",
+    "release_failure",
+  ])(
+    "unwinds paired keys without a new foreground barrier on %s",
+    async (scenario) => {
+      const ac = new AbortController();
+      const lines: string[] = [];
+      const barriers: string[] = [];
+      const labels: string[] = [];
+      let mode: "drive" | "background" | "guide" =
+        scenario === "background" ? "background" : "drive";
+      const executor: CompanionExecutor = new CompanionExecutor({
+        getMode: () => mode,
+        getSessionId: () => "paired",
+        receiptTimeoutMs: 40,
+        onBeforePhysicalInput: async ({ summary }) => {
+          barriers.push(summary);
+          return { allowed: true };
+        },
+        onStatusLabel: (label) => {
+          labels.push(label);
+        },
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type !== "computer.commands") return true;
+            const payload = data as unknown as ComputerCommandsData;
+            const line = payload.cmds[0]!.line;
+            lines.push(line);
+            if (line === "hold d" && scenario === "timeout") return true;
+            queueMicrotask(() => {
+              if (line === "hold w" && scenario === "abort") ac.abort();
+              if (line === "hold d" && scenario === "mode_change")
+                mode = "guide";
+              if (line === "hold d" && scenario === "focus")
+                executor.onFrameMeta({ ...makeFrameMeta(2), capture_pid: 23 });
+              const fail =
+                (line === "hold d" &&
+                  ["effect_unknown", "stale_lease_epoch"].includes(scenario)) ||
+                (line === "hold w" && scenario === "user_takeover") ||
+                (line === "release w" && scenario === "release_failure");
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: !fail,
+                status: fail ? "error" : "succeeded",
+                ...(fail ? { error: scenario } : {}),
+              });
+            });
+            return true;
+          },
+        },
+      });
+      executor.onFrameMeta(makeFrameMeta());
+      executor.beginTask();
+      try {
+        const result = await executor.execute(
+          parseLiveCommand("hold_key d+w 60")!,
+          makeFrame(),
+          ac.signal,
+        );
+        expect(result.ok).toBe(false);
+        const downs =
+          scenario === "background"
+            ? []
+            : ["abort", "user_takeover", "release_failure"].includes(scenario)
+              ? ["hold d", "hold w"]
+              : ["hold d"];
+        expect(lines).toEqual(
+          downs.length
+            ? [
+                ...downs,
+                ...(scenario === "release_failure" ? ["release w"] : []),
+                "release all",
+              ]
+            : [],
+        );
+        expect(barriers).toEqual(downs);
+        expect(
+          labels.filter((l) => l === "working").length,
+        ).toBeLessThanOrEqual(1);
+        expect(executor.hasActiveHeldInput).toBe(false);
+      } finally {
+        await executor.endTask();
+      }
     },
   );
 
