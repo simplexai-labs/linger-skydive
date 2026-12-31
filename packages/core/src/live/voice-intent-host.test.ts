@@ -682,31 +682,19 @@ describe("feedback during a pending foreground request", () => {
     }
   });
 
-  it("provides one quiet update before a slow response, without model narration", async () => {
+  it("stays quiet during slow inference until the agent actually speaks", async () => {
     const f = await blocked(async () => score("ASK"));
     try {
-      await vi.waitFor(() => expect(f.says.length).toBeGreaterThan(0), {
-        timeout: 3000,
-      });
-      expect(f.says[0]).toMatchObject({ speak: false });
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      expect(f.says).toHaveLength(0);
       expect(f.synthesized).toHaveLength(0);
       expect(f.host.loop.hasActiveTask).toBe(true);
     } finally {
       await f.finish();
     }
-    expect(f.says.map((x) => x.text)).toEqual([expect.any(String), "结束"]);
+    expect(f.says.map((x) => x.text)).toEqual(["结束"]);
   });
 
-  it("cancels a pending update on stop", async () => {
-    const f = await blocked(async () => score("ASK"));
-    try {
-      f.host.stopSession("user_stop");
-      await new Promise((resolve) => setTimeout(resolve, 2100));
-      expect(f.says).toHaveLength(0);
-    } finally {
-      await f.finish();
-    }
-  });
   it.each([
     ["ASK", "progress_query", "drive"],
     ["ASK", "progress_query", "guide"],

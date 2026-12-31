@@ -203,7 +203,7 @@ export class VoiceProgress {
 }
 
 /** A local liveness signal only. Never quote the goal, plan or command arguments. */
-export function processingStatus(elapsedMs: number): string {
+function processingStatus(elapsedMs: number): string {
   const seconds = Math.floor(elapsedMs / 1000);
   return seconds > 0 ? `仍在处理，已用时 ${seconds} 秒。` : "正在处理。";
 }

@@ -128,7 +128,7 @@ import {
   type SessionTask,
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { processingStatus, VoiceProgress } from "./voice-progress.js";
+import { VoiceProgress } from "./voice-progress.js";
 import {
   activeFollowUpRouter,
   voiceIntentConnection,
@@ -770,7 +770,6 @@ export class LiveSkydiveHost extends EventEmitter {
   #voiceIntent?: VoiceIntentClassifier;
   #followUp?: ReturnType<typeof activeFollowUpRouter>;
   #progress?: VoiceProgress;
-  #feedbackTimer?: ReturnType<typeof setTimeout>;
   #intentRequest?: AbortController;
   #queuedVoice?: {
     taskId: string;
@@ -1980,7 +1979,6 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     const activeHandoffIds = this.getActiveHandoffIds();
     this.#stopEpoch += 1;
-    this.#cancelFeedback();
     this.#activeHandoffs.clear();
     this.#cancelVoiceWork();
     this.#cancelIntent(reason === "shutdown");
@@ -6571,40 +6569,6 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  #cancelFeedback(): void {
-    clearTimeout(this.#feedbackTimer);
-    this.#feedbackTimer = undefined;
-  }
-
-  // One quiet, out-of-band acknowledgement when the agent hasn't spoken.
-  // It must never enter task history, occupy the action queue or interrupt TTS.
-  #scheduleFeedback(taskId: string): void {
-    this.#cancelFeedback();
-    const start = this.#clock();
-    this.#feedbackTimer = setTimeout(() => {
-      this.#feedbackTimer = undefined;
-      if (
-        this.#currentCollectorTaskId !== taskId ||
-        !this.#loop.hasActiveTask ||
-        this.#loop.isSoftPaused ||
-        !this.#server.isClientConnected ||
-        this.#retiring ||
-        this.#privacyHoldActive ||
-        this.#screenSuspended ||
-        this.#composition.secureInput ||
-        this.#executor.hasPendingConfirmation ||
-        this.#speechHeld ||
-        this.#intentRequest
-      )
-        return;
-      this.#server.sendJson("say", {
-        text: processingStatus(this.#clock() - start),
-        speak: false,
-      });
-    }, 2_000);
-    this.#feedbackTimer.unref?.();
-  }
-
   #wireLoopEvents(): void {
     this.#loop.on((event: LiveLoopEvent) => {
       if (
@@ -6639,7 +6603,6 @@ export class LiveSkydiveHost extends EventEmitter {
           if (event.kind === "task" && this.#pendingCollector) {
             this.#activeCollectors.set(event.taskId, this.#pendingCollector);
             this.#currentCollectorTaskId = event.taskId;
-            this.#scheduleFeedback(event.taskId);
             this.#pendingCollector = undefined;
           }
           if (event.kind === "task" && this.#server.isClientConnected) {
@@ -6879,7 +6842,6 @@ export class LiveSkydiveHost extends EventEmitter {
 
         case "task.completed": {
           if (this.#currentCollectorTaskId === event.taskId) {
-            this.#cancelFeedback();
             this.#currentCollectorTaskId = undefined;
           }
           break;
@@ -8287,7 +8249,6 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#intentRequest?.abort();
     this.#intentRequest = undefined;
     if (clear) {
-      this.#cancelFeedback();
       this.#cancelVoiceWork();
       this.#progress?.clear();
       this.#progressEcho = undefined;
@@ -9309,7 +9270,6 @@ export class LiveSkydiveHost extends EventEmitter {
   #dispatchSay(text: string, speak: boolean, progress = false): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    this.#cancelFeedback();
     if (progress) {
       this.#progressEcho = { lastSayText: trimmed, lastSayAtMs: this.#clock() };
     } else {

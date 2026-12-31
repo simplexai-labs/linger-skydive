@@ -340,9 +340,8 @@ superseded by final input.
 - `stop(reason)`, `softPause(bool)` (barge-in pause of dispatch without losing
   the stream; auto-resume after 6 s).
 
-For a connected companion, a silent foreground task can emit one visual status
-after two seconds. This does not enter the ledger or speech queue. An explicit
-progress query can report elapsed time or pending work before the first receipt.
+Do not inject timed status messages during inference. On an explicit progress
+query, report elapsed time or pending work before the first receipt.
 Only verified receipts can support claims about an action's result.
 
 Calibrated JEV is preferred. If discovery fails, an active foreground task
