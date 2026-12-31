@@ -179,7 +179,7 @@ function isValidVisualPrimitiveSpec(value: unknown): boolean {
   if (
     !isNonNegativeSafeInt(value.reference_frame_seq) ||
     !isFiniteNumber(value.timeout_ms) ||
-    value.timeout_ms <= 0 ||
+    value.timeout_ms < 50 ||
     value.timeout_ms > 15_000
   ) {
     return false;
@@ -188,13 +188,26 @@ function isValidVisualPrimitiveSpec(value: unknown): boolean {
   if (value.click_point !== undefined && !isTuple2Numbers(value.click_point)) {
     return false;
   }
-  return value.key !== undefined || value.click_point !== undefined;
+  const hasKey = value.key !== undefined;
+  const hasClick = value.click_point !== undefined;
+  if (value.operation === "hold_until") {
+    return hasKey && !hasClick;
+  }
+  // `trigger_once` must specify strictly one of `key` or `click_point`.
+  return hasKey !== hasClick;
 }
 
 function validCommandVisualPrimitives(commands: readonly unknown[]): boolean {
   for (const cmd of commands) {
     if (!isRecord(cmd) || cmd.visual_primitive === undefined) continue;
     if (!isValidVisualPrimitiveSpec(cmd.visual_primitive)) return false;
+    if (
+      typeof cmd.verb === "string" &&
+      isRecord(cmd.visual_primitive) &&
+      cmd.verb.toLowerCase() !== cmd.visual_primitive.operation
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -892,11 +905,11 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           (d.native_capture_fps === undefined ||
             (isFiniteNumber(d.native_capture_fps) &&
               d.native_capture_fps >= 0 &&
-              d.native_capture_fps <= 240)) &&
+              d.native_capture_fps <= 1000)) &&
           (d.local_control_fps === undefined ||
             (isFiniteNumber(d.local_control_fps) &&
               d.local_control_fps >= 0 &&
-              d.local_control_fps <= 240)) &&
+              d.local_control_fps <= 1000)) &&
           (d.request_id === undefined || typeof d.request_id === "string"),
         env.type,
         "requires seq, frame_gen, display_id, dimensions, rect, displays, cursor",

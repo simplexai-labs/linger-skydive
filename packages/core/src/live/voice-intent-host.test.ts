@@ -120,6 +120,12 @@ describe("voice final intent routing", () => {
       "open_app Chrome",
       "复制打开浏览器",
       "打开浏览器还是计算器",
+      "打开浏览器，还是计算器",
+      "打开浏览器，先等等",
+      "open Chrome, no wait",
+      "能不能打开浏览器",
+      "打开终端",
+      "open Terminal",
       "打开github",
     ]) {
       expect(host.triggerRouter.earlyApp(text)).toBeUndefined();
@@ -663,6 +669,12 @@ describe("voice final intent routing", () => {
       .mockResolvedValueOnce({
         ...score("IGNORE"),
         calibrated: false,
+        confidence: 0.54,
+        margin: 0.3,
+      })
+      .mockResolvedValueOnce({
+        ...score("IGNORE"),
+        calibrated: false,
         confidence: 0.96,
         margin: 0.9,
       })
@@ -677,19 +689,24 @@ describe("voice final intent routing", () => {
     await host.runTurn("开始玩");
     const submit = vi.spyOn(host.loop, "submitTask");
 
-    // Low-confidence uncalibrated IGNORE on a real instruction must not drop silently.
-    send("你跳起来");
+    // Low-confidence uncalibrated IGNORE on an explicit desktop action recovers instead of dropping.
+    send("帮我打开浏览器搜索新闻");
     await vi.waitFor(() =>
-      expect(submit).toHaveBeenCalledWith("你跳起来", "voice"),
+      expect(submit).toHaveBeenCalledWith("帮我打开浏览器搜索新闻", "voice"),
     );
     await vi.waitFor(() => expect(host.loop.hasActiveTask).toBe(false));
 
-    // High-confidence uncalibrated IGNORE still drops background chatter.
-    send("旁边人在聊别的事");
+    // Low-confidence uncalibrated IGNORE on ambient chatter stays dropped (never escalates to GUI).
+    send("今天中午吃什么呀");
     await vi.waitFor(() => expect(counters().drop).toBe(1));
     expect(submit).toHaveBeenCalledTimes(1);
 
-    // Post-completion uncalibrated SUPPLEMENT/CLARIFY on an actionable utterance runs.
+    // High-confidence uncalibrated IGNORE still drops background chatter.
+    send("旁边人在聊别的事");
+    await vi.waitFor(() => expect(counters().drop).toBe(2));
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Post-completion uncalibrated low-confidence SUPPLEMENT/CLARIFY on an actionable utterance runs.
     send("去顶问号方块");
     await vi.waitFor(() =>
       expect(submit).toHaveBeenCalledWith("去顶问号方块", "voice"),

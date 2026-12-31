@@ -28,18 +28,18 @@ export function followUpKind(text: string) {
   )
     return "visible";
   if (
-    /策略|思路|打算怎么|准备怎么|为什么|为啥|怎么想|\b(?:strategy|why|what.s your plan)\b/iu.test(
-      text,
-    )
-  )
-    return "explain";
-  if (
     /^(?:说是|我是说|我说的是|应该|请|帮我|然后|你|要|[，,\s])*(?:点击|点开|打开|选择).+$/u.test(
       text,
     ) &&
     !/[?？]|吗|为什么|怎么/.test(text)
   )
     return "target";
+  if (
+    /策略|思路|打算怎么|准备怎么|为什么|为啥|怎么想|\b(?:strategy|why|what.s your plan)\b/iu.test(
+      text,
+    )
+  )
+    return "explain";
 }
 
 // Report only what the foreground host could verify. Never surface raw

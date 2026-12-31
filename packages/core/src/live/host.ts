@@ -1414,15 +1414,18 @@ export class LiveSkydiveHost extends EventEmitter {
       metrics: this.#metrics,
       logger: liveLogger,
       clock: this.#clock,
-      instantExecutor: async (cmd, partialText) => {
+      instantExecutor: async (cmd, partialText, signal) => {
+        if (signal?.aborted) return;
         const exec = this.#customExecutor ?? this.#executor;
         try {
           const res = await exec.execute(
             cmd,
             this.#frameStore.latest(),
-            new AbortController().signal,
+            signal ?? new AbortController().signal,
           );
-          this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+          if (!signal?.aborted) {
+            this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+          }
         } finally {
           // `instantExecutor` runs outside `#loop`, so `exec.execute(open_app)` sets
           // `#buddyState = "working"` / `#launcher.working = true` without a loop idle
@@ -4953,6 +4956,8 @@ export class LiveSkydiveHost extends EventEmitter {
       case "hotkey":
       case "key_down":
       case "hold_key":
+      case "hold_until":
+      case "trigger_once":
       case "drag":
       case "mouse_down":
       case "stroke":
@@ -5016,6 +5021,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #earlyAppAllowed(text: string): boolean {
     return (
+      this.#enabled &&
+      !this.#triggerRouter.isEscPaused &&
+      !this.#voiceStart &&
       this.#settings.speculativeVoicePrefetch &&
       this.#settings.mode === "drive" &&
       !this.#intentRequest &&
@@ -5062,12 +5070,13 @@ export class LiveSkydiveHost extends EventEmitter {
     // Let the target stabilize. An amendment, stop, final, context change
     // or new utterance invalidates both this timer and any pending score.
     const timer = setTimeout(() => {
+      const candidateText = request.text;
       const signal = AbortSignal.any([
         request.controller.signal,
         AbortSignal.timeout(INTENT_TIMEOUT_MS),
       ]);
       const input = progress.input(
-        request.text,
+        candidateText,
         this.#clock(),
         [],
         this.#lastAgentSayText ?? "",
@@ -5084,13 +5093,22 @@ export class LiveSkydiveHost extends EventEmitter {
             (score.transition && score.transition !== "NOW") ||
             score.confidence < 0.85 ||
             score.margin < 0.5 ||
-            !this.#earlyAppAllowed(request.text)
+            !this.#earlyAppAllowed(candidateText)
           )
             return;
-          await this.#triggerRouter.openEarlyApp(request.text, command);
+          await this.#triggerRouter.openEarlyApp(
+            candidateText,
+            command,
+            request.controller.signal,
+          );
         })
         .catch(() => {
           /* The final still takes the normal classification path. */
+        })
+        .finally(() => {
+          if (this.#partialApp === request) {
+            this.#partialApp = undefined;
+          }
         });
     }, 160);
     request.controller.signal.addEventListener(
@@ -5924,11 +5942,17 @@ export class LiveSkydiveHost extends EventEmitter {
               executedInStep: this.#fastStepActionCount,
             });
             const now = this.#clock();
+            const isVisualGateReject =
+              preemptReason === "stale_visual_target" ||
+              preemptReason === "gap_ambiguous" ||
+              preemptReason === "effect_unknown" ||
+              preemptReason === "stale_context";
+            const failedOrUnsent = local || isVisualGateReject;
             return {
               command: cmd,
-              ok: !local,
+              ok: !failedOrUnsent,
               preempted: true,
-              ...(local ? { notDispatched: true } : {}),
+              ...(failedOrUnsent ? { notDispatched: true } : {}),
               startedAt: now,
               finishedAt: now,
               error: `preempted:${preemptReason}`,
@@ -7815,6 +7839,9 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         this.#cancelVoiceWork();
+        this.#cancelEarlyApp();
+        this.#answerRequest?.abort();
+        this.#answerRequest = undefined;
         if (this.#intentRequest) {
           this.#cancelIntent();
           this.#releaseSpeechHold("discard");
@@ -8084,7 +8111,8 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.partial_transcript": {
-        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        if (!this.#enabled || this.#micSuppressed() || this.#isSpeakerEchoGated())
+          break;
         const partialTrimmed = msg.data.partial_text.trim();
         if (partialTrimmed) {
           this.#sendUserCaption(partialTrimmed, false, "voice");
@@ -8944,13 +8972,15 @@ export class LiveSkydiveHost extends EventEmitter {
         } else if (score.choice === "NEW")
           transition = input.task_ended ? "CLARIFY" : "NOW";
       }
+      const followUp = followUpKind(text);
       const completedDuringOngoingIntent =
         ctx.activeTaskRunning &&
         !this.#loop.hasActiveTask &&
         progress.status === "completed" &&
         !transition &&
         (score.choice === "SUPPLEMENT" || score.choice === "CORRECT") &&
-        followUpKind(text) !== "visible";
+        followUp !== "visible" &&
+        followUp !== "explain";
       let decision: IntentRoute = completedDuringOngoingIntent
         ? "new_task"
         : routeIntent(
@@ -8964,23 +8994,35 @@ export class LiveSkydiveHost extends EventEmitter {
         score.choice +
         (completedDuringOngoingIntent ? "_after_complete" : "");
       // Uncalibrated local JEV scores can have raw-logit bias toward IGNORE or
-      // SUPPLEMENT_CLARIFY on continuous speech. Guard low-confidence IGNORE and
-      // idle/post-completion CLARIFY with deterministic triage so real utterances
-      // are never silently dropped on the green listening dot.
+      // low-confidence idle CLARIFY on continuous speech. Guard ONLY low-confidence
+      // explicit desktop/screen IGNORE and non-blocked/non-AFTER low-confidence idle
+      // CLARIFY so ambient chatter and NEW_AFTER prerequisite safety remain intact.
       const jevScore = classify
         ? (score as Awaited<ReturnType<VoiceIntentClassifier>>)
         : undefined;
       if (jevScore && jevScore.calibrated === false && !transitionFailed) {
+        const lowConfidence =
+          jevScore.confidence < 0.88 || jevScore.margin < 0.7;
         const weakUncalibratedIgnore =
           jevScore.choice === "IGNORE" &&
-          (jevScore.confidence < 0.88 || jevScore.margin < 0.7);
+          lowConfidence &&
+          (hasExplicitDesktopActionIntent(text) ||
+            hasScreenObservationIntent(text));
         const idleUncalibratedClarify =
           decision === "clarify" &&
+          lowConfidence &&
           !this.#loop.hasActiveTask &&
+          transition !== "AFTER" &&
           progress.status !== "stopped" &&
+          progress.status !== "blocked" &&
+          progress.status !== "waiting" &&
           jevScore.choice !== "IGNORE";
         if (weakUncalibratedIgnore || idleUncalibratedClarify) {
-          const fallback = triageUtterance(text, ctx);
+          const freshCtx = {
+            ...ctx,
+            activeTaskRunning: this.#loop.hasActiveTask,
+          };
+          const fallback = triageUtterance(text, freshCtx);
           if (fallback.decision !== "drop") {
             decision =
               this.#loop.hasActiveTask && fallback.decision === "new_task"
@@ -9017,11 +9059,14 @@ export class LiveSkydiveHost extends EventEmitter {
     }
     const finishedWhileClassifying =
       ctx.activeTaskRunning && !this.#loop.hasActiveTask;
+    const finishedFollowUp = followUpKind(text);
     if (
       finishedWhileClassifying &&
       progress.status === "completed" &&
       (triage.decision === "soft_steer" || triage.decision === "hard_steer") &&
-      followUpKind(text) !== "visible"
+      triage.reason !== "unresolved_follow_up" &&
+      finishedFollowUp !== "visible" &&
+      finishedFollowUp !== "explain"
     ) {
       triage = {
         decision: "new_task",
@@ -9037,7 +9082,8 @@ export class LiveSkydiveHost extends EventEmitter {
         (progress.status === "stopped" ||
           ((triage.decision === "soft_steer" ||
             triage.decision === "hard_steer") &&
-            followUpKind(text) !== "visible")))
+            finishedFollowUp !== "visible" &&
+            finishedFollowUp !== "explain")))
     ) {
       this.#releaseSpeechHold("discard");
       return;
@@ -9147,7 +9193,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#dispatchSay(
           "我没听清你在问哪一步。能再说一下要确认的内容吗？",
           true,
-          true,
+          false,
         );
       }
       return;

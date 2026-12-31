@@ -318,6 +318,7 @@ interface ExtendedLiveModel extends LiveModel {
 interface TypingTargetContext {
   readonly app?: string;
   readonly clickPoint?: {
+    readonly app?: string;
     readonly x: number;
     readonly y: number;
     readonly coordSpace: "norm1000" | "pixels";
@@ -3100,6 +3101,7 @@ export class LiveLoop {
     let consecutiveStaticNoProgressGuiSteps = 0;
     let consecutiveStaleContextSteps = 0;
     let consecutiveSuppressedCycles = 0;
+    let consecutiveSlowCompleteOverrides = 0;
     let realtimePrematureDoneNudges = 0;
     // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
     let consecutiveStalledBursts = 0;
@@ -5847,14 +5849,22 @@ export class LiveLoop {
           reason: "repeated_roi",
         };
       }
+      const cleanedSlowNextPlan = slowRes.decision.nextActionPlan.trim();
       const slowHasActionableNextPlan =
         slowRes.decision.shouldContinue &&
-        slowRes.decision.nextActionPlan.trim().length > 0 &&
-        !/^(?:done|noop|say|answer|ask|refuse)\b/i.test(
-          slowRes.decision.nextActionPlan.trim(),
-        );
+        cleanedSlowNextPlan.length > 0 &&
+        !/^(?:done|noop|say|answer|ask|refuse)\b/i.test(cleanedSlowNextPlan);
+      const overrideContradictoryComplete =
+        slowRes.decision.taskCompleted &&
+        slowHasActionableNextPlan &&
+        consecutiveSlowCompleteOverrides < 2;
+      if (overrideContradictoryComplete) {
+        consecutiveSlowCompleteOverrides += 1;
+      } else {
+        consecutiveSlowCompleteOverrides = 0;
+      }
       const slowTaskCompleted =
-        slowRes.decision.taskCompleted && !slowHasActionableNextPlan;
+        slowRes.decision.taskCompleted && !overrideContradictoryComplete;
       if (slowTaskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowTaskCompleted &&
@@ -6722,6 +6732,13 @@ export class LiveLoop {
         }
 
         if (
+          handle.lastClickTarget?.app !== undefined &&
+          input.executionFrame?.frontmostApp !== undefined &&
+          input.executionFrame.frontmostApp !== handle.lastClickTarget.app
+        ) {
+          handle.lastClickTarget = undefined;
+        }
+        if (
           handle.uncertainText &&
           handle.uncertainTypingTarget?.app !== undefined &&
           input.executionFrame?.frontmostApp !== undefined &&
@@ -7179,7 +7196,8 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (res.ok) {
+        const executedOk = res.ok && !res.preempted && !res.notDispatched;
+        if (executedOk) {
           const succeededClick = parsePointerClickAction(effectiveCmd);
           const isFocusClick =
             succeededClick !== undefined &&
@@ -7190,19 +7208,21 @@ export class LiveLoop {
             const clickCoordSpace = this.#getCoordinateSpace();
             const clickFrameWidth = input.executionFrame?.width;
             const prevClick = handle.uncertainTypingTarget?.clickPoint;
-            if (
-              handle.uncertainText &&
-              prevClick &&
-              prevClick.coordSpace === clickCoordSpace &&
+            const switchedTargetByClick =
+              prevClick === undefined ||
+              prevClick.coordSpace !== clickCoordSpace ||
               Math.hypot(
                 succeededClick.x - prevClick.x,
                 succeededClick.y - prevClick.y,
-              ) > rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth)
-            ) {
+              ) > rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth);
+            if (handle.uncertainText && switchedTargetByClick) {
               handle.uncertainText = undefined;
               handle.uncertainTypingTarget = undefined;
             }
             handle.lastClickTarget = {
+              ...(input.executionFrame?.frontmostApp !== undefined
+                ? { app: input.executionFrame.frontmostApp }
+                : {}),
               x: succeededClick.x,
               y: succeededClick.y,
               coordSpace: clickCoordSpace,
@@ -7220,10 +7240,10 @@ export class LiveLoop {
             handle.lastClickTarget = undefined;
           }
         }
-        if (res.ok && targetPoint && isLiveGuiCommand(effectiveCmd)) {
+        if (executedOk && targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
         }
-        if (res.ok && effectiveCmd.verb === "drag") {
+        if (executedOk && effectiveCmd.verb === "drag") {
           const rawX1 = Number(effectiveCmd.args.x1);
           const rawY1 = Number(effectiveCmd.args.y1);
           if (Number.isFinite(rawX1) && Number.isFinite(rawY1)) {
@@ -7238,15 +7258,19 @@ export class LiveLoop {
                   ]
                 : [Math.round(rawX1), Math.round(rawY1)];
           }
-        } else if (isLiveGuiCommand(effectiveCmd)) {
+        } else if (executedOk && isLiveGuiCommand(effectiveCmd)) {
           lastDragStart = undefined;
         }
 
         attemptedLines.push(effectiveCmd.raw);
         executedInfos.push({
           raw: effectiveCmd.raw,
-          ok: res.ok,
-          ...(res.error !== undefined ? { error: res.error } : {}),
+          ok: executedOk,
+          ...(res.error !== undefined
+            ? { error: res.error }
+            : !executedOk
+              ? { error: "preempted" }
+              : {}),
           at: res.finishedAt,
         });
         results.push(res);

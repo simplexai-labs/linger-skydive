@@ -65,8 +65,10 @@ export function computeActionTiming(input: {
       ? Math.max(0, Number((tDispatchMs - tModelMs).toFixed(1)))
       : undefined;
   const executionFrameAgeMs =
-    tDispatchMs !== undefined && tObservedMs !== undefined
-      ? Math.max(0, Number((tDispatchMs - tObservedMs).toFixed(1)))
+    tObservedMs !== undefined && tDispatchMs !== undefined
+      ? tObservedMs > tDispatchMs && tEffectMs !== undefined
+        ? Math.max(0, Number((tEffectMs - tObservedMs).toFixed(1)))
+        : Math.max(0, Number((tDispatchMs - tObservedMs).toFixed(1)))
       : undefined;
   const nativeExecMs =
     tEffectMs !== undefined && tDispatchMs !== undefined

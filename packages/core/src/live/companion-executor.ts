@@ -3060,10 +3060,12 @@ export class CompanionExecutor implements LiveExecutor {
     if (cmd.verb === "hold_until" || cmd.verb === "trigger_once") {
       const profile = this.#getVisualPrimitives?.();
       const cond = String(cmd.args.condition ?? "") as VisualPrimitiveCondition;
+      const requiredAnchor = Array.isArray(cmd.args.bbox) ? "bbox" : "point";
       if (
         !profile ||
         !profile.operations.includes(cmd.verb) ||
-        !profile.conditions.includes(cond)
+        !profile.conditions.includes(cond) ||
+        !profile.anchor.includes(requiredAnchor)
       ) {
         // Fail closed: never silently degrade closed-loop primitives to blind open-loop input.
         return refuse("unsupported_visual_primitive");
@@ -3238,7 +3240,6 @@ export class CompanionExecutor implements LiveExecutor {
       ((safetyVerdict.reason === "persistent_key_hold" &&
         (cmd.verb === "key_down" ||
           cmd.verb === "hold_key" ||
-          cmd.verb === "hold_until" ||
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
     if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
@@ -6438,9 +6439,21 @@ export class CompanionExecutor implements LiveExecutor {
         break;
       }
       case "trigger_once": {
-        const clickPt = primary?.target
+        let clickPt = primary?.target
           ? ([primary.target.x, primary.target.y] as const)
           : undefined;
+        if (
+          !clickPt &&
+          typeof cmd.args.clickX === "number" &&
+          typeof cmd.args.clickY === "number"
+        ) {
+          const projected = this.#projectPoint(
+            cmd.args.clickX,
+            cmd.args.clickY,
+            frame,
+          );
+          clickPt = [projected.gx, projected.gy];
+        }
         if (clickPt) {
           parsed = {
             line: cmd.raw,

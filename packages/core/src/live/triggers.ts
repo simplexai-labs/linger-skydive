@@ -57,6 +57,7 @@ export interface LiveTriggerRouterOptions {
   readonly instantExecutor?: (
     command: LiveCommand,
     partialText: string,
+    signal?: AbortSignal,
   ) => Promise<void> | void;
   /** Archive-only hook invoked after 6 consecutive idle watch `noop`s at ratio >= 0.18 (max every 5s). */
   readonly onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
@@ -411,6 +412,7 @@ export class LiveTriggerRouter {
   readonly #instantExecutor?: (
     command: LiveCommand,
     partialText: string,
+    signal?: AbortSignal,
   ) => Promise<void> | void;
   readonly #onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly #queryUserSpeaking?: () => boolean;
@@ -646,13 +648,13 @@ export class LiveTriggerRouter {
   earlyApp(text: string) {
     if (
       isDestructiveOrIrreversibleUtterance(text) ||
-      /[“”"'‘’「」?？\r\n]|不要|不用|别|改成|不对|不是|等一下|算了|撤销|取消|先不|停止|停下|或者|\b(?:not|never|actually|instead|cancel|stop|unless|or)\b/iu.test(
+      /[“”"'‘’「」?？\r\n]|不要|不用|别|改成|不对|不是|等一下|等等|先等|算了|撤销|取消|先不|停止|停下|或者|还是|能不能|\b(?:not|no|never|wait|actually|instead|cancel|stop|unless|or|maybe|should)\b/iu.test(
         text,
       )
     )
       return;
     const clause = stripVoiceFillers(text)
-      .replace(/^(?:你(?:现在)?(?:可以|能不能|能)?|现在|可以|能不能)/u, "")
+      .replace(/^(?:你(?:现在)?(?:可以|能)?|现在)/u, "")
       // An explicit "search in my browser" can prepare that application.
       // Never infer an app from an unqualified search or query fragment.
       .replace(
@@ -670,15 +672,21 @@ export class LiveTriggerRouter {
     if (
       cmd?.verb !== "open_app" ||
       typeof cmd.args.app !== "string" ||
-      isProtectedInstantAppTarget(cmd.args.app)
+      isProtectedInstantAppTarget(cmd.args.app) ||
+      /^(?:terminal|windows terminal|iterm2?|终端)$/iu.test(cmd.args.app.trim())
     )
       return;
     return cmd;
   }
 
-  async openEarlyApp(text: string, expected: LiveCommand): Promise<void> {
+  async openEarlyApp(
+    text: string,
+    expected: LiveCommand,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const cmd = this.earlyApp(text);
     if (
+      signal?.aborted ||
       !cmd ||
       cmd.raw !== expected.raw ||
       !this.#instantExecutor ||
@@ -693,7 +701,7 @@ export class LiveTriggerRouter {
       verb: cmd.verb,
       source: "jev",
     });
-    await this.#runInstantTracked(cmd, text);
+    await this.#runInstantTracked(cmd, text, signal);
   }
 
   async onPartialTranscript(text: string): Promise<LivePartialRouteOutcome> {
@@ -809,6 +817,7 @@ export class LiveTriggerRouter {
   async #runInstantTracked(
     command: LiveCommand,
     cleanedPartial: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!this.#instantExecutor) return;
     const prev = this.#inFlightInstantPromise;
@@ -816,7 +825,8 @@ export class LiveTriggerRouter {
       if (prev) {
         await prev.catch(() => undefined);
       }
-      await this.#instantExecutor!(command, cleanedPartial);
+      if (signal?.aborted) return;
+      await this.#instantExecutor!(command, cleanedPartial, signal);
     })();
     this.#inFlightInstantPromise = run;
     try {

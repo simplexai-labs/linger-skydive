@@ -201,7 +201,10 @@ export function extractStaticSequenceClickPoint(
   coordinateSpace: "pixels" | "norm1000" = "pixels",
 ): readonly [number, number] | undefined {
   if (cmd.kind !== "gui" || cmd.verb !== "click") return undefined;
-  if (cmd.args.button !== undefined && cmd.args.button !== "left") {
+  if (
+    cmd.args.button !== undefined &&
+    String(cmd.args.button).trim().toLowerCase() !== "left"
+  ) {
     return undefined;
   }
   const rawX = cmd.args.x;
@@ -218,9 +221,12 @@ export function extractStaticSequenceClickPoint(
     return [rawX, rawY];
   }
   if (coordinateSpace === "norm1000") {
+    if (rawX < 0 || rawX > 1000 || rawY < 0 || rawY > 1000) {
+      return undefined;
+    }
     return [
-      Math.max(0, Math.min(frame.width - 1, (rawX / 1000) * frame.width)),
-      Math.max(0, Math.min(frame.height - 1, (rawY / 1000) * frame.height)),
+      Math.min(frame.width - 1, (rawX / 1000) * frame.width),
+      Math.min(frame.height - 1, (rawY / 1000) * frame.height),
     ];
   }
   if (rawX < 0 || rawX >= frame.width || rawY < 0 || rawY >= frame.height) {
@@ -338,37 +344,37 @@ export function verifyStaticSequenceTransition(
     };
   }
 
-  // Layer 3: Next target ROI compatibility against planning reference F0.
-  if (input.afterStepFrame) {
-    const freshness = verifyStaticTargetFreshness(
-      input.baselineFrame.jpeg,
-      input.afterStepFrame.jpeg,
-      input.nextClickPoint,
-      {
-        excludeMarker: input.afterStepFrame.pointerMarker,
-        f0ExcludeMarker: input.baselineFrame.pointerMarker,
-      },
-    );
-    if (freshness.status === "changed" || freshness.status === "ambiguous") {
-      return {
-        ok: false,
-        code: "stale_context",
-        reason: `next_target_${freshness.status}:${freshness.reason ?? "mismatch"}`,
-        ...(effectDiff ? { effectDiff } : {}),
-      };
-    }
+  // Layer 3: Next target ROI compatibility against planning reference F0 (fail-closed).
+  if (!input.afterStepFrame) {
     return {
-      ok: true,
-      adjustedNextPoint: freshness.adjustedPoint,
-      effectProof,
+      ok: false,
+      code: "stale_context",
+      reason: "missing_after_step_frame",
       ...(effectDiff ? { effectDiff } : {}),
     };
   }
-
+  const freshness = verifyStaticTargetFreshness(
+    input.baselineFrame.jpeg,
+    input.afterStepFrame.jpeg,
+    input.nextClickPoint,
+    {
+      excludeMarker: input.afterStepFrame.pointerMarker,
+      f0ExcludeMarker: input.baselineFrame.pointerMarker,
+    },
+  );
+  if (freshness.status !== "matched" && freshness.status !== "shifted") {
+    return {
+      ok: false,
+      code: "stale_context",
+      reason: `next_target_${freshness.status}:${freshness.reason ?? "mismatch"}`,
+      ...(effectDiff ? { effectDiff } : {}),
+    };
+  }
   return {
     ok: true,
-    adjustedNextPoint: input.nextClickPoint,
+    adjustedNextPoint: freshness.adjustedPoint,
     effectProof,
+    ...(effectDiff ? { effectDiff } : {}),
   };
 }
 

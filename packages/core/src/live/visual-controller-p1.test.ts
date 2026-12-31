@@ -494,4 +494,68 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
       isValidStaticPostStepFrame(afterFrame, f0, f0, boundary, 2060),
     ).toBe(true);
   });
+
+  it("does not false-veto narrow <=11px controls, does not push clicks outside controls or into wide gaps, and fails closed on unavailable frames", () => {
+    // 1) Thin 80x10 horizontal slider centered on flat background -> must NOT be gap_ambiguous.
+    const thinSlider = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 50, 102, 80, 10, 185);
+    });
+    const onThinCenter = refineStaticClickPoint(thinSlider, [90, 107]);
+    expect(onThinCenter.verdict).toBe("ok");
+    expect(onThinCenter.point).toEqual([90, 107]);
+
+    // 2) Wide button inside a vertically bounded bar, click 2px outside left border -> never pushed further away.
+    const wideButton = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 100, 90, 180, 34, 180);
+    });
+    const outsideLeft = refineStaticClickPoint(wideButton, [98, 107]);
+    expect(outsideLeft.verdict).toBe("ok");
+    expect(outsideLeft.point).toEqual([98, 107]);
+
+    // 3) Click 2px inside a 20px gap between two 34px-tall buttons -> must NOT push into gap center.
+    const wideGapButtons = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 50, 90, 40, 34, 180);
+      drawRect(setPx, 110, 90, 40, 34, 180);
+    });
+    const insideWideGap = refineStaticClickPoint(wideGapButtons, [92, 107]);
+    expect(insideWideGap.verdict).toBe("ok");
+    expect(insideWideGap.point).toEqual([92, 107]);
+
+    // 4) Non-finite coordinates never throw.
+    expect(refineStaticClickPoint(thinSlider, [Number.NaN, 107]).verdict).toBe("ok");
+    expect(verifyStaticTargetFreshness(thinSlider, thinSlider, [Number.NaN, 107]).status).toBe("unavailable");
+
+    // 5) Out-of-range norm1000 clicks rejected cleanly.
+    const f0 = makeFrame(1, makeKeypadScene({ digitsShown: 0 }));
+    expect(
+      extractStaticSequenceClickPoint(
+        { kind: "gui", verb: "click", args: { x: 1050, y: 500 }, raw: "click 1050 500" },
+        f0,
+        "norm1000",
+      ),
+    ).toBeUndefined();
+
+    // 6) Resized/unavailable afterStepFrame fails closed with stale_context even if AX confirmed effect.
+    const resizedJpeg = encodeGrayCanvas(160, 120, () => {});
+    const resizedAfter: LiveFrame = {
+      ...f0,
+      seq: 2,
+      width: 160,
+      height: 120,
+      jpeg: resizedJpeg,
+    };
+    const resizedCheck = verifyStaticSequenceTransition({
+      baselineFrame: f0,
+      prevStepFrame: f0,
+      afterStepFrame: resizedAfter,
+      prevClickPoint: [70, 107],
+      nextClickPoint: [114, 107],
+      receiptOk: true,
+      axEffectConfirmed: true,
+    });
+    expect(resizedCheck.ok).toBe(false);
+    if (!resizedCheck.ok) {
+      expect(resizedCheck.code).toBe("stale_context");
+    }
+  });
 });

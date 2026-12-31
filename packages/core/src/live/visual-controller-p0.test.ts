@@ -247,5 +247,49 @@ describe("P0 visual_primitive_v1 negotiation and wire validation", () => {
       },
     });
     expect(resEnv.type).toBe("computer.command.results");
+
+    // Live-tracking primitive where observedMonotonicMs > startedMonotonicMs reports trigger frame age (tEffect - tObserved).
+    const liveTiming = computeActionTiming({
+      modelFrame: { captureMonotonicMs: 1_000 },
+      result: {
+        startedMonotonicMs: 1_756,
+        observedMonotonicMs: 1_995,
+        completedMonotonicMs: 2_010,
+      },
+    });
+    expect(liveTiming.executionFrameAgeMs).toBe(15);
+
+    // hold_until with click_point and mismatched verb/operation must fail validation.
+    expect(() =>
+      validateHostMessage({
+        type: "computer.commands",
+        id: "5",
+        seq: 5,
+        ts: 1006,
+        data: {
+          cmd_id: "cmd-bad-2",
+          mode: "drive",
+          frame_seq: 10,
+          frame_gen: 1,
+          cmds: [
+            {
+              line: "hold_until key=d target=100,100 cross_x=200",
+              verb: "hold_until",
+              args: ["d"],
+              visual_primitive: {
+                operation: "hold_until",
+                condition: "cross_x",
+                anchor: { x: 100, y: 100 },
+                threshold: 200,
+                reference_frame_seq: 10,
+                timeout_ms: 1500,
+                key: "d",
+                click_point: [100, 100],
+              },
+            },
+          ],
+        },
+      }),
+    ).toThrow(/Invalid computer\.commands payload/);
   });
 });

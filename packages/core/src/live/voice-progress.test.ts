@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { VoiceProgress } from "./voice-progress.js";
+import { followUpKind, VoiceProgress } from "./voice-progress.js";
 import type { LiveActionResult, LiveTaskStatus } from "./types.js";
 
 function setup() {
@@ -195,5 +195,10 @@ describe("read-only task progress", () => {
       status: "running",
       last_result: "",
     });
+  });
+
+  it("classifies explicit click targets containing strategy words as target rather than explain", () => {
+    expect(followUpKind("点击策略设置")).toBe("target");
+    expect(followUpKind("你现在的策略是什么？")).toBe("explain");
   });
 });

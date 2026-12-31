@@ -176,6 +176,15 @@ export function verifyStaticTargetFreshness(
   point: readonly [number, number],
   options: StaticTargetFreshnessOptions = {},
 ): StaticTargetFreshnessResult {
+  if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+    return {
+      status: "unavailable",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [0, 0],
+      reason: "invalid_point",
+    };
+  }
   const f0 = decodeJpegToRgba(f0Jpeg);
   const fNow = decodeJpegToRgba(fNowJpeg);
   if (!f0 || !fNow || f0.width !== fNow.width || f0.height !== fNow.height) {
@@ -472,6 +481,8 @@ interface AxisProfileAnalysis {
   readonly posEdgeDist?: number;
   /** True when center lies inside a sharp gap/seam separating two interior regions. */
   readonly onSymmetricGap: boolean;
+  /** Offsets into the two flanking regions when `onSymmetricGap` is true. */
+  readonly gapFlankOffsets?: readonly [number, number];
   /** True when negative side [+1..+12] away from center is flat. */
   readonly negSideFlat: boolean;
   /** True when positive side [+1..+12] away from center is flat. */
@@ -504,6 +515,7 @@ function analyzeAxisProfile(
   };
 
   let onSymmetricGap = false;
+  let gapFlankOffsets: readonly [number, number] | undefined;
 
   // Pattern 1: Narrow trough/ridge gap around center (two opposite-signed sharp edges
   // closely flanking center, e.g. button_A -> dark gap -> button_B).
@@ -530,6 +542,7 @@ function analyzeAxisProfile(
       const outerRightFlat = isFlatBand(innerPosEdge + 2, innerPosEdge + 8);
       if (outerLeftFlat && outerRightFlat) {
         onSymmetricGap = true;
+        gapFlankOffsets = [-(innerNegEdge + 4), innerPosEdge + 4];
       }
     }
   }
@@ -546,6 +559,7 @@ function analyzeAxisProfile(
       cGrad >= (absGrad[radius + 2] ?? 0);
     if (isPeakAtCenter && isFlatBand(-10, -3) && isFlatBand(3, 10)) {
       onSymmetricGap = true;
+      gapFlankOffsets = [-6, 6];
     }
   }
 
@@ -567,6 +581,7 @@ function analyzeAxisProfile(
     negEdgeDist,
     posEdgeDist,
     onSymmetricGap,
+    ...(gapFlankOffsets ? { gapFlankOffsets } : {}),
     negSideFlat,
     posSideFlat,
   };
@@ -607,6 +622,9 @@ export function refineStaticClickPoint(
   point: readonly [number, number],
   options: StaticClickRefinementOptions = {},
 ): StaticClickRefinementResult {
+  if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) {
+    return { verdict: "ok", point: [0, 0], shiftPx: 0 };
+  }
   const img = decodeJpegToRgba(jpeg);
   if (!img) {
     return { verdict: "ok", point: [point[0], point[1]], shiftPx: 0 };
@@ -639,15 +657,66 @@ export function refineStaticClickPoint(
   const xAxis = analyzeAxisProfile(horiz, radiusX, edgeThreshold);
   const yAxis = analyzeAxisProfile(vert, radiusY, edgeThreshold);
 
+  // Distinguish a real gap between two flanking controls from a narrow control (<= 11px tall/wide,
+  // e.g. slider track, scrollbar, or thin button) sitting on a flat uniform background:
+  // true flanking controls possess outer boundaries or internal structure along either axis,
+  // whereas open background flanking a thin control stays flat along both axes.
+  const hasAnySharpEdge = (
+    strip: readonly number[],
+    fromIdx: number,
+    toIdx: number,
+  ): boolean => {
+    const start = Math.max(1, fromIdx);
+    const end = Math.min(strip.length - 2, toIdx);
+    for (let i = start; i <= end; i++) {
+      if (Math.abs((strip[i + 1]! - strip[i - 1]!) * 0.5) >= edgeThreshold * 0.7) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const flanksAreControls = (
+    axis: "x" | "y",
+    primary: AxisProfileAnalysis,
+    profile: readonly number[],
+    axisRadius: number,
+    orthoRadius: number,
+  ): boolean => {
+    const offsets = primary.gapFlankOffsets;
+    if (!offsets) return false;
+    const [negOff, posOff] = offsets;
+    const negOuterHasEdge = hasAnySharpEdge(profile, 1, axisRadius + negOff - 3);
+    const posOuterHasEdge = hasAnySharpEdge(
+      profile,
+      axisRadius + posOff + 3,
+      profile.length - 2,
+    );
+    if (negOuterHasEdge && posOuterHasEdge) return true;
+    const orthoAxis: "x" | "y" = axis === "x" ? "y" : "x";
+    const negFlankOrtho = sampleAxisStrip(img, cx, cy, orthoAxis, orthoRadius, negOff, 1);
+    const posFlankOrtho = sampleAxisStrip(img, cx, cy, orthoAxis, orthoRadius, posOff, 1);
+    const negHasControl =
+      negOuterHasEdge || hasAnySharpEdge(negFlankOrtho, 1, negFlankOrtho.length - 2);
+    const posHasControl =
+      posOuterHasEdge || hasAnySharpEdge(posFlankOrtho, 1, posFlankOrtho.length - 2);
+    return negHasControl && posHasControl;
+  };
+
   // Confirm gap persistence across perpendicular bands (+/- 7px) so short text glyphs
   // inside a button never trigger false-positive gap vetoes.
   const confirmAxisGap = (
     axis: "x" | "y",
     primary: AxisProfileAnalysis,
+    profile: readonly number[],
     axisRadius: number,
+    orthoRadius: number,
     orthoAvail: number,
   ): boolean => {
     if (!primary.onSymmetricGap) return false;
+    if (!flanksAreControls(axis, primary, profile, axisRadius, orthoRadius)) {
+      return false;
+    }
     if (orthoAvail < 10) return true;
     const upper = analyzeAxisProfile(
       sampleAxisStrip(img, cx, cy, axis, axisRadius, -7, 1),
@@ -663,8 +732,8 @@ export function refineStaticClickPoint(
   };
 
   if (
-    confirmAxisGap("x", xAxis, radiusX, availY) ||
-    confirmAxisGap("y", yAxis, radiusY, availX)
+    confirmAxisGap("x", xAxis, horiz, radiusX, radiusY, availY) ||
+    confirmAxisGap("y", yAxis, vert, radiusY, radiusX, availX)
   ) {
     return {
       verdict: "gap_ambiguous",
@@ -708,9 +777,8 @@ export function refineStaticClickPoint(
     return hasEdgeNear(upper) && hasEdgeNear(lower);
   };
 
-  // If point lies comfortably inside an enclosed control (or along one axis of a wide
-  // control whose orthogonal axis is enclosed) and sits within 1..4px of one border,
-  // gently nudge inward toward safe interior without crossing any boundary.
+  // Only nudge inward when enclosed on BOTH axes (proving the point lies inside a bounded
+  // control rather than inside an open inter-button gap or outside a wide control border).
   const computeNudge = (
     axisName: "x" | "y",
     axis: AxisProfileAnalysis,
@@ -718,6 +786,7 @@ export function refineStaticClickPoint(
     orthoAvail: number,
     orthoEnclosed: boolean,
   ): number => {
+    if (!orthoEnclosed) return 0;
     if (axis.negEdgeDist !== undefined && axis.posEdgeDist !== undefined) {
       const span = axis.negEdgeDist + axis.posEdgeDist;
       if (span < 12 || span > axisRadius * 2 - 2) return 0;
@@ -742,25 +811,6 @@ export function refineStaticClickPoint(
       const maxSafe = Math.max(axis.negEdgeDist, axis.posEdgeDist) - 2;
       const clamped = Math.max(-maxNudge, Math.min(maxNudge, centerOffset));
       return Math.abs(clamped) < maxSafe ? clamped : 0;
-    }
-    if (!orthoEnclosed) return 0;
-    if (
-      axis.negEdgeDist !== undefined &&
-      axis.negEdgeDist <= 4 &&
-      axis.posEdgeDist === undefined &&
-      axis.posSideFlat &&
-      confirmBorderPersistence(axisName, -axis.negEdgeDist, axisRadius, orthoAvail)
-    ) {
-      return Math.min(maxNudge, 8 - axis.negEdgeDist);
-    }
-    if (
-      axis.posEdgeDist !== undefined &&
-      axis.posEdgeDist <= 4 &&
-      axis.negEdgeDist === undefined &&
-      axis.negSideFlat &&
-      confirmBorderPersistence(axisName, axis.posEdgeDist, axisRadius, orthoAvail)
-    ) {
-      return -Math.min(maxNudge, 8 - axis.posEdgeDist);
     }
     return 0;
   };
