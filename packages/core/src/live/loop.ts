@@ -3463,6 +3463,9 @@ export class LiveLoop {
             : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
+          ...(nextTurnWarnings.length > 0
+            ? { warnings: nextTurnWarnings }
+            : {}),
           liveNotes:
             consecutiveStalledBursts > 0 && maxStalledBursts > 0
               ? [
@@ -4918,21 +4921,33 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
-      if (
-        (heldKey || (direction && activeVisualMotion)) &&
-        this.#visualPrimitives?.operations.includes("hold_until")
-      ) {
+      const hasVisualOps =
+        this.#visualPrimitives !== undefined &&
+        (this.#visualPrimitives.operations.includes("hold_until") ||
+          this.#visualPrimitives.operations.includes("trigger_once"));
+      if ((heldKey || (direction && activeVisualMotion)) && hasVisualOps) {
+        const canHold =
+          this.#visualPrimitives!.operations.includes("hold_until");
+        const canTrigger =
+          this.#visualPrimitives!.operations.includes("trigger_once");
         const supportsRel =
-          (this.#visualPrimitives.max_targets ?? 1) >= 2 &&
-          this.#visualPrimitives.conditions.some(
+          (this.#visualPrimitives!.max_targets ?? 1) >= 2 &&
+          this.#visualPrimitives!.conditions.some(
             (c) => c === "dist_lt" || c === "gap_x_lt" || c === "gap_y_lt",
           );
-        const relHint = supportsRel
-          ? " When reacting while moving toward another moving object, use trigger_once key=ACTION hold_ms=220 while_held=MOVE_KEY target=X1,Y1 ref_target=X2,Y2 gap_x_lt=D (or dist_lt=D)."
-          : this.#visualPrimitives.operations.includes("trigger_once")
-            ? " For a timed reaction while watching a moving cue, use trigger_once."
-            : "";
-        const msg = `If movement should stop at a visible position, use hold_until.${relHint} ${VISUAL_TARGET_RULE}`;
+        const parts: string[] = ["Choose from the latest frame:"];
+        if (canHold) {
+          parts.push("visible stopping cue -> hold_until;");
+        }
+        if (canTrigger) {
+          parts.push(
+            supportsRel
+              ? "future firing cue -> trigger_once (prefer 1 target + fixed line when valid; add while_held=KEY and hold_ms=MS if acting while moving, and ref_target=X2,Y2 only when both references move);"
+              : "future firing cue -> trigger_once;",
+          );
+        }
+        parts.push("no reliable cue -> short hold_key. Exactly ONE condition.");
+        const msg = `${parts.join(" ")} ${VISUAL_TARGET_RULE}`;
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       } else if (

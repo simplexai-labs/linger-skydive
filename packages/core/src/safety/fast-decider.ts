@@ -541,15 +541,21 @@ export class HeuristicFastDecider implements FastDecider {
           reason = "pointer_drag";
           break;
         case "hold": {
-          const heldKey = command.keys?.[0];
+          const heldKeys = command.keys ?? [];
           if (activationKey(command, request.heldModifiers) === "space") {
             score = request.targetElement ? 2 : 1;
             reason = request.targetElement
               ? "standard_ui_interaction"
               : "low_impact_key_hold";
           } else if (
-            command.keys?.length === 1 &&
-            isBenignNavigationOrAlphaKey(heldKey) &&
+            heldKeys.length >= 1 &&
+            heldKeys.length <= 2 &&
+            heldKeys.every(
+              (k) =>
+                isBenignNavigationOrAlphaKey(k) ||
+                k === "shift" ||
+                (k === "space" && !request.targetElement),
+            ) &&
             !hasDangerousHeldModifier(request.heldModifiers)
           ) {
             score = 1;

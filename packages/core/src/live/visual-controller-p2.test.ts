@@ -184,6 +184,33 @@ describe("P2 visual primitive grammar", () => {
         "trigger_once key=right while_held=right target=200,300 cross_x=500",
       ),
     ).toBeUndefined();
+    // Unknown options (never silently drop while= or hold=) and visual options on hold_key are forbidden
+    expect(
+      parseLiveCommand(
+        "trigger_once up while=right hold=220 target=720,510 cross_x=420",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseLiveCommand(
+        "hold_key ArrowRight 300 target=250,500 cross_x=600",
+      ),
+    ).toBeUndefined();
+    // Conflicting aliases and identical relative anchors are forbidden
+    expect(
+      parseLiveCommand(
+        "trigger_once up target=200,300 ref_target=400,300 target2=500,300 gap_x_lt=80",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseLiveCommand(
+        "trigger_once up target=250,500 ref_target=250,500 gap_x_lt=80",
+      ),
+    ).toBeUndefined();
+    expect(
+      parseLiveCommand(
+        "hold_until right target=200,300 enter=400,250,80,80 dir=inc",
+      ),
+    ).toBeUndefined();
   });
 
   it("parses combo hold_until, timed hold_ms + while_held trigger_once, and 2-target relative conditions", () => {
@@ -255,6 +282,8 @@ describe("P2 prompt capability gating", () => {
       expect(reflex).toContain(`${op} key=NAME target=X,Y cross_x=LINE`);
       expect(arbiter).toContain(op);
     }
+    expect(reflex).toContain("exactly ONE condition");
+    expect(arbiter).toContain("leave current coordinates");
   });
 
   it("only offers negotiated actions, anchors and conditions", () => {
@@ -487,6 +516,73 @@ describe("P2 CompanionExecutor visual primitive dispatch and fail-closed fallbac
     );
     expect(res.ok).toBe(false);
     expect(res.error).toBe("unsupported_visual_primitive");
+    expect(sent.filter((m) => m.type === "computer.commands")).toHaveLength(0);
+  });
+
+  it("rejects out-of-range coordinates and missing reference_frame_seq without counting pre-transport refusals as dispatched", async () => {
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const recorded: Array<{ op: string; status: string | undefined; ok: boolean }> =
+      [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson: (type, data) => {
+          sent.push({ type, data });
+          return true;
+        },
+      },
+      targetOs: "macos",
+      getCoordinateSpace: () => "norm1000",
+      getVisualPrimitives: () => DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+      metrics: {
+        recordCommandDispatched: () => {},
+        recordLeaseAcquired: () => {},
+        recordVisualPrimitiveOutcome: (op, status, ok) => {
+          recorded.push({ op, status, ok });
+        },
+      },
+    });
+    executor.onFrameMeta(makeMeta(10));
+
+    // Out-of-range norm1000 anchor (>1000) is rejected instead of clamped.
+    const oobCmd = parseLiveCommand(
+      "hold_until right target=1200,500 cross_x=700",
+    )!;
+    const oobRes = await executor.execute(
+      oobCmd,
+      makeFrame(10),
+      new AbortController().signal,
+    );
+    expect(oobRes.ok).toBe(false);
+    expect(sent.filter((m) => m.type === "computer.commands")).toHaveLength(0);
+    expect(recorded).toHaveLength(0);
+
+    // Missing companionSeq on frame and no meta -> rejected instead of reference_frame_seq=0.
+    const executorNoMeta = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson: (type, data) => {
+          sent.push({ type, data });
+          return true;
+        },
+      },
+      targetOs: "macos",
+      getCoordinateSpace: () => "norm1000",
+      getVisualPrimitives: () => DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+    });
+    const frameNoSeq: LiveFrame = {
+      ...makeFrame(10),
+      companionSeq: 0,
+    };
+    const validCmd = parseLiveCommand(
+      "hold_until right target=200,500 cross_x=700",
+    )!;
+    const noSeqRes = await executorNoMeta.execute(
+      validCmd,
+      frameNoSeq,
+      new AbortController().signal,
+    );
+    expect(noSeqRes.ok).toBe(false);
     expect(sent.filter((m) => m.type === "computer.commands")).toHaveLength(0);
   });
 });

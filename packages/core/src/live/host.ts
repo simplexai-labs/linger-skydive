@@ -552,6 +552,19 @@ function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
       verb = "hold";
       args = [String(cmd.args.key ?? ""), Number(cmd.args.ms ?? 200)];
       break;
+    case "hold_until":
+      verb = "hold";
+      args = [String(cmd.args.key ?? ""), String(cmd.args.condition ?? "")];
+      break;
+    case "trigger_once":
+      verb = typeof cmd.args.clickX === "number" ? "click" : "press";
+      args = [
+        typeof cmd.args.clickX === "number"
+          ? `${String(cmd.args.clickX)},${String(cmd.args.clickY)}`
+          : String(cmd.args.key ?? ""),
+        String(cmd.args.condition ?? ""),
+      ];
+      break;
     case "key_down":
       verb = "hold";
       args = [String(cmd.args.key ?? "")];
