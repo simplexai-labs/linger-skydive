@@ -349,6 +349,44 @@ export function hasExplicitDesktopActionIntent(text: string): boolean {
   );
 }
 
+/** A weak STOP can be contradicted by an explicit replacement instruction.
+ * Inspect the last clause only for positive evidence. Pass the entire final
+ * to the planner so the rejected target and any constraints remain visible. */
+export function hasSpokenReplacement(text: string): boolean {
+  if (text.length > 256 || retractsSpokenAction(text)) return false;
+  const spoken = text
+    .normalize("NFKC")
+    .trim()
+    .replace(/[.!。]+$/u, "");
+  const correction =
+    /^[啊呃哦嗯,\s]*(?:不是|不对|说错了|我是说|(?:no|wait no|actually no)\b)/iu.exec(
+      spoken,
+    );
+  if (!correction) return false;
+  const rest = spoken.slice(correction[0].length);
+  // Never turn a prohibition, retraction, quotation or question into input.
+  if (
+    /[“”"'‘’「」?]|不|别|停|取消|算了|等一下|结束|麦克风|关麦|吗|\b(?:no|not|never|stop|pause|cancel|abort|halt|wait|forget)\b/iu.test(
+      rest,
+    ) ||
+    /输入|搜索|写下|复制|粘贴|翻译|发送|告诉他|\b(?:type|search|write|copy|paste|translate|send)\b/iu.test(
+      rest,
+    )
+  )
+    return false;
+  // A separate affirmative clause is required. “不是打开” alone negates 打开.
+  const clauses = rest.split(/[,。.!]+/u);
+  if (clauses.length < 2) return false;
+  const last = clauses.at(-1)?.trim();
+  if (!last) return false;
+  return (
+    hasExplicitDesktopActionIntent(last) ||
+    /^(?:你|请你)?(?:赶紧|赶快|马上|立刻|快点?|帮我)把.{2,40}(?:了|掉|起来|好)$/u.test(
+      last,
+    )
+  );
+}
+
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
   command: "cmd",

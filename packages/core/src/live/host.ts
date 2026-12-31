@@ -164,6 +164,7 @@ import {
   type VoiceIntentClassifier,
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
+  hasSpokenReplacement,
   isSpokenStop,
   triageUtterance,
   VoiceSessionController,
@@ -8786,8 +8787,16 @@ export class LiveSkydiveHost extends EventEmitter {
       lastSayAtMs: this.#lastAgentSayAtMs,
       nowMs: now,
     };
-    if (isSpokenStop(trimmed, ctx.activeTaskRunning)) {
-      this.#applyVoiceDecision(trimmed, triageUtterance(trimmed, ctx));
+    // Only match 别动 on a final. A partial can still grow into a constraint
+    // on a specific target followed by another instruction.
+    if (
+      isSpokenStop(trimmed, ctx.activeTaskRunning) ||
+      /^请?别动[。！.!]*$/u.test(trimmed)
+    ) {
+      this.#applyVoiceDecision(trimmed, {
+        decision: "stop",
+        reason: "spoken_stop",
+      });
       return;
     }
     const echo = (say: { lastSayText?: string; lastSayAtMs?: number }) =>
@@ -8993,10 +9002,8 @@ export class LiveSkydiveHost extends EventEmitter {
         (classify ? "jev_" : "chat_") +
         score.choice +
         (completedDuringOngoingIntent ? "_after_complete" : "");
-      // Uncalibrated local JEV scores can have raw-logit bias toward IGNORE or
-      // low-confidence idle CLARIFY on continuous speech. Guard ONLY low-confidence
-      // explicit desktop/screen IGNORE and non-blocked/non-AFTER low-confidence idle
-      // CLARIFY so ambient chatter and NEW_AFTER prerequisite safety remain intact.
+      // Only override weak raw scores when the final supplies independent
+      // evidence for an action. Explicit spoken stops bypass JEV entirely.
       const jevScore = classify
         ? (score as Awaited<ReturnType<VoiceIntentClassifier>>)
         : undefined;
@@ -9008,6 +9015,16 @@ export class LiveSkydiveHost extends EventEmitter {
           lowConfidence &&
           (hasExplicitDesktopActionIntent(text) ||
             hasScreenObservationIntent(text));
+        const correctedStop =
+          decision === "stop" &&
+          lowConfidence &&
+          !ctx.pendingConfirm &&
+          !this.#executor.hasPendingConfirmation &&
+          !input.task_ended &&
+          (progress.status === "idle" ||
+            progress.status === "completed" ||
+            progress.status === "running") &&
+          hasSpokenReplacement(text);
         const idleUncalibratedClarify =
           decision === "clarify" &&
           lowConfidence &&
@@ -9017,7 +9034,11 @@ export class LiveSkydiveHost extends EventEmitter {
           progress.status !== "blocked" &&
           progress.status !== "waiting" &&
           jevScore.choice !== "IGNORE";
-        if (weakUncalibratedIgnore || idleUncalibratedClarify) {
+        if (
+          correctedStop ||
+          weakUncalibratedIgnore ||
+          idleUncalibratedClarify
+        ) {
           const freshCtx = {
             ...ctx,
             activeTaskRunning: this.#loop.hasActiveTask,
@@ -9028,9 +9049,11 @@ export class LiveSkydiveHost extends EventEmitter {
               this.#loop.hasActiveTask && fallback.decision === "new_task"
                 ? "hard_steer"
                 : fallback.decision;
-            reason = weakUncalibratedIgnore
-              ? "jev_uncalibrated_ignore_fallback"
-              : "jev_uncalibrated_clarify_fallback";
+            reason = correctedStop
+              ? "jev_uncalibrated_stop_correction"
+              : weakUncalibratedIgnore
+                ? "jev_uncalibrated_ignore_fallback"
+                : "jev_uncalibrated_clarify_fallback";
           } else if (idleUncalibratedClarify) {
             decision = "drop";
             reason = fallback.reason;

@@ -355,6 +355,13 @@ With JEV active, cancel background prefix prefill at speech onset and before
 classification. Defer new prefix warmup during voice activity, transcription
 or a pending decision. The 450 ms classification deadline remains in force.
 
+Explicit stop commands bypass classification. A standalone 别动 also stops the
+session once the transcript is final. For weak, uncalibrated STOP decisions
+(confidence below 0.88 or margin below 0.7), check locally for a correction
+followed by a separate affirmative command. Preserve the full transcript when
+steering a running task or submitting the replacement. Keep the stop in effect
+for pending approvals, interrupted tasks and ambiguous speech.
+
 If discovery fails, an active foreground task
 can route a final follow-up via the selected local or private LAN OpenAI Chat
 endpoint. Use a separate text-only label request with no tools, redirects or
@@ -516,8 +523,8 @@ For every ingested frame compute ratio vs previous ingested frame.
 ## 12. Companion executor
 
 - Grammar command → `computer.commands` (`ComputerCommandsData`) with
-  `cmd_id`, `mode` (current Skydive mode), `frame_seq` / `frame_gen` of the
-  **latest companion frame**, `lease_epoch` of the task lease, and one
+  `cmd_id`, `mode` (current Skydive mode), `frame_seq`, `frame_gen`,
+  `lease_epoch` of the task lease, and one
   `ComputerCommandItem` (`line`, `verb`, `args`) in the companion's existing
   verb vocabulary (`parser/line-parser.ts` defines it; map `double_click`→
   `double`, `right_click`→`click … right`, `hotkey`→`press`,
@@ -532,8 +539,14 @@ For every ingested frame compute ratio vs previous ingested frame.
   dispatched (drive/background modes), reuse it for the task, release at task
   end. No per-action heartbeat. If the companion replies `stale_lease_epoch`,
   re-acquire once and resend once.
-- `stale_context` from the companion ⇒ resend once with the newest frame
-  seq/gen.
+- When the model plans a coordinate click, preserve the pinned observation's
+  `frame_seq` through dispatch and confirmation. The companion uses it to
+  compare the target with live pixels. Background captures can advance while
+  the model is deciding. An explicit preflight refresh clears the pin. Bound
+  controls and approvals keep their own frame references.
+- Retry a recoverable `stale_context` once with fresh metadata. If the companion
+  reports `skipped_before_down=image_superseded` or `user_input_superseded_frame`,
+  return the refusal to the loop without replaying the old coordinates.
 - AX targeting (keeps calculator-class accuracy): for `click`/`double_click`
   whose point falls inside an AX element known from the latest `ax.elements`
   snapshot, attach `element` / `target` refs (via `ax-candidate-selector`) so the
