@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { loopbackFetch } from "../transport/loopback-http.js";
 import { detectJev } from "../voice/jev-intent.js";
 import { resolveLiveModelConfig } from "./model-client.js";
-import { voiceIntentConnection } from "./voice-intent-provider.js";
+import {
+  activeFollowUpRouter,
+  voiceIntentConnection,
+} from "./voice-intent-provider.js";
 
 function config(baseUrl: string) {
   return resolveLiveModelConfig({
@@ -46,6 +49,23 @@ describe("voice classifier discovery", () => {
     "file:///v1",
   ])("does not probe %s", (baseUrl) => {
     expect(voiceIntentConnection(config(baseUrl))).toBeUndefined();
+  });
+
+  it("keeps chat classification on the selected local chat transport", () => {
+    const local = config("http://localhost:8000/v1");
+    expect(activeFollowUpRouter(local)).toBeTypeOf("function");
+    expect(
+      activeFollowUpRouter(config("https://infer.polystrata.ai/v1")),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter(config("https://example.com/v1")),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter({ ...local, wireProtocol: "openai-responses" }),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter({ ...local, transport: "adapter" }),
+    ).toBeUndefined();
   });
 
   it("skips adapter and unrelated provider transports", () => {

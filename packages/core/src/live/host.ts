@@ -129,7 +129,10 @@ import {
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
 import { processingStatus, VoiceProgress } from "./voice-progress.js";
-import { voiceIntentConnection } from "./voice-intent-provider.js";
+import {
+  activeFollowUpRouter,
+  voiceIntentConnection,
+} from "./voice-intent-provider.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   INTENT_TIMEOUT_MS,
@@ -246,7 +249,20 @@ export type {
 } from "./host/types.js";
 
 const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
+const ACTIVE_FOLLOW_UP_TIMEOUT_MS = 1_500;
 const PCM16_24K_BYTES_PER_MS = 48;
+
+// Only the catch-all branch of local triage needs a semantic decision.
+// Preserve stop, echo, dictation, and pending answers across surface modes.
+function needsFollowUpDecision(
+  ctx: UtteranceTriageContext,
+  reason: string,
+): boolean {
+  return (
+    ctx.activeTaskRunning &&
+    (reason === "active_task_supersede" || reason === "inactive_or_non_drive")
+  );
+}
 
 interface ActiveTurnCollector {
   readonly records: LiveExecutedCommandRecord[];
@@ -752,6 +768,7 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #autoVoiceIntent: boolean;
   #voiceIntentLifecycle?: AbortController;
   #voiceIntent?: VoiceIntentClassifier;
+  #followUp?: ReturnType<typeof activeFollowUpRouter>;
   #progress?: VoiceProgress;
   #feedbackTimer?: ReturnType<typeof setTimeout>;
   #intentRequest?: AbortController;
@@ -1555,7 +1572,9 @@ export class LiveSkydiveHost extends EventEmitter {
         if (trimmed) {
           this.#logger.info(
             "skydive.voice.partial",
-            this.#voiceIntent ? { chars: trimmed.length } : { text: trimmed },
+            this.#voiceIntent || this.#followUp
+              ? { chars: trimmed.length }
+              : { text: trimmed },
           );
           this.#sendUserCaption(trimmed, false, "voice");
         }
@@ -2417,7 +2436,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
     if (prevMode !== this.#settings.mode) {
       this.#retireDemandAx();
-      if (this.#voiceIntent) {
+      if (this.#voiceIntent || this.#followUp) {
         this.#cancelIntent(true);
         this.#releaseSpeechHold("discard");
       }
@@ -4841,7 +4860,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "click":
       case "double_click":
       case "right_click": {
-        if (this.#voiceIntent) return true;
+        if (this.#voiceIntent || this.#followUp) return true;
         const verdict = this.#executor.assessCommandSafetySync(cmd, frame);
         return (
           verdict === undefined ||
@@ -5918,11 +5937,12 @@ export class LiveSkydiveHost extends EventEmitter {
           parseErrors: [],
         };
       }
-      const voiceStartSuppressed = this.#voiceIntent
-        ? this.#intentSuppressed()
-        : this.#privacyHoldActive ||
-          this.#composition.secureInput ||
-          this.#retiring;
+      const voiceStartSuppressed =
+        this.#voiceIntent || this.#followUp
+          ? this.#intentSuppressed()
+          : this.#privacyHoldActive ||
+            this.#composition.secureInput ||
+            this.#retiring;
       if (
         voiceStart &&
         (voiceStart.signal.aborted ||
@@ -8146,6 +8166,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
     if (this.#autoVoiceIntent) {
       this.#voiceIntent = undefined;
+      this.#followUp = undefined;
       this.#progress = undefined;
       if (this.#voice.voiceMode === "off") return;
     }
@@ -8160,13 +8181,13 @@ export class LiveSkydiveHost extends EventEmitter {
   async #prepareVoiceIntent(signal: AbortSignal): Promise<void> {
     if (this.#autoVoiceIntent) {
       try {
-        const connection = voiceIntentConnection(
-          this.#modelClient.resolvedConfig,
-        );
+        const cfg = this.#modelClient.resolvedConfig;
+        const connection = voiceIntentConnection(cfg);
         if (!connection) return;
         // A task can start while the probe is pending. Keep its context
         // local so a successful probe can route a follow-up mid-task.
         this.#progress = new VoiceProgress();
+        this.#followUp = activeFollowUpRouter(cfg);
         const probe = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
         const classifier = await detectJev(connection, probe);
         if (probe.aborted || this.#retiring) return;
@@ -8176,9 +8197,9 @@ export class LiveSkydiveHost extends EventEmitter {
         });
       } catch {
         if (signal.aborted) return;
-        this.#progress = undefined;
+        if (!this.#followUp) this.#progress = undefined;
         this.#logger.info("skydive.voice.intent_unavailable", {
-          routing: "rules",
+          routing: this.#followUp ? "active_chat" : "rules",
         });
         return;
       }
@@ -8199,13 +8220,15 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#speechActiveStartedAtMs = undefined;
     this.#resetPartialStopTracker();
     this.#cancelIntent();
-    if (this.#voiceIntent && this.#intentSuppressed()) {
+    if ((this.#voiceIntent || this.#followUp) && this.#intentSuppressed()) {
       this.#releaseSpeechHold("discard");
       return;
     }
     this.#logger.info(
       "skydive.voice.final",
-      this.#voiceIntent ? { chars: trimmed.length } : { text: trimmed },
+      this.#voiceIntent || this.#followUp
+        ? { chars: trimmed.length }
+        : { text: trimmed },
     );
     if (!trimmed) {
       if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
@@ -8223,7 +8246,7 @@ export class LiveSkydiveHost extends EventEmitter {
       lastSayAtMs: this.#lastAgentSayAtMs,
       nowMs: now,
     };
-    if (!this.#voiceIntent || isSpokenStop(trimmed, ctx.activeTaskRunning)) {
+    if (isSpokenStop(trimmed, ctx.activeTaskRunning)) {
       this.#applyVoiceDecision(trimmed, triageUtterance(trimmed, ctx));
       return;
     }
@@ -8235,6 +8258,18 @@ export class LiveSkydiveHost extends EventEmitter {
         reason: "tts_echo",
       });
       return;
+    }
+    if (!this.#voiceIntent) {
+      const local = triageUtterance(trimmed, ctx);
+      // Preserve immediate stop, echo, confirmations and the zero-call idle path.
+      if (
+        !this.#followUp ||
+        !this.#progress?.taskId ||
+        !needsFollowUpDecision(ctx, local.reason)
+      ) {
+        this.#applyVoiceDecision(trimmed, local);
+        return;
+      }
     }
     void this.#classifyVoice(trimmed, ctx, this.#voiceIntent);
   }
@@ -8256,7 +8291,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#cancelVoiceWork();
       this.#progress?.clear();
       this.#progressEcho = undefined;
-      if (this.#voiceIntent) {
+      if (this.#voiceIntent || this.#followUp) {
         this.#lastAgentSayText = undefined;
         this.#lastAgentSayAtMs = undefined;
       }
@@ -8296,7 +8331,7 @@ export class LiveSkydiveHost extends EventEmitter {
   async #classifyVoice(
     text: string,
     ctx: UtteranceTriageContext,
-    classify: VoiceIntentClassifier,
+    classify: VoiceIntentClassifier | undefined,
   ): Promise<void> {
     if (ctx.activeTaskRunning && !this.#speechHeld && ctx.mode === "drive")
       this.#holdForSpeech();
@@ -8317,7 +8352,10 @@ export class LiveSkydiveHost extends EventEmitter {
     const start = performance.now();
     // Bound both network work and the speech gate, even for an injected
     // classifier that doesn't implement cancellation.
-    const timeout = setTimeout(() => controller.abort(), INTENT_TIMEOUT_MS);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      classify ? INTENT_TIMEOUT_MS : ACTIVE_FOLLOW_UP_TIMEOUT_MS,
+    );
     const releaseVerdict = this.#loop.holdSlowVerdict();
     let triage: { decision: IntentRoute; reason: string };
     try {
@@ -8327,7 +8365,8 @@ export class LiveSkydiveHost extends EventEmitter {
           once: true,
         }),
       );
-      const score = await Promise.race([classify(input, signal), deadline]);
+      const route = classify ?? this.#followUp!;
+      const score = await Promise.race([route(input, signal), deadline]);
       if (this.#intentRequest !== controller) return;
       this.#logger.info("skydive.voice.intent", {
         ...score,
@@ -8343,7 +8382,7 @@ export class LiveSkydiveHost extends EventEmitter {
             score.choice === "NEW" &&
             progress.status !== "completed"))
       ) {
-        if (classify.transition) {
+        if (classify?.transition) {
           // The semantic decision is known. Dependent work must still be
           // able to observe the original task finishing while it is scored.
           releaseVerdict();
@@ -8390,13 +8429,21 @@ export class LiveSkydiveHost extends EventEmitter {
         progress.status,
         transition,
       );
-      triage = { decision, reason: "jev_" + score.choice };
+      triage = {
+        decision,
+        reason: (classify ? "jev_" : "chat_") + score.choice,
+      };
     } catch {
       if (this.#intentRequest !== controller) return;
       this.#logger.warn("skydive.voice.intent_fallback", {
         reason: controller.signal.aborted ? "timeout" : "unavailable",
       });
       triage = triageUtterance(text, ctx);
+      if (taskId && needsFollowUpDecision(ctx, triage.reason)) {
+        // Ambiguous speech must invalidate stale inputs. Let the agent resolve
+        // the new information in the original turn instead of restarting it.
+        triage = { decision: "hard_steer", reason: "unresolved_follow_up" };
+      }
     } finally {
       releaseVerdict();
       clearTimeout(timeout);
@@ -8621,6 +8668,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#loop.hasActiveTask &&
       this.#settings.mode === "drive" &&
       !this.#voiceIntent &&
+      !this.#followUp &&
       now < this.#adaptiveHoldBypassUntilMs
     ) {
       this.#metrics.recordSpeechHoldBypass();

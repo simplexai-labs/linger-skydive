@@ -274,6 +274,30 @@ export function jointRequest(input: IntentInput, cache = true) {
   };
 }
 
+/** Same taxonomy as JEV. An ordinary chat completion is not a calibrated score. */
+export function activeFollowUpMessages(input: IntentInput) {
+  const { state } = intentRequest(input, false);
+  const choices = Object.entries(ongoing.criteria)
+    .map(([label, description]) => `${label} ${description}`)
+    .join("\n");
+  return [
+    {
+      role: "system",
+      content: `${ongoing.instructions}\n${choices}\n只输出一个英文标签，不加解释。`,
+    },
+    { role: "user", content: JSON.stringify(state) },
+  ];
+}
+
+export function parseActiveFollowUp(
+  raw: unknown,
+): Pick<IntentScore, "choice" | "transition"> {
+  const label = typeof raw === "string" ? raw.trim() : "";
+  if (!Object.hasOwn(ongoing.criteria, label))
+    throw new Error("invalid_follow_up");
+  return jointLabels[label as keyof typeof ongoing.criteria];
+}
+
 export function parseJointScore(raw: unknown, input: IntentInput): IntentScore {
   const labels = jointPrompt(input).criteria;
   const result = parseScore<keyof typeof jointLabels>(raw, labels);

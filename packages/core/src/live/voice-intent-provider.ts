@@ -2,7 +2,12 @@ import {
   isLoopbackHostname,
   loopbackFetch,
 } from "../transport/loopback-http.js";
-import type { JevConnection } from "../voice/jev-intent.js";
+import {
+  activeFollowUpMessages,
+  parseActiveFollowUp,
+  type IntentInput,
+  type JevConnection,
+} from "../voice/jev-intent.js";
 import {
   isLocalOrPrivateLanBaseUrl,
   type ResolvedLiveModelConfig,
@@ -63,5 +68,44 @@ export function voiceIntentConnection(
       (base.protocol === "http:" && isLoopbackHostname(base.hostname)
         ? loopbackFetch
         : fetch),
+  };
+}
+
+/** Use only the selected local chat endpoint. No images, tools, redirects,
+ * provider failover, or mutation of the action stream's session and metrics. */
+export function activeFollowUpRouter(cfg: ResolvedLiveModelConfig) {
+  if (
+    cfg.wireProtocol !== "openai-chat" ||
+    !isLocalOrPrivateLanBaseUrl(cfg.baseUrl)
+  )
+    return;
+  const connection = voiceIntentConnection(cfg);
+  if (!connection) return;
+  const url = cfg.baseUrl.endsWith(cfg.endpointPath)
+    ? cfg.baseUrl
+    : cfg.baseUrl + cfg.endpointPath;
+  return async (input: IntentInput, signal: AbortSignal) => {
+    const response = await connection.fetchFn(url, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { ...connection.headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: cfg.model,
+        messages: activeFollowUpMessages(input),
+        max_tokens: 12,
+        temperature: 0,
+        stream: false,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("follow_up_unavailable");
+    }
+    const data = (await response.json()) as {
+      choices?: { message?: { content?: unknown } }[];
+    };
+    return parseActiveFollowUp(data?.choices?.[0]?.message?.content);
   };
 }

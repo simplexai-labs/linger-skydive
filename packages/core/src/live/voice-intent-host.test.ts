@@ -32,6 +32,7 @@ async function fixture(
   fail = false,
   onStream?: () => void,
   modelConfigResolver?: LiveSkydiveHostOptions["modelConfigResolver"],
+  mode: "guide" | "drive" = "drive",
 ) {
   const synthesized: string[] = [];
   const pair = createInMemoryCompanionTransportPair();
@@ -39,7 +40,7 @@ async function fixture(
     transport: pair.hostTransport,
     voiceIntent,
     modelConfigResolver,
-    settings: { mode: "drive", voiceMode: "local-live", spokenRepliesEnabled },
+    settings: { mode, voiceMode: "local-live", spokenRepliesEnabled },
     ttsAdapter: {
       id: "fixture",
       async *synthesizeStream(text) {
@@ -544,7 +545,7 @@ describe("automatic voice routing", () => {
     expect(fetchFn).toHaveBeenCalledTimes(6);
   });
   it.each(["missing", "uncalibrated", "network", "disabled"])(
-    "keeps main triage without sending user text when discovery is %s",
+    "keeps unbound turns local when discovery is %s",
     async (kind) => {
       const fetchFn = vi.fn<typeof fetch>(async () => {
         if (kind === "network") throw new Error("offline");
@@ -628,6 +629,7 @@ describe("feedback during a pending foreground request", () => {
   async function blocked(
     classify?: VoiceIntentClassifier,
     fetchFn?: typeof fetch,
+    mode: "guide" | "drive" = "drive",
   ) {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -650,6 +652,7 @@ describe("feedback during a pending foreground request", () => {
             fetchFn,
           })
         : undefined,
+      mode,
     );
     const submit = vi.spyOn(env.host.loop, "submitTask");
     const original = env.host.runTurn("整理报告");
@@ -704,4 +707,121 @@ describe("feedback during a pending foreground request", () => {
       await f.finish();
     }
   });
+  it.each([
+    ["ASK", "progress_query", "drive"],
+    ["ASK", "progress_query", "guide"],
+    ["SUPPLEMENT", "soft_steer", "drive"],
+    ["CORRECT", "hard_steer", "drive"],
+    ["ASK\nclick 1 1", "hard_steer", "drive"],
+  ] as const)(
+    "preserves the same task on %s (%s in %s) without JEV",
+    async (choice, decision, mode) => {
+      const fetchFn = vi.fn<typeof fetch>(async (url) =>
+        typeof url === "string" && url.endsWith("/classifier")
+          ? new Response(null, { status: 503 })
+          : Response.json({ choices: [{ message: { content: choice } }] }),
+      );
+      const f = await blocked(undefined, fetchFn, mode);
+      try {
+        f.send("这句话由模型决定用途");
+        await vi.waitFor(() =>
+          expect(Object.values(f.counters()).some((n) => n > 0)).toBe(true),
+        );
+        expect(f.counters()[decision]).toBe(1);
+        expect(f.submit).toHaveBeenCalledOnce();
+        expect(f.host.loop.hasActiveTask).toBe(true);
+        expect(f.host.loop.activeGoalAmendments).toHaveLength(
+          decision === "hard_steer" ? 1 : 0,
+        );
+        expect(f.says).toHaveLength(choice === "ASK" ? 1 : 0);
+      } finally {
+        await f.finish();
+      }
+    },
+  );
+
+  it("routes an active follow-up through chat if a 200 probe is uncalibrated", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (url) =>
+      typeof url === "string" && url.endsWith("/classifier")
+        ? Response.json({
+            answers: {
+              intent: {
+                choice: "NEW_NOW",
+                calibrated: false,
+                confidence: 1,
+                margin: 1,
+              },
+            },
+            usage: { completion_tokens: 0 },
+          })
+        : Response.json({ choices: [{ message: { content: "ASK" } }] }),
+    );
+    const f = await blocked(undefined, fetchFn);
+    try {
+      f.send("有进展吗？");
+      await vi.waitFor(() => expect(f.counters().progress_query).toBe(1));
+      expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([
+        "http://127.0.0.1:8080/v1/classifier",
+        "http://127.0.0.1:8080/v1/chat/completions",
+      ]);
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.says).toHaveLength(1);
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it.each(["stop", "privacy", "timeout"])(
+    "aborts a local follow-up on %s and rejects a late model answer",
+    async (reason) => {
+      let release!: (value: Response) => void;
+      const pending = new Promise<Response>((r) => {
+        release = r;
+      });
+      const fetchFn = vi.fn<typeof fetch>(async (url) =>
+        typeof url === "string" && url.endsWith("/classifier")
+          ? new Response(null, { status: 404 })
+          : pending,
+      );
+      const f = await blocked(undefined, fetchFn);
+      try {
+        f.send("最近的进展呢");
+        await vi.waitFor(() =>
+          expect(
+            fetchFn.mock.calls.some(
+              ([url]) =>
+                typeof url === "string" && url.endsWith("/chat/completions"),
+            ),
+          ).toBe(true),
+        );
+        const init = fetchFn.mock.calls.at(-1)?.[1];
+        expect(init?.redirect).toBe("error");
+        expect(init?.body).not.toContain("image_url");
+        if (reason === "stop") f.send("停");
+        if (reason === "privacy") {
+          f.client.sendEnvelope("privacy.suppressed", { active: true });
+          f.send("隐私期间不得发送");
+        }
+        await vi.waitFor(() => expect(init?.signal?.aborted).toBe(true), {
+          timeout: 2250,
+        });
+        release(
+          Response.json({ choices: [{ message: { content: "NEW_NOW" } }] }),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(f.submit).toHaveBeenCalledOnce();
+        expect(f.counters().stop).toBe(reason === "stop" ? 1 : 0);
+        expect(f.counters().hard_steer).toBe(reason === "timeout" ? 1 : 0);
+        expect(
+          fetchFn.mock.calls.filter(
+            ([url]) =>
+              typeof url === "string" && url.endsWith("/chat/completions"),
+          ),
+        ).toHaveLength(1);
+        expect(f.counters().new_task).toBe(0);
+      } finally {
+        await f.finish();
+      }
+    },
+  );
 });
