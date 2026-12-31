@@ -552,6 +552,8 @@ describe("macOS demand-driven AX", () => {
     expect(r.turn.status).toBe("completed");
     expect(r.observations).toMatchObject({
       axTableRequests: 2,
+      axControlRequests: 1,
+      axPostActionRequests: 1,
       axScans: 2,
       axTablesConsulted: 2,
       axTablesEffective: 2,

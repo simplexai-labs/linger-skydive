@@ -28,7 +28,9 @@ import {
   type StopSessionOrigin,
   type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
+import { DEMAND_AX_TIMEOUT_MS } from "./demand-ax.js";
 import { ObservationStore } from "./observation-store.js";
+import { capturedAfterAction } from "./observation-time.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
   captureVisionReason,
@@ -169,6 +171,10 @@ import {
   LiveFrameStore,
   readJpegDimensions,
 } from "./frames.js";
+import {
+  isOrthogonalFollowup,
+  isShortDirection,
+} from "./directional-control.js";
 import { parseLiveCommand, parseLiveLine } from "./grammar.js";
 import { LiveHistory, type LiveRecallDirective } from "./history.js";
 import {
@@ -786,6 +792,12 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepFormTarget: CoalescedFormTarget | undefined;
   #fastStepFormStage: CoalescedFormStage = "init";
   #fastStepKeyChunkArmed = false;
+  #directionPair?: {
+    first: LiveCommand;
+    current: () => boolean;
+    epoch?: number;
+    release?: LiveActionResult;
+  };
   #fastStepNonAxDragArmed = false;
   #fastStepNonAxDragStarts: Array<readonly [number, number]> = [];
   #fastStepBaselineContext: ChunkBaselineContext | undefined;
@@ -4074,6 +4086,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepFormTarget = undefined;
     this.#fastStepFormStage = "init";
     this.#fastStepKeyChunkArmed = false;
+    this.#directionPair = undefined;
     this.#fastStepNonAxDragArmed = false;
     this.#fastStepNonAxDragStarts = [];
     this.#fastStepBaselineContext = undefined;
@@ -4191,6 +4204,10 @@ export class LiveSkydiveHost extends EventEmitter {
     onFirstChunk?: () => void,
   ): AsyncIterable<string> {
     this.#beginFastStep();
+    const movementCurrent = options?.movementCurrent;
+    const baseline = this.#fastStepBaselineFrame;
+    const scope = baseline && this.#observations.scopeOf(baseline);
+    const hold = this.#speechHoldEpoch;
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;
     const onOuterAbort = (): void => {
@@ -4405,8 +4422,42 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (!isOverlay && !isWait && !isMove) {
             streamNonAxDragEligible = false;
           }
-          const effectiveGuiCap =
-            allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
+          // The on-demand peer normally permits a single key. Admit only
+          // a model-specified short change of axis to the
+          // queue. Physical delivery below requires a new, verified AX table.
+          if (
+            movementCurrent &&
+            baseline &&
+            scope !== undefined &&
+            !this.#customExecutor &&
+            this.#usesOnDemandAx() &&
+            !streamExecutorHeld &&
+            !streamedGuiOrOverlay &&
+            !streamedWait &&
+            cmd.control === "motion" &&
+            isShortDirection(cmd)
+          ) {
+            this.#directionPair = {
+              first: cmd,
+              current: () =>
+                movementCurrent() &&
+                this.#canActOnControl() &&
+                this.#speechHoldEpoch === hold &&
+                !this.#fastStepPreempted &&
+                this.#liveSpeechEpoch === this.#fastStepSpeechEpoch &&
+                this.#observations.scopeOf(baseline) === scope &&
+                this.#usesOnDemandAx() &&
+                !this.#hasChunkContextChanged(),
+            };
+          }
+          const secondDirection =
+            !streamedWait &&
+            streamedGui === 1 &&
+            streamedGuiOrOverlay === 1 &&
+            isOrthogonalFollowup(this.#directionPair?.first, cmd);
+          const effectiveGuiCap = secondDirection
+            ? 2
+            : allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
               ? maxCoalescedClicks
               : allowAsFormStep && streamedGui === streamedFormSteps
                 ? maxFormSteps
@@ -4639,6 +4690,9 @@ export class LiveSkydiveHost extends EventEmitter {
           resolveDone = resolve;
         });
         const effOpts: LiveModelCallOptions = {
+          ...(options?.movementCurrent
+            ? { movementCurrent: options.movementCurrent }
+            : {}),
           priority,
           sessionId,
           ...(options?.pointGrounding
@@ -5077,7 +5131,10 @@ export class LiveSkydiveHost extends EventEmitter {
       beginTask: () => {
         baseExecutor.beginTask();
       },
-      endTask: () => baseExecutor.endTask(),
+      endTask: () => {
+        this.#directionPair = undefined;
+        return baseExecutor.endTask();
+      },
       releaseAll: () => baseExecutor.releaseAll(),
       prepareScroll: (goal, frame, permitted) => {
         if (baseExecutor !== this.#executor) return;
@@ -5236,9 +5293,15 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (this.#fastStepActionCount > 0) {
             this.#fastStepNonAxDragArmed = false;
           }
-          const effectiveActionCap =
-            coalescedTarget !== undefined &&
-            (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
+          const directionPair = this.#directionPair;
+          const secondDirection =
+            directionPair &&
+            this.#fastStepActionCount === 1 &&
+            isOrthogonalFollowup(directionPair.first, cmd);
+          const effectiveActionCap = secondDirection
+            ? 2
+            : coalescedTarget !== undefined &&
+                (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
               ? maxCoalescedCap
               : (formTarget !== undefined && this.#fastStepActionCount === 0) ||
                   (this.#fastStepFormArmed && nextFormStage !== undefined)
@@ -5278,6 +5341,58 @@ export class LiveSkydiveHost extends EventEmitter {
                 : "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
             preemptReason = "live_speech_interrupt";
+          } else if (secondDirection) {
+            const baseline = this.#fastStepBaselineFrame;
+            const release = directionPair.release;
+            const releasedAt = release?.finishedAt ?? 0;
+            const current = () =>
+              !signal.aborted &&
+              directionPair.current() &&
+              directionPair.epoch !== undefined &&
+              this.#executor.activeLease?.epoch === directionPair.epoch &&
+              this.#fastStepLastActionOk &&
+              !this.#executor.hasActiveHeldInput &&
+              this.#clock() >= releasedAt &&
+              this.#clock() - releasedAt <= CHUNK_FRESH_FRAME_WAIT_CAP_MS;
+            const fresh =
+              baseline && release && current()
+                ? await this.#frameStore.waitFresh(
+                    releasedAt,
+                    // A 7 fps stream can need ~143 ms for its next frame.
+                    // Reserve one scan inside the same overall deadline.
+                    Math.min(
+                      CHUNK_FRESH_FRAME_WAIT_CAP_MS - DEMAND_AX_TIMEOUT_MS,
+                      this.#params.postActionFreshTimeoutMs,
+                    ),
+                    signal,
+                    (f) =>
+                      f.seq > this.#fastStepPrevFrameSeq &&
+                      (capturedAfterAction(f, release) ?? f.ts >= releasedAt),
+                  )
+                : undefined;
+            const frameAfter = fresh?.fresh && fresh.frame;
+            const threshold = this.#params.fastBurstVisualPreemptRatio;
+            if (
+              !baseline ||
+              !frameAfter ||
+              !this.#isContextSafeForChunk(frameAfter) ||
+              this.#frameStore.diffRatio(baseline.jpeg, frameAfter.jpeg) >=
+                Math.min(
+                  threshold > 0 ? threshold : 1,
+                  NON_AX_BURST_VISUAL_PREEMPT_RATIO,
+                ) ||
+              !(await this.#executor.bindSecondDirection(
+                cmd,
+                frameAfter,
+                signal,
+                () =>
+                  current() &&
+                  this.#frameStore.latest() === frameAfter &&
+                  this.#isContextSafeForChunk(frameAfter),
+              ))
+            ) {
+              preemptReason = "movement_context_changed";
+            }
           } else if (
             this.#fastStepActionCount > 0 &&
             !this.#fastStepLastActionOk &&
@@ -5541,9 +5656,18 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           this.#fastStepInFlightActions += 1;
           try {
+            const startingTurn =
+              directionPair &&
+              this.#fastStepActionCount === 1 &&
+              cmd.raw === directionPair.first.raw;
+            if (startingTurn) this.#executor.trackDirectionRelease(cmd);
             const actionResult = await baseExecutor.execute(cmd, frame, signal);
             if (!isOverlay && !isMove && !isCanvas) {
               this.#fastStepLastActionOk = actionResult.ok;
+              if (startingTurn && actionResult.ok && !actionResult.preempted) {
+                directionPair.epoch = this.#executor.activeLease?.epoch;
+                directionPair.release = actionResult;
+              }
             }
             return actionResult;
           } finally {
@@ -7211,6 +7335,8 @@ export class LiveSkydiveHost extends EventEmitter {
           msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0) ||
           (revisions && !this.#observations.recordAx(msg.data))
         ) {
+          if (this.#usesOnDemandAx())
+            this.#metrics.recordObservation("axRejectedTables");
           this.#executor.rejectTable(msg.data);
           break;
         }

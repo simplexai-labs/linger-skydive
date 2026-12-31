@@ -142,7 +142,7 @@ export function isControlText(
   );
 }
 
-function surface(
+export function trustedControlWindow(
   frame: LiveFrame,
   meta: MediaFrameMetaData,
   ax: AxElementsData,
@@ -283,7 +283,7 @@ export function exactControl(
   meta: MediaFrameMetaData,
   ax: AxElementsData,
 ) {
-  const win = surface(frame, meta, ax);
+  const win = trustedControlWindow(frame, meta, ax);
   if (!win) return;
   const rect = meta.active_display_rect;
   const literal = uniqueControl(name, win, rect, ax);
@@ -362,7 +362,7 @@ export function controlEvidence(
   meta: MediaFrameMetaData,
   fresh: AxElementsData,
 ): "confirmed" | "invalid" | "pending" {
-  const win = surface(after, meta, fresh);
+  const win = trustedControlWindow(after, meta, fresh);
   if (!win || win.window_id !== target.window_id) return "invalid";
   const name = label(target);
   if (target.role !== "AXLink") {

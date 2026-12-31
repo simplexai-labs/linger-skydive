@@ -8,6 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import { isSensitiveOperation } from "../safety/safety-gate.js";
 import type { ObservationStore } from "./observation-store.js";
 import {
   capturedAfterAction,
@@ -35,6 +36,7 @@ import {
   RejectedClickMemory,
   SignatureWindow,
   commandSignature,
+  detectCycle,
   isExplicitRepeatRequest,
   isUserCorrectionUtterance,
   rejectedClickRadius,
@@ -57,12 +59,14 @@ import {
   computeFrameLumaDiffRatio,
   computeMotionKinematics,
   computeRoi512Plan,
+  buttonGrid,
   cropJpegRegion,
   DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
   DEFAULT_4K_ROI_RECENTER_MAX_DRIFT,
   DEFAULT_ROI_MIN_DOWNSCALE_RATIO,
   detectTargetPatchSwap,
   downscaleJpegWithDimensions,
+  downscaleJpegWithDimensionsAsync,
   formatMotionKinematicsNote,
   isAbsentClaimText,
   isRoiPointClick,
@@ -79,6 +83,13 @@ import {
   shouldTriggerHighResQuadrantRescue,
   type RoiConsistencyResult,
 } from "./frames.js";
+import { betweenButtons, insideGrid } from "./button-grid.js";
+import {
+  GUARDED_TURN_NOTE,
+  isOrthogonalFollowup,
+  movementHint,
+  movementNote,
+} from "./directional-control.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
 import {
   AOT_DEFAULT_SLICE_BUDGET_MS,
@@ -402,24 +413,14 @@ function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
   );
 }
 
-const GAME_MOVEMENT_GOAL_RE =
-  /\b(?:wasd|dodge|gameplay|platformer)\b|走位|躲避|打怪|闯关/iu;
-// Board games can stop pushing frames between moves. A tap there is a
-// discrete selection, so it must not trigger a continuous movement hint.
-const GAME_SELECTION_GOAL_RE = /\b(?:game|puzzle)\b|游戏|棋盘/iu;
-
-/** Ordinary taps can type text or navigate menus. Only treat them as
- * movement for game controls, and never fold a key release into a hold. */
-function movementKey(cmd: LiveCommand, goal: string): string | undefined {
-  if (cmd.verb !== "hold_key") {
-    if (
-      cmd.verb !== "press" &&
-      cmd.verb !== "key_down" &&
-      cmd.verb !== "key_up"
-    )
-      return undefined;
-    if (!GAME_MOVEMENT_GOAL_RE.test(goal)) return undefined;
-  }
+// A timed hold is observable directly. Ordinary taps retain their normal
+// semantics unless the model specifically selects motion feedback.
+function movementKey(cmd: LiveCommand): string | undefined {
+  if (
+    cmd.verb !== "hold_key" &&
+    !(cmd.control === "motion" && cmd.verb === "press")
+  )
+    return;
   const key = String(cmd.args.key ?? "").toLowerCase();
   if (cmd.verb === "hold_key" && movementPair(key)) return key;
   return /^(?:[wasd]|(?:arrow)?(?:up|down|left|right))$/.test(key)
@@ -3004,6 +3005,8 @@ export class LiveLoop {
     );
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
+    const sensitiveGoal = isSensitiveOperation(goal);
+    let lastControlScope: number | undefined;
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
     const nearClickWindow = new NearPointClickWindow();
     const staticNoProgressCap = Math.max(
@@ -3074,6 +3077,8 @@ export class LiveLoop {
     let prevHeldMovePoint: readonly [number, number] | undefined;
     let consecutiveSameHeldMoves = 0;
     let pendingMotionSummary: string | undefined;
+    let movementLatency: number | undefined;
+    let recentHolds: LiveCommand[] = [];
     // Keep the landing through a fast done until the corresponding reflection.
     // The frame is an anchor for scope/coordinates, never an extra attachment.
     let lastLanding:
@@ -3118,6 +3123,7 @@ export class LiveLoop {
     let taskHadAnyError = false;
     let commitPendingContinuationUsed = false;
     let roiMismatchContinuationUsed = false;
+    let gridCorrectionUsed = false;
     let pendingDedupReplyText: string | undefined;
     const abortedTargetSeqs = new Set<number>();
     const targetAbortState = { count: 0 };
@@ -3182,6 +3188,7 @@ export class LiveLoop {
         justReflected = skipNext4KRoiZoom = false;
         burst = consecutiveWaitSteps = 0;
         cycleWindow.clear();
+        recentHolds = [];
         nearClickWindow.clear();
         consecutiveStaticNoProgressGuiSteps = 0;
         consecutiveStalledBursts = 0;
@@ -3241,7 +3248,7 @@ export class LiveLoop {
         currentFrame = selected;
         pendingFrames = [currentFrame];
       }
-      const stepVisionPreencoded: boolean | undefined =
+      let stepVisionPreencoded: boolean | undefined =
         pendingFrames.length === 0
           ? undefined
           : stepObsTiming.visionJoined === true ||
@@ -3252,6 +3259,80 @@ export class LiveLoop {
                 this.#sessionId,
                 pendingFrames[0].jpeg,
               ) === true);
+      const captureScope =
+        currentFrame && this.#observations?.scopeOf(currentFrame);
+      if (lastControlScope !== captureScope) {
+        recentHolds = [];
+        movementLatency = undefined;
+      }
+      lastControlScope = captureScope;
+      const controlAvailable =
+        !sensitiveGoal &&
+        handle.kind === "task" &&
+        this.#trackKind === "foreground_desktop" &&
+        this.#getMode() === "drive" &&
+        !explicitRepeat &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        !prevStale &&
+        !!currentFrame &&
+        captureScope !== undefined &&
+        !currentFrame.secureInput &&
+        (this.#executor.hasActiveHeldInput ?? this.#executor.hasHeldInput) !==
+          true;
+      const allowTurn = controlAvailable && this.#onDemandAx();
+      const continuousControl = controlAvailable && recentHolds.length > 0;
+      // For slow local decisions reduce only the incoming full-screen
+      // image. Pixel-space coordinates, native action evidence and already
+      // encoded images must retain their original representation.
+      let movementImage: LedgerImage | undefined;
+      if (
+        continuousControl &&
+        recentHolds.at(-1)?.control === "motion" &&
+        movementLatency !== undefined &&
+        movementLatency >= 1000 &&
+        !this.#isRemote() &&
+        !stepVisionPreencoded &&
+        this.#getCoordinateSpace() === "norm1000" &&
+        currentFrame &&
+        pendingFrames.length === 1 &&
+        pendingFrames[0] === currentFrame &&
+        Math.max(currentFrame.width, currentFrame.height) > 1024 &&
+        this.#observations?.contains(currentFrame) &&
+        !this.#hasPendingLiveSpeech
+      ) {
+        const revision = this.#observations.scopeOf(currentFrame)!;
+        const reduced = await downscaleJpegWithDimensionsAsync(
+          currentFrame.jpeg,
+          896,
+          75,
+        );
+        if (signal.aborted) break;
+        const latest = this.#observations.resolveJoin(currentFrame, revision);
+        if (!latest || latest.secureInput)
+          return {
+            steps: reportedSteps(),
+            status: "paused",
+            reason: "observation_invalidated",
+          };
+        if (latest !== currentFrame) {
+          currentFrame = latest;
+          pendingFrames = [latest];
+          stepVisionPreencoded =
+            this.#model.isVisionFramePreencoded?.(
+              this.#sessionId,
+              latest.jpeg,
+            ) === true;
+        } else if (
+          !this.#hasPendingLiveSpeech &&
+          !this.#goalAmendments.length &&
+          this.#getMode() === "drive" &&
+          reduced.width &&
+          reduced.height
+        ) {
+          movementImage = frameToLedgerImage({ ...currentFrame, ...reduced });
+        }
+      }
       const stepTs = this.#clock();
       // Only steering, not screen-change notes or passive audio, renews the
       // allowance for repeated actions. Draining clears the speech flags.
@@ -3292,20 +3373,32 @@ export class LiveLoop {
           : prevDragStart;
       const executorIsMouseHeld =
         (this.#executor as { isMouseHeld?: boolean }).isMouseHeld === true;
-      const motionSummary =
-        pendingMotionSummary ??
-        (currentFrame?.secureInput !== true &&
-        pendingFrames.length >= 2 &&
-        pendingFrames.every((f) => f.secureInput !== true)
-          ? formatMotionKinematicsNote(
-              computeMotionKinematics(pendingFrames, {
-                coordinateSpace:
-                  coordSpace === "norm1000" ? "norm1000" : "pixels",
-                leadTimeMs: this.#lastFastStepMs,
-                maxTransitions: 4,
-              }),
-            )
-          : undefined);
+      // Global motion pushes can miss a sprite smaller than one luma cell.
+      // Read only cached grids through the actual selected frame, including
+      // when a vision join has advanced the selection.
+      const trajectory =
+        continuousControl && currentFrame && this.#observations
+          ? this.#observations.motionThrough(currentFrame)
+          : undefined;
+      const motionSummary = trajectory
+        ? movementNote(
+            trajectory,
+            coordSpace === "norm1000" ? "norm1000" : "pixels",
+            movementLatency,
+          )
+        : (pendingMotionSummary ??
+          (currentFrame?.secureInput !== true &&
+          pendingFrames.length >= 2 &&
+          pendingFrames.every((f) => f.secureInput !== true)
+            ? formatMotionKinematicsNote(
+                computeMotionKinematics(pendingFrames, {
+                  coordinateSpace:
+                    coordSpace === "norm1000" ? "norm1000" : "pixels",
+                  leadTimeMs: this.#lastFastStepMs,
+                  maxTransitions: 4,
+                }),
+              )
+            : undefined));
       pendingMotionSummary = undefined;
 
       const rejectedClickWarning = repeatRequested
@@ -3326,9 +3419,13 @@ export class LiveLoop {
           recentMenuClick = undefined;
         }
       }
-      const stepNotes = recentMenuClick
-        ? [...drainedNotes, menuClickNote(recentMenuClick)]
-        : drainedNotes;
+      const stepNotes = [...drainedNotes];
+      if (recentMenuClick) stepNotes.push(menuClickNote(recentMenuClick));
+      if (continuousControl) {
+        const facts = movementHint(movementLatency, recentHolds);
+        if (facts) stepNotes.push(facts);
+      }
+      if (allowTurn && turnIndex === 1) stepNotes.push(GUARDED_TURN_NOTE);
       const turn1Notes =
         rejectedClickWarning !== undefined
           ? [...stepNotes, rejectedClickWarning]
@@ -3561,6 +3658,9 @@ export class LiveLoop {
         isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal);
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
+        ...(controlAvailable && !localCommand && !this.#goalAmendments.length
+          ? { allowTurn, movementImage }
+          : {}),
         ...(stepDedupReplyText !== undefined
           ? { dedupReplyText: stepDedupReplyText }
           : {}),
@@ -3774,6 +3874,43 @@ export class LiveLoop {
       if (hasGuiAction || hasOverlayAction) taskHadAnyNonWaitAction = true;
       if (stepHadError) taskHadAnyError = true;
 
+      // Allow one corrected prediction. No button was pressed, so there
+      // is no physical action to settle or replay. Keep the usual step cap.
+      if (
+        !gridCorrectionUsed &&
+        !stepRes.results.length &&
+        stepRes.executedInfos.some(
+          (e) => e.skipped === "between_grid_buttons",
+        ) &&
+        step < stepLimit &&
+        currentFrame &&
+        this.#observations?.contains(currentFrame) !== false &&
+        this.#getMode() === "drive" &&
+        permitted()
+      ) {
+        const next = this.#observations?.select(currentFrame) ?? currentFrame;
+        if (
+          this.#frames.latest() === next &&
+          next.frontmostApp === currentFrame.frontmostApp &&
+          !next.secureInput
+        ) {
+          gridCorrectionUsed = true;
+          flushFastStepTiming(0);
+          // Recompute on the selected observation if the layout moved.
+          const grid = buttonGrid(next, this.#getCoordinateSpace());
+          nextTurnWarnings.push(
+            "No click was sent. The point fell between buttons. Verify the current target." +
+              (grid
+                ? ` Possible button centers X=[${grid.columns.join(",")}] Y=[${grid.rows.join(",")}].`
+                : ""),
+          );
+          currentFrame = next;
+          pendingFrames = [next];
+          pendingMotionSummary = undefined;
+          continue;
+        }
+      }
+
       let preflightSwapWarning: string | undefined;
       if (stepRes.targetChangedAborted && stepRes.targetChangedFrame) {
         const freshAfterSwap = stepRes.targetChangedFrame;
@@ -3931,6 +4068,7 @@ export class LiveLoop {
 
       let postFrame: LiveFrame | undefined;
       let cyclePeriod = 0;
+      let repeatedRoute = false;
       let screenMovedDuringAction = false;
       const slowWarnings: string[] = [];
       if (preflightSwapWarning !== undefined) {
@@ -3939,32 +4077,51 @@ export class LiveLoop {
 
       // Post-action settle + fresh-frame wait (§9.5).
       const lastGui = guiResults.at(-1);
+      const directionChange =
+        allowTurn &&
+        guiResults[0]?.command.control === "motion" &&
+        guiResults.length === 2 &&
+        lastGui &&
+        isOrthogonalFollowup(guiResults[0]?.command, lastGui.command) &&
+        !stepHadError &&
+        !stepHadPreempted;
       const movement =
-        guiResults.length === 1 && lastGui?.ok && !repeatRequested
-          ? movementKey(lastGui.command, effectiveGoal)
+        (guiResults.length === 1 || directionChange) &&
+        lastGui?.ok &&
+        !repeatRequested
+          ? movementKey(lastGui.command)
           : undefined;
       const pairedMovement = movement?.includes("+") === true;
-      const timedGameMove =
-        pairedMovement ||
-        (movement !== undefined &&
-          lastGui?.command.verb === "hold_key" &&
-          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal));
-      const boardTap =
-        guiResults.length === 1 &&
-        lastGui?.ok &&
-        !repeatRequested &&
-        lastGui.command.verb === "press" &&
-        /^(?:arrow)?(?:up|down|left|right)$/i.test(
-          String(lastGui.command.args.key ?? ""),
-        ) &&
-        !movement &&
-        GAME_SELECTION_GOAL_RE.test(effectiveGoal);
-      const direction =
-        !pairedMovement &&
-        (lastGui?.command.verb === "hold_key" ||
-          lastGui?.command.verb === "press")
-          ? movement
+      const responsiveHold =
+        controlAvailable &&
+        !!movement &&
+        lastGui?.command.verb === "hold_key" &&
+        !stepHadError &&
+        !stepHadPreempted;
+      recentHolds = responsiveHold
+        ? [...recentHolds, ...guiResults.map((r) => r.command)].slice(
+            -Math.max(2, this.#params.cycleWindow),
+          )
+        : [];
+      movementLatency =
+        responsiveHold && executionFrame
+          ? Math.max(
+              0,
+              Math.round(guiResults[0]!.startedAt - executionFrame.ts),
+            )
           : undefined;
+      const timedDirection =
+        movement !== undefined && lastGui?.command.verb === "hold_key";
+      const motionTap =
+        lastGui?.ok &&
+        lastGui.command.control === "motion" &&
+        lastGui.command.verb === "press" &&
+        !repeatRequested;
+      // Compare equivalent chords without reordering the physical inputs.
+      // Sequential holds remain ordered and distinct from a chord.
+      const direction = directionChange
+        ? guiResults.map((r) => movementKey(r.command)).join(" then ")
+        : movement?.split("+").sort().join("+");
       if (lastGui) {
         if (
           (succeededGuiResults.length > 0 || stepRes.sawDone) &&
@@ -4053,7 +4210,7 @@ export class LiveLoop {
         } else if (
           companionAlreadyDeliveredFreshFrame &&
           latestBeforeWait &&
-          !boardTap
+          !motionTap
         ) {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
@@ -4089,7 +4246,10 @@ export class LiveLoop {
           // Key delivery can settle before the tiles finish sliding. Give
           // discrete board taps the normal GUI settle interval, then read
           // the latest board instead of planning from an intermediate tile.
-          if (!nativeSettled || boardTap) {
+          // A timed hold already includes its own release. Start waiting for
+          // the first post-release capture immediately, with the same freshness
+          // predicate and deadline as other actions.
+          if ((!nativeSettled && !responsiveHold) || motionTap) {
             await this.#sleep(this.#params.postActionSettleMs, signal);
             if (signal.aborted) {
               return {
@@ -4119,7 +4279,7 @@ export class LiveLoop {
             freshRes.fresh &&
             freshRes.frame &&
             !freshRes.frame.secureInput &&
-            ((!this.#observations && !nativeSettled) ||
+            ((!this.#observations && !nativeSettled && !responsiveHold) ||
               isPostAction(freshRes.frame))
           ) {
             postFrame = freshRes.frame;
@@ -4132,20 +4292,17 @@ export class LiveLoop {
             if (latest && latest !== freshRes.frame && isPostAction(latest))
               postFrame = latest;
           }
-          // A stationary board or a reward screen can pause the stream.
-          // Probe once for a new capture without replaying the input.
-          const gameSelection =
+          // A single fresh observation may be requested for an explicit
+          // motion action. It never authorizes a replay.
+          const motionAction =
             guiResults.length === 1 &&
             lastGui.ok &&
             !repeatRequested &&
-            (lastGui.command.verb === "click" ||
-              lastGui.command.verb === "press") &&
-            (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
-              GAME_SELECTION_GOAL_RE.test(effectiveGoal));
+            lastGui.command.control === "motion";
           const latestObs = this.#observations?.latest();
           if (
             !postFrame &&
-            (movement || gameSelection) &&
+            (movement || motionAction) &&
             executionScope !== undefined &&
             latestObs &&
             this.#observations?.scopeOf(latestObs) === executionScope &&
@@ -4318,7 +4475,7 @@ export class LiveLoop {
           // its width without triggering the global live-frame threshold.
           if (
             actionLumaDiff !== undefined &&
-            actionLumaDiff >= (timedGameMove ? 0.001 : 0.012)
+            actionLumaDiff >= (timedDirection ? 0.001 : 0.012)
           ) {
             screenMovedDuringAction = true;
           }
@@ -4440,23 +4597,28 @@ export class LiveLoop {
         }
 
         if (!repeatRequested) {
-          // Switching from a tap to a hold follows the movement hint. On
-          // static non-game surfaces a different hold duration is also new.
+          // Different durations on a static surface and tap vs hold remain
+          // distinct. Group changes of duration only on observed motion.
           const stepSig =
-            direction &&
-            (screenMovedDuringAction ||
-              GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
-              GAME_SELECTION_GOAL_RE.test(effectiveGoal))
+            direction && screenMovedDuringAction
               ? `movement ${lastGui.command.verb} ${direction}`
               : guiResults
                   .map((r) => commandSignature(r.command.raw))
                   .join(" | ");
-          // A full loop around a square takes four moves. Never extend
-          // detection to four-step workflows involving clicks or typing.
-          const movementOnly =
-            direction &&
-            cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
-          cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
+          cyclePeriod = cycleWindow.push(stepSig);
+          // Use the available history for uninterrupted directional input.
+          // Keep the standard cycle window for clicks, forms and mixed steps.
+          if (direction && screenMovedDuringAction) {
+            const items = cycleWindow.items;
+            let start = items.length;
+            while (start && items[start - 1]!.startsWith("movement ")) start--;
+            const moves = items.slice(start);
+            const period = detectCycle(moves, Math.floor(moves.length / 2));
+            if (period > 1) {
+              repeatedRoute = true;
+              cyclePeriod = period;
+            }
+          }
 
           if (isSinglePointerClick) {
             const clickRadius =
@@ -4725,7 +4887,9 @@ export class LiveLoop {
           ? computeMotionKinematics(candidateFrames, {
               coordinateSpace:
                 coordSpace === "norm1000" ? "norm1000" : "pixels",
-              leadTimeMs: this.#lastFastStepMs,
+              leadTimeMs: responsiveHold
+                ? movementLatency
+                : this.#lastFastStepMs,
               maxTransitions: 4,
             })
           : undefined;
@@ -4736,7 +4900,13 @@ export class LiveLoop {
       // Keep full motion analysis but only send the newest view after movement.
       // Older views increase prefill latency and can show stale targets.
       const nextMotionFrames =
-        boardTap || (movement && hasActiveMotionAtLatest)
+        motionTap ||
+        (movement && hasActiveMotionAtLatest) ||
+        (responsiveHold &&
+          (pairedMovement ||
+            lastGui?.command.control === "motion" ||
+            directionChange ||
+            screenMovedDuringAction))
           ? candidateFrames.slice(-1)
           : candidateFrames.length > 1
             ? await this.#sampleMotionFrames(candidateFrames)
@@ -4761,42 +4931,33 @@ export class LiveLoop {
       // evidence of movement throughout the burst, including the run-up.
       const activeVisualMotion =
         hasActiveMotionAtLatest ||
-        (timedGameMove && screenMovedDuringAction) ||
+        (timedDirection && screenMovedDuringAction) ||
         heldWithActiveChange;
       const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
-      const repeatedRoute = direction !== undefined && cyclePeriod === 4;
+      // A changing background cannot prove progress along a repeated route.
+      // Ask the agent to review it before another command is chosen.
       const canSuppressCycle =
         cyclePeriod > 0 &&
+        !repeatedRoute &&
         realtimeStreamActive &&
         screenMovedDuringAction &&
-        consecutiveSuppressedCycles <
-          (repeatedDirection || repeatedRoute ? 1 : 4);
+        consecutiveSuppressedCycles < (repeatedDirection ? 1 : 4);
       if (canSuppressCycle) {
         consecutiveSuppressedCycles += 1;
       } else if (cyclePeriod === 0) {
         consecutiveSuppressedCycles = 0;
       }
       const effectiveCyclePeriod = canSuppressCycle ? 0 : cyclePeriod;
-      if (movement && lastGui?.command.verb === "key_down") {
-        const msg = `Movement key ${movement} was pressed down. Release it with key_up before a menu or an unrelated action. For a timed move use hold_key KEY MS so release does not wait for another model turn.`;
-        nextTurnWarnings.push(msg);
-        slowWarnings.push(msg);
-      }
-      if (
-        direction &&
-        lastGui?.command.verb === "press" &&
-        hasActiveMotionAtLatest
-      ) {
-        const msg =
-          "A tap may barely move the character. For continuous movement use hold_key KEY 500 (adjust duration to distance). Pick a clear path on the latest frame and handle any visible menu first.";
+      if (lastGui?.ok && lastGui.command.verb === "key_down") {
+        const msg = `Key ${String(lastGui.command.args.key)} remains held. Release it with key_up before an unrelated action.`;
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
       const directionWarning = repeatedDirection
-        ? `Same direction (${direction}) repeated. Inspect the newest frame for a menu or obstacle. Choose a different clear route now unless the task specifically requires this direction.`
+        ? `Same direction (${direction}) repeated. Verify progress on the current frame.`
         : repeatedRoute
-          ? "The same four moves repeated twice. Check progress on the latest frame. Break the loop by aiming for a visible target along a safe route, adjusting direction and duration to its distance."
+          ? `The last ${cyclePeriod} moves repeated. Verify progress on the current frame.`
           : undefined;
       if (canSuppressCycle && directionWarning)
         nextTurnWarnings.push(directionWarning);
@@ -4804,7 +4965,7 @@ export class LiveLoop {
         allowRecoveryRoi = true;
         const msg =
           directionWarning ??
-          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
+          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}). Check the latest view and receipts for progress.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -4931,9 +5092,7 @@ export class LiveLoop {
         // Use the existing local image budget between timed moves. Keeping
         // dozens of obsolete scenes in the prompt delays the next input.
         if (
-          movement &&
-          lastGui?.command.verb !== "key_down" &&
-          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) &&
+          (responsiveHold || (timedDirection && screenMovedDuringAction)) &&
           !this.#isRemote() &&
           this.#params.fastImageStripThreshold > 0
         )
@@ -6071,6 +6230,8 @@ export class LiveLoop {
     readonly executionFrame: LiveFrame | undefined;
     readonly lastBoundary?: ActionBoundary;
     readonly localCommand?: LiveCommand;
+    readonly allowTurn?: boolean;
+    readonly movementImage?: LedgerImage;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly targetGoal?: string;
@@ -6091,6 +6252,26 @@ export class LiveLoop {
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
     let usedPointPrompt = false;
+    const gridFrame =
+      input.targetGoal &&
+      !isSensitiveOperation(input.targetGoal) &&
+      handle.kind === "task" &&
+      !input.speculative &&
+      !input.localCommand &&
+      this.#trackKind === "foreground_desktop" &&
+      this.#getMode() === "drive" &&
+      !this.#isRemote() &&
+      !this.#hasPendingLiveSpeech &&
+      !this.#goalAmendments.length &&
+      !this.#executor.isMouseHeld &&
+      !input.movementImage &&
+      input.executionFrame &&
+      input.attachFrames.length === 1 &&
+      safeFrames[0] === input.executionFrame &&
+      this.#frames.latest() === input.executionFrame &&
+      this.#observations?.contains(input.executionFrame) !== false
+        ? input.executionFrame
+        : undefined;
     const pointGrounding =
       input.allowPointGrounding &&
       handle.kind === "task" &&
@@ -6112,9 +6293,12 @@ export class LiveLoop {
             },
           }
         : undefined;
-    const images = safeFrames.map((frame) =>
-      frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
-    );
+    const images =
+      input.movementImage && safeFrames.length === 1
+        ? [input.movementImage]
+        : safeFrames.map((frame) =>
+            frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
+          );
 
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
@@ -6136,7 +6320,6 @@ export class LiveLoop {
     if (axHint) this.#metrics?.recordObservation?.("axHints");
     let modelInputId: number | undefined;
     const userText = axHint ? input.userText + "\n" + axHint : input.userText;
-
     const commitUserTurn = () => {
       // Capture can be invalidated while a local command awaits its receipt.
       // Keep the text record without restoring a revoked frame for voice reuse.
@@ -6642,12 +6825,39 @@ export class LiveLoop {
           input.executionFrame,
           input.targetGoal,
         );
+        // Inspect only the original pixels behind an actual unbound click.
+        // No extra decoding for speech, keystrokes, passive frames or AX hits.
+        const grid =
+          gridFrame &&
+          !axHit &&
+          !hasMotionContext &&
+          !this.#hasPendingLiveSpeech &&
+          !this.#goalAmendments.length &&
+          cmd.verb === "click" &&
+          cmd.args.button === "left" &&
+          !cmd.exactControl &&
+          cmd.control !== "point" &&
+          cmd.control !== "motion"
+            ? buttonGrid(gridFrame, this.#getCoordinateSpace())
+            : undefined;
+        const gap =
+          !!grid &&
+          betweenButtons(grid, Number(cmd.args.x), Number(cmd.args.y));
         const skipReason = input.skipAuto4KRoiZoom
           ? "automatic_disabled"
           : roiZoomUsedInStep
             ? "already_used"
             : conditionalRoiSkipReason({
                 pointCrop: usedPointPrompt,
+                measuredButton:
+                  !!grid &&
+                  (gap ||
+                    (cmd.control === "button" &&
+                      insideGrid(
+                        grid,
+                        Number(cmd.args.x),
+                        Number(cmd.args.y),
+                      ))),
                 command: cmd,
                 frame: input.executionFrame,
                 hasHighConfidenceAxHit: axHit,
@@ -6755,6 +6965,26 @@ export class LiveLoop {
         }
         if (signal.aborted || stopStepCommands) break;
         if (blockRejectedClickIfMatched(effectiveCmd)) break;
+        if (
+          grid &&
+          effectiveCmd.verb === "click" &&
+          !effectiveCmd.exactControl &&
+          betweenButtons(
+            grid,
+            Number(effectiveCmd.args.x),
+            Number(effectiveCmd.args.y),
+          )
+        ) {
+          stopStepCommands = true;
+          executedInfos.push({
+            raw: effectiveCmd.raw,
+            ok: false,
+            skipped: "between_grid_buttons",
+            at: this.#clock(),
+          });
+          scheduleTerminalStreamAbort?.();
+          break;
+        }
 
         if (
           handle.kind === "task" &&
@@ -7018,6 +7248,9 @@ export class LiveLoop {
         executedInfos.push({
           raw: effectiveCmd.raw,
           ok: res.ok,
+          ...(res.preempted && input.allowTurn
+            ? { skipped: res.error ?? "preempted" }
+            : {}),
           ...(res.error !== undefined ? { error: res.error } : {}),
           at: res.finishedAt,
         });
@@ -7165,6 +7398,17 @@ export class LiveLoop {
           stepStreamAc.signal,
           {
             ...(pointGrounding ? { pointGrounding } : {}),
+            ...(input.allowTurn && this.#onDemandAx()
+              ? {
+                  movementCurrent: () =>
+                    !signal.aborted &&
+                    !this.#softPaused &&
+                    !this.#hasPendingLiveSpeech &&
+                    !this.#goalAmendments.length &&
+                    this.#activeRun === handle &&
+                    this.#getMode() === "drive",
+                }
+              : {}),
             priority: this.#priority,
             sessionId: this.#sessionId,
             onContextOverflow: (info) => {

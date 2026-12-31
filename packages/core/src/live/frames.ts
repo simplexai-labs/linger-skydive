@@ -26,6 +26,7 @@ import {
   type MediaFrameMetaData,
   type VisionShmDescriptor,
 } from "../protocol/types.js";
+import { measureButtonGrid } from "./button-grid.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
@@ -233,6 +234,37 @@ export async function shutdownFramesWorkerPool(): Promise<void> {
     }),
   );
   workerEntryDisabled = false;
+}
+
+// Bound reuse to the actual JPEG object. A different capture is measured
+// again even when the app, display and dimensions have not changed.
+const buttonGridCache = new WeakMap<
+  Uint8Array,
+  {
+    space: ResolvedCoordinateSpace;
+    grid: ReturnType<typeof measureButtonGrid>;
+  }
+>();
+
+/** Only inspect the exact, non-secure full image attached to this turn. */
+export function buttonGrid(frame: LiveFrame, space: ResolvedCoordinateSpace) {
+  if (frame.secureInput) return;
+  const dims = readJpegDimensions(frame.jpeg);
+  if (
+    !dims ||
+    dims.width !== frame.width ||
+    dims.height !== frame.height ||
+    dims.width * dims.height > 2_100_000
+  )
+    return;
+  const cached = buttonGridCache.get(frame.jpeg);
+  if (cached?.space === space) return cached.grid;
+  const image = decodeJpegSafe(frame.jpeg);
+  if (!image || image.width !== frame.width || image.height !== frame.height)
+    return;
+  const grid = measureButtonGrid(image, space);
+  buttonGridCache.set(frame.jpeg, { space, grid });
+  return grid;
 }
 
 interface DecodedRgbaImage {
@@ -1290,6 +1322,7 @@ export function shouldTriggerHighResQuadrantRescue(
 }
 
 export interface Conditional4KRoiGateInput {
+  readonly measuredButton?: boolean;
   readonly command: LiveCommand;
   readonly frame: LiveFrame | undefined;
   readonly hasHighConfidenceAxHit: boolean;
@@ -1341,6 +1374,7 @@ export function conditionalRoiSkipReason(
   if (!input.isTaskKind || input.isSpeculative)
     return "not_task_or_speculative";
   if (input.hasQueuedGuiFollowup) return "queued_gui";
+  if (input.measuredButton) return "measured_button";
   if (input.hasPriorTaskActions) return "prior_task_actions";
   if (input.hasActivePlan) return "active_plan";
   const isDrag = input.command.verb === "drag";
@@ -2348,6 +2382,8 @@ export interface MotionKinematicsOptions {
   readonly cellDeltaThreshold?: number;
   readonly nativeSelfExcluded?: boolean;
   readonly maxBlobsPerTransition?: number;
+  /** Retain small, opposing edges when tracking a moving target. */
+  readonly smallTargets?: boolean;
   readonly maxTransitions?: number;
 }
 
@@ -2363,6 +2399,7 @@ function extractChangedBlobs(
   threshold: number,
   nativeSelfExcluded: boolean,
   maxBlobs: number,
+  smallTargets: boolean,
 ): MotionBlobSummary[] {
   const active = new Uint8Array(DIFF_GRID_CELLS);
   const deltas = new Float32Array(DIFF_GRID_CELLS);
@@ -2460,7 +2497,7 @@ function extractChangedBlobs(
     }
 
     // Ignore tiny cursor blinks / spinners / JPEG jitter; keep real moving objects >= 4 cells.
-    if (cells < 4 || energy <= 0) continue;
+    if ((!smallTargets && cells < 4) || energy <= 0) continue;
     rawBlobs.push({
       cx: sumX / energy,
       cy: sumY / energy,
@@ -2506,6 +2543,17 @@ function extractChangedBlobs(
           0,
           Math.max(a.minCol, b.minCol) - Math.min(a.maxCol, b.maxCol) - 1,
         );
+        // Small targets must have a nearby, comparably strong opposite
+        // edge. Never merge a blinking cell into a large moving object.
+        if (
+          smallTargets &&
+          (a.cells < 4 || b.cells < 4) &&
+          (gap > 2 ||
+            a.cells >= 4 ||
+            b.cells >= 4 ||
+            Math.min(a.energy, b.energy) < Math.max(a.energy, b.energy) * 0.5)
+        )
+          continue;
         if (gap < bestGap) {
           bestGap = gap;
           bestPartner = j;
@@ -2529,6 +2577,8 @@ function extractChangedBlobs(
         signedEnergy: a.signedEnergy + b.signedEnergy,
       };
     }
+    if (merged.cells < 4 && Math.abs(merged.signedEnergy) > merged.energy * 0.5)
+      continue;
     blobs.push({
       cx: Math.round((merged.cx / DIFF_GRID_COLS) * scaleX),
       cy: Math.round((merged.cy / DIFF_GRID_ROWS) * scaleY),
@@ -2617,6 +2667,7 @@ export function computeMotionKinematics(
       threshold,
       nativeSelfExcluded,
       maxBlobs,
+      options.smallTargets === true,
     );
     if (blobs.length === 0) continue;
     allTransitions.push({

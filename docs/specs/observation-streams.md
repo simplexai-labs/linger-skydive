@@ -41,6 +41,17 @@ ingest path still checks dimensions and downsizes oversized images. Native
 grids keep precedence, and a rewritten JPEG drops the SHM handle to the
 original pixels. The click-safety patch check still uses the actual JPEG.
 
+For local foreground driving, the host can measure a single regular grid
+of button faces in a safe frame without relying on the application name.
+It reports row and column centers and leaves label recognition to the model.
+The agent can mark a click within the measured grid with `control=button`
+to skip single-target refinement. Ordinary clicks retain that refinement.
+For an ungrounded click in a clear gap, the host withholds the action and
+allows one correction on a compatible frame within the step budget.
+An intentional `control=point` or dynamic `control=motion` click skips
+grid measurement. All normal privacy and input checks still apply.
+Grid checks never snap to a neighbor, chain clicks or request an AX table.
+
 The observation store retains up to 16 recent frame references under a 12 MiB
 budget, always retaining the newest frame. The host discards incompatible
 history on a change of target, geometry, display, generation or exclusion
@@ -74,6 +85,27 @@ both meet the receipt when available. A late capture cannot satisfy the
 wait or validate an AX hint. The existing deadline still applies. On
 timeout, the loop pauses if it would otherwise promote a known pre-action
 image. Legacy peers use host timing and an explicit stale warning.
+
+For continuous directional control, sample cached brightness grids at
+least 120 ms apart over the last 1.5 s. Prefer native capture timestamps
+and use host arrival times only for legacy sequences. Never mix clocks.
+Check the latest five samples first. If they provide no velocity, three
+samples spanning the interval may reveal slow horizontal or vertical drift.
+Report only past speed for a single pair of opposing edges shifting by one
+cell per interval. Motion hints never dispatch input.
+
+A timed direction hold can use the first fresh post-release frame. The
+previous frame-to-input latency excludes the hold itself. After a hold
+marked `control=motion`, a slow local normalized turn may use a smaller image if
+no pre-encoding is ready. Action checks keep the original pixels. The model
+chooses direction and duration. The host reports recent successful holds
+as requested milliseconds per key, counting both keys of a simultaneous
+hold. These totals cannot prove displacement. Reset them on capture
+scope changes, interruption or an unrelated action. Explain the optional
+two-command turn once, without suggesting a rhythm for ordinary holds.
+Task wording and application names never enable a second key. Observed
+motion can inform the next decision but cannot authorize another key or
+shorten a hold.
 
 ## Accessibility on macOS
 
@@ -148,6 +180,15 @@ override across the drive boundary returns `mode_changed` on negotiated peers.
    permitted toggle or scrollbar before and after input. Only a change bit
    enters the receipt. Keyboard input keeps its existing focus checks.
    Speculative action chains that rely on continuous AX evidence stay disabled.
+   The model may propose two short holds on perpendicular axes in either
+   order using one key family (arrows or WASD). The first command must
+   include `control=motion` and the model must supply both commands.
+   The first hold lasts 50–300 ms and the second 50–400 ms. Only a queued
+   second command after a successful release can trigger a focus check.
+   Wait for a capture meeting the release boundary in the same scope. Reuse
+   an aligned table or request one local table with an 80 ms deadline.
+   New frames never trigger retries. Lost focus evidence, a changed lease,
+   speech, takeover or a missed 250 ms total deadline cancels the second key.
 4. Privacy checks also apply to idle and warmup frames. Standard captures,
    crops, guardian patches, click checks and label preparation share a
    mask snapshot and recheck its validity before use. In on-demand mode,
@@ -179,12 +220,16 @@ Native `AXActivity` logs cumulative requests, starts by trigger, coalescing,
 discarded and duplicate results, publications, node counts and elapsed time.
 Count privacy passes and local checks separately. Host `axScans` counts
 accepted tables and excludes walks that never published. `axTableRequests`
-counts sent requests and `axLateTables` counts unmatched replies that reach
-the demand filter.
+counts sent requests. Each send increments one of `axControlRequests`,
+`axScrollRequests`, `axPostActionRequests` or `axDirectionRequests`.
+`axRequestTimeouts` counts expired timers. `axRejectedTables` counts
+matched replies rejected during validation. `axLateTables` counts
+unmatched replies reaching the demand filter. A timed-out request may
+also yield a later unmatched reply, so these counts can overlap.
 
-`axTablesConsulted` counts distinct tables used for instrumented lookup or
-verification. `axTablesEffective` counts distinct tables used for a confirmed
-local action or a target-swap veto. A successful local operation can use two
+`axTablesConsulted` counts distinct tables used for instrumented lookup,
+directional focus checks or verification. `axTablesEffective` counts distinct
+tables used for a confirmed local action or a target-swap veto. A successful local operation can use two
 tables. Use `axLocalPlans`, `axLocalConfirmed` and `axTargetSwaps` for action
 counts. These metrics alone cannot establish a gain in task success.
 

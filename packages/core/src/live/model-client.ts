@@ -233,6 +233,8 @@ export interface LiveModelCallMetrics {
 
 export interface LiveModelCallOptions extends SlowCallOptions {
   readonly pointGrounding?: PointGrounding;
+  /** Host-only eligibility check for a model-requested short change of direction. */
+  readonly movementCurrent?: () => boolean;
   readonly priority?: SkydivePriority;
   readonly sessionId?: string;
   readonly maxTokens?: number;

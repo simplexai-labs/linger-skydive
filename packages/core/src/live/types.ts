@@ -95,6 +95,8 @@ export interface LiveCommand {
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;
+  /** Optional action semantics from the agent. Never inferred from task text. */
+  readonly control?: "motion" | "button" | "point";
   /** Local control commands cannot degrade into an unbound coordinate click. */
   readonly exactControl?: {
     readonly tableId: string;
@@ -406,6 +408,12 @@ export type ObservationEvent =
   | "framesObserved"
   | "axScans"
   | "axTableRequests"
+  | "axControlRequests"
+  | "axScrollRequests"
+  | "axPostActionRequests"
+  | "axDirectionRequests"
+  | "axRequestTimeouts"
+  | "axRejectedTables"
   | "axLateTables"
   | "axTablesConsulted"
   | "axTablesEffective"
