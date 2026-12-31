@@ -704,6 +704,22 @@ describe("LiveLoop ROI veto, recovery ROI, and rejected-click memory", () => {
     }
   });
 
+  it("deduplicates the two right-click spellings without blocking other buttons", () => {
+    const mem = new RejectedClickMemory();
+    const scope = { coordSpace: "norm1000", x: 500, y: 300 } as const;
+    const right = { ...scope, verb: "right_click" } as const;
+    const alias = { ...scope, verb: "click", button: "right" } as const;
+    mem.record(right, "escape_rollback", 1);
+    expect(mem.findMatch(alias, 2)?.recordedAt).toBe(1);
+    mem.record(alias, "user_correction", 3);
+    expect(mem.active(scope, 4)).toHaveLength(1);
+    expect(mem.findMatch(right, 4)?.recordedAt).toBe(3);
+    expect(mem.findMatch({ ...scope, verb: "click" }, 4)).toBeUndefined();
+    expect(
+      mem.findMatch({ ...scope, verb: "double_click" }, 4),
+    ).toBeUndefined();
+  });
+
   it("clears lastStepSingleClick on rejectedClickBlocked, discriminates click verbs, and scopes amendActiveTask by app/display", async () => {
     // 1) Unit check on RejectedClickMemory verb/button rules & unified radius:
     const mem = new RejectedClickMemory();

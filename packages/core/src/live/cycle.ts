@@ -212,19 +212,15 @@ function normalizeClickButton(
   return cleaned && cleaned.length > 0 ? cleaned : "left";
 }
 
-function matchesClickAction(
-  entry: RejectedClickEntry,
-  verb: PointerClickVerb,
-  button: string | undefined,
+/** Both right_click and click ... right send the same single-button action. */
+export function sameClickAction(
+  a: Pick<ClickPointRecord, "verb" | "button">,
+  b: Pick<ClickPointRecord, "verb" | "button">,
 ): boolean {
-  // ROI veto proved the requested target is absent/mismatched at this spot,
-  // so block any pointer click verb there; other reasons match verb + button
-  // so e.g. switching from `click` to `double_click` / `right_click` still works.
-  if (entry.reason === "roi_veto") return true;
   return (
-    entry.verb === verb &&
-    normalizeClickButton(entry.verb, entry.button) ===
-      normalizeClickButton(verb, button)
+    (a.verb === "double_click") === (b.verb === "double_click") &&
+    normalizeClickButton(a.verb, a.button) ===
+      normalizeClickButton(b.verb, b.button)
   );
 }
 
@@ -282,9 +278,7 @@ export class RejectedClickMemory {
         entry.coordSpace === point.coordSpace &&
         (entry.app ?? "") === appKey &&
         (entry.displayId ?? -1) === displayKey &&
-        (reason === "roi_veto" ||
-          (entry.verb === point.verb &&
-            normalizeClickButton(entry.verb, entry.button) === normButton)) &&
+        (reason === "roi_veto" || sameClickAction(entry, point)) &&
         Math.hypot(entry.x - point.x, entry.y - point.y) <= radius,
     );
     const nextEntry: RejectedClickEntry = {
@@ -335,7 +329,7 @@ export class RejectedClickMemory {
     const radius = rejectedClickRadius(lookup.coordSpace, lookup.frameWidth);
     return this.active(lookup, now).find(
       (entry) =>
-        matchesClickAction(entry, lookup.verb, lookup.button) &&
+        (entry.reason === "roi_veto" || sameClickAction(entry, lookup)) &&
         Math.hypot(lookup.x - entry.x, lookup.y - entry.y) <= radius,
     );
   }

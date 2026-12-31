@@ -4069,9 +4069,12 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             func typeWithKeys(_ text: String, owner: pid_t, focusedByClick: Bool = false,
                               focus: AXSnapshotBuilder.FocusedControl? = nil) -> CommandExecutionOutcome {
+                // Focusing a background window can change the owner since executeSingle began.
+                let currentBundle = mode == .drive && frontmostPIDProvider() == owner
+                    ? frontmostBundleIDProvider() : nil
                 guard let editor = axBuilder.keyboardTarget(
                     pid: owner, text: text, tableId: cmd.element?.tableId, index: cmd.element?.index,
-                    focus: focus, foregroundBundle: mode == .drive ? bundle : nil
+                    focus: focus, foregroundBundle: currentBundle
                 ) else {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
