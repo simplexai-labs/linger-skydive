@@ -161,6 +161,9 @@ const BENIGN_SINGLE_PRESS_KEYS = new Set([
   "end",
 ]);
 
+const DIRECTIONAL_ACTIVATION_PAIR_KEY_RE =
+  /^(?:[adws]|(?:arrow)?(?:up|down|left|right))$/;
+
 /** Match the native key aliases. Modifier shortcuts are handled separately. */
 export function activationKey(
   command: ParsedCommand,
@@ -169,20 +172,33 @@ export function activationKey(
   if (
     (command.verb !== "press" && command.verb !== "hold") ||
     command.elementIndex !== undefined ||
-    command.keys?.length !== 1 ||
     held?.length
   )
     return;
-  switch (command.keys[0]?.trim().toLowerCase()) {
-    case "space":
-    case "spacebar":
-      return "space";
-    case "enter":
-    case "return":
-      return "return";
-    default:
-      return;
+  const keys = command.keys?.map((k) => k.trim().toLowerCase());
+  if (keys?.length === 1) {
+    switch (keys[0]) {
+      case "space":
+      case "spacebar":
+        return "space";
+      case "enter":
+      case "return":
+        return "return";
+      default:
+        return;
+    }
   }
+  if (command.verb === "hold" && keys?.length === 2) {
+    const [first, second] = keys as [string, string];
+    const isSpace = (k: string) => k === "space" || k === "spacebar";
+    if (
+      (isSpace(first) && DIRECTIONAL_ACTIVATION_PAIR_KEY_RE.test(second)) ||
+      (isSpace(second) && DIRECTIONAL_ACTIVATION_PAIR_KEY_RE.test(first))
+    ) {
+      return "space";
+    }
+  }
+  return;
 }
 
 export function isPrivilegedAppContext(

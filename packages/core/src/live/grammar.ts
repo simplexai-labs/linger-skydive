@@ -969,7 +969,12 @@ function applyOptions(
 }
 
 const KEY_TOKEN_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  space: "space",
   spacebar: "space",
+  arrowup: "up",
+  arrowdown: "down",
+  arrowleft: "left",
+  arrowright: "right",
   空格: "space",
   空格键: "space",
   回车: "enter",
@@ -1004,19 +1009,32 @@ function normalizeKeyPart(rawPart: string): string {
   return alias ?? trimmed;
 }
 
-/** One horizontal and one vertical movement key, never a shortcut or modifier. */
+/** One horizontal+vertical movement pair or directional+space pair, never a shortcut or modifier. */
 export function movementPair(key: string): [string, string] | undefined {
-  const keys = key.toLowerCase().split("+");
+  const keys = key
+    .toLowerCase()
+    .split("+")
+    .map((part) => KEY_TOKEN_ALIASES[part] ?? part);
   if (keys.length !== 2) return undefined;
   const [first, second] = keys as [string, string];
   if (
     (/^[ad]$/.test(first) && /^[ws]$/.test(second)) ||
     (/^[ws]$/.test(first) && /^[ad]$/.test(second)) ||
     (/^(left|right)$/.test(first) && /^(up|down)$/.test(second)) ||
-    (/^(up|down)$/.test(first) && /^(left|right)$/.test(second))
+    (/^(up|down)$/.test(first) && /^(left|right)$/.test(second)) ||
+    (/^(?:[adws]|left|right|up|down)$/.test(first) && second === "space") ||
+    (first === "space" && /^(?:[adws]|left|right|up|down)$/.test(second))
   )
     return [first, second];
   return undefined;
+}
+
+const PLACEHOLDER_KEY_TOKEN_RE = /^(mouse|key|name|held|act|move|k1|k2)$/i;
+
+function hasPlaceholderKeyToken(key: string): boolean {
+  return key
+    .split("+")
+    .some((part) => PLACEHOLDER_KEY_TOKEN_RE.test(part.trim()));
 }
 
 function normalizeKeyCombo(tokens: readonly Token[]): string {
@@ -1536,6 +1554,9 @@ function parseVerbArgs(
         if (holdMs !== undefined) {
           const holdKey = normalizeKeyCombo([positionalRaw[0]!]);
           if (!holdKey) throw new ArgError("missing_key");
+          if (hasPlaceholderKeyToken(holdKey)) {
+            throw new ArgError("placeholder_key");
+          }
           args.key = holdKey;
           args.requestedMs = Math.round(holdMs);
           args.ms = clampHoldKeyMs(holdMs);
@@ -1582,6 +1603,7 @@ function parseVerbArgs(
       if (holdMs === undefined) throw new ArgError("invalid_ms");
       const key = normalizeKeyCombo(positionalRaw.slice(0, -1));
       if (!key) throw new ArgError("missing_key");
+      if (hasPlaceholderKeyToken(key)) throw new ArgError("placeholder_key");
       args.key = key;
       args.requestedMs = Math.round(holdMs);
       args.ms = clampHoldKeyMs(holdMs);
@@ -1601,6 +1623,9 @@ function parseVerbArgs(
         if (holdMs !== undefined) {
           const holdKey = normalizeKeyCombo([positionalRaw[0]!]);
           if (!holdKey) throw new ArgError("missing_key");
+          if (hasPlaceholderKeyToken(holdKey)) {
+            throw new ArgError("placeholder_key");
+          }
           args.key = holdKey;
           args.requestedMs = Math.round(holdMs);
           args.ms = clampHoldKeyMs(holdMs);
@@ -1615,6 +1640,7 @@ function parseVerbArgs(
       }
       const key = normalizeKeyCombo(positionalRaw);
       if (!key) throw new ArgError("missing_key");
+      if (hasPlaceholderKeyToken(key)) throw new ArgError("placeholder_key");
       args.key = key;
       return { kind: "gui", args };
     }

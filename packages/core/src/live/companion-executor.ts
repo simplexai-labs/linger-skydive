@@ -3230,7 +3230,21 @@ export class CompanionExecutor implements LiveExecutor {
           cmd.verb === "hold_key" ||
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
+    const pairedMovement =
+      cmd.verb === "hold_key"
+        ? movementPair(String(cmd.args.key))
+        : undefined;
+    if (pairedMovement && mode !== "drive") {
+      return refuse("paired_movement_requires_drive", undefined, safetyVerdict);
+    }
     if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
+      if (pairedMovement) {
+        return refuse(
+          "paired_movement_requires_confirmation",
+          undefined,
+          safetyVerdict,
+        );
+      }
       if (built.compoundCenter) {
         const current = this.#currentCompoundCommand(
           built,
@@ -3261,19 +3275,12 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (cmd.verb === "hold_key") {
-      const pair = movementPair(String(cmd.args.key));
-      if (pair) {
-        if (mode !== "drive" || approvedGrant)
-          return refuse(
-            "paired_movement_requires_drive",
-            undefined,
-            safetyVerdict,
-          );
+      if (pairedMovement) {
         if (this.hasActiveHeldInput)
           return refuse("input_already_held", undefined, safetyVerdict);
         const result = await this.#executeMovementPair(
           cmd,
-          pair,
+          pairedMovement,
           frame,
           signal,
           startedAt,
