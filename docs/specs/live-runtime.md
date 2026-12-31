@@ -506,11 +506,12 @@ For every ingested frame compute ratio vs previous ingested frame.
 
 `voice.partial_transcript` / realtime partials:
 
-- With JEV active, only a stable, explicit app request can open an app early.
-  A validated raw score from the selected local or private LAN model can
-  authorize a browser launch only. Other apps require a calibrated score.
-  Ignore Chinese hesitations such as 呃 and 嗯 when matching the request.
-  Send the original transcript to JEV. Search terms wait for the final.
+- With JEV active, resolve a single named app from the platform's app catalog.
+  Send the original partial and the candidate app to JEV. Only a confident
+  `OPEN` decision can launch it. A revised partial cancels the pending decision
+  even if the app name stays the same. A validated raw score from the selected
+  local or private LAN model can authorize a browser launch only. Other apps
+  require calibration. Search terms and subsequent steps wait for the final.
 - Without JEV, ignore fillers and text shorter than 3 characters. Limit
   speculative runs to 5 per utterance.
 - First try the zero-model instant matcher (`voice/speculative-preact.ts`):

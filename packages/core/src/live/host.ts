@@ -796,11 +796,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #progress?: VoiceProgress;
   #intentRequest?: AbortController;
   #answerRequest?: AbortController;
-  #partialApp?: {
-    command: LiveCommand;
-    controller: AbortController;
-    text: string;
-  };
+  #partialApp?: { controller: AbortController; text: string };
   #queuedVoice?: {
     taskId: string;
     text: string;
@@ -5068,56 +5064,38 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #considerEarlyApp(text: string): void {
-    const classify = this.#voiceIntent;
-    const progress = this.#progress;
-    const command = this.#triggerRouter.earlyApp(text);
-    if (!command || !classify || !progress || !this.#earlyAppAllowed(text)) {
-      this.#cancelEarlyApp();
+    if (
+      this.#triggerRouter.hasInstantCommand ||
+      this.#partialApp?.text === text
+    )
       return;
-    }
-    if (this.#partialApp?.command.raw === command.raw) {
-      this.#partialApp.text = text;
-      return;
-    }
     this.#cancelEarlyApp();
-    const request = { command, controller: new AbortController(), text };
+    const decide = this.#voiceIntent?.shouldOpenApp;
+    if (!decide || !this.#earlyAppAllowed(text)) return;
+    const app = this.#triggerRouter.earlyAppCandidate(text);
+    if (!app) return;
+
+    // Any revision can change the intent even when the named app stays the same.
+    const request = { controller: new AbortController(), text };
     this.#partialApp = request;
-    // Let the target stabilize. An amendment, stop, final, context change
-    // or new utterance invalidates both this timer and any pending score.
     const timer = setTimeout(() => {
-      const candidateText = request.text;
       const signal = AbortSignal.any([
         request.controller.signal,
         AbortSignal.timeout(INTENT_TIMEOUT_MS),
       ]);
-      const input = progress.input(
-        candidateText,
-        this.#clock(),
-        [],
-        this.#lastAgentSayText ?? "",
-        false,
-      );
-      void classify(input, signal)
-        .then(async (score) => {
-          const localBrowser =
-            score.localRaw &&
-            typeof command.args.app === "string" &&
-            isKnownBrowserSurface({ frontmostApp: command.args.app });
+      void decide(text, app, signal)
+        .then(async (open) => {
           if (
+            !open ||
             signal.aborted ||
             this.#partialApp !== request ||
-            classify !== this.#voiceIntent ||
-            score.choice !== "NEW" ||
-            (score.calibrated !== true && !localBrowser) ||
-            (score.transition && score.transition !== "NOW") ||
-            score.confidence < 0.85 ||
-            score.margin < 0.5 ||
-            !this.#earlyAppAllowed(candidateText)
+            decide !== this.#voiceIntent?.shouldOpenApp ||
+            !this.#earlyAppAllowed(text)
           )
             return;
           await this.#triggerRouter.openEarlyApp(
-            candidateText,
-            command,
+            text,
+            app,
             request.controller.signal,
           );
         })

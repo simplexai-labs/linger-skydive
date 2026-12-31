@@ -2815,6 +2815,33 @@ const STANDALONE_APPS_BY_TARGET: Readonly<
   }),
 });
 
+const appWords = new Intl.Segmenter("und", { granularity: "word" });
+
+/** Resolve a single named target. Only JEV decides whether to open it. */
+export function namedPartialApp(
+  text: string,
+  target: LiveTargetOs,
+): string | undefined {
+  const aliases = STANDALONE_APPS_BY_TARGET[target];
+  const lower = text.toLowerCase();
+  const starts = Array.from(appWords.segment(lower), (part) => part.index);
+  const ends = new Set([...starts, lower.length]);
+  let app: string | undefined;
+  for (const [name, candidate] of Object.entries(aliases)) {
+    if (
+      !starts.some(
+        (i) => lower.startsWith(name, i) && ends.has(i + name.length),
+      )
+    )
+      continue;
+    if (app && app !== candidate) return;
+    app = candidate;
+  }
+  if (!app || app === aliases.terminal || isProtectedInstantAppTarget(app))
+    return;
+  return app;
+}
+
 function normalizeStandaloneHttpUrl(rawTarget: string): string | undefined {
   const trimmed = rawTarget.trim();
   if (!trimmed || /\s/.test(trimmed)) return undefined;
