@@ -393,10 +393,17 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
   it("recognizes only orthogonal movement pairs from the same control set", () => {
     expect(movementPair("D+w")).toEqual(["d", "w"]);
     expect(movementPair("up+left")).toEqual(["up", "left"]);
+    expect(movementPair("ArrowRight+ArrowUp")).toEqual(["right", "up"]);
+    expect(movementPair("ArrowLeft+ArrowDown")).toEqual(["left", "down"]);
+    expect(parseLiveCommand("hold_key ArrowRight+ArrowUp 300")?.args).toMatchObject({
+      key: "right+up",
+      ms: 300,
+    });
     for (const key of [
       "d+d",
       "a+d",
       "up+down",
+      "ArrowLeft+ArrowRight",
       "cmd+w",
       "w+left",
       "a+shift+w",

@@ -96,6 +96,14 @@ const VALID_VISUAL_PRIMITIVE_CONDITIONS = new Set([
   "enter",
   "cross_x",
   "cross_y",
+  "dist_lt",
+  "gap_x_lt",
+  "gap_y_lt",
+]);
+const RELATIVE_VISUAL_PRIMITIVE_CONDITIONS = new Set([
+  "dist_lt",
+  "gap_x_lt",
+  "gap_y_lt",
 ]);
 const VALID_VISUAL_PRIMITIVE_ANCHORS = new Set(["point", "bbox"]);
 const VALID_VISUAL_PRIMITIVE_OUTCOME_STATUSES = new Set([
@@ -137,6 +145,16 @@ function isValidVisualPrimitiveProfile(value: unknown): boolean {
   );
 }
 
+function isValidVisualAnchor(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isFiniteNumber(value.x) &&
+    isFiniteNumber(value.y) &&
+    (value.bbox === undefined ||
+      (isTuple4Numbers(value.bbox) && value.bbox[2] > 0 && value.bbox[3] > 0))
+  );
+}
+
 function isValidVisualPrimitiveSpec(value: unknown): boolean {
   if (!isRecord(value)) return false;
   if (
@@ -147,33 +165,32 @@ function isValidVisualPrimitiveSpec(value: unknown): boolean {
   ) {
     return false;
   }
-  if (
-    !isRecord(value.anchor) ||
-    !isFiniteNumber(value.anchor.x) ||
-    !isFiniteNumber(value.anchor.y) ||
-    (value.anchor.bbox !== undefined &&
-      (!isTuple4Numbers(value.anchor.bbox) ||
-        value.anchor.bbox[2] <= 0 ||
-        value.anchor.bbox[3] <= 0))
-  ) {
+  if (!isValidVisualAnchor(value.anchor)) {
     return false;
   }
-  if (value.condition === "enter") {
-    if (
-      !isTuple4Numbers(value.region) ||
-      value.region[2] <= 0 ||
-      value.region[3] <= 0
-    ) {
-      return false;
-    }
+  const isRelative = RELATIVE_VISUAL_PRIMITIVE_CONDITIONS.has(value.condition);
+  if (isRelative) {
+    if (!isValidVisualAnchor(value.second_anchor)) return false;
+    if (!isFiniteNumber(value.threshold) || value.threshold <= 0) return false;
   } else {
-    if (!isFiniteNumber(value.threshold)) return false;
-    if (
-      value.direction !== undefined &&
-      value.direction !== "increasing" &&
-      value.direction !== "decreasing"
-    ) {
-      return false;
+    if (value.second_anchor !== undefined) return false;
+    if (value.condition === "enter") {
+      if (
+        !isTuple4Numbers(value.region) ||
+        value.region[2] <= 0 ||
+        value.region[3] <= 0
+      ) {
+        return false;
+      }
+    } else {
+      if (!isFiniteNumber(value.threshold)) return false;
+      if (
+        value.direction !== undefined &&
+        value.direction !== "increasing" &&
+        value.direction !== "decreasing"
+      ) {
+        return false;
+      }
     }
   }
   if (
@@ -188,12 +205,31 @@ function isValidVisualPrimitiveSpec(value: unknown): boolean {
   if (value.click_point !== undefined && !isTuple2Numbers(value.click_point)) {
     return false;
   }
+  if (value.hold_ms !== undefined) {
+    if (
+      value.operation !== "trigger_once" ||
+      !isFiniteNumber(value.hold_ms) ||
+      value.hold_ms < 18 ||
+      value.hold_ms > 1_000
+    ) {
+      return false;
+    }
+  }
+  if (value.while_held !== undefined) {
+    if (
+      value.operation !== "trigger_once" ||
+      !isNonEmptyString(value.while_held)
+    ) {
+      return false;
+    }
+  }
   const hasKey = value.key !== undefined;
   const hasClick = value.click_point !== undefined;
   if (value.operation === "hold_until") {
     return hasKey && !hasClick;
   }
-  // `trigger_once` must specify strictly one of `key` or `click_point`.
+  // `trigger_once` must specify strictly one of `key` or `click_point` (and hold_ms only with key).
+  if (hasClick && value.hold_ms !== undefined) return false;
   return hasKey !== hasClick;
 }
 
@@ -228,7 +264,11 @@ function isValidVisualPrimitiveOutcome(value: unknown): boolean {
     (value.lead_compensation_ms === undefined ||
       (isFiniteNumber(value.lead_compensation_ms) &&
         value.lead_compensation_ms >= 0)) &&
-    (value.final_point === undefined || isTuple2Numbers(value.final_point))
+    (value.final_point === undefined || isTuple2Numbers(value.final_point)) &&
+    (value.second_final_point === undefined ||
+      isTuple2Numbers(value.second_final_point)) &&
+    (value.tracker_backend === undefined ||
+      typeof value.tracker_backend === "string")
   );
 }
 

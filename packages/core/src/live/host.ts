@@ -7424,6 +7424,10 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#loop.setVisualPrimitives(
         this.#negotiatedCapabilities.visualPrimitives,
       );
+      this.#logger.info("skydive.live.visual_primitives_negotiated", {
+        enabled: this.#negotiatedCapabilities.supportsVisualPrimitiveV1,
+        profile: this.#negotiatedCapabilities.visualPrimitives ?? null,
+      });
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;

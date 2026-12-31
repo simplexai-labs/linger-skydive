@@ -88,6 +88,13 @@ export interface FastStepStageBreakdown {
   readonly localVisionProcess?: LatencySummaryStats;
 }
 
+export interface VisualPrimitiveUsageSnapshot {
+  readonly dispatched: number;
+  readonly succeeded: number;
+  readonly byOperation: Readonly<Record<string, number>>;
+  readonly byStatus: Readonly<Record<string, number>>;
+}
+
 export interface VisualPipelineMetricsSnapshot {
   readonly jpegPublishedFrames: number;
   readonly modelVisionOfferedFrames: number;
@@ -95,6 +102,7 @@ export interface VisualPipelineMetricsSnapshot {
   readonly modelVisionOfferFps?: number;
   readonly nativeCaptureFps?: number;
   readonly localControlFps?: number;
+  readonly visualPrimitives?: VisualPrimitiveUsageSnapshot;
 }
 
 export interface FastTtftTelemetrySnapshot {
@@ -246,6 +254,10 @@ export class LiveMetrics implements LiveMetricsSink {
   #modelVisionOfferTimestamps: number[] = [];
   #reportedNativeCaptureFps: number | undefined;
   #reportedLocalControlFps: number | undefined;
+  #visualPrimitiveDispatched = 0;
+  #visualPrimitiveSucceeded = 0;
+  #visualPrimitiveByOp: Record<string, number> = {};
+  #visualPrimitiveByStatus: Record<string, number> = {};
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -405,10 +417,20 @@ export class LiveMetrics implements LiveMetricsSink {
       this.#jpegPublishedFrames === 0 &&
       this.#modelVisionOfferedFrames === 0 &&
       this.#reportedNativeCaptureFps === undefined &&
-      this.#reportedLocalControlFps === undefined
+      this.#reportedLocalControlFps === undefined &&
+      this.#visualPrimitiveDispatched === 0
     ) {
       return undefined;
     }
+    const visualPrimitives: VisualPrimitiveUsageSnapshot | undefined =
+      this.#visualPrimitiveDispatched > 0
+        ? {
+            dispatched: this.#visualPrimitiveDispatched,
+            succeeded: this.#visualPrimitiveSucceeded,
+            byOperation: { ...this.#visualPrimitiveByOp },
+            byStatus: { ...this.#visualPrimitiveByStatus },
+          }
+        : undefined;
     return {
       jpegPublishedFrames: this.#jpegPublishedFrames,
       modelVisionOfferedFrames: this.#modelVisionOfferedFrames,
@@ -420,6 +442,7 @@ export class LiveMetrics implements LiveMetricsSink {
       ...(this.#reportedLocalControlFps !== undefined
         ? { localControlFps: this.#reportedLocalControlFps }
         : {}),
+      ...(visualPrimitives !== undefined ? { visualPrimitives } : {}),
     };
   }
 
@@ -483,6 +506,20 @@ export class LiveMetrics implements LiveMetricsSink {
   recordCommandDispatched(ok: boolean): void {
     this.#commandsDispatched += 1;
     if (!ok) this.#commandErrors += 1;
+  }
+
+  recordVisualPrimitiveOutcome(
+    operation: string,
+    status: string | undefined,
+    ok: boolean,
+  ): void {
+    this.#visualPrimitiveDispatched += 1;
+    if (ok) this.#visualPrimitiveSucceeded += 1;
+    const op = operation.trim().toLowerCase() || "unknown";
+    this.#visualPrimitiveByOp[op] = (this.#visualPrimitiveByOp[op] ?? 0) + 1;
+    const st = status?.trim().toLowerCase() || (ok ? "ok" : "error");
+    this.#visualPrimitiveByStatus[st] =
+      (this.#visualPrimitiveByStatus[st] ?? 0) + 1;
   }
 
   recordLeaseAcquired(): void {
@@ -641,6 +678,10 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#modelVisionOfferTimestamps = [];
     this.#reportedNativeCaptureFps = undefined;
     this.#reportedLocalControlFps = undefined;
+    this.#visualPrimitiveDispatched = 0;
+    this.#visualPrimitiveSucceeded = 0;
+    this.#visualPrimitiveByOp = {};
+    this.#visualPrimitiveByStatus = {};
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {

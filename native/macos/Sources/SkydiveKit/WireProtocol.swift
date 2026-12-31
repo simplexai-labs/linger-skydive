@@ -517,7 +517,7 @@ public struct VisualPrimitiveCapabilityProfile: Codable, Equatable, Sendable {
     public init(
         version: Int = 1,
         operations: [String] = ["hold_until", "trigger_once"],
-        conditions: [String] = ["enter", "cross_x", "cross_y"],
+        conditions: [String] = ["enter", "cross_x", "cross_y", "dist_lt", "gap_x_lt", "gap_y_lt"],
         anchor: [String] = ["point", "bbox"],
         maxTargets: Int = 2
     ) {
@@ -555,6 +555,7 @@ public struct VisualPrimitiveSpec: Codable, Equatable, Sendable {
     public let operation: String
     public let condition: String
     public let anchor: VisualPrimitiveAnchor
+    public let secondAnchor: VisualPrimitiveAnchor?
     public let region: [Double]?
     public let threshold: Double?
     public let direction: String?
@@ -562,29 +563,38 @@ public struct VisualPrimitiveSpec: Codable, Equatable, Sendable {
     public let timeoutMs: Double
     public let key: String?
     public let clickPoint: [Double]?
+    public let holdMs: Double?
+    public let whileHeld: String?
 
     enum CodingKeys: String, CodingKey {
         case operation, condition, anchor, region, threshold, direction, key
+        case secondAnchor = "second_anchor"
         case referenceFrameSeq = "reference_frame_seq"
         case timeoutMs = "timeout_ms"
         case clickPoint = "click_point"
+        case holdMs = "hold_ms"
+        case whileHeld = "while_held"
     }
 
     public init(
         operation: String,
         condition: String,
         anchor: VisualPrimitiveAnchor,
+        secondAnchor: VisualPrimitiveAnchor? = nil,
         region: [Double]? = nil,
         threshold: Double? = nil,
         direction: String? = nil,
         referenceFrameSeq: UInt64,
         timeoutMs: Double,
         key: String? = nil,
-        clickPoint: [Double]? = nil
+        clickPoint: [Double]? = nil,
+        holdMs: Double? = nil,
+        whileHeld: String? = nil
     ) {
         self.operation = operation
         self.condition = condition
         self.anchor = anchor
+        self.secondAnchor = secondAnchor
         self.region = region
         self.threshold = threshold
         self.direction = direction
@@ -592,6 +602,8 @@ public struct VisualPrimitiveSpec: Codable, Equatable, Sendable {
         self.timeoutMs = timeoutMs
         self.key = key
         self.clickPoint = clickPoint
+        self.holdMs = holdMs
+        self.whileHeld = whileHeld
     }
 }
 
@@ -602,6 +614,8 @@ public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
     public let backtrackMs: Double?
     public let leadCompensationMs: Double?
     public let finalPoint: [Double]?
+    public let secondFinalPoint: [Double]?
+    public let trackerBackend: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -610,6 +624,8 @@ public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
         case backtrackMs = "backtrack_ms"
         case leadCompensationMs = "lead_compensation_ms"
         case finalPoint = "final_point"
+        case secondFinalPoint = "second_final_point"
+        case trackerBackend = "tracker_backend"
     }
 
     public init(
@@ -618,7 +634,9 @@ public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
         framesProcessed: Int? = nil,
         backtrackMs: Double? = nil,
         leadCompensationMs: Double? = nil,
-        finalPoint: [Double]? = nil
+        finalPoint: [Double]? = nil,
+        secondFinalPoint: [Double]? = nil,
+        trackerBackend: String? = nil
     ) {
         self.status = status
         self.trackerState = trackerState
@@ -626,6 +644,8 @@ public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
         self.backtrackMs = backtrackMs
         self.leadCompensationMs = leadCompensationMs
         self.finalPoint = finalPoint
+        self.secondFinalPoint = secondFinalPoint
+        self.trackerBackend = trackerBackend
     }
 
     public func toJSONObject() -> [String: JSONValue] {
@@ -637,6 +657,10 @@ public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
         if let finalPoint, finalPoint.count == 2 {
             obj["final_point"] = .array([.double(finalPoint[0]), .double(finalPoint[1])])
         }
+        if let secondFinalPoint, secondFinalPoint.count == 2 {
+            obj["second_final_point"] = .array([.double(secondFinalPoint[0]), .double(secondFinalPoint[1])])
+        }
+        if let trackerBackend { obj["tracker_backend"] = .string(trackerBackend) }
         return obj
     }
 }

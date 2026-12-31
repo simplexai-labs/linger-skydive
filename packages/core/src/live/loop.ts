@@ -4922,7 +4922,17 @@ export class LiveLoop {
         (heldKey || (direction && activeVisualMotion)) &&
         this.#visualPrimitives?.operations.includes("hold_until")
       ) {
-        const msg = `If movement should stop at a visible position, use hold_until. ${VISUAL_TARGET_RULE}`;
+        const supportsRel =
+          (this.#visualPrimitives.max_targets ?? 1) >= 2 &&
+          this.#visualPrimitives.conditions.some(
+            (c) => c === "dist_lt" || c === "gap_x_lt" || c === "gap_y_lt",
+          );
+        const relHint = supportsRel
+          ? " When reacting while moving toward another moving object, use trigger_once key=ACTION hold_ms=220 while_held=MOVE_KEY target=X1,Y1 ref_target=X2,Y2 gap_x_lt=D (or dist_lt=D)."
+          : this.#visualPrimitives.operations.includes("trigger_once")
+            ? " For a timed reaction while watching a moving cue, use trigger_once."
+            : "";
+        const msg = `If movement should stop at a visible position, use hold_until.${relHint} ${VISUAL_TARGET_RULE}`;
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       } else if (
@@ -4934,6 +4944,27 @@ export class LiveLoop {
           "A tap may barely move the target. For continuous movement use a short hold_key and check the latest frame.";
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
+      }
+      if (
+        lastGui &&
+        (lastGui.command.verb === "hold_until" ||
+          lastGui.command.verb === "trigger_once") &&
+        !lastGui.ok &&
+        lastGui.visualOutcome?.status
+      ) {
+        const st = lastGui.visualOutcome.status;
+        const recovery =
+          st === "missed_historical"
+            ? "Visual event already passed before tracking started — re-read the newest frame and set an earlier stop line or larger distance threshold."
+            : st === "lost" || st === "uncertain"
+              ? "Visual target lost contrast or was occluded — re-anchor target=X,Y on a high-contrast center (add bbox=X,Y,W,H if helpful) on the newest frame."
+              : st === "timeout"
+                ? "Visual condition did not fire before timeout — verify movement direction, focus, and threshold on the newest frame."
+                : undefined;
+        if (recovery) {
+          nextTurnWarnings.push(recovery);
+          slowWarnings.push(recovery);
+        }
       }
       const directionWarning = repeatedDirection
         ? `Same direction (${direction}) repeated. Inspect the newest frame for a menu or obstacle. Choose a different clear route now unless the task specifically requires this direction.`

@@ -106,7 +106,14 @@ export const DEFAULT_VISUAL_PRIMITIVE_PROFILE: VisualPrimitiveCapabilityProfile 
   Object.freeze({
     version: 1,
     operations: Object.freeze(["hold_until", "trigger_once"] as const),
-    conditions: Object.freeze(["enter", "cross_x", "cross_y"] as const),
+    conditions: Object.freeze([
+      "enter",
+      "cross_x",
+      "cross_y",
+      "dist_lt",
+      "gap_x_lt",
+      "gap_y_lt",
+    ] as const),
     anchor: Object.freeze(["point", "bbox"] as const),
     max_targets: 2,
   });
@@ -218,17 +225,20 @@ function intersectVisualPrimitiveProfiles(
   const operations = [...new Set(host.operations)].filter((op) =>
     companionOps.has(op),
   );
+  const maxTargets = Math.min(host.max_targets, companion.max_targets);
   const companionConds = new Set<VisualPrimitiveCondition>(
     companion.conditions,
   );
-  const conditions = [...new Set(host.conditions)].filter((cond) =>
-    companionConds.has(cond),
+  const conditions = [...new Set(host.conditions)].filter(
+    (cond) =>
+      companionConds.has(cond) &&
+      (maxTargets >= 2 ||
+        (cond !== "dist_lt" && cond !== "gap_x_lt" && cond !== "gap_y_lt")),
   );
   const companionAnchors = new Set<VisualPrimitiveAnchorKind>(companion.anchor);
   const anchor = [...new Set(host.anchor)].filter((kind) =>
     companionAnchors.has(kind),
   );
-  const maxTargets = Math.min(host.max_targets, companion.max_targets);
   if (
     operations.length === 0 ||
     conditions.length === 0 ||
