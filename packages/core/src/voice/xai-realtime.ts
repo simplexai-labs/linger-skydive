@@ -18,7 +18,7 @@ import {
 } from "./voice-intent-router.js";
 import {
   RealtimeInputTranscript,
-  summarizeVoiceTurnResult,
+  prepareVoiceTurnResponse,
 } from "./realtime-provider.js";
 
 export const XAI_DEFAULT_REALTIME_URL = "wss://api.x.ai/v1/realtime";
@@ -115,6 +115,7 @@ interface ActiveXaiResponse {
   emittedPcmBytes: number;
   canceled: boolean;
   called: boolean;
+  needsToolReply?: boolean;
   heldText: string;
   heldAudio: Buffer[];
   markupBuf: string | undefined;
@@ -207,7 +208,7 @@ function formatToolOutputWithLanguage(
       : trimmed;
   return `${outputJson}
 
-Reply in the language of the user's latest words ("${quoted}") in one short phrase ONLY if there is an answer, blocker, failure, or on-screen confirmation pill waiting. Never narrate routine UI clicks, keystrokes, or intermediate steps aloud, and never read coordinates, DSL lines, or JSON fields.`;
+Reply in the language of the user's latest words ("${quoted}") in one short phrase ONLY if there is an answer, completion summary, or on-screen confirmation pill waiting. Never announce internal errors. Never narrate routine UI clicks, keystrokes, or intermediate steps aloud, and never read coordinates, DSL lines, or JSON fields.`;
 }
 
 const SKYDIVE_REALTIME_TOOLS = [
@@ -304,10 +305,6 @@ function isAllowedXaiEndpoint(
   return (
     url.protocol === "wss:" && (host === "api.x.ai" || host.endsWith(".x.ai"))
   );
-}
-
-function summarizeTurnResult(result: TurnRunResult): string {
-  return summarizeVoiceTurnResult(result);
 }
 
 export class XaiRealtimeVoiceSession {
@@ -1437,15 +1434,14 @@ export class XaiRealtimeVoiceSession {
         ? parsedArgs.instruction.trim()
         : "";
     if (!instruction) {
-      this.#sendSingleToolOutput(
-        resp.id,
+      this.#writeToolResultItem(
         callId,
         JSON.stringify({
           ok: false,
           status: "failed",
           code: "empty_instruction",
         }),
-        decision.latestWords,
+        "",
         wasWrittenMarkup,
         toolName,
       );
@@ -1519,17 +1515,22 @@ export class XaiRealtimeVoiceSession {
         if (outcome.stale || this.#closed || !this.#client?.isOpen) {
           return;
         }
-        const outputJson = summarizeTurnResult(outcome.value);
+        const { output, requestReply } = prepareVoiceTurnResponse(
+          outcome.value,
+        );
+        // A later failed call must not silence a sibling's answer.
+        resp.needsToolReply ||= requestReply;
         this.#writeToolResultItem(
           callId,
-          outputJson,
-          decision.latestWords,
+          output,
+          requestReply ? decision.latestWords : "",
           wasWrittenMarkup,
           toolName,
         );
         if (!set || set.size === 0) {
           this.#authorizer.revokeAll();
-          this.#requestFollowUpResponse(dispatchedEpoch);
+          if (resp.needsToolReply)
+            this.#requestFollowUpResponse(dispatchedEpoch);
         }
       })
       .catch(() => {

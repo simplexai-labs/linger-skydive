@@ -28,7 +28,6 @@ import {
   type StopSessionOrigin,
   type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
-import { formatUserFacingErrorLabel } from "./error-display.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
@@ -1630,12 +1629,6 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#logger.warn("skydive.voice.error", { code });
         this.#lastVoiceWarning = code;
         this.#lastError = code;
-        if (this.#server.isClientConnected) {
-          this.#server.sendJson("computer.label.updated", {
-            state: "error",
-            label: this.#formatVoiceErrorLabel(code),
-          });
-        }
         this.#emitStatus();
       },
     });
@@ -2151,8 +2144,11 @@ export class LiveSkydiveHost extends EventEmitter {
     // Persist across turns in both history vault AND user-role background note
     // queue (never Message 0 system prompt, preserving KV-cache prefixEpoch and
     // keeping untrusted background content strictly out of system instructions).
-    this.#loop.history.recordProbe("background_note", formatted, now);
-    this.#loop.enqueueBackgroundContextNote(formatted);
+    // A failed worker's summary can contain a raw exception. Keep the
+    // diagnostic in the host digest and expose only the outcome to the model.
+    const context = note.kind === "failed" ? prefix : formatted;
+    this.#loop.history.recordProbe("background_note", context, now);
+    this.#loop.enqueueBackgroundContextNote(context);
 
     if (
       note.handoffId &&
@@ -2163,7 +2159,11 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     let spoke = false;
-    if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+    if (
+      note.kind !== "failed" &&
+      this.#server.isClientConnected &&
+      !this.#privacyHoldActive
+    ) {
       const allowSpeak = Boolean(
         note.speak &&
         !this.isRunning &&
@@ -5753,13 +5753,14 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
           const turnId = `bg-delegated-${randomUUID()}`;
-          const replyText =
-            res.ok && res.accepted !== false
-              ? "已交由 Linger 后台执行，你可以继续当前操作。"
-              : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
-                ? "后台执行不可用：请先登录并连接 Linger。"
-                : `后台委托失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+          const accepted = res.ok && res.accepted !== false;
+          const replyText = accepted
+            ? "已交由 Linger 后台执行，你可以继续当前操作。"
+            : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
+              ? "请先登录并连接 Linger。"
+              : undefined;
           if (
+            replyText &&
             this.#turnEpoch === turnEpochAtStart &&
             this.#server.isClientConnected &&
             !this.#privacyHoldActive
@@ -5777,10 +5778,10 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           return {
             turnId,
-            ok: Boolean(res.ok && res.accepted !== false),
-            status: res.ok && res.accepted !== false ? "completed" : "failed",
-            doneSummary: replyText,
-            ...(res.ok && res.accepted !== false && res.handoffId
+            ok: accepted,
+            status: accepted ? "completed" : "failed",
+            ...(replyText ? { doneSummary: replyText } : {}),
+            ...(accepted && res.handoffId
               ? {
                   delegated: {
                     handoffId: res.handoffId,
@@ -6186,14 +6187,16 @@ export class LiveSkydiveHost extends EventEmitter {
               : "Foreground hit a snag; handed off to Linger to continue."
           : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
             ? isZhGoal
-              ? "前台执行受阻，自动转交后台失败：请先登录并连接 Linger。"
-              : "Foreground got stuck and background handoff failed: please sign in and connect Linger."
-            : isZhGoal
-              ? `前台执行受阻，自动转交后台失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`
-              : `Foreground got stuck and background handoff failed: ${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+              ? "请先登录并连接 Linger。"
+              : "Please sign in and connect Linger."
+            : undefined;
 
         if (!supersededByNewerTurn) {
-          if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+          if (
+            replyText &&
+            this.#server.isClientConnected &&
+            !this.#privacyHoldActive
+          ) {
             this.#dispatchSay(
               replyText,
               this.#settings.spokenRepliesEnabled &&
@@ -6268,7 +6271,7 @@ export class LiveSkydiveHost extends EventEmitter {
           turnId,
           ok: accepted,
           status: accepted ? "completed" : "stuck",
-          doneSummary: replyText,
+          ...(replyText ? { doneSummary: replyText } : {}),
           ...(accepted && res.handoffId
             ? {
                 delegated: {
@@ -6376,14 +6379,9 @@ export class LiveSkydiveHost extends EventEmitter {
           : undefined;
 
       if (!ok && error && !cancelledReason && effectiveStatus !== "paused") {
+        // The loop already returned the companion to idle. An error label
+        // would replace the user's last reply with a runtime diagnostic.
         this.#lastError = error;
-        if (this.#server.isClientConnected && !this.#retiring) {
-          const label = formatUserFacingErrorLabel(error);
-          this.#server.sendJson("computer.label.updated", {
-            state: "error",
-            label,
-          });
-        }
       } else if (ok || effectiveStatus === "paused") {
         this.#lastError = undefined;
       }
@@ -9560,32 +9558,6 @@ export class LiveSkydiveHost extends EventEmitter {
     );
     if (this.#sessionHistory.length > 6) {
       this.#sessionHistory = this.#sessionHistory.slice(-6);
-    }
-  }
-
-  #formatVoiceErrorLabel(code: string): string {
-    switch (code) {
-      case "voice_hold_too_long":
-      case "voice_request_too_long":
-        return "Recording too long";
-      case "xai_missing_api_key":
-      case "openai_missing_api_key":
-      case "gemini_missing_api_key":
-      case "ptt_stt_unconfigured":
-        return "Voice not configured";
-      case "xai_http_401":
-      case "xai_http_403":
-        return "Invalid voice key";
-      case "xai_connect_timeout":
-      case "xai_session_timeout":
-        return "Slow connection";
-      case "xai_connect_failed":
-        return "Connection failed";
-      case "local_voice_sidecar_unavailable":
-      case "local_voice_transcription_failed":
-        return "Voice unavailable";
-      default:
-        return "Voice unavailable";
     }
   }
 

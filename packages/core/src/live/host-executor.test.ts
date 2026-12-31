@@ -4620,7 +4620,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await host.stop();
   });
 
-  it("does not emit false command_failed error when a turn recovers from an intermediate command failure and completes", async () => {
+  it("keeps command failures in diagnostics without emitting error labels", async () => {
     const pair = createInMemoryCompanionTransportPair({
       endpoint: "in-memory://host-recovered-command-failure",
     });
@@ -4741,7 +4741,11 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const failedRes = await host.runTurn("再次输入失败且无恢复");
     expect(failedRes.ok).toBe(false);
     expect(failedRes.errorCode).toBe("command_failed");
-    expect(errorLabels.some((e) => e.label === "command_failed")).toBe(true);
+    expect(host.getStatus().error).toBe("command_failed");
+    expect(errorLabels).toHaveLength(0);
+    expect(buildVoiceTurnSummaryPayload(failedRes)).not.toHaveProperty(
+      "blocked_reason",
+    );
 
     await host.stop();
   });
