@@ -1565,7 +1565,7 @@ export class LiveSkydiveHost extends EventEmitter {
           return;
         }
         if (this.#exitVoiceIfRequested(trimmed)) return;
-        this.#voice.resetPartialStopState();
+        this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.emit("voiceTranscript", trimmed);
         if (this.#server.isClientConnected && !this.isRunning) {
@@ -1594,7 +1594,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#speechActiveStartedAtMs === undefined) {
           this.#speechActiveStartedAtMs = this.#clock();
         }
-        this.#voice.resetPartialStopState();
+        this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
         if (this.#loop.state === "watching") {
@@ -1610,7 +1610,7 @@ export class LiveSkydiveHost extends EventEmitter {
       onNoSpeech: (reason) => {
         this.#cancelEarlyApp();
         this.#logger.info("skydive.voice.no_speech", { reason });
-        this.#voice.resetPartialStopState();
+        this.#resetPartialStopTracker();
         if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
           this.#speechActiveStartedAtMs = undefined;
           this.#releaseSpeechHold("allow");
@@ -2048,7 +2048,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#cancelIntent(reason === "shutdown");
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
-    this.#voice.resetPartialStopState();
+    this.#resetPartialStopTracker();
     this.#speechActiveStartedAtMs = undefined;
     this.#lastPointerLanding = undefined;
     this.#recentDroppedVoiceTimestamps = [];
@@ -5023,6 +5023,10 @@ export class LiveSkydiveHost extends EventEmitter {
     const stallMs = Math.max(0, this.#clock() - waitStartedAt);
     this.#metrics.recordSpeechGateStallDuration(stallMs);
     return resolution;
+  }
+
+  #resetPartialStopTracker(): void {
+    this.#voice?.resetPartialStopState();
   }
 
   #cancelEarlyApp(): void {
@@ -8731,7 +8735,7 @@ export class LiveSkydiveHost extends EventEmitter {
     const now = this.#clock();
     const trimmed = rawText.trim();
     this.#speechActiveStartedAtMs = undefined;
-    this.#voice.resetPartialStopState();
+    this.#resetPartialStopTracker();
     this.#cancelIntent();
     if (
       (this.#voiceIntent || this.#followUp) &&
@@ -9360,7 +9364,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #holdForSpeech(speechSeq?: number): void {
     this.#cancelIntent();
-    this.#voice.resetPartialStopState();
+    this.#resetPartialStopTracker();
     this.#triggerRouter.onUtteranceStart();
     // Track U3: Always release the companion's native `speech_hold_v2` lock
     // immediately so the companion never runs `cancelActiveExecutionFromHost`
