@@ -1237,6 +1237,7 @@ export async function runStandalone(
         : {}),
     },
     modelConfigResolver: () => buildProvisionModelConfig(provision),
+    voiceInputEnabled: () => provision.speech.enabled,
     voiceConfigResolver: () => buildProvisionVoiceConfig(provision),
   });
   engine.setProactiveWatchEnabled(watchEnabled);

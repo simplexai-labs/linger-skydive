@@ -674,6 +674,7 @@ export class LiveSkydiveHost extends EventEmitter {
     | ((settings: SkydiveSettingsState) => ModelAdapterConfig)
     | undefined;
   readonly #fallbackModelAdapters: readonly ModelAdapter[];
+  readonly #voiceInputEnabled: (() => boolean) | undefined;
   readonly #voiceConfigResolver:
     | ((
         settings: SkydiveSettingsState,
@@ -903,6 +904,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fallbackModelAdapters = options.fallbackModelAdapters
       ? [...options.fallbackModelAdapters]
       : [];
+    this.#voiceInputEnabled = options.voiceInputEnabled;
     this.#voiceConfigResolver = options.voiceConfigResolver;
     this.#isPlannerEndpointRemote = options.isPlannerEndpointRemote;
     this.#getReusedVoiceKeyProvider = options.getReusedVoiceKeyProvider;
@@ -6888,6 +6890,7 @@ export class LiveSkydiveHost extends EventEmitter {
         protocol_version: SKYDIVE_PROTOCOL_VERSION,
         protocol_minor: SKYDIVE_PROTOCOL_MINOR_VERSION,
         visible: false,
+        voice_input_enabled: this.#voiceInputEnabled?.(),
         voice_stt_mode: this.#resolvedVoiceSttMode(),
         capabilities: [
           ...new Set([
@@ -8992,6 +8995,7 @@ export class LiveSkydiveHost extends EventEmitter {
       if (this.#server.isClientConnected) {
         this.#server.sendJson("settings.response", {
           request_id: randomUUID(),
+          voice_input_enabled: this.#voiceInputEnabled?.(),
           voice_stt_mode: this.#resolvedVoiceSttMode(),
         });
       }

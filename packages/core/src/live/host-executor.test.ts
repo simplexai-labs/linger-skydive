@@ -1547,6 +1547,53 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
 });
 
 describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, acceptance cases 13 & 14)", () => {
+  it("sends the microphone policy independently of the native STT fallback on connect and reload", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    let enabled = false;
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      dbPath: ":memory:",
+      voiceInputEnabled: () => enabled,
+      voiceConfigResolver: () => ({ voiceMode: "off" }),
+    });
+    await host.start();
+    try {
+      const client = createCompanionClient();
+      const messages: HostToCompanionMessage[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => messages.push(msg));
+      client.connect();
+      client.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "1.0.0-test",
+        pid: 7070,
+        capabilities: ["lease.actuator_epoch", "capture.idle_hibernate"],
+      });
+      await vi.waitFor(() => {
+        expect(
+          messages.find((m) => m.type === "session.created")?.data,
+        ).toMatchObject({
+          voice_stt_mode: "native",
+          voice_input_enabled: false,
+        });
+      });
+      enabled = true;
+      await host.reconfigureVoice({ voiceMode: "off" });
+      await vi.waitFor(() => {
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            type: "settings.response",
+            data: expect.objectContaining({ voice_input_enabled: true }),
+          }),
+        );
+      });
+    } finally {
+      await host.stop("shutdown");
+    }
+  });
+
   it("case 13: every Linger settings field update returns ok:true, including during secure_input privacy hold and when voiceConfigResolver warns or throws", async () => {
     let voiceResolverBehavior:
       | "ok"
