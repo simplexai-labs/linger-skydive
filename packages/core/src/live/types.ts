@@ -138,8 +138,6 @@ export interface LiveActionResult {
   completedMonotonicMs?: number;
   /** Companion frame seq settled by native `ActionSettler` (`receipt.post_state?.settled_frame_seq`). */
   settledFrameSeq?: number;
-  /** Native menu-open notification for a successful pointer action. */
-  menuOpened?: boolean;
   /** Pointer landing point in the attached frame's pixel space. */
   landing?: [number, number];
   /** Pre-dispatch SafetyGate verdict for acting/GUI commands. */

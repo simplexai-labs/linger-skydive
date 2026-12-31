@@ -3,20 +3,6 @@ import XCTest
 @testable import SkydiveKit
 
 final class ActionSettlerFastSettleTests: XCTestCase {
-    func testOnlyTheLastMenuTransitionOnTheTargetCountsAsOpen() {
-        var machine = ActionSettlerStateMachine(
-            baselineGrid: [50], targetPID: 88, startedAtMs: 1_000, timeoutMs: 180, requiredStableFrames: 2
-        )
-        machine.recordAXEvent(ObservedAXEvent(pid: 88, kind: .menuOpened, timestampMs: 1_010))
-        machine.recordAXEvent(ObservedAXEvent(pid: 89, kind: .menuClosed, timestampMs: 1_020))
-        XCTAssertTrue(machine.observedMenuOpened)
-        machine.recordAXEvent(ObservedAXEvent(pid: 88, kind: .menuClosed, timestampMs: 1_030))
-        XCTAssertFalse(machine.observedMenuOpened)
-        XCTAssertTrue(machine.verifiedActionEffect)
-        machine.recordAXEvent(ObservedAXEvent(pid: 88, kind: .menuOpened, timestampMs: 1_040))
-        XCTAssertTrue(machine.observedMenuOpened)
-    }
-
     func testSinglePostActionFrameWithBaselineChangeFastSettlesWithout180msOr380msTimeout() {
         let baseline = [UInt8](repeating: 32, count: 64)
         var changed = baseline

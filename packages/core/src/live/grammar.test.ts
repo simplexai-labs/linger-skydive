@@ -7,7 +7,6 @@ import {
   matchInstantLiveClear,
   matchInstantPartialPrep,
   matchStandaloneInstantCommand,
-  movementPair,
   parseLiveCommand,
   parseLiveLine,
   parseLiveText,
@@ -388,22 +387,6 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(
       matchInstantPartialPrep("帮我关闭浏览器并删除邮件", "macos"),
     ).toBeUndefined();
-  });
-
-  it("recognizes only orthogonal movement pairs from the same control set", () => {
-    expect(movementPair("D+w")).toEqual(["d", "w"]);
-    expect(movementPair("up+left")).toEqual(["up", "left"]);
-    for (const key of [
-      "d+d",
-      "a+d",
-      "up+down",
-      "cmd+w",
-      "w+left",
-      "a+shift+w",
-      "d+w+",
-    ]) {
-      expect(movementPair(key)).toBeUndefined();
-    }
   });
 
   it("normalizes quoted whitespace and Chinese key aliases to space/enter across press, hotkey, hold_key, key_down, key_up, JSON, and DSML (B2/C1/E1)", () => {

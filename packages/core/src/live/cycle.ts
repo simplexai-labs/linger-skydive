@@ -5,16 +5,13 @@ import type { ResolvedCoordinateSpace } from "../display/composition.js";
  */
 
 /**
- * Returns the smallest period (1..3 by default) with which the tail of `signatures`
+ * Returns the smallest period (1..3) with which the tail of `signatures`
  * repeats itself once (`A A`, `A B A B`, `A B C A B C`), or 0 when the tail
  * does not repeat.
  */
-export function detectCycle(
-  signatures: readonly string[],
-  maxPeriod = 3,
-): number {
+export function detectCycle(signatures: readonly string[]): number {
   const n = signatures.length;
-  for (let period = 1; period <= maxPeriod; period += 1) {
+  for (let period = 1; period <= 3; period += 1) {
     if (n < period * 2) break;
     let repeats = true;
     for (let i = 1; i <= period; i += 1) {
@@ -60,12 +57,12 @@ export class SignatureWindow {
     this.#limit = Math.max(2, limit);
   }
 
-  push(signature: string, maxPeriod = 3): number {
+  push(signature: string): number {
     this.#items.push(signature);
     if (this.#items.length > this.#limit) {
       this.#items.splice(0, this.#items.length - this.#limit);
     }
-    return detectCycle(this.#items, maxPeriod);
+    return detectCycle(this.#items);
   }
 
   get items(): readonly string[] {

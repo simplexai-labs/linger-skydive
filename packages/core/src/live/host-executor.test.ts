@@ -1547,53 +1547,6 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
 });
 
 describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, acceptance cases 13 & 14)", () => {
-  it("sends the microphone policy independently of the native STT fallback on connect and reload", async () => {
-    const { hostTransport, createCompanionClient } =
-      createInMemoryCompanionTransportPair();
-    let enabled = false;
-    const host = new LiveSkydiveHost({
-      transport: hostTransport,
-      dbPath: ":memory:",
-      voiceInputEnabled: () => enabled,
-      voiceConfigResolver: () => ({ voiceMode: "off" }),
-    });
-    await host.start();
-    try {
-      const client = createCompanionClient();
-      const messages: HostToCompanionMessage[] = [];
-      client.on("message", (msg: HostToCompanionMessage) => messages.push(msg));
-      client.connect();
-      client.sendEnvelope("auth", {
-        token: host.authToken,
-        protocol_version: 1,
-        protocol_minor: 1,
-        app_version: "1.0.0-test",
-        pid: 7070,
-        capabilities: ["lease.actuator_epoch", "capture.idle_hibernate"],
-      });
-      await vi.waitFor(() => {
-        expect(
-          messages.find((m) => m.type === "session.created")?.data,
-        ).toMatchObject({
-          voice_stt_mode: "native",
-          voice_input_enabled: false,
-        });
-      });
-      enabled = true;
-      await host.reconfigureVoice({ voiceMode: "off" });
-      await vi.waitFor(() => {
-        expect(messages).toContainEqual(
-          expect.objectContaining({
-            type: "settings.response",
-            data: expect.objectContaining({ voice_input_enabled: true }),
-          }),
-        );
-      });
-    } finally {
-      await host.stop("shutdown");
-    }
-  });
-
   it("case 13: every Linger settings field update returns ok:true, including during secure_input privacy hold and when voiceConfigResolver warns or throws", async () => {
     let voiceResolverBehavior:
       | "ok"
@@ -3348,29 +3301,6 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await executor.endTask();
     expect(directLines).toContain("release all");
 
-    for (const cancel of [false, true]) {
-      directLines.length = 0;
-      executor.beginTask();
-      const ac = new AbortController();
-      const task = executor.execute(
-        parseLiveCommand(cancel ? "hold_key d+w 5000" : "hold_key d+w 60")!,
-        undefined,
-        ac.signal,
-      );
-      if (cancel) setTimeout(() => ac.abort(), 50);
-      const result = await task;
-      expect(result.ok, result.error).toBe(!cancel);
-      expect(result.command.args.key).toBe("d+w");
-      expect(directLines).toEqual([
-        "hold d",
-        "hold w",
-        "release w",
-        "release d",
-      ]);
-      expect(executor.hasActiveHeldInput).toBe(false);
-      await executor.endTask();
-    }
-
     // Unpaired `key_down shift` -> `endTask()` sends `release all`.
     directLines.length = 0;
     executor.beginTask();
@@ -3380,14 +3310,6 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       new AbortController().signal,
     );
     expect(kdRes.ok).toBe(true);
-    expect(directLines).toEqual(["hold shift"]);
-    const conflict = await executor.execute(
-      parseLiveCommand("hold_key right+up 250")!,
-      undefined,
-      new AbortController().signal,
-    );
-    expect(conflict).toMatchObject({ ok: false, error: "input_already_held" });
-    expect(executor.hasActiveHeldInput).toBe(true);
     expect(directLines).toEqual(["hold shift"]);
     await executor.endTask();
     expect(directLines).toEqual(["hold shift", "release all"]);
