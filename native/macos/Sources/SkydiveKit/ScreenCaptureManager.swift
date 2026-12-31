@@ -4216,10 +4216,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if request.labelArea != nil { config.showsCursor = false }
         let preCaptureMasks: Redaction?
         if ticket == nil {
-            // Refresh an expired or action-invalidated AX privacy proof before
-            // sampling pixels so no capture buffer is held while waiting and the
-            // post-capture `masks.valid()` check spans the capture window.
-            guard let masks = redaction(for: front.pid, waitUpTo: .now() + .milliseconds(150)) else {
+            // Refresh an expired, action-invalidated, or newly-focused app's AX
+            // privacy proof before sampling pixels so no capture buffer is held
+            // while waiting and the post-capture `masks.valid()` check spans the
+            // capture window. Allow up to 250 ms so large newly-focused trees
+            // (e.g. browsers) settle inside LiveLoop's post-action window.
+            guard let masks = redaction(for: front.pid, waitUpTo: .now() + .milliseconds(250)) else {
                 inFlightToken.complete()
                 return
             }

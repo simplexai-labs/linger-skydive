@@ -51,6 +51,10 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(request.acceptsOwner(front: 21, mode: .background, target: replacement, streamPID: 42))
         XCTAssertFalse(request.acceptsOwner(front: 21, mode: .drive, target: nil, streamPID: nil))
         XCTAssertTrue(request.acceptsOwner(front: 42, mode: .drive, target: nil, streamPID: nil))
+
+        // Unpinned `.drive` post-action stills accept focus changes to another foreground app.
+        let unpinned = StillFrameRequest.postAction(afterMs: 120, owner: nil)
+        XCTAssertTrue(unpinned.acceptsOwner(front: 99, mode: .drive, target: nil, streamPID: nil))
     }
 
     func testStaticIdleNeverKeepsJPEGAliveButVerifiedActionsGetANewSequence() throws {

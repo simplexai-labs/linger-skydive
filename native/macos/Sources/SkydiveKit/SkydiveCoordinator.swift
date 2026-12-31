@@ -2708,9 +2708,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.activeSettler = waiter
                     }
                 }
+                // Only pin the post-action still owner when waiting on a specific
+                // launched app, background target, or OCR label read. A regular
+                // foreground `.drive` click can legitimately activate another app
+                // window; pinning the pre-click PID would discard its post-action still.
+                let postOwner: pid_t? = opened?.pid
+                    ?? ((payload.mode == .background || readNext) ? payload.inputCapturePID : nil)
                 self.captureManager.requestPostActionFrame(
                     after: outcome.completedMonotonicMs,
-                    readingFrom: readNext ? payload.frameSeq : nil, owner: opened?.pid ?? payload.inputCapturePID,
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: postOwner,
                     verification: verification
                 )
                 if outcome.ok && (waiter != nil || probe != nil) {
