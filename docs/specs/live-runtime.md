@@ -344,7 +344,18 @@ Do not inject timed status messages during inference. On an explicit progress
 query, report elapsed time or pending work before the first receipt.
 Only verified receipts can support claims about an action's result.
 
-Calibrated JEV is preferred. If discovery fails, an active foreground task
+Voice intent discovery probes the selected model without a transcript. In
+`auto` mode, local and private LAN endpoints can return raw joint JEV scores
+when the response names the requested model and explicitly identifies both
+the profile and the choice as uncalibrated. Validate every reply. Hosted
+services and `strict` mode require calibration. `SKYDIVE_JEV_ROUTING=off`
+disables discovery and chat follow-up routing.
+
+With JEV active, cancel background prefix prefill at speech onset and before
+classification. Defer new prefix warmup during voice activity, transcription
+or a pending decision. The 450 ms classification deadline remains in force.
+
+If discovery fails, an active foreground task
 can route a final follow-up via the selected local or private LAN OpenAI Chat
 endpoint. Use a separate text-only label request with no tools, redirects or
 provider fallback. On HTTP 400 or 422, retry once without chat template

@@ -765,7 +765,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #consecutivePartialStopCount = 0;
   #recentDroppedVoiceTimestamps: number[] = [];
   #adaptiveHoldBypassUntilMs = 0;
-  readonly #autoVoiceIntent: boolean;
+  readonly #autoVoiceIntent: "auto" | "strict" | false;
   #voiceIntentLifecycle?: AbortController;
   #voiceIntent?: VoiceIntentClassifier;
   #followUp?: ReturnType<typeof activeFollowUpRouter>;
@@ -887,9 +887,12 @@ export class LiveSkydiveHost extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.nowMs ?? Date.now;
-    this.#autoVoiceIntent = options.voiceIntent === undefined;
-    this.#voiceIntent = options.voiceIntent || undefined;
-    if (options.voiceIntent) this.#progress = new VoiceProgress();
+    const intent = options.voiceIntent ?? "auto";
+    this.#autoVoiceIntent = typeof intent === "function" ? false : intent;
+    if (typeof intent === "function") {
+      this.#voiceIntent = intent;
+      this.#progress = new VoiceProgress();
+    }
     this.#params = resolveLiveParams(options.params);
     this.#targetOs = options.targetOs ?? defaultTargetOs();
     this.#enabled = options.enabled ?? true;
@@ -1329,6 +1332,13 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#frameStore.sampleMotionAsync(frames, max),
       tokenBudgetGuard,
       isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
+      // A task may finish mid-utterance, before submitTask can cancel warmup.
+      isVoiceIntentPending: () =>
+        !!this.#voiceIntent &&
+        (this.#voice.isVadActive ||
+          this.#voice.waitsForRelease ||
+          this.#voice.hasInFlightStt ||
+          !!this.#intentRequest),
       onOnsetAnchorLocked: () => {
         this.#metrics.recordOnsetAnchorLocked(1);
       },
@@ -1541,6 +1551,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#logger.info("skydive.voice.vad_start", {
           vadBackend: this.#voice.vadBackend,
         });
+        if (this.#voiceIntent) this.#loop.cancelBackgroundPrefill();
         if (this.#speechActiveStartedAtMs === undefined) {
           this.#speechActiveStartedAtMs = this.#clock();
         }
@@ -8151,11 +8162,14 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#progress = new VoiceProgress();
         this.#followUp = activeFollowUpRouter(cfg);
         const probe = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+        if (this.#autoVoiceIntent === "strict")
+          connection.allowUncalibrated = false;
         const classifier = await detectJev(connection, probe);
         if (probe.aborted || this.#retiring) return;
         this.#voiceIntent = classifier;
         this.#logger.info("skydive.voice.intent_detected", {
           routing: "joint",
+          calibrated: classifier.probeCalibrated,
         });
       } catch {
         if (signal.aborted) return;
@@ -8302,6 +8316,8 @@ export class LiveSkydiveHost extends EventEmitter {
   ): Promise<void> {
     if (ctx.activeTaskRunning && !this.#speechHeld && ctx.mode === "drive")
       this.#holdForSpeech();
+    // Typed voice finals and remote transcripts may arrive without local VAD.
+    if (classify) this.#loop.cancelBackgroundPrefill();
     const controller = new AbortController();
     this.#intentRequest = controller;
     const progress = this.#progress!;
@@ -8404,6 +8420,9 @@ export class LiveSkydiveHost extends EventEmitter {
       if (this.#intentRequest !== controller) return;
       this.#logger.warn("skydive.voice.intent_fallback", {
         reason: controller.signal.aborted ? "timeout" : "unavailable",
+        routing: classify ? "jev" : "active_chat",
+        ms: Math.round(performance.now() - start),
+        status: input.status,
       });
       triage = triageUtterance(text, ctx);
       if (taskId && needsFollowUpDecision(ctx, triage.reason)) {

@@ -319,8 +319,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly targetOs?: LiveMetricsTargetOs;
   readonly episodicVaultPath?: string;
   readonly episodicVaultKey?: Uint8Array;
-  /** Auto-detect on the active model by default. False disables discovery. */
-  readonly voiceIntent?: VoiceIntentClassifier | false;
+  /** Auto-detect by default. "strict" requires calibration. False disables discovery. */
+  readonly voiceIntent?: VoiceIntentClassifier | "strict" | false;
   readonly speechHoldTimeoutMs?: number;
   readonly turnTimeoutMs?: number;
   readonly nowMs?: LiveClock;

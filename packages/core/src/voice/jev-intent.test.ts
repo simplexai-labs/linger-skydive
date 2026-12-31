@@ -86,6 +86,44 @@ describe("JEV intent protocol", () => {
     expect(() => parseJointScore(reply("constructor"), input)).toThrow();
     expect(() => parseJointScore(reply("ASK", false), input)).toThrow();
   });
+  it("validates every raw joint score and preserves its calibration status", () => {
+    const intent = {
+      choice: "ASK",
+      calibrated: false,
+      confidence: 0.91,
+      margin: 0.72,
+    };
+    const raw = {
+      model: "local",
+      answers: { intent },
+      calibration: { key: "uncalibrated", calibrated: false },
+      usage: { completion_tokens: 0 },
+    };
+    expect(parseJointScore(raw, input, "local")).toMatchObject({
+      choice: "ASK",
+      calibrated: false,
+    });
+    expect(() => parseJointScore(raw, input)).toThrow();
+    for (const bad of [
+      { model: "other" },
+      { calibration: undefined },
+      { calibration: { key: "other", calibrated: false } },
+      { calibration: { key: "uncalibrated", calibrated: true } },
+      { usage: { completion_tokens: 1 } },
+      ...[
+        { calibrated: undefined },
+        { calibrated: "false" },
+        { calibrated: true },
+        { margin: -1 },
+        { confidence: 2 },
+        { choice: "CORRECT_NOW" },
+      ].map((change) => ({ answers: { intent: { ...intent, ...change } } })),
+    ]) {
+      expect(() =>
+        parseJointScore({ ...raw, ...bad }, input, "local"),
+      ).toThrow();
+    }
+  });
   it("keeps the prompt static across tasks, clipping context but preserving the final", () => {
     const a = intentRequest(input);
     const b = intentRequest({
@@ -200,6 +238,12 @@ describe("JEV intent protocol", () => {
   });
   it("defaults to discovery, respects opt-out and fails closed on an invalid override", () => {
     expect(hostVoiceIntentFromEnv({})).toBeUndefined();
+    expect(
+      hostVoiceIntentFromEnv({ SKYDIVE_JEV_ROUTING: "auto" }),
+    ).toBeUndefined();
+    expect(hostVoiceIntentFromEnv({ SKYDIVE_JEV_ROUTING: "strict" })).toBe(
+      "strict",
+    );
     expect(hostVoiceIntentFromEnv({ SKYDIVE_JEV_ROUTING: "off" })).toBe(false);
     expect(
       hostVoiceIntentFromEnv({

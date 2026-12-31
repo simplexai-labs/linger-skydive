@@ -76,6 +76,41 @@ describe("local follow-up compatibility", () => {
 });
 
 describe("voice classifier discovery", () => {
+  it("honors optional pins, strict routing and hosted calibration requirements", () => {
+    const local = config("http://192.168.1.2:8000/v1");
+    const env = {
+      SKYDIVE_JEV_UNCALIBRATED_BASE_URL: local.baseUrl + "/",
+      SKYDIVE_JEV_UNCALIBRATED_MODEL: local.model,
+    };
+    expect(voiceIntentConnection(local, env)?.allowUncalibrated).toBe(true);
+    expect(voiceIntentConnection(local, {})?.allowUncalibrated).toBe(true);
+    expect(
+      voiceIntentConnection(local, { SKYDIVE_JEV_ROUTING: "strict" })
+        ?.allowUncalibrated,
+    ).toBe(false);
+    expect(
+      voiceIntentConnection(local, {
+        SKYDIVE_JEV_UNCALIBRATED_MODEL: local.model,
+      })?.allowUncalibrated,
+    ).toBe(false);
+    expect(
+      voiceIntentConnection({ ...local, model: "other" }, env)
+        ?.allowUncalibrated,
+    ).toBe(false);
+    expect(
+      voiceIntentConnection(config("http://192.168.1.2:8001/v1"), env)
+        ?.allowUncalibrated,
+    ).toBe(false);
+    const hosted = config("https://infer.polystrata.ai/v1");
+    expect(voiceIntentConnection(hosted, {})?.allowUncalibrated).toBe(false);
+    expect(
+      voiceIntentConnection(hosted, {
+        ...env,
+        SKYDIVE_JEV_UNCALIBRATED_BASE_URL: hosted.baseUrl,
+      })?.allowUncalibrated,
+    ).toBe(false);
+  });
+
   it.each([
     ["http://127.0.0.1:8000", "http://127.0.0.1:8000/v1/classifier"],
     ["http://[::1]:8000/v1/", "http://[::1]:8000/v1/classifier"],
@@ -139,6 +174,60 @@ describe("voice classifier discovery", () => {
     expect(
       voiceIntentConnection({ ...base, provider: "gemini" }),
     ).toBeUndefined();
+  });
+
+  it("rechecks the selected LAN model and calibration on every response", async () => {
+    const local = config("http://192.168.1.2:8123/v1");
+    let model = local.model;
+    let calibrated = false;
+    const fetchFn: typeof fetch = async () =>
+      Response.json({
+        model,
+        calibration: {
+          key: calibrated ? "profile" : "uncalibrated",
+          calibrated,
+        },
+        answers: {
+          intent: { choice: "ASK", calibrated, confidence: 0.9, margin: 0.85 },
+        },
+        usage: { completion_tokens: 0 },
+        timings: { prompt_ms: 34.5 },
+      });
+    const signal = new AbortController().signal;
+    const connection = voiceIntentConnection({ ...local, fetchFn }, {})!;
+    const classify = await detectJev(connection, signal);
+    expect(classify.probeCalibrated).toBe(false);
+    const input = {
+      goal: "",
+      status: "idle",
+      amendments: [],
+      current_action: "",
+      last_result: "",
+      last_user: "",
+      last_assistant: "",
+      utterance: "Any progress?",
+    } as const;
+    calibrated = true;
+    await expect(classify(input, signal)).resolves.toMatchObject({
+      calibrated: true,
+      promptMs: 34.5,
+    });
+    calibrated = false;
+    await expect(classify(input, signal)).resolves.toMatchObject({
+      calibrated: false,
+    });
+    model = "other";
+    await expect(classify(input, signal)).rejects.toThrow(
+      "invalid_voice_decision",
+    );
+    model = local.model;
+    const hosted = voiceIntentConnection(
+      { ...config("https://infer.polystrata.ai/v1"), fetchFn },
+      {},
+    )!;
+    await expect(detectJev(hosted, signal)).rejects.toThrow(
+      "invalid_voice_decision",
+    );
   });
 
   it("uses uncached single-request scoring if only the KV option is missing", async () => {
