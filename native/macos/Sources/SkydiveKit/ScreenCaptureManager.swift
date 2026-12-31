@@ -1402,14 +1402,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let fields: [CGRect]
         let valid: @Sendable () -> Bool
     }
-    var prepareSecureRects: (@Sendable (pid_t?, AXWindowAccess, Bool) -> Redaction?)?
+    var prepareSecureRects: (@Sendable (pid_t?, AXWindowAccess, Bool, DispatchTime?) -> Redaction?)?
 
     // A missing proof is distinct from an empty set of sensitive rectangles.
     // Call outside stateLock. Never let an optional provider turn a denial
     // into an unmasked capture.
-    private func redaction(for pid: pid_t?, secondary: Bool = false) -> Redaction? {
+    private func redaction(for pid: pid_t?, secondary: Bool = false,
+                           waitUpTo deadline: DispatchTime? = nil) -> Redaction? {
         guard let prepareSecureRects else { return Redaction(fields: [], valid: { true }) }
-        return prepareSecureRects(pid, currentWindowAccess, secondary)
+        return prepareSecureRects(pid, currentWindowAccess, secondary, deadline)
     }
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
@@ -2287,8 +2288,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let config = makeConfiguration(for: display, cropRect: nil, fps: fps, showsCursorOverride: false)
         let width = diffDetector.gridWidth, height = diffDetector.gridHeight
         // On a 4 fps stream the one-shot callback can take longer than 120 ms.
-        // Bound it to one frame period. A timeout still rejects the click.
-        guard let masks = redaction(for: pid) else { return .unavailable }
+        // Allow a bounded AX privacy refresh when the 0.5s TTL expired or hover
+        // invalidated the cached mask before starting the one-shot still check.
+        guard let masks = redaction(for: pid, waitUpTo: .now() + .milliseconds(150)) else { return .unavailable }
         let read = beginBeforeDownStill(filter: filter, config: config, deadline: .now() + .milliseconds(250)) {
             [weak self] pixels, _ -> ([UInt8], LabelFingerprint?)? in
             guard let grid = FrameChangeDetector.sampleBGRA(pixels, gridWidth: width, gridHeight: height) else { return nil }
@@ -4212,6 +4214,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             for: display, cropRect: crop, fps: fps, tier: request.tier, showsCursorOverride: cursor
         )
         if request.labelArea != nil { config.showsCursor = false }
+        let preCaptureMasks: Redaction?
+        if ticket == nil {
+            // Refresh an expired or action-invalidated AX privacy proof before
+            // sampling pixels so no capture buffer is held while waiting and the
+            // post-capture `masks.valid()` check spans the capture window.
+            guard let masks = redaction(for: front.pid, waitUpTo: .now() + .milliseconds(150)) else {
+                inFlightToken.complete()
+                return
+            }
+            preCaptureMasks = masks
+        } else {
+            preCaptureMasks = nil
+        }
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
             guard let buffer else {
@@ -4243,7 +4258,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             self.captureQueue.async { [weak self, weak stream] in
                 defer { inFlightToken.complete() }
                 guard let self, let stream else { return }
-                self.consumeFrame(stream, buffer, request: request, requestedAt: requestedAt, expectedFrontPID: front.pid)
+                self.consumeFrame(stream, buffer, request: request, requestedAt: requestedAt,
+                                  expectedFrontPID: front.pid, preCaptureMasks: preCaptureMasks)
             }
         }
     }
@@ -4480,7 +4496,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         _ sampleBuffer: CMSampleBuffer,
         request: StillFrameRequest? = nil,
         requestedAt: Double? = nil,
-        expectedFrontPID: pid_t? = nil
+        expectedFrontPID: pid_t? = nil,
+        preCaptureMasks: Redaction? = nil
     ) {
         guard sampleBuffer.isValid, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
@@ -4598,7 +4615,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         #if SKYDIVE_VOICE_LAB
         let rasterStarted = SkydiveProtocolConstants.monotonicNowMs()
         #endif
-        guard let masks = redaction(for: frontInfo.pid) else { return }
+        guard let masks = preCaptureMasks ?? redaction(for: frontInfo.pid) else { return }
         let quality = Self.jpegQuality(tier)
         guard let original = frameImage(pixelBuffer),
               let rawImage = CaptureRedaction.masking(original, in: displayRect,

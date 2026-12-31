@@ -174,7 +174,8 @@ describe("admitted observations", () => {
           capture: async () => current,
           waitFresh: async () =>
             settled ? { frame: current, fresh: true } : { fresh: false },
-          captureAfterAction: async () => {
+          captureAfterAction: async (opts) => {
+            expect(opts.timeoutMs).toBeGreaterThanOrEqual(500);
             probes++;
             current = {
               ...frame(current.companionSeq + 1),

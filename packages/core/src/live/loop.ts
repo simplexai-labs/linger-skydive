@@ -4270,7 +4270,7 @@ export class LiveLoop {
             const probe = await this.#frames
               .captureAfterAction({
                 signal,
-                timeoutMs: 200,
+                timeoutMs: 750,
                 accept: isPostAction,
               })
               .catch(() => undefined);
