@@ -5,6 +5,7 @@ const latencyTests = [
   "packages/core/src/live/perception-model.test.ts",
   "packages/core/src/live/track7-perception-memory.test.ts",
   "tests/arena-live-eval.test.ts",
+  "packages/core/src/live/host-executor.test.ts",
 ];
 const macCI =
   process.platform === "darwin" && process.env.GITHUB_ACTIONS === "true";
