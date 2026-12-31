@@ -1,11 +1,17 @@
 import { EventEmitter } from "node:events";
 import { expect, it, vi } from "vitest";
+import { LiveSkydiveHost } from "../live/host.js";
+import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { TlsWebSocketClient } from "../transport/tls-ws-client.js";
 import { createRealtimeVoiceProvider } from "./realtime-provider.js";
 
 it.each(["openai", "xai"] as const)(
-  "%s acknowledges failed tools silently and still speaks the next real answer",
+  "%s keeps internal failures silent and speaks permission prompts and real answers",
   async (provider) => {
+    const host = new LiveSkydiveHost({
+      transport: createInMemoryCompanionTransportPair().hostTransport,
+      hostPermissionChecker: () => ({ screen_recording: "denied" }),
+    });
     const socket = new EventEmitter();
     const receive = (event: object) =>
       socket.emit("text", JSON.stringify(event));
@@ -37,17 +43,22 @@ it.each(["openai", "xai"] as const)(
         onAssistantText() {},
         onStopRequested() {},
         onError() {},
-        onExecuteTurn: async ({ callId }) => ({
-          turnId: callId,
-          records: [],
-          parseErrors: [],
-          ...(callId === "first"
-            ? { ok: false, error: "internal_rpc_failed" }
-            : {
-                ok: true,
-                doneSummary: "The page says Internal Server Error.",
-              }),
-        }),
+        onExecuteTurn: async ({ callId, instruction, mode }) => {
+          if (callId === "permission") {
+            return host.runTurn(instruction, { mode, fromSpeech: true });
+          }
+          return {
+            turnId: callId,
+            records: [],
+            parseErrors: [],
+            ...(callId === "first"
+              ? { ok: false, error: "internal_rpc_failed" }
+              : {
+                  ok: true,
+                  doneSummary: "The page says Internal Server Error.",
+                }),
+          };
+        },
       },
     );
     function ask(id: string, instruction = "Read the page") {
@@ -68,6 +79,7 @@ it.each(["openai", "xai"] as const)(
       receive({ type: "response.done", response: { id, status: "completed" } });
     }
     try {
+      await host.start();
       await client.connect();
       ask("first");
       await vi.waitFor(() => expect(outputs).toHaveLength(1));
@@ -80,12 +92,20 @@ it.each(["openai", "xai"] as const)(
       ask("empty", "");
       await vi.waitFor(() => expect(outputs).toHaveLength(2));
       expect(responses).toBe(0);
-      ask("second");
+      ask("permission", "Read my screen");
+      await vi.waitFor(() => expect(outputs).toHaveLength(3));
+      expect(outputs[2]).toContain("Screen Recording");
+      expect(outputs[2]).not.toMatch(
+        /screen_recording_denied|permission_denied/,
+      );
       await vi.waitFor(() => expect(responses).toBe(1));
-      expect(outputs[2]).toContain("The page says Internal Server Error.");
+      ask("second");
+      await vi.waitFor(() => expect(responses).toBe(2));
+      expect(outputs[3]).toContain("The page says Internal Server Error.");
     } finally {
       connect.mockRestore();
       await client.close();
+      await host.stop();
     }
   },
 );
