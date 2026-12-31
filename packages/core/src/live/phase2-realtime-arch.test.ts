@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import jpeg from "jpeg-js";
-import { LiveFrameStore } from "./frames.js";
+import { computeFrameLumaDiffRatio, LiveFrameStore } from "./frames.js";
 import { LiveLedger } from "./ledger.js";
 import { LiveLoop } from "./loop.js";
 import { LiveModelClient, type LiveModelCallOptions } from "./model-client.js";
@@ -825,40 +825,42 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     await loop.close();
   });
 
-  it("suppresses false cyclePeriod Slow stalls on visibly changing live scenes while preserving cyclePeriod Slow recovery on frozen static screens", async () => {
-    const makeRealJpegFrame = (
-      seq: number,
-      ts: number,
-      rectX: number,
-      bgGray = 20,
-    ): LiveFrame => {
-      const w = 160;
-      const h = 90;
-      const data = new Uint8Array(w * h * 4);
-      for (let y = 0; y < h; y += 1) {
-        for (let x = 0; x < w; x += 1) {
-          const idx = (y * w + x) * 4;
-          const inside = x >= rectX && x < rectX + 36 && y >= 20 && y < 70;
-          const v = inside ? 240 : bgGray;
-          data[idx] = v;
-          data[idx + 1] = v;
-          data[idx + 2] = v;
-          data[idx + 3] = 255;
-        }
+  const makeRealJpegFrame = (
+    seq: number,
+    ts: number,
+    rectX: number,
+    bgGray = 20,
+    [rectWidth, rectHeight] = [36, 50],
+  ): LiveFrame => {
+    const w = 160;
+    const h = 90;
+    const data = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = (y * w + x) * 4;
+        const inside =
+          x >= rectX && x < rectX + rectWidth && y >= 20 && y < 20 + rectHeight;
+        const v = inside ? 240 : bgGray;
+        data[idx] = v;
+        data[idx + 1] = v;
+        data[idx + 2] = v;
+        data[idx + 3] = 255;
       }
-      const encoded = jpeg.encode({ data, width: w, height: h }, 75);
-      return {
-        seq,
-        ts,
-        jpeg: new Uint8Array(encoded.data),
-        width: w,
-        height: h,
-        companionSeq: seq,
-        frameGen: 1,
-        captureMonotonicMs: ts,
-      };
+    }
+    const encoded = jpeg.encode({ data, width: w, height: h }, 75);
+    return {
+      seq,
+      ts,
+      jpeg: new Uint8Array(encoded.data),
+      width: w,
+      height: h,
+      companionSeq: seq,
+      frameGen: 1,
+      captureMonotonicMs: ts,
     };
+  };
 
+  it("suppresses false cyclePeriod Slow stalls on visibly changing live scenes while preserving cyclePeriod Slow recovery on frozen static screens", async () => {
     // Case A: Visibly moving live audio/motion scene — repeated `press Space` does NOT stall into Slow mid-stream.
     {
       const clock = new FakeClock();
@@ -998,6 +1000,8 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
           seq += 1;
           rectX = (rectX + 30) % 120;
           curFrame = makeRealJpegFrame(seq, clock.advance(100), rectX);
+          // Production pushes a screen-change note with every moving frame.
+          loop.pushLive({ frame: curFrame, ratio: 0.12 });
           return { frame: curFrame, fresh: true };
         },
       };
@@ -1050,6 +1054,209 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
       await loop.close();
     }
   });
+
+  it.each([
+    ["d+w", true, 6],
+    ["d+w", false, 2],
+    ["d", true, 3],
+    ["d", false, 2],
+  ] as const)(
+    "bounds repeated platformer moves (%s, moving=%s)",
+    async (keys, moving, reviewAt) => {
+      const clock = new FakeClock();
+      let seq = 1;
+      const next = () => {
+        const x = moving ? (seq % 2) * 50 : 0;
+        return makeRealJpegFrame(seq++, clock.advance(100), x, 20, [5, 5]);
+      };
+      let current = next();
+      let turns = 0;
+      const attached: number[] = [];
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast(messages) {
+            turns++;
+            attached.push(countMsgImages(messages));
+            yield `hold_key ${keys} 650\n`;
+          },
+          async completeSlow() {
+            return {
+              content: '{"goal_met":true,"keep_running":false}',
+              elapsedMs: 5,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 131_072;
+          },
+        },
+        executor: new SimpleExecutor(clock),
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => {
+            current = next();
+            return { frame: current, fresh: true };
+          },
+        },
+        clock: clock.fn,
+        sleep: async () => {},
+        params: {
+          maxStepsPerTask: 10,
+          localImageStripThreshold: 3,
+          localImageKeepTurns: 1,
+          postActionSettleMs: 0,
+        },
+      });
+      try {
+        await loop.submitTask("Play a WASD platformer");
+        expect(turns).toBe(reviewAt);
+        if (moving) expect(Math.max(...attached)).toBeLessThanOrEqual(4);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    {
+      goal: "Use WASD to dodge obstacles",
+      actions: ["press s", "hold_key s 500"],
+      reviewAt: 3,
+      warnedAt: [],
+      hint: "A tap may barely move",
+    },
+    {
+      goal: "Scroll down a document",
+      actions: ["hold_key down 300", "hold_key down 800"],
+      reviewAt: 3,
+      warnedAt: [],
+      stationary: true,
+    },
+    {
+      goal: "Dodge obstacles",
+      actions: ["hold_key w 500", "hold_key W 800", "hold_key w 600"],
+      reviewAt: 3,
+      warnedAt: [3],
+    },
+    {
+      goal: "Move through the course",
+      actions: [
+        "hold_key left 600",
+        "hold_key left 500",
+        "hold_key right 500",
+        "hold_key right 500",
+        "hold_key right 600",
+      ],
+      reviewAt: 5,
+      warnedAt: [3, 5],
+    },
+    {
+      goal: "Collect pickups",
+      actions: [..."dwasdwasd"].map((key) => `hold_key ${key} 500`),
+      reviewAt: 9,
+      warnedAt: [9],
+    },
+    {
+      goal: "Navigate the menu",
+      actions: [..."dwasdwasd"].map((key) => `press ${key}`),
+      reviewAt: 10,
+      warnedAt: [],
+    },
+    {
+      goal: "一直按 W",
+      actions: Array<string>(4).fill("hold_key w 500"),
+      reviewAt: 5,
+      warnedAt: [],
+    },
+    {
+      goal: "用 WASD 走位",
+      actions: Array<string>(3).fill("press s"),
+      reviewAt: 3,
+      warnedAt: [3],
+      hint: "A tap may barely move",
+    },
+    {
+      goal: "Use WASD",
+      actions: ["key_down d", "key_up d", "hold_key d 500"],
+      reviewAt: 4,
+      warnedAt: [],
+      hint: "Release it with key_up",
+    },
+    {
+      goal: "Navigate a list",
+      actions: Array<string>(3).fill("press down"),
+      reviewAt: 4,
+      warnedAt: [],
+    },
+  ])(
+    "reviews repeated movement on live frames for $goal",
+    async ({ goal, actions, reviewAt, warnedAt, hint, stationary }) => {
+      const clock = new FakeClock();
+      let seq = 1;
+      const frames = new SimpleFrameSource(
+        makeRealJpegFrame(seq, clock.now, 0),
+      );
+      const prompts: string[] = [];
+      const reviews: number[] = [];
+      const images: number[] = [];
+      const loop = new LiveLoop({
+        model: {
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 131_072;
+          },
+          async *streamFast(messages) {
+            const action = actions[prompts.length];
+            images.push(countMsgImages(messages.slice(-1)));
+            prompts.push(JSON.stringify(messages.at(-1)));
+            if (!action) {
+              yield 'done "finished"\n';
+              return;
+            }
+            for (let i = 0; i < 3; i++) {
+              seq += 1;
+              const frame = makeRealJpegFrame(
+                seq,
+                clock.advance(100),
+                stationary ? 0 : (seq * 20) % 120,
+              );
+              const ratio = computeFrameLumaDiffRatio(frames.latest(), frame)!;
+              frames.setCurrent(frame);
+              loop.pushLive({ frame, ratio });
+            }
+            yield `${action}\n`;
+          },
+          async completeSlow() {
+            reviews.push(prompts.length);
+            return {
+              content:
+                '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+              elapsedMs: 5,
+            };
+          },
+        },
+        executor: new SimpleExecutor(clock),
+        frames,
+        clock: clock.fn,
+        sleep: async () => {},
+        params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 20 },
+      });
+      try {
+        await loop.submitTask(goal);
+        expect(reviews, goal).toEqual([reviewAt]);
+        const warned = prompts
+          .map((p, i) => (/Same direction|same four moves/.test(p) ? i + 1 : 0))
+          .filter(Boolean);
+        expect(warned, goal).toEqual(warnedAt);
+        if (hint) expect(prompts[1]).toContain(hint);
+        if (warnedAt.length || hint) expect(images[1]).toBe(1);
+        else expect(images[1]).toBeGreaterThan(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
 
   it("nudges single-line held-mouse done even at fastTurnMaxActions=1 and burst=maxBurst (P1-3), and guards idle wait against held input & preempting speech (P1-4)", async () => {
     // Subtest A (P1-3): Single-line `done "tracked"` (0 GUI commands on Turn 2, burst === maxBurst=2)

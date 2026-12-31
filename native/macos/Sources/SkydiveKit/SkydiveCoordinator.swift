@@ -10,6 +10,12 @@ struct HostMicrophoneGate {
     private(set) var owner: String?
     private(set) var starting = false
     private var cancelled = false
+    private(set) var inputEnabled = true
+
+    mutating func setInputEnabled(_ enabled: Bool) {
+        inputEnabled = enabled
+        if !enabled { cancelStart() }
+    }
 
     mutating func configure(owner id: String?) {
         owner = id
@@ -28,7 +34,7 @@ struct HostMicrophoneGate {
     }
 
     mutating func beginStart() -> Bool {
-        guard owner == nil, !starting else { return false }
+        guard inputEnabled, owner == nil, !starting else { return false }
         starting = true
         cancelled = false
         return true
@@ -2261,6 +2267,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if isNewSession {
                 micSuspendedByPrivacy = false
                 micSuspendedManual = false
+                // Older hosts do not send a microphone policy.
+                hostMicrophone.setInputEnabled(data["voice_input_enabled"]?.boolValue ?? true)
             }
             hostMicrophone.configure(owner: hostReservation)
             let wasLeased = actuatorLease.snapshot != nil
@@ -3274,6 +3282,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
            let mode = PointerSpeedMode(rawValue: rawSpeed.lowercased()) {
             commandExecutor.setPointerSpeedMode(mode)
         }
+        // Apply the opt-out before switching recognizers. A server-to-native
+        // change would otherwise start Apple Speech on the still-live stream.
+        if let enabled = data["voice_input_enabled"]?.boolValue {
+            stateLock.withLock { hostMicrophone.setInputEnabled(enabled) }
+            if !enabled { stopMicIfNeeded(commit: false) }
+        }
         if let rawStt = data["voice_stt_mode"]?.stringValue,
            let mode = VoiceSttMode(rawValue: rawStt.lowercased()) {
             applyVoiceSttMode(mode)
@@ -3797,7 +3811,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func micAllowed() -> Bool {
-        guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
+        guard stateLock.withLock({ hostMicrophone.inputEnabled && !voicePrivacy.awaitingUnlock }) else { return false }
         let frontmost = currentFrontmostIdentity()
         let bundle = frontmost.bundleID
         if case .suppressed(let reason) = evaluateFrontmostPrivacy(
@@ -3865,6 +3879,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "state": .string(state.rawValue),
             ])
         case "start":
+            guard stateLock.withLock({ hostMicrophone.inputEnabled }) else {
+                socketClient.sendText(type: "mic.state", data: ["state": .string("off"), "reason": .string("voice_input_disabled")])
+                return
+            }
             guard stateLock.withLock({ isStarted && isVisible }), micAllowed() else {
                 socketClient.sendText(type: "mic.state", data: ["state": .string("unavailable"), "reason": .string("privacy_paused")])
                 return
@@ -4069,8 +4087,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let input = LauncherInput.resolve(
             saved: UserDefaults.standard.string(forKey: LauncherInput.key),
             hasDraft: overlayController.hasLauncherDraft,
-            canRecord: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-                && stateLock.withLock { !voicePrivacy.blocked && !isMicStreaming && !isVisible }
+            canRecord: stateLock.withLock { hostMicrophone.inputEnabled && !voicePrivacy.blocked && !isMicStreaming && !isVisible }
+                && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         )
         toggleLauncherVisibility(input: input, intent: intent)
     }
@@ -4109,6 +4127,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             rememberMicChoice(false)
             stopMicIfNeeded(commit: action == .stop && state == .listening)
         case .start:
+            guard stateLock.withLock({ hostMicrophone.inputEnabled }) else {
+                overlayController.showBanner("Voice input is turned off in Settings")
+                return
+            }
             guard micAllowed() else {
                 overlayController.showBanner("Voice is paused on this screen")
                 return

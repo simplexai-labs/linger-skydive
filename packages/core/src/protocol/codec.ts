@@ -1076,6 +1076,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.single_display === undefined || isBoolean(d.single_display)) &&
           (d.send_system_audio === undefined ||
             isBoolean(d.send_system_audio)) &&
+          (d.voice_input_enabled === undefined ||
+            isBoolean(d.voice_input_enabled)) &&
           (d.voice_stt_mode === undefined ||
             d.voice_stt_mode === "native" ||
             d.voice_stt_mode === "server"),
@@ -1324,6 +1326,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.single_display === undefined || isBoolean(d.single_display)) &&
           (d.send_system_audio === undefined ||
             isBoolean(d.send_system_audio)) &&
+          (d.voice_input_enabled === undefined ||
+            isBoolean(d.voice_input_enabled)) &&
           (d.voice_stt_mode === undefined ||
             d.voice_stt_mode === "native" ||
             d.voice_stt_mode === "server"),

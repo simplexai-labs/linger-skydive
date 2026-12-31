@@ -257,6 +257,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  /** A host may explicitly disable microphone input, including native dictation. */
+  readonly voiceInputEnabled?: () => boolean;
   readonly voiceConfigResolver?: (
     settings: SkydiveSettingsState,
   ) => SkydiveVoiceRuntimeConfig | Promise<SkydiveVoiceRuntimeConfig>;

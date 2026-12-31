@@ -1001,4 +1001,99 @@ final class InputOwnershipTests: XCTestCase {
         XCTAssertEqual(sumX, 150)
         XCTAssertEqual(sumY, -255)
     }
+
+    func testForegroundTypeSkipsAXInsertForWebRichTextAreasOnly() {
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextArea", webEditor: true))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextArea", webEditor: false))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXTextField", webEditor: true))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXSearchField", webEditor: true))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(role: "AXComboBox", webEditor: true))
+    }
+
+    func testRichTextWebEditorReadbackToleratesEmptyParagraphAndTrailingNewline() {
+        let chinese = "你的代码写得真漂亮！"
+        XCTAssertEqual(
+            AXSnapshotBuilder.expectedInsertion(before: "\n", selected: nil, text: chinese),
+            chinese
+        )
+        XCTAssertEqual(
+            AXSnapshotBuilder.expectedInsertion(before: "\r\n", selected: nil, text: chinese),
+            chinese
+        )
+        XCTAssertEqual(
+            AXSnapshotBuilder.expectedInsertion(
+                before: "\n",
+                selected: CFRange(location: 0, length: 0),
+                text: chinese,
+                allowRichTextEmptyPlaceholder: true
+            ),
+            chinese
+        )
+        XCTAssertEqual(
+            AXSnapshotBuilder.expectedInsertion(
+                before: "\r\n",
+                selected: CFRange(location: 0, length: 2),
+                text: chinese,
+                allowRichTextEmptyPlaceholder: true
+            ),
+            chinese
+        )
+        // Default strict expectedInsertion still preserves existing newline when caret is at 0.
+        XCTAssertEqual(
+            AXSnapshotBuilder.expectedInsertion(
+                before: "\n",
+                selected: CFRange(location: 0, length: 0),
+                text: chinese
+            ),
+            chinese + "\n"
+        )
+        XCTAssertNil(AXSnapshotBuilder.expectedInsertion(before: "\n", selected: nil, text: "\nmore"))
+        XCTAssertNil(AXSnapshotBuilder.expectedInsertion(before: "existing draft", selected: nil, text: chinese))
+
+        // Rich-text web editors (e.g. Feishu / ProseMirror) may append a trailing newline or normalize NBSP.
+        XCTAssertTrue(AXSnapshotBuilder.matchesReadbackValue(
+            observed: chinese + "\n",
+            expected: chinese,
+            allowRichTextNormalization: true
+        ))
+        XCTAssertTrue(AXSnapshotBuilder.matchesReadbackValue(
+            observed: "hello\u{00A0}world\r\n",
+            expected: "hello world",
+            allowRichTextNormalization: true
+        ))
+        // Dropped trailing Return or zero-mutation `type "\n"` must NEVER falsely match.
+        XCTAssertFalse(AXSnapshotBuilder.matchesReadbackValue(
+            observed: "draft",
+            expected: "draft\n",
+            allowRichTextNormalization: true
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.matchesReadbackValue(
+            observed: "hello",
+            expected: "hello\n",
+            allowRichTextNormalization: true
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.matchesReadbackValue(
+            observed: "",
+            expected: chinese,
+            allowRichTextNormalization: true
+        ))
+        XCTAssertFalse(AXSnapshotBuilder.matchesReadbackValue(
+            observed: "你的代码",
+            expected: chinese,
+            allowRichTextNormalization: true
+        ))
+        // Strict mode for single-line / native fields stays exact.
+        XCTAssertFalse(AXSnapshotBuilder.matchesReadbackValue(
+            observed: chinese + "\n",
+            expected: chinese,
+            allowRichTextNormalization: false
+        ))
+        var samples = [chinese + "\n", "", ""]
+        XCTAssertTrue(AXSnapshotBuilder.awaitValue(
+            chinese,
+            canAct: { true },
+            read: { samples.popLast() },
+            allowRichTextNormalization: true
+        ))
+    }
 }

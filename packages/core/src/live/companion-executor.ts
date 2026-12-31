@@ -65,7 +65,7 @@ import {
   controlEvidence,
   isControlText,
 } from "./exact-control.js";
-import { parseLiveCommand } from "./grammar.js";
+import { movementPair, parseLiveCommand } from "./grammar.js";
 import {
   explicitScrollDirection,
   planExplicitScroll,
@@ -2583,6 +2583,10 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async releaseAll(): Promise<void> {
+    return this.#releaseHeldInput(this.#getMode());
+  }
+
+  async #releaseHeldInput(mode: SkydiveMode): Promise<void> {
     const sessionId = this.#getSessionId();
     const hadUnsettled = this.hasUnsettledInput(sessionId);
     const shouldSend =
@@ -2601,7 +2605,6 @@ export class CompanionExecutor implements LiveExecutor {
     if (!this.#transport.isClientConnected) {
       return;
     }
-    const mode = this.#getMode();
     if (mode !== "drive" && mode !== "background") {
       this.createInputRecoveryConfirm(sessionId)?.();
       return;
@@ -3231,6 +3234,25 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (cmd.verb === "hold_key") {
+      const pair = movementPair(String(cmd.args.key));
+      if (pair) {
+        if (mode !== "drive" || approvedGrant)
+          return refuse(
+            "paired_movement_requires_drive",
+            undefined,
+            safetyVerdict,
+          );
+        if (this.hasActiveHeldInput)
+          return refuse("input_already_held", undefined, safetyVerdict);
+        const result = await this.#executeMovementPair(
+          cmd,
+          pair,
+          frame,
+          signal,
+          startedAt,
+        );
+        return { ...result, verdict: safetyVerdict };
+      }
       const holdRes = await this.#executeHoldKey(
         cmd,
         frame,
@@ -3634,7 +3656,7 @@ export class CompanionExecutor implements LiveExecutor {
       const errorText = receipt.ok
         ? undefined
         : (receipt.error ?? receipt.code ?? "execution_failed");
-      return this.#finishResult(
+      const result = this.#finishResult(
         cmd,
         startedAt,
         receipt.ok,
@@ -3644,6 +3666,16 @@ export class CompanionExecutor implements LiveExecutor {
         receipt.completed_monotonic_ms,
         receipt.post_state?.settled_frame_seq,
       );
+      if (
+        receipt.ok &&
+        receipt.post_state?.menu_invoked === true &&
+        (cmd.verb === "click" ||
+          cmd.verb === "right_click" ||
+          cmd.verb === "double_click")
+      ) {
+        result.menuOpened = true;
+      }
+      return result;
     }
   }
 
@@ -4053,6 +4085,91 @@ export class CompanionExecutor implements LiveExecutor {
     );
   }
 
+  // Keep all four edges bound to the original target and lease. A missing
+  // receipt can mean a physical key is down, even on the very first edge.
+  async #executeMovementPair(
+    cmd: LiveCommand,
+    [first, second]: [string, string],
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveActionResult> {
+    const ms = Number(cmd.args.ms);
+    if (!Number.isFinite(ms))
+      return this.#finishResult(cmd, startedAt, false, "invalid_ms");
+    const sessionId = this.#getSessionId();
+    const target = this.#latestMeta;
+    const lease = this.#ensureTaskLease();
+    if (!lease)
+      return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+    const current = () =>
+      this.#getMode() === "drive" &&
+      this.#isCurrentInputLease(sessionId, lease.epoch) &&
+      !this.#isSecureInputActive(frame) &&
+      target?.capture_pid === this.#latestMeta?.capture_pid &&
+      target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
+      target?.display_id === this.#latestMeta?.display_id &&
+      target?.frame_gen === this.#latestMeta?.frame_gen;
+    const edge = (verb: "hold" | "release", key: string) =>
+      this.#sendSingleStepWithRetries(
+        [{ line: `${verb} ${key}`, verb, args: [key] }],
+        frame,
+        "drive",
+        true,
+        signal,
+        verb === "release"
+          ? Math.min(
+              this.#receiptTimeoutMs,
+              HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
+            )
+          : this.#receiptTimeoutMs,
+        undefined,
+        verb === "hold" ? key : undefined,
+        current,
+      );
+    this.#onStatusLabel?.(
+      "working",
+      this.#describeActionLabel(cmd),
+      target?.seq,
+      this.#latestAx?.table_id,
+    );
+    try {
+      for (const key of [first, second]) {
+        const down = await edge("hold", key);
+        if (!down.ok)
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            down.error ?? "hold_failed",
+          );
+      }
+      if (!current())
+        return this.#finishResult(cmd, startedAt, false, "stale_context");
+      await this.#sleepInterruptible(
+        Math.min(HOLD_KEY_MAX_MS, Math.max(HOLD_KEY_MIN_MS, Math.round(ms))),
+        signal,
+      );
+      for (const key of [second, first]) {
+        const up = await edge("release", key);
+        if (!up.ok)
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            up.error ?? "release_failed",
+          );
+        this.#activeHeldKeys.delete(key);
+      }
+      return this.#finishResult(cmd, startedAt, true);
+    } finally {
+      // Only the original drive session can own this pair. Even if the UI
+      // switched to guide, the cleanup payload must identify that hold.
+      if (this.hasActiveHeldInput && this.#getSessionId() === sessionId)
+        await this.#releaseHeldInput("drive");
+    }
+  }
+
   async #executeHoldKey(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
@@ -4183,6 +4300,7 @@ export class CompanionExecutor implements LiveExecutor {
     receiptTimeoutMs: number,
     approvedGrant?: ApprovedGuardianGrant,
     heldKey?: string,
+    pairCurrent?: () => boolean,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
@@ -4199,7 +4317,10 @@ export class CompanionExecutor implements LiveExecutor {
       if (!this.#transport.isClientConnected) {
         return { sent: false, ok: false, error: "companion_disconnected" };
       }
-      if (needsLease && !this.#ensureTaskLease()) {
+      if (pairCurrent && !pairCurrent()) {
+        return { sent: false, ok: false, error: "stale_context" };
+      }
+      if (needsLease && !pairCurrent && !this.#ensureTaskLease()) {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
 
@@ -4207,7 +4328,13 @@ export class CompanionExecutor implements LiveExecutor {
       const sessionId = this.#getSessionId();
       const leaseEpoch = this.#taskLease?.epoch;
 
-      if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
+      const pairRelease = pairCurrent && heldKey === undefined;
+      if (
+        !pairRelease &&
+        needsLease &&
+        mode === "drive" &&
+        this.#onBeforePhysicalInput
+      ) {
         const barrier = await this.#onBeforePhysicalInput({
           cmdId,
           summary,
@@ -4232,6 +4359,9 @@ export class CompanionExecutor implements LiveExecutor {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
 
+      if (pairCurrent && !pairCurrent()) {
+        return { sent: false, ok: false, error: "stale_context" };
+      }
       const frameSeq =
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??
@@ -4311,6 +4441,7 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
+        !pairCurrent &&
         !receipt.ok &&
         needsLease &&
         !retriedLease &&
@@ -4326,6 +4457,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
+        !pairCurrent &&
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
@@ -5418,20 +5550,14 @@ export class CompanionExecutor implements LiveExecutor {
         return existing;
       }
 
-      const prevRemainingWallMs = existing.expiresAtWallMs - nowMs;
       const hb = this.#leaseManager.heartbeat(existing.leaseId, existing.epoch);
       if (hb.ok) {
         this.#taskLease = hb.lease;
         this.#lastLeaseRefreshClockMs = nowMs;
-        const renewThresholdMs = Math.min(
-          20_000,
-          Math.floor(this.#leaseTtlMs * 0.4),
-        );
-        const shouldResend =
-          approxRemainingMs < renewThresholdMs ||
-          (prevRemainingWallMs >= 0 && prevRemainingWallMs < renewThresholdMs);
+        // The timer refreshes at TTL / 3, so the local lease may never
+        // approach expiry. The companion only sees deadlines sent over IPC.
         if (
-          shouldResend &&
+          hb.lease.expiresAtWallMs > existing.expiresAtWallMs &&
           this.#transport.isClientConnected &&
           this.#shouldSendSessionLease()
         ) {

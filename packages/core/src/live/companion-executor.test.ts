@@ -49,8 +49,46 @@ function makeFrame(seq = 1, ts = 1_000): LiveFrame {
 }
 
 describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spec §21.1)", () => {
+  it("retains menu-open evidence even when the native frame settle timed out", async () => {
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const { cmd_id } = data as ComputerCommandsData;
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id,
+                ok: true,
+                status: "succeeded",
+                post_state: { menu_invoked: true, settle_reason: "timeout" },
+              }),
+            );
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getSessionId: () => "menu-test",
+      clock: () => 1_000,
+    });
+    executor.onFrameMeta(makeFrameMeta());
+    executor.beginTask();
+    try {
+      const result = await executor.execute(
+        parseLiveCommand("click 420 310")!,
+        makeFrame(),
+        new AbortController().signal,
+      );
+      expect(result).toMatchObject({ ok: true, menuOpened: true });
+    } finally {
+      await executor.endTask();
+    }
+  });
+
   it.each([
     "click 420 310",
+    "hold_key d+w 100",
     "hold_key space 100",
     "key_down space",
     "mouse_down 420 310",
@@ -98,6 +136,101 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
         await executor.endTask();
       }
       expect(sent).not.toContain("computer.commands");
+    },
+  );
+
+  it.each([
+    "timeout",
+    "effect_unknown",
+    "abort",
+    "user_takeover",
+    "stale_lease_epoch",
+    "background",
+    "focus",
+    "mode_change",
+    "release_failure",
+  ])(
+    "unwinds paired keys without a new foreground barrier on %s",
+    async (scenario) => {
+      const ac = new AbortController();
+      const lines: string[] = [];
+      const barriers: string[] = [];
+      const labels: string[] = [];
+      let mode: "drive" | "background" | "guide" =
+        scenario === "background" ? "background" : "drive";
+      const executor: CompanionExecutor = new CompanionExecutor({
+        getMode: () => mode,
+        getSessionId: () => "paired",
+        receiptTimeoutMs: 40,
+        onBeforePhysicalInput: async ({ summary }) => {
+          barriers.push(summary);
+          return { allowed: true };
+        },
+        onStatusLabel: (label) => {
+          labels.push(label);
+        },
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type !== "computer.commands") return true;
+            const payload = data as unknown as ComputerCommandsData;
+            const line = payload.cmds[0]!.line;
+            lines.push(line);
+            if (line === "hold d" && scenario === "timeout") return true;
+            queueMicrotask(() => {
+              if (line === "hold w" && scenario === "abort") ac.abort();
+              if (line === "hold d" && scenario === "mode_change")
+                mode = "guide";
+              if (line === "hold d" && scenario === "focus")
+                executor.onFrameMeta({ ...makeFrameMeta(2), capture_pid: 23 });
+              const fail =
+                (line === "hold d" &&
+                  ["effect_unknown", "stale_lease_epoch"].includes(scenario)) ||
+                (line === "hold w" && scenario === "user_takeover") ||
+                (line === "release w" && scenario === "release_failure");
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: !fail,
+                status: fail ? "error" : "succeeded",
+                ...(fail ? { error: scenario } : {}),
+              });
+            });
+            return true;
+          },
+        },
+      });
+      executor.onFrameMeta(makeFrameMeta());
+      executor.beginTask();
+      try {
+        const result = await executor.execute(
+          parseLiveCommand("hold_key d+w 60")!,
+          makeFrame(),
+          ac.signal,
+        );
+        expect(result.ok).toBe(false);
+        const downs =
+          scenario === "background"
+            ? []
+            : ["abort", "user_takeover", "release_failure"].includes(scenario)
+              ? ["hold d", "hold w"]
+              : ["hold d"];
+        expect(lines).toEqual(
+          downs.length
+            ? [
+                ...downs,
+                ...(scenario === "release_failure" ? ["release w"] : []),
+                "release all",
+              ]
+            : [],
+        );
+        expect(barriers).toEqual(downs);
+        expect(
+          labels.filter((l) => l === "working").length,
+        ).toBeLessThanOrEqual(1);
+        expect(executor.hasActiveHeldInput).toBe(false);
+      } finally {
+        await executor.endTask();
+      }
     },
   );
 
@@ -429,7 +562,7 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       );
       expect(step1.ok).toBe(true);
 
-      // Advance 1_400 ms (remaining TTL = 600 ms < 40% of 2_000 ms = 800 ms) -> Step 2 heartbeats & re-sends session.lease!
+      // Refresh once on demand before the next timer tick.
       clockMs += 1_400;
       const step2 = await executor.execute(
         clickCmd,
@@ -444,6 +577,13 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       await vi.advanceTimersByTimeAsync(1_100);
       clockMs += 1_100;
       await vi.advanceTimersByTimeAsync(1_100);
+
+      // A local heartbeat alone cannot extend the companion's deadline.
+      // Check what was actually sent before dispatching another command.
+      expect(leaseMessages.at(-1)?.expires_at_ms).toBeGreaterThan(clockMs);
+      expect(leaseMessages.at(-1)?.expires_at_ms).toBe(
+        leaseManager.currentSnapshot()?.expiresAtWallMs,
+      );
 
       // Step 3 at t = 4_600 ms (3.6 s after initial 2.0 s lease was acquired!) still holds epoch 1 and succeeds!
       const step3 = await executor.execute(

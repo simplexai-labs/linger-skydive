@@ -3476,6 +3476,39 @@ export class LiveFrameStore implements LiveFrameSource {
     return this.#latestFrame;
   }
 
+  // A click preflight timeout says nothing about a later paused stream.
+  // Register the predicate before requesting a capture. A queued frame
+  // from before the action must not consume the single refresh attempt.
+  async captureAfterAction(options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs: number;
+    readonly accept: (frame: LiveFrame) => boolean;
+  }): Promise<LiveFrame | undefined> {
+    const requester =
+      this.#requestPreflightCapture ?? this.#requestCompanionCapture;
+    if (!requester || options.signal.aborted) return;
+    const cancel = new AbortController();
+    const signal = AbortSignal.any([options.signal, cancel.signal]);
+    const fresh = this.waitFresh(
+      this.#clock(),
+      options.timeoutMs,
+      signal,
+      options.accept,
+    );
+    try {
+      void Promise.resolve(requester()).then(
+        (sent) => {
+          if (sent === false) cancel.abort();
+        },
+        () => cancel.abort(),
+      );
+      const result = await fresh;
+      return result.fresh && !signal.aborted ? result.frame : undefined;
+    } finally {
+      cancel.abort();
+    }
+  }
+
   resetPreflightProbe(): void {
     this.#preflightDisabled = false;
   }

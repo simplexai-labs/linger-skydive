@@ -2794,11 +2794,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let current: () -> Bool
         let verify: (() -> Bool)?
         var requiresReadback = false
+        var useProcessUnicode = false
     }
 
     /// A successful key post only records delivery. Bind to one editor for
     /// the whole string. Read back single-line fields without logging them.
-    func keyboardTarget(pid: pid_t, text: String, tableId: String?, index: Int?, focus: FocusedControl? = nil) -> KeyboardTarget? {
+    func keyboardTarget(pid: pid_t, text: String, tableId: String?, index: Int?,
+                        focus: FocusedControl? = nil, foregroundBundle: String? = nil) -> KeyboardTarget? {
         guard let focus = focus ?? focusedControl(pid: pid), focus.target.pid == pid,
               !focus.target.secure, focus.current() else { return nil }
         let field = focus.target.element
@@ -2810,23 +2812,93 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                   owner == pid, CFEqual(field, stored.element) else { return nil }
         }
         let current = focus.current
-        guard Self.needsValueReadback(role: role, webEditor: isInWebArea(field)) else {
+        let webEditor = isInWebArea(field)
+        guard Self.needsValueReadback(role: role, webEditor: webEditor) else {
             return KeyboardTarget(current: current, verify: nil)
         }
+        let allowRichTextNormalization = webEditor && role == "AXTextArea"
         let read = { [self] in copyStringAttribute(field, kAXValueAttribute as CFString) }
+        if allowRichTextNormalization, foregroundBundle == "com.bytedance.macos.feishu",
+           let classes = attributes(of: field, ["AXDOMClassList"])[0] as? [String],
+           classes.contains("editor-kit-container") {
+            return Self.feishuKeyboardTarget(text: text, current: current, read: read,
+                selection: { [self] in copySelectedTextRange(field) },
+                placeholder: { [self] in feishuPlaceholder(in: field) })
+        }
         guard let before = read(), let expected = Self.expectedInsertion(
-            before: before, selected: copySelectedTextRange(field), text: text
+            before: before,
+            selected: copySelectedTextRange(field),
+            text: text,
+            allowRichTextEmptyPlaceholder: allowRichTextNormalization
         ) else { return KeyboardTarget(current: current, verify: nil, requiresReadback: true) }
         return KeyboardTarget(current: current, verify: {
-            Self.awaitValue(expected, canAct: current, read: read)
+            Self.awaitValue(
+                expected,
+                canAct: current,
+                read: read,
+                allowRichTextNormalization: allowRichTextNormalization
+            )
         }, requiresReadback: true)
     }
 
-    static func expectedInsertion(before: String, selected: CFRange?, text: String) -> String? {
-        guard let selected else { return before.isEmpty ? text : nil }
+    // Feishu exposes the placeholder as a read-only child, not AXPlaceholderValue.
+    // A real draft also has static text children, but those are editable.
+    private func feishuPlaceholder(in field: AXUIElement) -> String? {
+        var writable = DarwinBoolean(false)
+        guard let group = copyElementArrayAttribute(field, kAXChildrenAttribute as CFString)?.first,
+              let label = copyElementArrayAttribute(group, kAXChildrenAttribute as CFString)?.first,
+              copyStringAttribute(label, kAXRoleAttribute as CFString) == "AXStaticText",
+              AXUIElementIsAttributeSettable(label, kAXValueAttribute as CFString, &writable) == .success,
+              !writable.boolValue else { return nil }
+        return copyStringAttribute(label, kAXValueAttribute as CFString)
+    }
+
+    static func feishuKeyboardTarget(
+        text: String, current: @escaping () -> Bool, read: @escaping () -> String?,
+        selection: () -> CFRange?, placeholder: () -> String?
+    ) -> KeyboardTarget {
+        // Keep the editor's exact structural suffix in the expected value. Stripping
+        // whitespace or zero-width characters globally could hide a lost edit.
+        let suffix = "\u{200B}\n\u{200B}\n\u{200B}"
+        let unavailable = KeyboardTarget(current: current, verify: nil, requiresReadback: true, useProcessUnicode: true)
+        guard current(), let before = read(), before.hasSuffix(suffix), let range = selection(),
+              !text.isEmpty, !text.contains(where: { $0.isNewline || $0 == "\t" }) else { return unavailable }
+        let body = String(before.dropLast(suffix.count))
+        let expected: String
+        if let hint = placeholder() {
+            guard !hint.isEmpty, body == hint + "\n", range.location == 0, range.length == 0 else { return unavailable }
+            expected = text + suffix
+        } else {
+            guard let inserted = expectedInsertion(before: body, selected: range, text: text) else { return unavailable }
+            expected = inserted + suffix
+        }
+        guard expected != before, current(), read() == before, let live = selection(),
+              live.location == range.location, live.length == range.length else { return unavailable }
+        return KeyboardTarget(current: current, verify: {
+            awaitValue(expected, canAct: current, read: read, allowRichTextNormalization: true)
+        }, requiresReadback: true, useProcessUnicode: true)
+    }
+
+    static func expectedInsertion(
+        before: String,
+        selected: CFRange?,
+        text: String,
+        allowRichTextEmptyPlaceholder: Bool = false
+    ) -> String? {
+        let isEmptyParagraphPlaceholder = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n")
+        guard let selected else {
+            if before.isEmpty || isEmptyParagraphPlaceholder {
+                return text
+            }
+            return nil
+        }
         let length = before.utf16.count
         guard selected.location >= 0, selected.location <= length,
               selected.length >= 0, selected.length <= length - selected.location else { return nil }
+        if allowRichTextEmptyPlaceholder && isEmptyParagraphPlaceholder &&
+            selected.location == 0 && (selected.length == 0 || selected.length == length) {
+            return text
+        }
         // Foundation can widen a malformed UTF-16 selection to a whole
         // grapheme. Both offsets must already be exact character boundaries.
         let units = before.utf16
@@ -2837,13 +2909,44 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return before.replacingCharacters(in: lower..<upper, with: text)
     }
 
-    static func awaitValue(_ expected: String, canAct: () -> Bool, read: () -> String?) -> Bool {
-        for delay in [0, 12_000, 24_000, 48_000] {
+    static func matchesReadbackValue(
+        observed: String?,
+        expected: String,
+        allowRichTextNormalization: Bool = false
+    ) -> Bool {
+        guard let observed else { return false }
+        if observed == expected { return true }
+        guard allowRichTextNormalization else { return false }
+        let normalize: (String) -> String = { raw in
+            raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+        }
+        let normObserved = normalize(observed)
+        let normExpected = normalize(expected)
+        return normObserved == normExpected ||
+            (!normExpected.hasSuffix("\n") && normObserved == normExpected + "\n")
+    }
+
+    static func awaitValue(
+        _ expected: String,
+        canAct: () -> Bool,
+        read: () -> String?,
+        allowRichTextNormalization: Bool = false
+    ) -> Bool {
+        let delays = allowRichTextNormalization
+            ? [0, 12_000, 24_000, 48_000, 96_000]
+            : [0, 12_000, 24_000, 48_000]
+        for delay in delays {
             if delay > 0 { usleep(useconds_t(delay)) }
             guard canAct() else { return false }
             let observed = read()
             guard canAct() else { return false }
-            if observed == expected { return true }
+            if matchesReadbackValue(
+                observed: observed,
+                expected: expected,
+                allowRichTextNormalization: allowRichTextNormalization
+            ) { return true }
         }
         return false
     }

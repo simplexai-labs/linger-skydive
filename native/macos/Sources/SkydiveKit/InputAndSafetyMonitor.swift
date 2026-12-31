@@ -4069,20 +4069,35 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             func typeWithKeys(_ text: String, owner: pid_t, focusedByClick: Bool = false,
                               focus: AXSnapshotBuilder.FocusedControl? = nil) -> CommandExecutionOutcome {
-                let targetPID = mode == .background ? owner : nil
-                guard let editor = axBuilder.keyboardTarget(pid: owner, text: text, tableId: cmd.element?.tableId,
-                                                           index: cmd.element?.index, focus: focus) else {
+                // Focusing a background window can change the owner since executeSingle began.
+                let currentBundle = mode == .drive && frontmostPIDProvider() == owner
+                    ? frontmostBundleIDProvider() : nil
+                guard let editor = axBuilder.keyboardTarget(
+                    pid: owner, text: text, tableId: cmd.element?.tableId, index: cmd.element?.index,
+                    focus: focus, foregroundBundle: currentBundle
+                ) else {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
+                // Feishu drops HID Unicode events and can duplicate physical ASCII.
+                // Send literal UTF-16 (including spaces) to the bound process while
+                // retaining foreground ownership checks before every chunk.
+                let direct = editor.useProcessUnicode
+                if direct && (editor.verify == nil || !held.isEmpty) {
+                    return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
+                }
+                let targetPID = mode == .background || direct ? owner : nil
                 let delivery = postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? owner,
-                                               generation: generation, groupForIME: Self.isIMEInputModeActive(), validate: {
-                    canAct() && (permit == nil || canDeliver()) && editor.current()
+                                               generation: generation, groupForIME: !direct && Self.isIMEInputModeActive(),
+                                               unicodeOnly: direct, validate: {
+                    if direct { return self.frontmostPIDProvider() == owner && canDeliver() && editor.current() }
+                    return canAct() && (permit == nil || canDeliver()) && editor.current()
                 })
                 if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) {
                     return focusedByClick ? failure.withUnknownEffect() : failure
                 }
                 let verified = editor.verify?()
-                if verified == false || (editor.requiresReadback && verified == nil) {
+                if verified == false || (editor.requiresReadback && verified == nil) ||
+                    (direct && (frontmostPIDProvider() != owner || !canDeliver())) {
                     return mapAXError(.effectUnknown)
                 }
                 let via = targetPID == nil ? ["via": "hid-events"] : ["via": "pid-events", "pid": String(owner)]
@@ -4206,9 +4221,14 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, emptyEditorOnly: true, canAct: canDeliver)
                 return backgroundAXOutcome(result, pid: owner, generation: generation) ?? staleInput()
             }
-            // A definitive AX "unsupported" is the only safe reason to fall back
-            // to key events after attempting an insertion via a live IME focus.
+            // Multi-line web/Electron rich-text editors (ProseMirror/Slate/Lark)
+            // frequently acknowledge kAXValueAttribute writes with .success while
+            // dropping the mutation. Send foreground Unicode key events directly.
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
+               Self.shouldUseAXInsertForForegroundType(
+                   role: focus.target.role,
+                   webEditor: axBuilder.isInWebArea(focus.target.element)
+               ),
                text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive() {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
@@ -5791,6 +5811,7 @@ public final class CommandExecutor: @unchecked Sendable {
     static func buildKeyDeliveryPieces(
         _ text: String,
         groupForIME: Bool,
+        unicodeOnly: Bool = false,
         maxUnits: Int = 16
     ) -> [KeyDeliveryPiece] {
         let normalized = coalesceLineEndings(text)
@@ -5809,13 +5830,13 @@ public final class CommandExecutor: @unchecked Sendable {
                 pieces.append(.controlKey(ch))
                 continue
             }
-            if let stroke = KeyboardLayout.shared.resolveASCIIPrintable(ch) {
+            if !unicodeOnly, let stroke = KeyboardLayout.shared.resolveASCIIPrintable(ch) {
                 flushBuffer()
                 pieces.append(.asciiKey(ch, stroke))
                 continue
             }
             let units = Array(String(ch).utf16)
-            if !groupForIME {
+            if !groupForIME && !unicodeOnly {
                 flushBuffer()
                 var offset = 0
                 while offset < units.count {
@@ -5854,6 +5875,10 @@ public final class CommandExecutor: @unchecked Sendable {
         return out
     }
 
+    static func shouldUseAXInsertForForegroundType(role: String, webEditor: Bool) -> Bool {
+        !(webEditor && role == "AXTextArea")
+    }
+
     public static func shouldTemporarilySwitchToASCIIInputSource(
         allowTemporaryInputSourceSwitch: Bool,
         isVirtualSend: Bool,
@@ -5870,14 +5895,14 @@ public final class CommandExecutor: @unchecked Sendable {
 
     func postUnicodeText(
         _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil,
-        groupForIME: Bool = false, allowTemporaryInputSourceSwitch: Bool = true,
+        groupForIME: Bool = false, unicodeOnly: Bool = false, allowTemporaryInputSourceSwitch: Bool = true,
         validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
     ) -> InputDelivery {
         let effectiveBundle = targetPID == nil ? frontmostBundleIDProvider() : nil
         let normalizedText = Self.normalizeCalculatorOperators(text, bundleID: effectiveBundle)
         let pieces = Self.buildKeyDeliveryPieces(
             normalizedText,
-            groupForIME: groupForIME,
+            groupForIME: groupForIME, unicodeOnly: unicodeOnly,
             maxUnits: expectedRev == nil ? 16 : 2
         )
         let hasASCII = pieces.contains {

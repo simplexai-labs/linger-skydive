@@ -73,6 +73,12 @@ export interface LiveFrameSource {
     readonly signal: AbortSignal;
     readonly timeoutMs?: number;
   }): Promise<LiveFrame | undefined>;
+  /** Request a capture after input, ignoring queued pre-action frames. */
+  captureAfterAction?(options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs: number;
+    readonly accept: (frame: LiveFrame) => boolean;
+  }): Promise<LiveFrame | undefined>;
   /** Optional zero-copy loopback SHM descriptor lookup for `frame` (`SKYDIVE_VISION_SHM=1`). */
   getVisionShm?(frame: LiveFrame | undefined): VisionShmDescriptor | undefined;
 }
@@ -138,6 +144,8 @@ export interface LiveActionResult {
   completedMonotonicMs?: number;
   /** Companion frame seq settled by native `ActionSettler` (`receipt.post_state?.settled_frame_seq`). */
   settledFrameSeq?: number;
+  /** Native menu-open notification for a successful pointer action. */
+  menuOpened?: boolean;
   /** Pointer landing point in the attached frame's pixel space. */
   landing?: [number, number];
   /** Pre-dispatch SafetyGate verdict for acting/GUI commands. */
