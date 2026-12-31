@@ -4109,7 +4109,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 // the bound foreground process while verifying ownership and
                 // focus before every chunk.
                 let direct = editor.useProcessUnicode
-                if direct && (editor.verify == nil || !held.isEmpty) {
+                if direct && ((!editor.allowUnverifiedProcessUnicode && editor.verify == nil) || !held.isEmpty) {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
                 let targetPID = mode == .background || direct ? owner : nil
@@ -4152,8 +4152,12 @@ public final class CommandExecutor: @unchecked Sendable {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
                 }
                 guard waitForChannelQuiet(.keyboard, generation: generation) else { return cancelledInput() }
+                let skipFeishuAXInsert =
+                    mode == .drive &&
+                    AXSnapshotBuilder.isFeishuBundle(elInfo?.bundleID ?? frontmostBundleIDProvider())
                 let result = axBuilder.performType(tableId: elRef.tableId, index: elRef.index, text: text,
-                                                   background: mode == .background, canAct: canDeliver)
+                                                   background: mode == .background, skipAXInsert: skipFeishuAXInsert,
+                                                   canAct: canDeliver)
                 switch result {
                 case .success:
                     if let elInfo {
@@ -4260,7 +4264,8 @@ public final class CommandExecutor: @unchecked Sendable {
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
                Self.shouldUseAXInsertForForegroundType(
                    role: focus.target.role,
-                   webEditor: axBuilder.isInWebArea(focus.target.element)
+                   webEditor: axBuilder.isInWebArea(focus.target.element),
+                   bundleID: frontmostBundleIDProvider()
                ),
                text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive() {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
@@ -6058,8 +6063,13 @@ public final class CommandExecutor: @unchecked Sendable {
         return out
     }
 
-    static func shouldUseAXInsertForForegroundType(role: String, webEditor: Bool) -> Bool {
-        !webEditor
+    static func shouldUseAXInsertForForegroundType(
+        role: String,
+        webEditor: Bool,
+        bundleID: String? = nil
+    ) -> Bool {
+        if AXSnapshotBuilder.isFeishuBundle(bundleID) { return false }
+        return !webEditor
     }
 
     public static func shouldTemporarilySwitchToASCIIInputSource(

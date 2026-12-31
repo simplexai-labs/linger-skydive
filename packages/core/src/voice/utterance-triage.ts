@@ -108,9 +108,13 @@ export function isRecentAgentSayEcho(params: {
   return false;
 }
 
+const AWAITING_USER_ANSWER_PROMPT_RE =
+  /(?:[?？]|(?:请告诉我(?:你要|你想|哪|要|具体|是否|一下(?:要|哪))|请确认(?:一下|是否|要|哪)|请选择|请说明(?:你要|你想|哪|具体)|告诉我(?:你要|你想|哪|要选|要打开)|要打开哪|要选哪|please\s+(?:tell\s+me|confirm|choose|select|specify)\s+(?:which|what|whether|the\s+|one\b)|please\s+let\s+me\s+know\s+(?:which|what|whether))[^。.?？]{0,40}[。.!?？]?)\s*["'”’)\]]*\s*$/iu;
+
 /**
  * Checks whether the agent is waiting for an answer from the user (either a
- * pending confirmation gate or a recent `say` ending with `?` / `？`).
+ * pending confirmation gate, a recent `say` ending with `?` / `？`, or an
+ * explicit clarification/choice prompt).
  */
 export function isAwaitingUserAnswer(params: {
   readonly pendingConfirm?: boolean;
@@ -127,7 +131,7 @@ export function isAwaitingUserAnswer(params: {
   if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > windowMs) {
     return false;
   }
-  return /[?？]\s*["'”’)\]]*\s*$/u.test(lastSayText.trim());
+  return AWAITING_USER_ANSWER_PROMPT_RE.test(lastSayText.trim());
 }
 
 /**

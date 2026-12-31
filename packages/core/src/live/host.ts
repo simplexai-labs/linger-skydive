@@ -919,7 +919,14 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#voiceIntent = intent;
       this.#progress = new VoiceProgress();
     }
-    this.#params = resolveLiveParams(options.params);
+    // Desktop browsers / Electron apps (Chrome, Feishu) can take 450-700 ms to
+    // paint after a click; widen the host post-action fresh-frame deadline
+    // (zero added latency when a frame lands earlier) while keeping LiveLoop's
+    // standalone default at 400 ms.
+    this.#params = resolveLiveParams({
+      ...options.params,
+      postActionFreshTimeoutMs: options.params?.postActionFreshTimeoutMs ?? 750,
+    });
     this.#targetOs = options.targetOs ?? defaultTargetOs();
     this.#enabled = options.enabled ?? true;
     this.#allowHardwareVerifiedSpeakerFullDuplex =
@@ -1603,7 +1610,11 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#cancelEarlyApp();
         this.#logger.info("skydive.voice.no_speech", { reason });
         this.#resetPartialStopTracker();
-        if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
+        if (
+          !this.#voice.isVadActive &&
+          !this.#voice.hasInFlightStt &&
+          !this.#intentRequest
+        ) {
           this.#speechActiveStartedAtMs = undefined;
           this.#releaseSpeechHold("allow");
         }
@@ -6863,16 +6874,18 @@ export class LiveSkydiveHost extends EventEmitter {
       for (let i = 0; i < collector.records.length; i += 1) {
         const r = collector.records[i]!;
         // A preflight NOCA stale-target abort (`target_changed_since_observation`)
-        // followed by a clean `completed` turn (e.g. model re-observes a vanished
-        // offer and emits `done` without clicking) is intentional safety restraint,
-        // not an unrecovered command failure.
+        // or an uncertain readback (`effect_unknown`) followed by a clean
+        // `completed` turn (where SlowGear visually verified the fresh frame)
+        // is already recovered, not an unrecovered command failure.
         if (
           !r.executed &&
           r.verdict.outcome === "block" &&
           r.verdict.reason !== "user_input_superseded_frame" &&
           !(
             completedEvent.status === "completed" &&
-            r.verdict.reason === "target_changed_since_observation"
+            (r.verdict.reason === "target_changed_since_observation" ||
+              (r.verdict.reason === "effect_unknown" &&
+                r.command.verb === "type"))
           )
         ) {
           lastBlockedIndex = i;
@@ -6976,6 +6989,54 @@ export class LiveSkydiveHost extends EventEmitter {
               : Boolean(this.#voice.ttsAdapter)),
           true,
         );
+      } else if (
+        !ok &&
+        !cancelledReason &&
+        !humanVerificationPaused &&
+        collector.replies.length === 0 &&
+        this.#stopEpoch === stopEpochAtStart &&
+        !this.#privacyHoldActive &&
+        this.#server.isClientConnected &&
+        !this.#retiring
+      ) {
+        const isZh = /[\u4e00-\u9fff]/.test(text);
+        let terminalNotice: string | undefined;
+        if (effectiveStatus === "stuck") {
+          terminalNotice = isZh
+            ? "刚刚这一步没能准确定位或完成，请确认目标位置后再试。"
+            : "I couldn't complete that step. Please check the target and try again.";
+        } else if (
+          effectiveStatus === "failed" &&
+          completedEvent.reason === "type_effect_unknown"
+        ) {
+          terminalNotice = isZh
+            ? "未能确认文字已成功输入，请检查当前输入框后再试。"
+            : "I couldn't confirm the text was entered. Please check the input field and try again.";
+        } else if (
+          effectiveStatus === "paused" &&
+          (completedEvent.reason === "stale_context" ||
+            completedEvent.reason === "repeated_roi")
+        ) {
+          terminalNotice = isZh
+            ? "画面状态发生了变化，已暂停本次操作，需要继续请告诉我。"
+            : "The screen changed before I could verify that step, so I paused. Let me know if you want me to try again.";
+        } else if (effectiveStatus === "max_steps") {
+          terminalNotice = isZh
+            ? "已达到单次操作步数上限，需要继续请告诉我。"
+            : "Reached the step limit for this turn. Let me know if you want me to continue.";
+        }
+        if (terminalNotice) {
+          this.#dispatchSay(
+            terminalNotice,
+            this.#settings.spokenRepliesEnabled &&
+              this.#voice.voiceMode !== "xai-live" &&
+              (source === "voice"
+                ? this.#voice.voiceMode !== "off" ||
+                  Boolean(this.#voice.ttsAdapter)
+                : Boolean(this.#voice.ttsAdapter)),
+            true,
+          );
+        }
       }
 
       if (
@@ -8947,7 +9008,7 @@ export class LiveSkydiveHost extends EventEmitter {
             ctx.mode !== this.#settings.mode ||
             epoch !== this.#liveSpeechEpoch
           ) {
-            this.#releaseSpeechHold("discard");
+            this.#releaseSpeechHold("discard", { preserveActiveSpeech: true });
             return;
           }
           try {
@@ -8971,6 +9032,15 @@ export class LiveSkydiveHost extends EventEmitter {
           }
         } else if (score.choice === "NEW")
           transition = input.task_ended ? "CLARIFY" : "NOW";
+        else if (
+          !classify &&
+          ctx.activeTaskRunning &&
+          !active &&
+          progress.status === "completed" &&
+          !input.task_ended &&
+          (score.choice === "SUPPLEMENT" || score.choice === "CORRECT")
+        )
+          transition = "AFTER";
       }
       const followUp = followUpKind(text);
       const completedDuringOngoingIntent =
@@ -9085,7 +9155,7 @@ export class LiveSkydiveHost extends EventEmitter {
             finishedFollowUp !== "visible" &&
             finishedFollowUp !== "explain")))
     ) {
-      this.#releaseSpeechHold("discard");
+      this.#releaseSpeechHold("discard", { preserveActiveSpeech: true });
       return;
     }
     this.#applyVoiceDecision(text, triage);
@@ -9184,7 +9254,7 @@ export class LiveSkydiveHost extends EventEmitter {
           ready: false,
         };
       }
-      this.#releaseSpeechHold("allow");
+      this.#releaseSpeechHold("allow", { preserveActiveSpeech: true });
       if (
         triage.decision === "clarify" &&
         /[?？]|[吗呢么][。！]?$/u.test(trimmed) &&
@@ -9236,7 +9306,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (triage.decision === "progress_query") {
       this.#sendUserCaption(trimmed, true, "voice");
       this.emit("voiceTranscript", trimmed);
-      this.#releaseSpeechHold("allow");
+      this.#releaseSpeechHold("allow", { preserveActiveSpeech: true });
       if (!this.#intentSuppressed()) {
         const pending = this.#executor.hasPendingConfirmation;
         const answer =
@@ -9277,7 +9347,7 @@ export class LiveSkydiveHost extends EventEmitter {
       // Track U2: Soft steer does NOT bump `#liveSpeechEpoch` and does NOT
       // persist into `goalAmendments`; queued irreversible actions are released
       // and the unverified mic note appears once in the next turn.
-      this.#releaseSpeechHold("allow");
+      this.#releaseSpeechHold("allow", { preserveActiveSpeech: true });
       if (this.#loop.hasActiveTask) {
         this.#progress?.update(trimmed, false);
         this.#loop.history.recordUserInput(trimmed, "voice", now);
@@ -9300,7 +9370,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#liveSpeechEpoch += 1;
       const steered = this.#loop.amendActiveTask(trimmed, now);
       if (steered) this.#progress?.update(trimmed, true);
-      this.#releaseSpeechHold("discard");
+      this.#releaseSpeechHold("discard", { preserveActiveSpeech: true });
       if (steered) {
         if (challenge) {
           this.#loop.pushLive({
@@ -9327,9 +9397,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#directActionAbort?.abort();
       this.#liveSpeechEpoch += 1;
       this.#loop.supersedeActive("superseded_by_voice");
-      this.#releaseSpeechHold("discard");
+      this.#releaseSpeechHold("discard", { preserveActiveSpeech: true });
     } else {
-      this.#releaseSpeechHold("allow");
+      this.#releaseSpeechHold("allow", { preserveActiveSpeech: true });
     }
     this.#sendUserCaption(trimmed, true, "voice");
     this.emit("voiceTranscript", trimmed);
@@ -9382,7 +9452,10 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #holdForSpeech(speechSeq?: number): void {
-    this.#cancelIntent();
+    // Do NOT abort an already-finalized utterance's in-flight classification on
+    // raw acoustic onset (`vad_start`): brief pauses/noise would silently drop
+    // the finalized utterance. `#handleFinalVoiceUtterance` cancels any older
+    // classification once a genuine newer final arrives.
     this.#resetPartialStopTracker();
     this.#triggerRouter.onUtteranceStart();
     // Track U3: Always release the companion's native `speech_hold_v2` lock
@@ -9438,6 +9511,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (
           this.#speechHoldEpoch !== heldEpoch ||
           !this.#speechHeld ||
+          this.#intentRequest !== undefined ||
           this.#voice.isVadActive ||
           this.#voice.hasInFlightStt ||
           this.#voice.waitsForRelease
@@ -9622,9 +9696,27 @@ export class LiveSkydiveHost extends EventEmitter {
     return bubbleMessage;
   }
 
-  #releaseSpeechHold(resolution: "allow" | "discard" = "allow"): void {
+  #releaseSpeechHold(
+    resolution: "allow" | "discard" = "allow",
+    opts?: { readonly preserveActiveSpeech?: boolean },
+  ): void {
     // ASR cleanup may run before the asynchronous final decision.
     if (this.#intentRequest && resolution === "allow") return;
+    // Never let an earlier utterance's late intent resolution clear an active
+    // newer utterance's speech hold while VAD or STT is still in flight.
+    if (
+      opts?.preserveActiveSpeech &&
+      (this.#voice.isVadActive || this.#voice.hasInFlightStt)
+    ) {
+      if (resolution === "discard" && this.#speechGateWaiters.size > 0) {
+        const waiters = [...this.#speechGateWaiters];
+        this.#speechGateWaiters.clear();
+        for (const resolve of waiters) {
+          resolve("discard");
+        }
+      }
+      return;
+    }
     this.#clearSpeechHoldWatchdog();
     if (this.#speechHoldStartedAtMs !== undefined) {
       const heldMs = Math.max(0, this.#clock() - this.#speechHoldStartedAtMs);

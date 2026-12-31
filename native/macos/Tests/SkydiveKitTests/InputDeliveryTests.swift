@@ -749,4 +749,117 @@ final class InputDeliveryTests: XCTestCase {
         XCTAssertEqual(CommandExecutor.normalizeCalculatorOperators("123÷4=", bundleID: "com.apple.calculator"), "123/4=")
         XCTAssertEqual(CommandExecutor.normalizeCalculatorOperators("18×18= & 123÷4", bundleID: "com.apple.TextEdit"), "18×18= & 123÷4")
     }
+
+    func testFeishuSingleLineKeyboardTargetUsesProcessUnicodeAndReadback() throws {
+        XCTAssertTrue(AXSnapshotBuilder.isFeishuBundle("com.bytedance.macos.feishu"))
+        XCTAssertTrue(AXSnapshotBuilder.isFeishuBundle("com.electron.lark"))
+        XCTAssertFalse(AXSnapshotBuilder.isFeishuBundle("com.google.Chrome"))
+        XCTAssertFalse(AXSnapshotBuilder.isFeishuBundle(nil))
+
+        // Foreground AX value insertion must be bypassed for all Feishu/Lark fields so
+        // non-ASCII single-line search inputs reach `feishuSingleLineKeyboardTarget`.
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(
+            role: "AXTextField", webEditor: true, bundleID: "com.bytedance.macos.feishu"
+        ))
+        XCTAssertFalse(CommandExecutor.shouldUseAXInsertForForegroundType(
+            role: "AXSearchField", webEditor: false, bundleID: "com.electron.lark"
+        ))
+        XCTAssertTrue(CommandExecutor.shouldUseAXInsertForForegroundType(
+            role: "AXTextField", webEditor: false, bundleID: "com.google.Chrome"
+        ))
+
+        // 1. Placeholder-matching single-line search field (including placeholder-spanning selection):
+        //    exact UTF-16 readback verification.
+        let hint = "搜索（⌘K）"
+        let query = "黄润君"
+        var value: String? = hint
+        var active = true
+        let verifiedTarget = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: query,
+            current: { active },
+            read: { value },
+            selection: { CFRange(location: 0, length: hint.utf16.count) },
+            placeholder: { hint }
+        )
+        XCTAssertTrue(verifiedTarget.useProcessUnicode)
+        XCTAssertTrue(verifiedTarget.requiresReadback)
+        XCTAssertFalse(verifiedTarget.allowUnverifiedProcessUnicode)
+        let verify = try XCTUnwrap(verifiedTarget.verify)
+        XCTAssertFalse(verify(), "Unchanged placeholder must not pass readback")
+        value = "其他"
+        XCTAssertFalse(verify())
+        value = query
+        XCTAssertTrue(verify())
+        active = false
+        XCTAssertFalse(verify(), "Lost focus must fail readback")
+
+        // 2. Unreadable AXValue in Feishu search field still routes UTF-16 to Feishu PID,
+        //    requiring visual verification via `effect_unknown`.
+        let unreadable = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: query,
+            current: { true },
+            read: { nil },
+            selection: { nil },
+            placeholder: { nil }
+        )
+        XCTAssertTrue(unreadable.useProcessUnicode)
+        XCTAssertTrue(unreadable.requiresReadback)
+        XCTAssertTrue(unreadable.allowUnverifiedProcessUnicode)
+        XCTAssertNil(unreadable.verify)
+
+        // 3. Newline submission in a single-line field skips literal-newline readback while
+        //    still allowing direct PID UTF-16 + Return delivery.
+        let submit = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: "黄润君\n",
+            current: { true },
+            read: { "" },
+            selection: { CFRange(location: 0, length: 0) },
+            placeholder: { nil }
+        )
+        XCTAssertTrue(submit.useProcessUnicode)
+        XCTAssertTrue(submit.requiresReadback)
+        XCTAssertTrue(submit.allowUnverifiedProcessUnicode)
+        XCTAssertNil(submit.verify)
+
+        // 4. Empty text or unfocused editor is declined before posting.
+        let empty = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: "",
+            current: { true },
+            read: { "" },
+            selection: { CFRange(location: 0, length: 0) },
+            placeholder: { nil }
+        )
+        XCTAssertFalse(empty.allowUnverifiedProcessUnicode)
+        XCTAssertNil(empty.verify)
+
+        let unfocused = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: query,
+            current: { false },
+            read: { "" },
+            selection: { CFRange(location: 0, length: 0) },
+            placeholder: { nil }
+        )
+        XCTAssertFalse(unfocused.allowUnverifiedProcessUnicode)
+        XCTAssertNil(unfocused.verify)
+
+        // 5. Malformed negative selection length on placeholder never normalizes into verified readback.
+        let malformedSelection = AXSnapshotBuilder.feishuSingleLineKeyboardTarget(
+            text: query,
+            current: { true },
+            read: { hint },
+            selection: { CFRange(location: 0, length: -1) },
+            placeholder: { hint }
+        )
+        XCTAssertTrue(malformedSelection.allowUnverifiedProcessUnicode)
+        XCTAssertNil(malformedSelection.verify)
+
+        // 6. `performType(..., skipAXInsert: true)` still runs element validation before skipping
+        //    AX insert, so unknown or non-text elements never fabricate `.actionUnsupported`.
+        let ax = AXSnapshotBuilder(privacyPolicy: PrivacyPolicy())
+        let missing = ax.performType(tableId: "missing", index: 99, text: query, skipAXInsert: true)
+        if case .failure(.actionUnsupported) = missing {
+            XCTFail("skipAXInsert must not bypass element validation in performType")
+        }
+        XCTAssertNotNil(AXSnapshotBuilder.typeTargetError(role: "AXButton", canSetSelectedText: false))
+    }
 }

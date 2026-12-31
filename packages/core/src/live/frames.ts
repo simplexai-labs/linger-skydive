@@ -1045,6 +1045,34 @@ function guardedClickProposal(goal: string): boolean {
   );
 }
 
+const CONTEXT_DEPENDENT_LEAD_FILLER_RE =
+  /^(?:(?:(?:嗯+|哦+|啊+|呃+|对的|对|是的|好的|好吧|好|行|可以|那就|那|然后|再|请|帮我|麻烦|一下)[\s,，。.!！、:：]*)|(?:(?:yes|yeah|yep|okay|ok|sure|right|please|then|now)(?:[\s,，。.!！、:：]+|$)))+/iu;
+
+const CONTEXT_DEPENDENT_BARE_VERB_OR_DEICTIC_RE =
+  /^(?:(?:左键|右键|双击)?(?:点一下|点开|点选|点击|打开|点|按一下|按|选择|选|继续)|(?:(?:左键|右键|双击)?(?:点一下|点开|点选|点击|打开|点|按一下|按|选择|选)\s*)?(?:这个|那个|它|这一个|那一个|刚刚那个|刚才那个|上面那个|下面那个|左边那个|右边那个|上一个|下一个|第一个|第二个|第三个|最后一个|第[一二三四五六七八九十\d]+个)|(?:(?:left|right|double)[- ]?)?(?:click|tap|open|press|select|choose|continue)(?:\s+(?:this\s+one|that\s+one|the\s+(?:first|second|third|last|previous|next)\s+one|it|this|that))?|(?:this\s+one|that\s+one|the\s+(?:first|second|third|last|previous|next)\s+one|it|this|that))$/iu;
+
+/**
+ * Returns `true` when the raw utterance carries no self-contained UI target
+ * label (only confirmations, bare click/open verbs, or bare pronouns/ordinals
+ * like "是的。", "对，点击。", "点击。", "第一个。", "打开刚刚那个。").
+ * A stateless single-crop Stage-2 ROI call has no conversation history and
+ * cannot reliably verify or re-center such goals without vetoing or dragging
+ * valid clicks off target.
+ */
+export function isContextDependentGoal(rawGoal: string | undefined): boolean {
+  if (!rawGoal?.trim()) return true;
+  const trimmed = rawGoal
+    .trim()
+    .replaceAll("’", "'")
+    .replace(/[\s,，。.!！、?？]+$/u, "");
+  if (!trimmed) return true;
+  const stripped = trimmed
+    .replace(CONTEXT_DEPENDENT_LEAD_FILLER_RE, "")
+    .replace(/[\s,，。.!！、?？]+$/u, "");
+  if (!stripped) return true;
+  return CONTEXT_DEPENDENT_BARE_VERB_OR_DEICTIC_RE.test(stripped);
+}
+
 /**
  * Negative-only ROI eligibility guard for an already-proposed Fast pointer
  * command. Rejects read-only queries, explicit click prohibitions, and
@@ -1136,7 +1164,8 @@ export function isDirectLeftClick(goal: string): boolean {
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
-const ROI_NOT_IN_CROP_RE = /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
+const ROI_NOT_IN_CROP_RE =
+  /^(?:not_in_crop|not\s+in\s+crop|out_of_crop|out\s+of\s+crop)$/i;
 const ROI_MISMATCH_RE = /^mismatch(?:$|\s*[:=]\s*|\s+)(.*)$/i;
 const ROI_MISMATCH_CROP_SCOPE_RE =
   /(?:(?:not\s+(?:visible|shown|present|found|included)|outside|missing|cut\s+off|beyond)\b.{0,45}\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?|zoomed\s+(?:crop|region|area))|\b(?:crop(?:ped)?(?:\s+(?:area|region|image|view|frame))?)\b.{0,30}\b(?:does\s+not\s+(?:show|contain|include)|only\s+shows|missing)\b)/i;
@@ -1330,6 +1359,12 @@ export function conditionalRoiSkipReason(
   const isDrag = input.command.verb === "drag";
   if (input.targetGoal !== undefined && !isRoiEligibleGoal(input.targetGoal)) {
     return "non_single_target_goal";
+  }
+  if (
+    input.targetGoal !== undefined &&
+    isContextDependentGoal(input.targetGoal)
+  ) {
+    return "context_dependent_goal";
   }
   if (input.hasHighConfidenceAxHit) return "ax_hit";
   if (input.isMotionTurn) return "motion";
