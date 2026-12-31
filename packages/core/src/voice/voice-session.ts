@@ -2045,10 +2045,13 @@ export class VoiceSessionController {
           this.#onRealtimeTranscript?.(text, isFinal);
           if (this.#disposed || this.#generation !== expectedGen) return;
           if (!isFinal && this.handleStopPartial(text)) return;
-          if (isFinal && isSpokenStop(text, this.#isAgentBusy())) {
-            provider.bargeIn({ localSpeech: false });
-            if (!this.#disposed && this.#generation === expectedGen)
-              this.#onStopRequested("user_stop");
+          // The xAI provider reports spoken stops via onStopRequested itself.
+          if (
+            isFinal &&
+            effectiveCfg.provider !== "xai" &&
+            isSpokenStop(text, this.#isAgentBusy())
+          ) {
+            this.#onStopRequested("user_stop");
           }
         },
         onAssistantText: (text) => {

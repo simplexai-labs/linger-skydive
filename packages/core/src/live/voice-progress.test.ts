@@ -118,8 +118,10 @@ describe("read-only task progress", () => {
         },
         4,
       );
-      if (hadGuiAttempt) expect(p.answer(5, false)).toMatch(/拒绝.*已停止/);
-      else expect(p.answer(5, false)).toBeUndefined();
+      if (hadGuiAttempt) {
+        expect(p.answer(5, false)).toMatch(/无法确认.*拒绝.*已停止/);
+        expect(p.answer(5, false)).not.toContain("焦点");
+      } else expect(p.answer(5, false)).toBeUndefined();
     }
   });
   it("reports only the named click, never completion of the goal", () => {

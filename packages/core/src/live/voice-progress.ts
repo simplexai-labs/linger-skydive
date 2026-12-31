@@ -88,8 +88,8 @@ export function interruptionNotice(
       if (event.status === "failed") {
         if (!event.hadGuiAttempt) return;
         return zh
-          ? "操作时窗口或焦点状态已变化，系统拒绝了这次操作，任务已停止。"
-          : "I stopped because the app rejected the action after its screen or focus context changed.";
+          ? "无法确认操作目标是否仍然有效，系统拒绝了这次操作，任务已停止。"
+          : "I stopped because I couldn't verify that the intended target was still valid.";
       }
       return zh
         ? "没能获取当前窗口的最新画面，已暂停，以免误操作。"

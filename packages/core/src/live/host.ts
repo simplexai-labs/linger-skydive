@@ -165,6 +165,7 @@ import {
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
   isSpokenStop,
+  isSpokenVoiceExit,
   triageUtterance,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
@@ -281,6 +282,12 @@ function needsFollowUpDecision(
     ctx.activeTaskRunning &&
     (reason === "active_task_supersede" || reason === "inactive_or_non_drive")
   );
+}
+
+interface StopOptions {
+  readonly origin?: StopSessionOrigin;
+  readonly globalBrakeReason?: GlobalBrakeReason;
+  readonly emitGlobalBrake?: boolean;
 }
 
 interface ActiveTurnCollector {
@@ -780,8 +787,6 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #speechGateWaiters = new Set<
     (resolution: "allow" | "discard") => void
   >();
-  #consecutivePartialStopKey: string | undefined;
-  #consecutivePartialStopCount = 0;
   #recentDroppedVoiceTimestamps: number[] = [];
   #adaptiveHoldBypassUntilMs = 0;
   readonly #autoVoiceIntent: "auto" | "strict" | false;
@@ -1508,6 +1513,8 @@ export class LiveSkydiveHost extends EventEmitter {
           : undefined,
       isAgentBusy: () =>
         this.isRunning ||
+        this.#loop.hasActiveTask ||
+        this.#directActionAbort !== undefined ||
         this.#loop.state === "watching" ||
         this.#loop.isSoftPaused,
       isMicSuppressed: () => this.#micSuppressed(),
@@ -1554,9 +1561,10 @@ export class LiveSkydiveHost extends EventEmitter {
         if (!trimmed) return;
         this.#sendUserCaption(trimmed, isFinal, "voice");
         if (!isFinal) {
-          this.#handleIncomingPartialTranscript(trimmed);
+          this.#handleIncomingPartialTranscript(trimmed, "voice");
           return;
         }
+        if (this.#exitVoiceIfRequested(trimmed)) return;
         this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.emit("voiceTranscript", trimmed);
@@ -1620,7 +1628,7 @@ export class LiveSkydiveHost extends EventEmitter {
           );
           this.#sendUserCaption(trimmed, false, "voice");
         }
-        this.#handleIncomingPartialTranscript(trimmed);
+        this.#handleIncomingPartialTranscript(trimmed, "voice");
       },
       onExecuteDelegatedTurn: async (req) => {
         if (req.signal?.aborted) {
@@ -1654,28 +1662,17 @@ export class LiveSkydiveHost extends EventEmitter {
         });
       },
       onStopRequested: (reason, automatic) => {
-        if (!automatic) {
-          if (this.#speechHoldStartedAtMs !== undefined) {
-            this.#metrics.recordPartialStopLatency(
-              Math.max(0, this.#clock() - this.#speechHoldStartedAtMs),
-            );
-          }
-          this.#metrics.recordVoiceTriage("stop");
-          if (
-            this.isRunning ||
-            this.#loop.hasActiveTask ||
-            this.#directActionAbort !== undefined
-          ) {
-            this.#speechHoldEpoch += 1;
-            this.#sendComputerHold(true, this.#pendingSpeechSeq);
-          }
+        if (automatic) {
+          this.stopSession(reason, { emitGlobalBrake: false });
+          return;
         }
-        this.#directActionAbort?.abort();
-        this.#releaseSpeechHold("discard");
-        this.stopSession(reason, {
-          globalBrakeReason: "voice_stop",
-          emitGlobalBrake: !automatic,
-        });
+        if (this.#speechHoldStartedAtMs !== undefined) {
+          this.#metrics.recordPartialStopLatency(
+            Math.max(0, this.#clock() - this.#speechHoldStartedAtMs),
+          );
+        }
+        this.#metrics.recordVoiceTriage("stop");
+        this.#stopVoiceTask();
       },
       onBargeIn: () => {
         if (this.#micSuppressed()) return;
@@ -2014,12 +2011,36 @@ export class LiveSkydiveHost extends EventEmitter {
 
   stopSession(
     reason: SkydiveStopReason = "user_stop",
-    options?: {
-      readonly origin?: StopSessionOrigin;
-      readonly globalBrakeReason?: GlobalBrakeReason;
-      readonly emitGlobalBrake?: boolean;
-    },
+    options?: StopOptions,
   ): void {
+    this.#voice.resetSession();
+    if (this.#companionCapabilities.has("mic_control")) {
+      this.#server.sendJson("mic.control", { action: "stop", commit: false });
+    }
+    this.#stopTask(reason, options);
+  }
+
+  #exitVoiceIfRequested(text: string): boolean {
+    if (!isSpokenVoiceExit(text)) return false;
+    this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
+    return true;
+  }
+
+  #stopVoiceTask(): void {
+    if (
+      this.isRunning ||
+      this.#loop.hasActiveTask ||
+      this.#directActionAbort !== undefined
+    ) {
+      this.#speechHoldEpoch += 1;
+      this.#sendComputerHold(true, this.#pendingSpeechSeq);
+    }
+    this.#voice.supersedePendingRecognition("stop");
+    this.#voice.cancelActiveSpeech();
+    this.#stopTask("user_stop", { globalBrakeReason: "voice_stop" });
+  }
+
+  #stopTask(reason: SkydiveStopReason, options?: StopOptions): void {
     const activeHandoffIds = this.getActiveHandoffIds();
     this.#stopEpoch += 1;
     this.#activeHandoffs.clear();
@@ -2036,7 +2057,6 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#releaseSpeechHold("discard");
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
-    this.#voice.resetSession();
     this.#triggerRouter.onStop();
 
     if (reason === "escape_killswitch") {
@@ -2060,9 +2080,6 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#lastError = undefined;
     this.#launcher.working = false;
     if (!this.#companionConnected) this.#launcher.visible = false;
-    if (this.#companionCapabilities.has("mic_control")) {
-      this.#server.sendJson("mic.control", { action: "stop", commit: false });
-    }
     this.#server.sendJson("audio.clear", {
       reason: reason === "escape_killswitch" ? "escape" : "stop",
     });
@@ -5009,8 +5026,6 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #resetPartialStopTracker(): void {
-    this.#consecutivePartialStopKey = undefined;
-    this.#consecutivePartialStopCount = 0;
     this.#voice?.resetPartialStopState();
   }
 
@@ -5118,56 +5133,17 @@ export class LiveSkydiveHost extends EventEmitter {
     );
   }
 
-  #handleIncomingPartialTranscript(rawText: string): boolean {
+  #handleIncomingPartialTranscript(
+    rawText: string,
+    source: "companion" | "voice",
+  ): boolean {
     const trimmed = rawText.trim();
     if (!trimmed) return false;
-    if (isSpokenStop(trimmed, true)) this.#cancelEarlyApp();
-    const activeBusy =
-      this.isRunning ||
-      this.#loop.hasActiveTask ||
-      this.#directActionAbort !== undefined;
-    if (activeBusy && isSpokenStop(trimmed, true)) {
-      const key = trimmed
-        .normalize("NFKC")
-        .toLowerCase()
-        .replace(/[\s\p{P}\p{S}]+/gu, "");
-      if (key.length > 0) {
-        if (this.#consecutivePartialStopKey === key) {
-          this.#consecutivePartialStopCount += 1;
-        } else {
-          this.#consecutivePartialStopKey = key;
-          this.#consecutivePartialStopCount = 1;
-        }
-        if (this.#consecutivePartialStopCount >= 2) {
-          const now = this.#clock();
-          if (this.#speechHoldStartedAtMs !== undefined) {
-            this.#metrics.recordPartialStopLatency(
-              Math.max(0, now - this.#speechHoldStartedAtMs),
-            );
-          } else {
-            this.#metrics.recordPartialStopLatency(0);
-          }
-          this.#metrics.recordVoiceTriage("stop");
-          this.#logger.info("skydive.voice.partial_stop_triggered", {
-            text: trimmed,
-            key,
-          });
-          // Track U4: Only spoken stop retains native `computer.hold(true)` cancel.
-          this.#speechHoldEpoch += 1;
-          this.#sendComputerHold(true, this.#pendingSpeechSeq);
-          this.#resetPartialStopTracker();
-          this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
-          return true;
-        }
-      }
-      // Never trigger speculative VLM prefetch on a stop candidate partial.
+    // Local STT and realtime transcripts already pass through the voice controller.
+    if (source === "companion" && this.#voice.handleStopPartial(trimmed))
       return true;
-    }
-
-    this.#consecutivePartialStopKey = undefined;
-    this.#consecutivePartialStopCount = 0;
-
-    if (isSpokenStop(trimmed, false)) {
+    if (isSpokenStop(trimmed, true)) {
+      this.#cancelEarlyApp();
       return true;
     }
     if (this.#voiceIntent) {
@@ -8117,7 +8093,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (partialTrimmed) {
           this.#sendUserCaption(partialTrimmed, false, "voice");
         }
-        this.#handleIncomingPartialTranscript(msg.data.partial_text);
+        this.#handleIncomingPartialTranscript(partialTrimmed, "companion");
         break;
       }
 
@@ -8131,10 +8107,14 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         this.#wakeCaptureForActivity("voice_speculative_pause");
-        if (msg.data.partial_text?.trim()) {
-          if (this.#handleIncomingPartialTranscript(msg.data.partial_text)) {
-            break;
-          }
+        if (
+          msg.data.partial_text &&
+          this.#handleIncomingPartialTranscript(
+            msg.data.partial_text,
+            "companion",
+          )
+        ) {
+          break;
         }
         this.#loop.softPause(true);
         this.#voice.handleSpeculativePause(
@@ -8786,8 +8766,14 @@ export class LiveSkydiveHost extends EventEmitter {
       lastSayAtMs: this.#lastAgentSayAtMs,
       nowMs: now,
     };
-    if (isSpokenStop(trimmed, ctx.activeTaskRunning)) {
-      this.#applyVoiceDecision(trimmed, triageUtterance(trimmed, ctx));
+    if (
+      isSpokenStop(trimmed, ctx.activeTaskRunning) ||
+      /^请?别动[。！.!]*$/u.test(trimmed)
+    ) {
+      this.#applyVoiceDecision(trimmed, {
+        decision: "stop",
+        reason: "spoken_stop",
+      });
       return;
     }
     const echo = (say: { lastSayText?: string; lastSayAtMs?: number }) =>
@@ -8799,6 +8785,7 @@ export class LiveSkydiveHost extends EventEmitter {
       });
       return;
     }
+    if (this.#exitVoiceIfRequested(trimmed)) return;
     if (!this.#voiceIntent) {
       const local = triageUtterance(trimmed, ctx);
       // Preserve immediate stop, echo, confirmations and the zero-call idle path.
@@ -9223,13 +9210,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (triage.decision === "stop") {
       this.#sendUserCaption(trimmed, true, "voice");
       this.emit("voiceTranscript", trimmed);
-      this.#directActionAbort?.abort();
-      if (this.isRunning) {
-        this.#speechHoldEpoch += 1;
-        this.#sendComputerHold(true, this.#pendingSpeechSeq);
-      }
-      this.#releaseSpeechHold("discard");
-      this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
+      this.#stopVoiceTask();
       return;
     }
 

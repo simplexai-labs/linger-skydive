@@ -11,6 +11,22 @@ export const MAX_FAST_ROUTER_BUDGET_MS = 250 as const;
 const MAX_APP_NAME_CHARS = 120;
 const MAX_DICTATE_CHARS = 4_000;
 
+/** Only an explicit, complete request may end hands-free listening. */
+export function isSpokenVoiceExit(text: string): boolean {
+  const phrase = text
+    .normalize("NFKC")
+    .trim()
+    .replace(/[。.!]+$/u, "");
+  return (
+    /^请?(?:(?:退出|结束|关闭)语音(?:模式|对话|助手)?|(?:关闭|关掉)麦克风|关麦|停止监听)$/u.test(
+      phrase,
+    ) ||
+    /^(?:please )?(?:stop listening|(?:exit|end) voice(?: mode| chat)?|(?:turn off|mute) (?:the )?(?:mic|microphone))$/iu.test(
+      phrase,
+    )
+  );
+}
+
 /** Exact spoken commands only. Allow repetitions and a clipped or
  * misrecognized final syllable of "stop the current task" while busy.
  * Do not pick up negations, quoted instructions or embedded verbs. */

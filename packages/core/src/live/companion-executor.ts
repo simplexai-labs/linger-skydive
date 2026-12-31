@@ -1213,6 +1213,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
+  #pinnedPlanningFrameSeq: number | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
   #controlBinding?: {
@@ -1685,6 +1686,9 @@ export class CompanionExecutor implements LiveExecutor {
     // Retain the original basis only for a possible safety veto. Never map
     // the old table onto a fresh (even pixel-identical) companion sequence.
     if (this.#onDemandAx()) this.invalidateAx();
+    // A preflight capture supplies live pixels to compare against the plan.
+    // It never sends a new thinking label, so Swift still holds the original
+    // reference even when the capture gets a new sequence for identical pixels.
     this.#latestMeta = meta;
     if (
       this.#latestAx &&
@@ -2500,6 +2504,8 @@ export class CompanionExecutor implements LiveExecutor {
       ax?.scan && ax.frame_seq === frame.companionSeq
         ? { frame, ax }
         : undefined;
+    this.#pinnedPlanningFrameSeq =
+      frame.companionSeq > 0 ? frame.companionSeq : undefined;
     if (this.#transport.isClientConnected && frame.companionSeq > 0) {
       this.#onStatusLabel?.(
         "thinking",
@@ -2522,6 +2528,7 @@ export class CompanionExecutor implements LiveExecutor {
   invalidateCapture(): void {
     this.#controlBinding = undefined;
     this.#actionBasis = undefined;
+    this.#pinnedPlanningFrameSeq = undefined;
     this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#cancelPendingConfirm("confirm_stale_context");
     this.#flushAllMetaAndAxWaiters();
@@ -2556,6 +2563,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   beginTask(): void {
     this.#controlBinding = undefined;
+    this.#pinnedPlanningFrameSeq = undefined;
     this.#safetyGate.beginTurn();
     if (this.#taskActive && this.#taskLease) {
       this.#releaseTaskLease("completed");
@@ -2575,6 +2583,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   async endTask(): Promise<void> {
     this.#actionBasis = undefined;
+    this.#pinnedPlanningFrameSeq = undefined;
     this.#controlBinding = undefined;
     try {
       this.#cancelPendingConfirm("task_ended");
@@ -3453,11 +3462,13 @@ export class CompanionExecutor implements LiveExecutor {
         return refuse("lease_preempted");
       }
 
-      const frameSeq =
-        approvedGrant?.frameSeq ??
-        this.#latestMeta?.seq ??
-        frame?.companionSeq ??
-        0;
+      const frameSeq = this.#resolveDispatchFrameSeq(
+        frame,
+        cmdsToSend,
+        approvedGrant,
+        binding?.seq,
+        retriedContext,
+      );
       const frameGen =
         approvedGrant?.frameGen ??
         this.#latestMeta?.frame_gen ??
@@ -3547,6 +3558,41 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
+        !receipt.ok &&
+        code === "stale_context" &&
+        (cmd.verb === "click" || cmd.verb === "double_click")
+      ) {
+        // Retain only known native reason codes. Observations can also contain
+        // private window titles, input text or other application data.
+        const via = receipt.observed?.via;
+        const pixelCheck = receipt.observed?.pixel_check;
+        this.#logger.warn("skydive.live.click_rejected", {
+          plannedSeq: frame?.companionSeq,
+          sentSeq: frameSeq,
+          latestSeq: this.#latestMeta?.seq,
+          cause:
+            receipt.observed?.skipped_before_down === "image_superseded"
+              ? "image_superseded"
+              : via === "speech_hold" ||
+                  via === "speech_onset_stale" ||
+                  via === "external_input_stale"
+                ? via
+                : "stale_context",
+          pixelCheck:
+            pixelCheck &&
+            [
+              "changed",
+              "context",
+              "permission",
+              "timeout",
+              "unavailable",
+            ].includes(pixelCheck)
+              ? pixelCheck
+              : undefined,
+        });
+      }
+
+      if (
         !binding &&
         !receipt.ok &&
         !localScroll &&
@@ -3594,6 +3640,7 @@ export class CompanionExecutor implements LiveExecutor {
         cmd.verb !== "hold_until" &&
         cmd.verb !== "trigger_once" &&
         receipt.error !== "user_input_superseded_frame" &&
+        receipt.observed?.skipped_before_down !== "image_superseded" &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
@@ -4415,11 +4462,13 @@ export class CompanionExecutor implements LiveExecutor {
       if (pairCurrent && !pairCurrent()) {
         return { sent: false, ok: false, error: "stale_context" };
       }
-      const frameSeq =
-        approvedGrant?.frameSeq ??
-        this.#latestMeta?.seq ??
-        frame?.companionSeq ??
-        0;
+      const frameSeq = this.#resolveDispatchFrameSeq(
+        frame,
+        cmds,
+        approvedGrant,
+        undefined,
+        retriedContext,
+      );
       const frameGen =
         approvedGrant?.frameGen ??
         this.#latestMeta?.frame_gen ??
@@ -5987,7 +6036,60 @@ export class CompanionExecutor implements LiveExecutor {
         this.#taskSurfaceRefreshedCaptureMs !== undefined
           ? Math.max(this.#taskSurfaceRefreshedCaptureMs, mono)
           : mono;
+      this.#pinnedPlanningFrameSeq = undefined;
     }
+  }
+
+  /**
+   * Resolves `frame_seq` for outgoing `computer.commands` / `confirm.request`:
+   * preserves the observed planning frame (`frame.companionSeq`) so Swift's
+   * `ClickObservation.matches(_:seq:)` and `NativeGuardian.stageConfirmation`
+   * compare the pinned `F0` patch against live pixels instead of failing
+   * `requested == seq` whenever newer background frames arrive during TTFT.
+   * Explicit AX control bindings and element-snapped commands keep their table's
+   * `frame_seq`.
+   */
+  #resolveDispatchFrameSeq(
+    frame: LiveFrame | undefined,
+    cmds: readonly ComputerCommandItem[],
+    approvedGrant: ApprovedGuardianGrant | undefined,
+    bindingSeq: number | undefined,
+    retriedContext: boolean,
+  ): number {
+    if (approvedGrant?.frameSeq !== undefined) {
+      return approvedGrant.frameSeq;
+    }
+    if (bindingSeq !== undefined && bindingSeq > 0) {
+      return bindingSeq;
+    }
+    for (const item of cmds) {
+      const tableId = item.element?.table_id;
+      if (!tableId || tableId === "latest") continue;
+      if (
+        this.#actionBasis?.ax.table_id === tableId &&
+        this.#actionBasis.ax.frame_seq > 0
+      ) {
+        return this.#actionBasis.ax.frame_seq;
+      }
+      if (
+        this.#latestAx?.table_id === tableId &&
+        this.#latestAx.frame_seq > 0
+      ) {
+        return this.#latestAx.frame_seq;
+      }
+    }
+    const observedSeq =
+      frame?.companionSeq !== undefined && frame.companionSeq > 0
+        ? frame.companionSeq
+        : undefined;
+    if (
+      !retriedContext &&
+      observedSeq !== undefined &&
+      this.#pinnedPlanningFrameSeq === observedSeq
+    ) {
+      return observedSeq;
+    }
+    return this.#latestMeta?.seq ?? observedSeq ?? 0;
   }
 
   /**
@@ -6706,7 +6808,13 @@ export class CompanionExecutor implements LiveExecutor {
     const checkId = this.#randomId();
     const sessionId = this.#getSessionId();
     const turnId = this.#getActiveTurnId() || "live-turn";
-    const frameSeq = this.#latestMeta?.seq ?? params.frame?.companionSeq ?? 0;
+    const frameSeq = this.#resolveDispatchFrameSeq(
+      params.frame,
+      [primaryCmd],
+      undefined,
+      undefined,
+      false,
+    );
     const frameGen = this.#latestMeta?.frame_gen ?? params.frame?.frameGen ?? 0;
     const rawPid =
       primaryCmd.target !== undefined
