@@ -14,6 +14,7 @@ import type {
   DisplayInfo,
   OtherDisplayWindowInfo,
   SkydiveMode,
+  VisualPrimitiveCapabilityProfile,
 } from "../protocol/types.js";
 
 export const MODE_FAST = "[GEAR: REFLEX]";
@@ -192,6 +193,7 @@ export function buildLiveSystemPrompt(options: {
   readonly hostPlatform?: string;
   readonly customInstructions?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
 }): string {
   const resolvedOs = normalizeLiveTargetOs(options.os);
   const profile = TARGET_ENVIRONMENT_PROFILES[resolvedOs];
@@ -240,6 +242,12 @@ export function buildLiveSystemPrompt(options: {
     scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
+    ...(options.visualPrimitives
+      ? [
+          "- hold_until KEY target=X,Y [bbox=X,Y,W,H] enter=X,Y,W,H|cross_x=X|cross_y=Y [dir=inc|dec] [timeout=MS] — hold KEY locally at high FPS until tracked target reaches condition (auto-releases safely on lost/timeout)",
+          "- trigger_once KEY|click=X,Y target=X,Y [bbox=X,Y,W,H] enter=X,Y,W,H|cross_x=X|cross_y=Y [dir=inc|dec] [timeout=MS] — track target locally and fire one key/click when condition hits (never fires blindly on lost/timeout)",
+        ]
+      : []),
     "- For simultaneous movement in a foreground game, use one timed hold with a horizontal and a vertical key, e.g. hold_key d+w 550 or hold_key right+up 550 to jump forward. Both release automatically. Use only with no other key held.",
     canvasShapeDsl,
     hudInkDsl,

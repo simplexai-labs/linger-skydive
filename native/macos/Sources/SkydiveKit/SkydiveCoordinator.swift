@@ -365,6 +365,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             },
             cropProvider: { [captureManager] rect in
                 captureManager.cropLatestFrameJPEG(globalRect: rect)
+            },
+            localVisualBuffer: captureManager.localVisualBuffer,
+            setLocalControlBoost: { [captureManager] active in
+                captureManager.setLocalControlBoost(active)
             }
         )
         self.micCapture = MicAudioCapture()

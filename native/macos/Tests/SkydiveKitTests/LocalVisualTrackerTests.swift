@@ -1,0 +1,175 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import SkydiveKit
+
+final class LocalVisualTrackerTests: XCTestCase {
+    private static let gridW = 320
+    private static let gridH = 180
+    private static let displayRect = CGRect(x: 0, y: 0, width: 1280, height: 720) // 4x grid scale
+
+    /// Draws a high-contrast textured sprite centered at `(gridX, gridY)` on a dark canvas.
+    private func makeScene(
+        spriteX: Int?,
+        spriteY: Int?,
+        bgShiftX: Int = 0
+    ) -> [UInt8] {
+        var buf = [UInt8](repeating: 24, count: Self.gridW * Self.gridH)
+        // Subtle background grid markers to test resilience to background motion.
+        for y in stride(from: 20, to: Self.gridH - 10, by: 28) {
+            for x in stride(from: 20, to: Self.gridW - 10, by: 36) {
+                let bx = x + bgShiftX
+                if bx >= 2 && bx < Self.gridW - 2 {
+                    buf[y * Self.gridW + bx] = 56
+                    buf[y * Self.gridW + bx + 1] = 56
+                }
+            }
+        }
+        if let sx = spriteX, let sy = spriteY {
+            // Distinctive asymmetric 13x13 textured sprite.
+            for dy in -6...6 {
+                let py = sy + dy
+                guard py >= 0, py < Self.gridH else { continue }
+                for dx in -6...6 {
+                    let px = sx + dx
+                    guard px >= 0, px < Self.gridW else { continue }
+                    let val: UInt8
+                    if abs(dx) == 6 || abs(dy) == 6 {
+                        val = 235
+                    } else if dx < 0 && dy < 0 {
+                        val = 215
+                    } else if dx >= 0 && dy >= 0 {
+                        val = 90
+                    } else {
+                        val = 175
+                    }
+                    buf[py * Self.gridW + px] = val
+                }
+            }
+        }
+        return buf
+    }
+
+    private func makeFrame(
+        localSeq: UInt64,
+        publishedSeq: UInt64?,
+        monoMs: Double,
+        spriteX: Int?,
+        spriteY: Int?,
+        globalDx: Double = 0,
+        globalConf: Double = 0
+    ) -> LocalVisualFrame {
+        LocalVisualFrame(
+            localSeq: localSeq,
+            publishedSeq: publishedSeq,
+            frameGen: 1,
+            displayID: 1,
+            displayRect: Self.displayRect,
+            scale: 2.0,
+            captureMonotonicMs: monoMs,
+            width: Self.gridW,
+            height: Self.gridH,
+            gray: makeScene(spriteX: spriteX, spriteY: spriteY),
+            globalMotionDx: globalDx,
+            globalMotionDy: 0,
+            globalMotionConfidence: globalConf
+        )
+    }
+
+    func testBacktrackTracksMovingTargetWithinBudgetAndAppliesLeadCompensation() {
+        // Sprite moves right at +4 grid px per 50ms (= +16 display px / 50ms = 320 pt/s):
+        // F0: gridX=80 (320 pt) -> F1: 84 -> F2: 88 -> F3: 92 -> F4 (F_now): 96 (384 pt)
+        let frames = (0..<5).map { i in
+            makeFrame(
+                localSeq: UInt64(i + 1),
+                publishedSeq: i == 0 ? 10 : nil,
+                monoMs: Double(1000 + i * 50),
+                spriteX: 80 + i * 4,
+                spriteY: 90
+            )
+        }
+        let spec = VisualPrimitiveSpec(
+            operation: "trigger_once",
+            condition: "cross_x",
+            anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+            threshold: 392, // 8pt ahead of 384pt -> within 35ms lead at 320pt/s (11.2pt lead)
+            direction: "increasing",
+            referenceFrameSeq: 10,
+            timeoutMs: 1500,
+            key: "space"
+        )
+        let tracker = TemplateLocalTargetTracker()
+        let result = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: frames, tracker: tracker)
+        XCTAssertEqual(result.status, .ready)
+        XCTAssertEqual(result.framesProcessed, 5)
+        XCTAssertLessThanOrEqual(result.backtrackMs, 30.0)
+        XCTAssertNotNil(result.latestSample)
+        XCTAssertEqual(result.latestSample?.state, .tracking)
+        XCTAssertLessThanOrEqual(abs((result.latestSample?.globalPoint.x ?? 0) - 384.0), 4.0)
+        XCTAssertTrue(result.conditionMetAtNow)
+        XCTAssertGreaterThan(result.leadCompensationMs, 0)
+        XCTAssertLessThanOrEqual(result.leadCompensationMs, 80.0)
+    }
+
+    func testBacktrackReportsMissedHistoricalAndNeverFiresRetroactively() {
+        // Target already crossed threshold x=350 on F2 (x=352) and kept moving to x=384 by F_now.
+        let frames = (0..<5).map { i in
+            makeFrame(
+                localSeq: UInt64(i + 1),
+                publishedSeq: i == 0 ? 20 : nil,
+                monoMs: Double(2000 + i * 50),
+                spriteX: 80 + i * 4,
+                spriteY: 90
+            )
+        }
+        let spec = VisualPrimitiveSpec(
+            operation: "trigger_once",
+            condition: "cross_x",
+            anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+            threshold: 350,
+            direction: "increasing",
+            referenceFrameSeq: 20,
+            timeoutMs: 1500,
+            key: "space"
+        )
+        let tracker = TemplateLocalTargetTracker()
+        let result = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: frames, tracker: tracker)
+        XCTAssertEqual(result.status, .missedHistorical)
+        XCTAssertFalse(result.conditionMetAtNow)
+    }
+
+    func testOcclusionTransitionsToLostImmediately() {
+        let f0 = makeFrame(localSeq: 1, publishedSeq: 30, monoMs: 3000, spriteX: 100, spriteY: 90)
+        let f1 = makeFrame(localSeq: 2, publishedSeq: nil, monoMs: 3050, spriteX: 104, spriteY: 90)
+        let fOccluded = makeFrame(localSeq: 3, publishedSeq: nil, monoMs: 3100, spriteX: nil, spriteY: nil)
+
+        let tracker = TemplateLocalTargetTracker()
+        XCTAssertTrue(tracker.initialize(on: f0, globalAnchor: CGPoint(x: 400, y: 360), globalBbox: nil))
+        XCTAssertEqual(tracker.update(with: f1).state, .tracking)
+        let lostSample = tracker.update(with: fOccluded)
+        XCTAssertEqual(lostSample.state, .lost)
+        XCTAssertEqual(tracker.state, .lost)
+    }
+
+    func testEnterConditionTriggersWhenTargetEntersRegion() {
+        let f0 = makeFrame(localSeq: 1, publishedSeq: 40, monoMs: 4000, spriteX: 60, spriteY: 90)
+        let f1 = makeFrame(localSeq: 2, publishedSeq: nil, monoMs: 4050, spriteX: 70, spriteY: 90)
+        let f2 = makeFrame(localSeq: 3, publishedSeq: nil, monoMs: 4100, spriteX: 80, spriteY: 90)
+
+        let spec = VisualPrimitiveSpec(
+            operation: "hold_until",
+            condition: "enter",
+            anchor: VisualPrimitiveAnchor(x: 240, y: 360),
+            region: [300, 320, 60, 80], // grid x in [75..90], y in [80..100]
+            referenceFrameSeq: 40,
+            timeoutMs: 1500,
+            key: "right"
+        )
+        let tracker = TemplateLocalTargetTracker()
+        XCTAssertTrue(tracker.initialize(on: f0, globalAnchor: CGPoint(x: 240, y: 360), globalBbox: nil))
+        let s1 = tracker.update(with: f1)
+        XCTAssertFalse(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: s1, previous: nil, allowLeadCompensation: false).satisfied)
+        let s2 = tracker.update(with: f2)
+        XCTAssertTrue(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: s2, previous: s1, allowLeadCompensation: true).satisfied)
+    }
+}

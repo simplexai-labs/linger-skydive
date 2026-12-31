@@ -22,7 +22,11 @@ import {
   TokenBudgetGuard,
   type TokenBudgetGuardOptions,
 } from "../models/provider-matrix.js";
-import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
+import type {
+  SkydiveMode,
+  VisionShmDescriptor,
+  VisualPrimitiveCapabilityProfile,
+} from "../protocol/types.js";
 import {
   ContextOverflowError,
   type LiveModelCallMetrics,
@@ -228,6 +232,8 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
+  /** Negotiated native visual primitive profile (`visual_primitive_v1`), if supported. */
+  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
     cmd: LiveCommand,
@@ -838,6 +844,7 @@ export class LiveLoop {
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
+  #visualPrimitives: VisualPrimitiveCapabilityProfile | undefined;
   readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
@@ -939,6 +946,7 @@ export class LiveLoop {
       ? normalizeLiveTargetOs(options.os)
       : defaultTargetOs();
     this.#customInstructions = options.customInstructions;
+    this.#visualPrimitives = options.visualPrimitives;
     this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
 
     const systemPrompt =
@@ -948,6 +956,9 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
+          : {}),
+        ...(this.#visualPrimitives !== undefined
+          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       });
 
@@ -1216,6 +1227,19 @@ export class LiveLoop {
     return this.syncTargetPrompt();
   }
 
+  /** Updates negotiated visual primitive capabilities, syncing Message 0 only if changed. */
+  setVisualPrimitives(
+    profile: VisualPrimitiveCapabilityProfile | undefined,
+  ): boolean {
+    const prevJson = this.#visualPrimitives
+      ? JSON.stringify(this.#visualPrimitives)
+      : "";
+    const nextJson = profile ? JSON.stringify(profile) : "";
+    if (prevJson === nextJson) return false;
+    this.#visualPrimitives = profile;
+    return this.syncTargetPrompt();
+  }
+
   /**
    * Synchronizes Message 0 with the active target OS,
    * preserving `prefixEpoch` when unchanged.
@@ -1231,6 +1255,9 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
+          : {}),
+        ...(this.#visualPrimitives !== undefined
+          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       }),
     );
@@ -6343,6 +6370,8 @@ export class LiveLoop {
       "mouse_down",
       "mouse_up",
       "hold_key",
+      "hold_until",
+      "trigger_once",
       "key_down",
       "key_up",
     ]);

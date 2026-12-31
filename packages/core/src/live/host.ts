@@ -79,6 +79,7 @@ import {
   createNoopLogger,
   DEFAULT_ACTUATOR_LEASE_TTL_MS,
   DEFAULT_HOST_CAPABILITIES,
+  DEFAULT_VISUAL_PRIMITIVE_PROFILE,
   DesktopActuatorLeaseManager,
   isProtectedBundleId,
   negotiateSkydiveCapabilities,
@@ -1093,6 +1094,7 @@ export class LiveSkydiveHost extends EventEmitter {
       getSessionId: () => this.#sessionId,
       getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      getVisualPrimitives: () => this.#negotiatedCapabilities.visualPrimitives,
       onDemandAx: () => this.#usesOnDemandAx(),
       onAxObservation: (event) => this.#metrics.recordObservation(event),
       supportsCompanionConfirm: () =>
@@ -7224,11 +7226,22 @@ export class LiveSkydiveHost extends EventEmitter {
       ) {
         capabilities.push("ax_on_demand_v1");
       }
+      if (
+        this.#targetOs === "macos" &&
+        this.#companionCapabilities.has("visual_primitive_v1")
+      ) {
+        capabilities.push("visual_primitive_v1");
+      }
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         capabilities,
         auth.capabilities,
-        undefined,
+        capabilities.includes("visual_primitive_v1")
+          ? DEFAULT_VISUAL_PRIMITIVE_PROFILE
+          : undefined,
         auth.visual_primitives,
+      );
+      this.#loop.setVisualPrimitives(
+        this.#negotiatedCapabilities.visualPrimitives,
       );
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
@@ -7356,6 +7369,7 @@ export class LiveSkydiveHost extends EventEmitter {
         DEFAULT_HOST_CAPABILITIES,
         [],
       );
+      this.#loop.setVisualPrimitives(undefined);
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;
