@@ -369,6 +369,26 @@ it("works with a single repeated direction", async () => {
   expect(trace.actions).toEqual(["hold_key left 1200", "hold_key left 900"]);
 });
 
+it("reviews a repeated route despite unrelated background changes", async () => {
+  const lines = [..."awdsawdsaw"].map((key) => `hold_key ${key} 200`);
+  for (const goal of ["Termina el recorrido", "继续走位吃经验"]) {
+    const trace = await play(goal, lines, 650);
+    expect(trace.actions).toEqual(lines.slice(0, 8));
+  }
+});
+
+it("reviews the same chord across key order and duration changes", async () => {
+  const lines = [
+    "hold_key d+w 900",
+    "hold_key w+d 1100",
+    "hold_key d+w 1200",
+    "hold_key w+d 1050",
+  ];
+  const trace = await play("Termina el recorrido", lines, 650);
+  expect(trace.prompts[2]).toContain("Same direction");
+  expect(trace.actions).toEqual(lines.slice(0, 3));
+});
+
 it("reports recent input without prescribing a route or inferring displacement", async () => {
   const lines = [..."awdsaw"].map((key) => `hold_key ${key} 200`);
   const trace = await play("继续走位吃经验", lines, 650);

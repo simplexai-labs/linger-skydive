@@ -36,6 +36,7 @@ import {
   RejectedClickMemory,
   SignatureWindow,
   commandSignature,
+  detectCycle,
   isExplicitRepeatRequest,
   isUserCorrectionUtterance,
   rejectedClickRadius,
@@ -4067,6 +4068,7 @@ export class LiveLoop {
 
       let postFrame: LiveFrame | undefined;
       let cyclePeriod = 0;
+      let repeatedRoute = false;
       let screenMovedDuringAction = false;
       const slowWarnings: string[] = [];
       if (preflightSwapWarning !== undefined) {
@@ -4115,12 +4117,11 @@ export class LiveLoop {
         lastGui.command.control === "motion" &&
         lastGui.command.verb === "press" &&
         !repeatRequested;
-      const direction =
-        !pairedMovement &&
-        (lastGui?.command.verb === "hold_key" ||
-          lastGui?.command.verb === "press")
-          ? movement
-          : undefined;
+      // Compare equivalent chords without reordering the physical inputs.
+      // Sequential holds remain ordered and distinct from a chord.
+      const direction = directionChange
+        ? guiResults.map((r) => movementKey(r.command)).join(" then ")
+        : movement?.split("+").sort().join("+");
       if (lastGui) {
         if (
           (succeededGuiResults.length > 0 || stepRes.sawDone) &&
@@ -4599,17 +4600,25 @@ export class LiveLoop {
           // Different durations on a static surface and tap vs hold remain
           // distinct. Group changes of duration only on observed motion.
           const stepSig =
-            direction && !directionChange && screenMovedDuringAction
+            direction && screenMovedDuringAction
               ? `movement ${lastGui.command.verb} ${direction}`
               : guiResults
                   .map((r) => commandSignature(r.command.raw))
                   .join(" | ");
-          // A full loop around a square takes four moves. Never extend
-          // detection to four-step workflows involving clicks or typing.
-          const movementOnly =
-            direction &&
-            cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
-          cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
+          cyclePeriod = cycleWindow.push(stepSig);
+          // Use the available history for uninterrupted directional input.
+          // Keep the standard cycle window for clicks, forms and mixed steps.
+          if (direction && screenMovedDuringAction) {
+            const items = cycleWindow.items;
+            let start = items.length;
+            while (start && items[start - 1]!.startsWith("movement ")) start--;
+            const moves = items.slice(start);
+            const period = detectCycle(moves, Math.floor(moves.length / 2));
+            if (period > 1) {
+              repeatedRoute = true;
+              cyclePeriod = period;
+            }
+          }
 
           if (isSinglePointerClick) {
             const clickRadius =
@@ -4926,13 +4935,14 @@ export class LiveLoop {
         heldWithActiveChange;
       const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
-      const repeatedRoute = direction !== undefined && cyclePeriod === 4;
+      // A changing background cannot prove progress along a repeated route.
+      // Ask the agent to review it before another command is chosen.
       const canSuppressCycle =
         cyclePeriod > 0 &&
+        !repeatedRoute &&
         realtimeStreamActive &&
         screenMovedDuringAction &&
-        consecutiveSuppressedCycles <
-          (repeatedDirection || repeatedRoute ? 1 : 4);
+        consecutiveSuppressedCycles < (repeatedDirection ? 1 : 4);
       if (canSuppressCycle) {
         consecutiveSuppressedCycles += 1;
       } else if (cyclePeriod === 0) {
@@ -4947,7 +4957,7 @@ export class LiveLoop {
       const directionWarning = repeatedDirection
         ? `Same direction (${direction}) repeated. Verify progress on the current frame.`
         : repeatedRoute
-          ? "The same four moves repeated twice. Verify progress on the current frame."
+          ? `The last ${cyclePeriod} moves repeated. Verify progress on the current frame.`
           : undefined;
       if (canSuppressCycle && directionWarning)
         nextTurnWarnings.push(directionWarning);

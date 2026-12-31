@@ -1056,7 +1056,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
   });
 
   it.each([
-    ["d+w", true, 6],
+    ["d+w", true, 3],
     ["d+w", false, 2],
     ["d", true, 3],
     ["d", false, 2],
@@ -1121,6 +1121,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
   it.each([
     {
       goal: "Use WASD to dodge obstacles",
+      latestOnly: true,
       actions: ["press s control=motion", "hold_key s 500"],
       reviewAt: 3,
       warnedAt: [],
@@ -1134,12 +1135,14 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
     {
       goal: "Dodge obstacles",
+      latestOnly: true,
       actions: ["hold_key w 500", "hold_key W 800", "hold_key w 600"],
       reviewAt: 3,
       warnedAt: [3],
     },
     {
       goal: "Move through the course",
+      latestOnly: true,
       actions: [
         "hold_key left 600",
         "hold_key left 500",
@@ -1152,9 +1155,17 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
     {
       goal: "Collect pickups",
+      latestOnly: true,
       actions: [..."dwasdwasd"].map((key) => `hold_key ${key} 500`),
-      reviewAt: 9,
-      warnedAt: [9],
+      reviewAt: 8,
+      warnedAt: [],
+    },
+    {
+      goal: "Trace the path",
+      latestOnly: true,
+      actions: [..."wswsw"].map((key) => `hold_key ${key} 250`),
+      reviewAt: 4,
+      warnedAt: [],
     },
     {
       goal: "Navigate the menu",
@@ -1170,6 +1181,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
     {
       goal: "用 WASD 走位",
+      latestOnly: true,
       actions: Array<string>(3).fill("press s control=motion"),
       reviewAt: 3,
       warnedAt: [3],
@@ -1189,7 +1201,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
   ])(
     "reviews repeated movement on live frames for $goal",
-    async ({ goal, actions, reviewAt, warnedAt, hint, stationary }) => {
+    async ({ goal, actions, reviewAt, warnedAt, hint, stationary, latestOnly }) => {
       const clock = new FakeClock();
       let seq = 1;
       const frames = new SimpleFrameSource(
@@ -1244,13 +1256,12 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
         await loop.submitTask(goal);
         expect(reviews, goal).toEqual([reviewAt]);
         const warned = prompts
-          .map((p, i) => (/Same direction|same four moves/.test(p) ? i + 1 : 0))
+          .map((p, i) => (/Same direction|moves repeated/.test(p) ? i + 1 : 0))
           .filter(Boolean);
         expect(warned, goal).toEqual(warnedAt);
         if (hint) expect(prompts[1]).toContain(hint);
         expect(prompts.join(" ")).not.toContain("hold_key KEY 500");
-        if (warnedAt.length || actions[0]?.includes("control=motion"))
-          expect(images[1]).toBe(1);
+        if (latestOnly) expect(images[1]).toBe(1);
         else expect(images[1]).toBeGreaterThan(1);
       } finally {
         await loop.close();
