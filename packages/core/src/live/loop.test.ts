@@ -3780,4 +3780,57 @@ describe("Guide refusal boundary", () => {
       }
     },
   );
+  it("continues when Slow contradicts goal_met=true with keep_running=true and an actionable next_plan, and warns on long blind holds", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    let seq = 1;
+    const loop = new LiveLoop({
+      frames,
+      executor,
+      model,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      params: { fastBurstMaxSteps: 1, postActionSettleMs: 0 },
+      diffRatio: () => 0.15,
+    });
+    executor.onExecute = () => {
+      clock.advance(150);
+      seq += 1;
+      frames.setLatest(makeFrame(seq, clock.now));
+      return {};
+    };
+    model.enqueueFast(
+      ["hold_key ArrowRight 1500\n"],
+      ["hold_key ArrowRight+ArrowUp 350\n"],
+      ['done "cleared obstacle"\n'],
+    );
+    model.enqueueSlow(
+      {
+        content:
+          '{"goal_met":true,"keep_running":true,"next_plan":"hold_key ArrowRight+ArrowUp 350","user_reply":""}',
+        elapsedMs: 10,
+      },
+      {
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+        elapsedMs: 10,
+      },
+    );
+    try {
+      const turn = await loop.submitTask("开始玩");
+      expect(turn.status).toBe("completed");
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "hold_key ArrowRight 1500",
+        "hold_key ArrowRight+ArrowUp 350",
+      ]);
+      const secondFastPrompt = model.fastRequests[1]
+        ?.map(extractMessageText)
+        .join("\n");
+      expect(secondFastPrompt).toContain("Avoid long blind holds (>600ms)");
+    } finally {
+      await loop.close();
+    }
+  });
 });

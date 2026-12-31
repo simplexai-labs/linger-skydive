@@ -4942,9 +4942,14 @@ export class LiveLoop {
         (hasActiveMotionAtLatest || screenMovedDuringAction);
       // A run and jump can return to the starting view on respawn. Keep
       // evidence of movement throughout the burst, including the run-up.
+      const movingDirectionalHold =
+        movement !== undefined &&
+        lastGui?.command.verb === "hold_key" &&
+        screenMovedDuringAction;
       const activeVisualMotion =
         hasActiveMotionAtLatest ||
         (timedGameMove && screenMovedDuringAction) ||
+        movingDirectionalHold ||
         heldWithActiveChange;
       const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
@@ -4971,6 +4976,18 @@ export class LiveLoop {
         lastGui?.ok &&
         lastGui.command.verb === "hold_key" &&
         !repeatRequested;
+      const heldKeyMs = heldKey ? Number(lastGui.command.args.ms) : NaN;
+      if (
+        heldKey &&
+        movement !== undefined &&
+        Number.isFinite(heldKeyMs) &&
+        heldKeyMs > 600
+      ) {
+        const msg =
+          "Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving, or hold_until/trigger_once.";
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      }
       if (
         (heldKey || (direction && activeVisualMotion)) &&
         this.#visualPrimitives?.operations.includes("hold_until")
@@ -5128,7 +5145,9 @@ export class LiveLoop {
         if (
           movement &&
           lastGui?.command.verb !== "key_down" &&
-          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) &&
+          (activeVisualMotion ||
+            screenMovedDuringAction ||
+            GAME_MOVEMENT_GOAL_RE.test(effectiveGoal)) &&
           !this.#isRemote() &&
           this.#params.fastImageStripThreshold > 0
         )
@@ -5905,9 +5924,17 @@ export class LiveLoop {
           reason: "repeated_roi",
         };
       }
-      if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
+      const slowHasActionableNextPlan =
+        slowRes.decision.shouldContinue &&
+        slowRes.decision.nextActionPlan.trim().length > 0 &&
+        !/^(?:done|noop|say|answer|ask|refuse)\b/i.test(
+          slowRes.decision.nextActionPlan.trim(),
+        );
+      const slowTaskCompleted =
+        slowRes.decision.taskCompleted && !slowHasActionableNextPlan;
+      if (slowTaskCompleted || !slowRes.decision.shouldContinue) {
         if (
-          !slowRes.decision.taskCompleted &&
+          !slowTaskCompleted &&
           slowRes.decision.stuck === true &&
           !realtimeStallExcluded &&
           hasHostStallEvidence &&
@@ -6061,7 +6088,7 @@ export class LiveLoop {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: slowRes.decision.taskCompleted ? "completed" : "paused",
+          status: slowTaskCompleted ? "completed" : "paused",
         };
       }
 
