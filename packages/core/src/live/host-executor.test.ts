@@ -32,6 +32,7 @@ import {
 import { SkydiveControlClient } from "../transport/uds-client.js";
 import {
   buildVoiceTurnSummaryPayload,
+  prepareVoiceTurnResponse,
   SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
 } from "../voice/realtime-provider.js";
 import type { TtsAdapter } from "../voice/tts-adapter.js";
@@ -4467,10 +4468,60 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
           (m.data as { state?: string }).state === "error",
       ),
     ).toBe(true);
-    expect(receivedMessages.some((m) => m.type === "say")).toBe(true);
+    expect(turn.doneSummary).toContain("屏幕录制");
+    expect(turn.doneSummary).toContain("辅助功能");
+    expect(receivedMessages.filter((m) => m.type === "say")).toEqual([
+      { type: "say", data: { text: turn.doneSummary, speak: false } },
+    ]);
+    const response = prepareVoiceTurnResponse(turn);
+    expect(response.requestReply).toBe(true);
+    expect(JSON.parse(response.output)).toMatchObject({
+      ok: false,
+      answer: turn.doneSummary,
+    });
+    expect(response.output).not.toMatch(
+      /permission_denied|screen_recording_denied/,
+    );
 
     await host.stop();
   });
+
+  it.each([
+    ["accessibility_denied", { accessibility: "denied" }, "Accessibility"],
+    ["microphone_denied", { microphone: "denied" }, "Microphone"],
+    [
+      "screen_recording_relaunch_required",
+      { relaunch_required: true },
+      "restart Linger",
+    ],
+  ] as const)(
+    "speaks the permission guidance for %s without exposing the code",
+    async (error, override, guidance) => {
+      const host = new LiveSkydiveHost({
+        transport: createInMemoryCompanionTransportPair().hostTransport,
+        hostPermissionChecker: () => ({
+          screen_recording: "granted",
+          accessibility: "granted",
+          microphone: "granted",
+          ...override,
+        }),
+      });
+      try {
+        await host.start();
+        const turn = await host.runTurn("Open Calculator", {
+          mode: "drive",
+          fromSpeech: true,
+        });
+        expect(turn.error).toBe(error);
+        expect(turn.doneSummary).toContain(guidance);
+        const { output, requestReply } = prepareVoiceTurnResponse(turn);
+        expect(requestReply).toBe(true);
+        expect(output).not.toContain(error);
+      } finally {
+        await host.stop();
+      }
+    },
+  );
 
   it("wires speculative partial instant open_app into loop.recordInstantCommand so standalone final utterance completes in 0 VLM calls", async () => {
     const pair = createInMemoryCompanionTransportPair({
@@ -4620,7 +4671,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await host.stop();
   });
 
-  it("does not emit false command_failed error when a turn recovers from an intermediate command failure and completes", async () => {
+  it("keeps command failures in diagnostics without emitting error labels", async () => {
     const pair = createInMemoryCompanionTransportPair({
       endpoint: "in-memory://host-recovered-command-failure",
     });
@@ -4741,7 +4792,11 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const failedRes = await host.runTurn("再次输入失败且无恢复");
     expect(failedRes.ok).toBe(false);
     expect(failedRes.errorCode).toBe("command_failed");
-    expect(errorLabels.some((e) => e.label === "command_failed")).toBe(true);
+    expect(host.getStatus().error).toBe("command_failed");
+    expect(errorLabels).toHaveLength(0);
+    expect(buildVoiceTurnSummaryPayload(failedRes)).not.toHaveProperty(
+      "blocked_reason",
+    );
 
     await host.stop();
   });

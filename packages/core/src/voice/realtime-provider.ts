@@ -109,8 +109,10 @@ export interface SummarizedVoiceTurnPayload {
   readonly done_summary?: string;
   readonly answer?: string;
   readonly pending_confirm?: SummarizedVoicePendingConfirm;
+  /** @deprecated Only older summaries include runtime diagnostics. See LiveHostTurnResult.error. */
   readonly error?: string;
   readonly denied_reason?: string;
+  /** @deprecated Read the original command verdicts for diagnostic details. */
   readonly blocked_reason?: string;
 }
 
@@ -200,19 +202,28 @@ export function buildVoiceTurnSummaryPayload(
     ...(trimmedDone ? { done_summary: trimmedDone } : {}),
     ...(extractedAnswer ? { answer: extractedAnswer } : {}),
     ...(pendingConfirm ? { pending_confirm: pendingConfirm } : {}),
-    ...(result.error ? { error: result.error } : {}),
     ...(denied
       ? {
           denied_reason:
             unexecutedConfirm?.verdict.reason ?? "user_denied_confirm",
         }
       : {}),
-    ...(blocked ? { blocked_reason: blocked.verdict.reason } : {}),
+  };
+}
+
+/** Acknowledge every tool call, but don't ask the voice model to narrate
+ * a failure when there is no actual reply or confirmation to deliver. */
+export function prepareVoiceTurnResponse(result: TurnRunResult) {
+  const payload = buildVoiceTurnSummaryPayload(result);
+  return {
+    output: JSON.stringify(payload),
+    requestReply:
+      payload.ok || Boolean(payload.answer || payload.pending_confirm),
   };
 }
 
 export function summarizeVoiceTurnResult(result: TurnRunResult): string {
-  return JSON.stringify(buildVoiceTurnSummaryPayload(result));
+  return prepareVoiceTurnResponse(result).output;
 }
 
 export interface RealtimeVoiceProviderCallbacks {
@@ -1320,6 +1331,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       this.#sendToolOutput(
         callId,
         JSON.stringify({ ok: false, error: "invalid_tool_arguments" }),
+        false,
       );
       return;
     }
@@ -1405,6 +1417,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       this.#sendToolOutput(
         callId,
         JSON.stringify({ ok: false, error: "missing_instruction" }),
+        false,
       );
       return;
     }
@@ -1444,15 +1457,18 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     );
     if (this.#closed || queuedResult.stale) return;
     this.#authorizer.revokeAll();
-    const summaryJson = summarizeVoiceTurnResult(queuedResult.value);
+    const { output, requestReply } = prepareVoiceTurnResponse(
+      queuedResult.value,
+    );
     const quote = this.#latestUserTranscript.slice(0, 120);
-    const formatted = quote
-      ? `${summaryJson}\n\nReply briefly in the language of "${quote}" if there is an answer, done_summary, or pending_confirm.`
-      : summaryJson;
-    this.#sendToolOutput(callId, formatted);
+    const formatted =
+      requestReply && quote
+        ? `${output}\n\nReply briefly in the language of "${quote}" if there is an answer, done_summary, or pending_confirm. Never announce internal errors.`
+        : output;
+    this.#sendToolOutput(callId, formatted, requestReply);
   }
 
-  #sendToolOutput(callId: string, output: string): void {
+  #sendToolOutput(callId: string, output: string, requestReply = true): void {
     if (this.#closed || !this.#client?.isOpen) return;
     this.#sendEvent({
       type: "conversation.item.create",
@@ -1462,7 +1478,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
         output,
       },
     });
-    this.#sendEvent({ type: "response.create" });
+    if (requestReply) this.#sendEvent({ type: "response.create" });
   }
 
   #sendEvent(payload: Record<string, unknown>): void {

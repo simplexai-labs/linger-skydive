@@ -28,7 +28,6 @@ import {
   type StopSessionOrigin,
   type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
-import { formatUserFacingErrorLabel } from "./error-display.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
@@ -1630,12 +1629,6 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#logger.warn("skydive.voice.error", { code });
         this.#lastVoiceWarning = code;
         this.#lastError = code;
-        if (this.#server.isClientConnected) {
-          this.#server.sendJson("computer.label.updated", {
-            state: "error",
-            label: this.#formatVoiceErrorLabel(code),
-          });
-        }
         this.#emitStatus();
       },
     });
@@ -2151,8 +2144,11 @@ export class LiveSkydiveHost extends EventEmitter {
     // Persist across turns in both history vault AND user-role background note
     // queue (never Message 0 system prompt, preserving KV-cache prefixEpoch and
     // keeping untrusted background content strictly out of system instructions).
-    this.#loop.history.recordProbe("background_note", formatted, now);
-    this.#loop.enqueueBackgroundContextNote(formatted);
+    // A failed worker's summary can contain a raw exception. Keep the
+    // diagnostic in the host digest and expose only the outcome to the model.
+    const context = note.kind === "failed" ? prefix : formatted;
+    this.#loop.history.recordProbe("background_note", context, now);
+    this.#loop.enqueueBackgroundContextNote(context);
 
     if (
       note.handoffId &&
@@ -2163,7 +2159,11 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     let spoke = false;
-    if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+    if (
+      note.kind !== "failed" &&
+      this.#server.isClientConnected &&
+      !this.#privacyHoldActive
+    ) {
       const allowSpeak = Boolean(
         note.speak &&
         !this.isRunning &&
@@ -5753,13 +5753,14 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
           const turnId = `bg-delegated-${randomUUID()}`;
-          const replyText =
-            res.ok && res.accepted !== false
-              ? "已交由 Linger 后台执行，你可以继续当前操作。"
-              : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
-                ? "后台执行不可用：请先登录并连接 Linger。"
-                : `后台委托失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+          const accepted = res.ok && res.accepted !== false;
+          const replyText = accepted
+            ? "已交由 Linger 后台执行，你可以继续当前操作。"
+            : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
+              ? "请先登录并连接 Linger。"
+              : undefined;
           if (
+            replyText &&
             this.#turnEpoch === turnEpochAtStart &&
             this.#server.isClientConnected &&
             !this.#privacyHoldActive
@@ -5777,10 +5778,10 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           return {
             turnId,
-            ok: Boolean(res.ok && res.accepted !== false),
-            status: res.ok && res.accepted !== false ? "completed" : "failed",
-            doneSummary: replyText,
-            ...(res.ok && res.accepted !== false && res.handoffId
+            ok: accepted,
+            status: accepted ? "completed" : "failed",
+            ...(replyText ? { doneSummary: replyText } : {}),
+            ...(accepted && res.handoffId
               ? {
                   delegated: {
                     handoffId: res.handoffId,
@@ -5824,7 +5825,10 @@ export class LiveSkydiveHost extends EventEmitter {
               ? "accessibility_denied"
               : "microphone_denied";
         this.#lastError = primaryError;
-        this.#notifyPermissionBlocked(permBlock, { showReplyBubble: true });
+        const doneSummary = this.#notifyPermissionBlocked(permBlock, {
+          showReplyBubble: true,
+          language: /[\u4e00-\u9fff]/.test(text) ? "zh" : "en",
+        });
         const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
         this.#logger.warn("skydive.live.permission_blocked", {
           turnId,
@@ -5860,6 +5864,7 @@ export class LiveSkydiveHost extends EventEmitter {
           status: "paused",
           errorCode: "permission_denied",
           error: primaryError,
+          doneSummary,
           records: [],
           parseErrors: [],
           telemetry: {
@@ -6186,14 +6191,16 @@ export class LiveSkydiveHost extends EventEmitter {
               : "Foreground hit a snag; handed off to Linger to continue."
           : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
             ? isZhGoal
-              ? "前台执行受阻，自动转交后台失败：请先登录并连接 Linger。"
-              : "Foreground got stuck and background handoff failed: please sign in and connect Linger."
-            : isZhGoal
-              ? `前台执行受阻，自动转交后台失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`
-              : `Foreground got stuck and background handoff failed: ${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+              ? "请先登录并连接 Linger。"
+              : "Please sign in and connect Linger."
+            : undefined;
 
         if (!supersededByNewerTurn) {
-          if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+          if (
+            replyText &&
+            this.#server.isClientConnected &&
+            !this.#privacyHoldActive
+          ) {
             this.#dispatchSay(
               replyText,
               this.#settings.spokenRepliesEnabled &&
@@ -6268,7 +6275,7 @@ export class LiveSkydiveHost extends EventEmitter {
           turnId,
           ok: accepted,
           status: accepted ? "completed" : "stuck",
-          doneSummary: replyText,
+          ...(replyText ? { doneSummary: replyText } : {}),
           ...(accepted && res.handoffId
             ? {
                 delegated: {
@@ -6376,14 +6383,9 @@ export class LiveSkydiveHost extends EventEmitter {
           : undefined;
 
       if (!ok && error && !cancelledReason && effectiveStatus !== "paused") {
+        // The loop already returned the companion to idle. An error label
+        // would replace the user's last reply with a runtime diagnostic.
         this.#lastError = error;
-        if (this.#server.isClientConnected && !this.#retiring) {
-          const label = formatUserFacingErrorLabel(error);
-          this.#server.sendJson("computer.label.updated", {
-            state: "error",
-            label,
-          });
-        }
       } else if (ok || effectiveStatus === "paused") {
         this.#lastError = undefined;
       }
@@ -8744,28 +8746,35 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #notifyPermissionBlocked(
     info: SkydivePermissionBlockInfo,
-    ui: { readonly showReplyBubble: boolean },
-  ): void {
-    const namesZh: Record<SkydivePermissionName, string> = {
-      screen_recording: "\u5c4f\u5e55\u5f55\u5236 (Screen Recording)",
-      accessibility: "\u8f85\u52a9\u529f\u80fd (Accessibility)",
-      microphone: "\u9ea6\u514b\u98ce (Microphone)",
+    ui: {
+      readonly showReplyBubble: boolean;
+      readonly language?: "zh" | "en";
+    },
+  ): string {
+    const language = ui.language ?? "zh";
+    const zh = language === "zh";
+    const names: Record<SkydivePermissionName, string> = {
+      screen_recording: zh ? "屏幕录制" : "Screen Recording",
+      accessibility: zh ? "辅助功能" : "Accessibility",
+      microphone: zh ? "麦克风" : "Microphone",
     };
-    const missingList = info.missing.map((m) => namesZh[m]).join("\u3001");
+    const missingList = new Intl.ListFormat(language).format(
+      info.missing.map((m) => names[m]),
+    );
     const shortLabel = info.relaunchRequired
-      ? "\u8bf7\u91cd\u542f Linger \u4ee5\u5e94\u7528\u5c4f\u5e55\u5f55\u5236\u6743\u9650"
-      : `\u9700\u8981\u6388\u6743: ${info.missing
-          .map((m) =>
-            m === "screen_recording"
-              ? "\u5c4f\u5e55\u5f55\u5236"
-              : m === "accessibility"
-                ? "\u8f85\u52a9\u529f\u80fd"
-                : "\u9ea6\u514b\u98ce",
-          )
-          .join(" + ")}`;
+      ? zh
+        ? "请重启 Linger 以应用屏幕录制权限"
+        : "Restart Linger to apply Screen Recording changes"
+      : zh
+        ? `请开启${missingList}权限`
+        : `${missingList} ${info.missing.length === 1 ? "permission" : "permissions"}`;
     const bubbleMessage = info.relaunchRequired
-      ? "\u5c4f\u5e55\u5f55\u5236\u6743\u9650\u5df2\u53d8\u66f4\uff0c\u8bf7\u91cd\u65b0\u542f\u52a8 Linger \u540e\u518d\u8bd5\u3002"
-      : `\u672a\u6388\u4e88 ${missingList} \u6743\u9650\uff0c\u5df2\u4e3a\u60a8\u6253\u5f00\u7cfb\u7edf\u8bbe\u7f6e\uff0c\u8bf7\u5f00\u542f Linger \u7684\u5f00\u5173\u540e\u91cd\u8bd5\u3002`;
+      ? zh
+        ? "屏幕录制权限已变更，请重新启动 Linger 后再试。"
+        : "Please restart Linger to apply the Screen Recording changes, then try again."
+      : zh
+        ? `请在系统设置中为 Linger 开启${missingList}权限，然后重试。`
+        : `Please enable ${missingList} for Linger in System Settings, then try again.`;
 
     if (this.#server.isClientConnected) {
       this.#server.sendJson("computer.label.updated", {
@@ -8785,6 +8794,7 @@ export class LiveSkydiveHost extends EventEmitter {
         () => undefined,
       );
     }
+    return bubbleMessage;
   }
 
   #releaseSpeechHold(resolution: "allow" | "discard" = "allow"): void {
@@ -9560,32 +9570,6 @@ export class LiveSkydiveHost extends EventEmitter {
     );
     if (this.#sessionHistory.length > 6) {
       this.#sessionHistory = this.#sessionHistory.slice(-6);
-    }
-  }
-
-  #formatVoiceErrorLabel(code: string): string {
-    switch (code) {
-      case "voice_hold_too_long":
-      case "voice_request_too_long":
-        return "Recording too long";
-      case "xai_missing_api_key":
-      case "openai_missing_api_key":
-      case "gemini_missing_api_key":
-      case "ptt_stt_unconfigured":
-        return "Voice not configured";
-      case "xai_http_401":
-      case "xai_http_403":
-        return "Invalid voice key";
-      case "xai_connect_timeout":
-      case "xai_session_timeout":
-        return "Slow connection";
-      case "xai_connect_failed":
-        return "Connection failed";
-      case "local_voice_sidecar_unavailable":
-      case "local_voice_transcription_failed":
-        return "Voice unavailable";
-      default:
-        return "Voice unavailable";
     }
   }
 

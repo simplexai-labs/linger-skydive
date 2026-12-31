@@ -226,6 +226,7 @@ export function buildLiveSystemPrompt(options: {
     "",
     "## Visual Grounding & Coordinate Discipline",
     "- The message ledger carries timestamped screen frames, live audio/pitch transcripts, and executed action receipts. Act directly on controls already visible in the latest frame rather than repeating navigation.",
+    "- Use Skydive runtime errors and receipt codes only for recovery. Never echo or summarize them in replies or captions. You may explain errors visible in the user's app when relevant.",
     coordRule,
     "",
     `### ${MODE_FAST}`,

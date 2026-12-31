@@ -1,6 +1,6 @@
 import { connect, type Socket } from "node:net";
 import * as jpegJs from "jpeg-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildSanitizedHandoffReceipts,
   classifyStuckFallbackRoute,
@@ -1397,9 +1397,33 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
       expect(res.ok).toBe(false);
       expect(res.status).toBe("stuck");
       expect(res.errorCode).toBe("HOST_OFFLINE_OR_UNAUTHENTICATED");
+      expect(res.doneSummary).toBe("Please sign in and connect Linger.");
       expect(delegatedEvents).toHaveLength(1);
     } finally {
       await offlineHost.stop();
+    }
+
+    // A rejected fallback stays diagnosable without generating a reply.
+    const rejectedHost = await makeHostWithMode({ mode: "drive" });
+    try {
+      rejectedHost.setBackgroundDelegationBridge(async ({ requestId }) => ({
+        requestId,
+        ok: false,
+        error: "worker_rpc_failed",
+      }));
+      const send = vi.spyOn(rejectedHost.transport, "sendJson");
+      const res = await rejectedHost.runTurn("Export the note");
+      expect(res).toMatchObject({
+        ok: false,
+        status: "stuck",
+        error: "worker_rpc_failed",
+      });
+      expect(res.doneSummary).toBeUndefined();
+      expect(rejectedHost.history()[0]?.summary).toBeUndefined();
+      expect(buildVoiceTurnSummaryPayload(res).answer).toBeUndefined();
+      expect(send.mock.calls.some(([type]) => type === "say")).toBe(false);
+    } finally {
+      await rejectedHost.stop();
     }
 
     // 6. Disconnected bridge does not attempt delegation

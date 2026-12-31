@@ -511,6 +511,10 @@ For every ingested frame compute ratio vs previous ingested frame.
 - Overlay verbs → `ink.draw` / `ink.clear` payloads in pixel space; `caption` →
   capsule subtitle; `say` / `answer` / `ask` / `refuse` → reply message + TTS
   through voice session.
+- Keep internal failures in turn results and diagnostics. They must not
+  generate a reply, a spoken error, or an error label that replaces a reply.
+  Preserve any answer already delivered and prompts for user action such as
+  sign-in, permission requests and confirmation.
 - `finally` on task end/cancel/error: send `release all` cleanup (target-free,
   allowed without lease) if any input may be held.
 - Privacy: while `secure_input` is active the executor refuses `type` and

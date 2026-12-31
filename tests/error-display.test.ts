@@ -1,73 +1,133 @@
 import { describe, expect, it } from "vitest";
-import { formatUserFacingErrorLabel } from "../packages/core/src/live/error-display.js";
+import { LiveSkydiveHost } from "../packages/core/src/live/host.js";
+import type { LiveModel } from "../packages/core/src/live/types.js";
+import type { HostToCompanionMessage } from "../packages/core/src/protocol/types.js";
+import { createInMemoryCompanionTransportPair } from "../packages/core/src/transport/companion-transport.js";
+import {
+  buildVoiceTurnSummaryPayload,
+  prepareVoiceTurnResponse,
+} from "../packages/core/src/voice/realtime-provider.js";
 
-describe("formatUserFacingErrorLabel", () => {
-  it("reports uncertainty without exposing the overlay transport code", () => {
-    expect(formatUserFacingErrorLabel("overlay_dispatch_unconfirmed")).toBe(
-      "Overlay delivery unconfirmed",
-    );
+async function startHost(liveModel?: LiveModel) {
+  const pair = createInMemoryCompanionTransportPair();
+  const host = new LiveSkydiveHost({
+    transport: pair.hostTransport,
+    dbPath: ":memory:",
+    enableLocalScreenCaptureFallback: false,
+    settings: { mode: "drive", spokenRepliesEnabled: true },
+    params: { reflectMode: "always" },
+    liveModel,
+  });
+  await host.start();
+  const companion = pair.createCompanionClient();
+  const replies: string[] = [];
+  const labels: string[] = [];
+  companion.on("message", (msg: HostToCompanionMessage) => {
+    if (msg.type === "say") replies.push(msg.data.text);
+    if (msg.type === "computer.label.updated") labels.push(msg.data.state);
+  });
+  companion.connect();
+  companion.sendEnvelope("auth", {
+    token: host.authToken,
+    protocol_version: 1,
+    protocol_minor: 1,
+    app_version: "test",
+    pid: 1234,
+    capabilities: ["protocol.v1.1"],
+  });
+  return { host, replies, labels };
+}
+
+describe("internal errors stay out of Skydive replies", () => {
+  it.each([
+    ["HTTP 503 Internal Server Error", false],
+    ["stale_context", false],
+    ["review failed", true],
+  ] as const)(
+    "keeps %s in diagnostics without replacing a reply",
+    async (error, afterReply) => {
+      const { host, replies, labels } = await startHost({
+        async *streamFast() {
+          if (!afterReply) throw new Error(error);
+          yield 'say "The title is Budget."\ndone "Saved."\n';
+        },
+        async completeSlow() {
+          throw new Error(error);
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      });
+      try {
+        const result = await host.runTurn("Check the document.", {
+          maxTurns: 1,
+        });
+        expect(result).toMatchObject({ ok: false, status: "failed", error });
+        expect(host.getStatus().error).toBe(error);
+        expect(result.doneSummary).toBeUndefined();
+        expect(labels).not.toContain("error");
+        expect(labels.at(-1)).toBe("idle");
+        const expected = afterReply ? ["The title is Budget."] : [];
+        expect(replies).toEqual(expected);
+        expect(host.history()[0]?.replies).toEqual(expected);
+        const voice = buildVoiceTurnSummaryPayload(result);
+        expect(voice.answer).toBe(expected[0]);
+        expect(voice).not.toHaveProperty("error");
+        expect(prepareVoiceTurnResponse(result).requestReply).toBe(afterReply);
+      } finally {
+        await host.stop();
+      }
+    },
+  );
+
+  it("keeps voice failures in status without showing an error pill", async () => {
+    const { host, replies, labels } = await startHost();
+    try {
+      await host.reconfigureVoice({
+        voiceMode: "xai-live",
+        configError: "xai_connect_failed",
+      });
+      expect(host.getStatus().error).toBe("xai_connect_failed");
+      expect(labels).not.toContain("error");
+      expect(replies).toEqual([]);
+    } finally {
+      await host.stop();
+    }
   });
 
-  it("maps raw provider baseUrl and missing model errors to a concise phrase", () => {
-    expect(
-      formatUserFacingErrorLabel(
-        'No baseUrl configured for live HTTP provider "openai-compatible"',
-      ),
-    ).toBe("No model configured");
-    expect(
-      formatUserFacingErrorLabel(
-        'No baseUrl configured for live Anthropic provider "anthropic"',
-      ),
-    ).toBe("No model configured");
-    expect(formatUserFacingErrorLabel("MODEL_NOT_CONFIGURED")).toBe(
-      "No model configured",
-    );
-  });
-
-  it("maps network, timeout, auth, rate limit, server, permission, and voice errors accurately", () => {
-    expect(formatUserFacingErrorLabel("Request timed out after 40100ms")).toBe(
-      "Slow connection",
-    );
-    expect(
-      formatUserFacingErrorLabel("TypeError: fetch failed ECONNREFUSED"),
-    ).toBe("Connection failed");
-    expect(
-      formatUserFacingErrorLabel("HTTP 401 Unauthorized: invalid_api_key"),
-    ).toBe("Invalid API key");
-    expect(formatUserFacingErrorLabel("HTTP 429 Too Many Requests")).toBe(
-      "Rate limit reached",
-    );
-    expect(formatUserFacingErrorLabel("HTTP 503 Service Unavailable")).toBe(
-      "Model unavailable",
-    );
-    expect(formatUserFacingErrorLabel("Microphone permission denied")).toBe(
-      "Permissions needed",
-    );
-    expect(formatUserFacingErrorLabel("Voice not configured")).toBe(
-      "Voice not configured",
-    );
-    expect(formatUserFacingErrorLabel("Invalid voice key")).toBe(
-      "Invalid voice key",
-    );
-    expect(formatUserFacingErrorLabel("voice_request_too_long")).toBe(
-      "Recording too long",
-    );
-  });
-
-  it("preserves concise brand/plain phrases and compacts noisy raw errors", () => {
-    expect(formatUserFacingErrorLabel("Slow connection")).toBe(
-      "Slow connection",
-    );
-    expect(formatUserFacingErrorLabel("OpenAI unreachable")).toBe(
-      "OpenAI unreachable",
-    );
-    expect(formatUserFacingErrorLabel("需要授权: 屏幕录制")).toBe(
-      "需要授权: 屏幕录制",
-    );
-    expect(
-      formatUserFacingErrorLabel(
-        'Unexpected JSON token at position 42: {"error":{"type":"internal"}}',
-      ),
-    ).toBe("Action failed");
+  it("keeps rejected handoffs and failed background notes silent", async () => {
+    const { host, replies, labels } = await startHost();
+    try {
+      host.setBackgroundDelegationBridge(async ({ requestId }) => ({
+        requestId,
+        ok: false,
+        rejectionCode: "HOST_DISCONNECTED",
+        error: "internal bridge error",
+      }));
+      const result = await host.runTurn(
+        "后台帮我去网页整理资料 https://example.com/docs",
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        error: "internal bridge error",
+        errorCode: "HOST_DISCONNECTED",
+      });
+      expect(result.doneSummary).toBeUndefined();
+      expect(buildVoiceTurnSummaryPayload(result).answer).toBeUndefined();
+      const note = host.injectBackgroundNote({
+        kind: "failed",
+        summary: "worker_error",
+        speak: true,
+      });
+      expect(note.spoke).toBe(false);
+      expect(host.getBackgroundDigests().at(-1)).toContain("worker_error");
+      expect(replies).toEqual([]);
+      expect(labels).not.toContain("error");
+      host.injectBackgroundNote({ kind: "completed", summary: "整理完毕" });
+      expect(replies).toEqual(["整理完毕"]);
+    } finally {
+      await host.stop();
+    }
   });
 });

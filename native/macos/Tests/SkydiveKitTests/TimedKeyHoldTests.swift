@@ -82,9 +82,8 @@ final class TimedKeyHoldTests: XCTestCase {
     }
 
     func testEmergencyReleaseRaceDoesNotSendSecondKeyUp() {
-        let lock = NSLock()
         let released = DispatchSemaphore(value: 0)
-        var observedUps = 0
+        var awaitingRelease = false
         let tracker = ModifierTracker(releasePermission: { true }) { _, _ in }
         let executor = executor(tracker: tracker)
         let generation = executor.currentCancellationGeneration()
@@ -93,25 +92,33 @@ final class TimedKeyHoldTests: XCTestCase {
             key: "a", code: CGKeyCode(kVK_ANSI_A), flags: [], targetPID: nil,
             generation: generation, holdEpoch: executor.currentHoldEpoch(),
             interruption: executor.currentInterruptionRevision(), durationMs: 40,
-            owner: owner, requireFrontmost: false, canDeliver: { true },
-            post: { _, _, _, _ in
-                if tracker.snapshotAIHeldKeys().contains("a") {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(5)) {
-                        _ = tracker.releaseAIHeldOnly(postEvents: false) { kind, _ in
-                            if kind == "keyUp:key:a" {
-                                lock.lock(); observedUps += 1; lock.unlock()
-                                released.signal()
-                            }
-                        }
-                    }
+            owner: owner, requireFrontmost: false,
+            canDeliver: {
+                // Key-down posts under the tracker lock. Wait at the next binding
+                // check so the emergency release can acquire it before timed key-up.
+                if awaitingRelease {
+                    awaitingRelease = false
+                    XCTAssertEqual(released.wait(timeout: .now() + .seconds(2)), .success)
+                }
+                return true
+            },
+            post: { _, down, _, _ in
+                guard down else {
+                    XCTFail("Timed key-up duplicated the emergency release")
+                    return false
+                }
+                awaitingRelease = true
+                DispatchQueue.global().async {
+                    var events: [String] = []
+                    tracker.releaseAIHeldOnly(postEvents: false) { kind, _ in events.append(kind) }
+                    XCTAssertEqual(events, ["keyUp:key:a"])
+                    released.signal()
                 }
                 return true
             }
         )
         XCTAssertFalse(result.ok)
         XCTAssertEqual(result.code, .effectUnknown)
-        XCTAssertEqual(released.wait(timeout: .now() + .seconds(1)), .success)
-        lock.lock(); let count = observedUps; lock.unlock()
-        XCTAssertEqual(count, 1)
+        XCTAssertTrue(tracker.snapshotAIHeldKeys().isEmpty)
     }
 }

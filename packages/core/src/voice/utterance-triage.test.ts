@@ -404,7 +404,13 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     //    via `preempted:live_speech_interrupt` and superseded by the new voice turn!
     comp2.sendEnvelope("voice.speech_onset", { seq: 1 });
     callResolvers.get(1)?.();
-    await new Promise((r) => setTimeout(r, 15));
+    // A stale frame can trigger a preflight capture before the click reaches
+    // the speech gate. Interrupt only once the click is actually queued.
+    await vi.waitFor(() => {
+      expect(host2.getFullDuplexRuntimeSnapshot().speechGateQueuedCount).toBe(
+        1,
+      );
+    });
     comp2.sendEnvelope("input.text", {
       text: "点右边那个",
       source: "voice",
