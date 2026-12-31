@@ -710,10 +710,13 @@ struct ClickObservation {
         self.rows = rows
     }
 
+    private static let recentCapacity = 48
+
     mutating func publish(seq: UInt64, rect: CGRect, grid: [UInt8], labelArea: CGRect? = nil,
                           labelKey: LabelFingerprint? = nil) {
-        // Allow a few frames for the round trip through the control socket.
-        if recent.count == 4 { recent.removeFirst() }
+        // Retain enough recent luma grids so planning frames survive socket round-trips,
+        // capture bursts, and queued voice turns without losing F0.
+        if recent.count >= Self.recentCapacity { recent.removeFirst() }
         recent.append(Sample(seq: seq, rect: rect, grid: grid, labelArea: labelArea, labelKey: labelKey))
         if replaced == nil, labelArea == nil {
             replaced = replacedSurface(rect: rect, grid: grid)
@@ -721,11 +724,17 @@ struct ClickObservation {
     }
 
     mutating func retain(_ seq: UInt64?, surface: CGRect? = nil) {
+        let samePinnedSurface = seq != nil && planned?.seq == seq && self.surface == surface
+        let keptReplaced = samePinnedSurface && replaced == seq ? replaced : nil
         requested = seq
         self.surface = surface
-        planned = recent.last { $0.seq == seq }
-        replaced = nil
-        if let latest = recent.last, latest.seq != seq {
+        if let seq, let existing = planned, existing.seq == seq {
+            // Preserve an already-pinned sample even if later bursts evicted it from `recent`.
+        } else {
+            planned = seq.flatMap { target in recent.last { $0.seq == target } }
+        }
+        replaced = keptReplaced
+        if replaced == nil, let latest = recent.last, latest.seq != seq {
             replaced = replacedSurface(rect: latest.rect, grid: latest.grid)
         }
     }
