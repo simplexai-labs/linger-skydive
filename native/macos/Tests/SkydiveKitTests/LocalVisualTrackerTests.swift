@@ -239,8 +239,131 @@ final class LocalVisualTrackerTests: XCTestCase {
         let twinSample = twinTracker.update(with: fTwin)
         XCTAssertGreaterThan(twinSample.confidence, 0.98)
         XCTAssertGreaterThan(twinSample.secondPeakConfidence, 0.95)
+        XCTAssertEqual(twinSample.state, .uncertain)
         let flatSample = twinTracker.update(with: flat255)
         XCTAssertEqual(flatSample.state, .lost)
         XCTAssertEqual(flatSample.confidence, 0.0)
+    }
+
+    func testNativeGuardianCoversVisualPrimitiveKeys() {
+        func makeVisualCmd(_ verb: String, key: String) -> ComputerCommand {
+            ComputerCommand(
+                line: "\(verb) \(key)",
+                verb: verb,
+                args: [],
+                visualPrimitive: VisualPrimitiveSpec(
+                    operation: verb,
+                    condition: "cross_x",
+                    anchor: VisualPrimitiveAnchor(x: 100, y: 100),
+                    threshold: 200,
+                    direction: "increasing",
+                    referenceFrameSeq: 1,
+                    timeoutMs: 1000,
+                    key: key
+                )
+            )
+        }
+
+        // Activation keys must be detected so blocksUnapprovedInput applies on focused buttons.
+        XCTAssertNotNil(NativeGuardian.activationKey(makeVisualCmd("trigger_once", key: "return")))
+        XCTAssertNotNil(NativeGuardian.activationKey(makeVisualCmd("trigger_once", key: "space")))
+        XCTAssertNotNil(NativeGuardian.activationKey(makeVisualCmd("hold_until", key: "enter")))
+        XCTAssertNil(NativeGuardian.activationKey(makeVisualCmd("hold_until", key: "right")))
+
+        // Destructive delete keys must trigger delete/approval gates and never get plain-delete exemption.
+        let triggerDel = makeVisualCmd("trigger_once", key: "delete")
+        let holdBackspace = makeVisualCmd("hold_until", key: "backspace")
+        XCTAssertTrue(NativeGuardian.isDeleteKey(triggerDel))
+        XCTAssertTrue(NativeGuardian.isDeleteKey(holdBackspace))
+        XCTAssertFalse(NativeGuardian.isPlainDelete(triggerDel, held: []))
+        XCTAssertTrue(NativeGuardian.requiresApproval(triggerDel, bundle: "com.apple.mail", held: []))
+        XCTAssertTrue(NativeGuardian.requiresApproval(triggerDel, bundle: "com.apple.finder", held: []))
+        XCTAssertTrue(NativeGuardian.requiresApproval(makeVisualCmd("trigger_once", key: "return"), bundle: nil, held: ["cmd"]))
+
+        // Mail editor protection applies to single-character visual primitive keys too.
+        XCTAssertTrue(NativeGuardian.requiresMailEditor(makeVisualCmd("trigger_once", key: "a"), held: []))
+        XCTAssertFalse(NativeGuardian.requiresMailEditor(makeVisualCmd("hold_until", key: "right"), held: []))
+    }
+
+    func testVisualPrimitiveRunnerUsesInterruptibleKeyPressAndRespectsSupportGate() {
+        let buffer = LocalVisualRingBuffer()
+        let f0 = makeFrame(localSeq: 1, publishedSeq: 70, monoMs: 7000, spriteX: 80, spriteY: 90)
+        _ = buffer.append(
+            gray: f0.gray,
+            width: f0.width,
+            height: f0.height,
+            displayID: f0.displayID,
+            displayRect: f0.displayRect,
+            scale: f0.scale,
+            frameGen: f0.frameGen,
+            captureMonotonicMs: f0.captureMonotonicMs,
+            publishedSeq: f0.publishedSeq
+        )
+        let cmd = ComputerCommand(
+            line: "trigger_once space",
+            verb: "trigger_once",
+            args: [],
+            visualPrimitive: VisualPrimitiveSpec(
+                operation: "trigger_once",
+                condition: "cross_x",
+                anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+                threshold: 300, // already satisfied at F_now=320
+                direction: "increasing",
+                referenceFrameSeq: 70,
+                timeoutMs: 1000,
+                key: "space"
+            )
+        )
+
+        var events: [String] = []
+        let unsupportedHooks = VisualPrimitiveHooks(
+            isSupported: { false },
+            isAXTrusted: { true },
+            resolveKeyStroke: { _ in ResolvedKeyStroke(code: 49, flags: []) },
+            waitForClickQuiet: { true },
+            waitForKeyboardQuiet: { true },
+            isCancelled: { false },
+            isFrontmostBound: { true },
+            isFrontmostProtected: { false },
+            canDeliverKeyboard: { true },
+            mayDeliverClick: { _ in true },
+            stillBound: { _ in true },
+            setLocalControlBoost: { events.append($0 ? "boost:on" : "boost:off") },
+            visualBuffer: buffer,
+            pressKeyDown: { key, _ in events.append("down:\(key)"); return true },
+            releaseKeyUp: { key, _ in events.append("up:\(key)"); return true },
+            sleepInterruptible: { _ in events.append("sleep"); return true },
+            performClick: { _ in CommandExecutionOutcome(ok: true) },
+            makeTracker: { TemplateLocalTargetTracker() }
+        )
+        let denied = VisualPrimitiveRunner.run(verb: "trigger_once", cmd: cmd, mode: .drive, hooks: unsupportedHooks)
+        XCTAssertFalse(denied.ok)
+        XCTAssertEqual(denied.error, "unsupported_visual_primitive")
+        XCTAssertEqual(events, [])
+
+        let supportedHooks = VisualPrimitiveHooks(
+            isSupported: { true },
+            isAXTrusted: { true },
+            resolveKeyStroke: { _ in ResolvedKeyStroke(code: 49, flags: []) },
+            waitForClickQuiet: { true },
+            waitForKeyboardQuiet: { true },
+            isCancelled: { false },
+            isFrontmostBound: { true },
+            isFrontmostProtected: { false },
+            canDeliverKeyboard: { true },
+            mayDeliverClick: { _ in true },
+            stillBound: { _ in true },
+            setLocalControlBoost: { events.append($0 ? "boost:on" : "boost:off") },
+            visualBuffer: buffer,
+            pressKeyDown: { key, _ in events.append("down:\(key)"); return true },
+            releaseKeyUp: { key, _ in events.append("up:\(key)"); return true },
+            sleepInterruptible: { _ in events.append("sleep"); return true },
+            performClick: { _ in CommandExecutionOutcome(ok: true) },
+            makeTracker: { TemplateLocalTargetTracker() }
+        )
+        let ok = VisualPrimitiveRunner.run(verb: "trigger_once", cmd: cmd, mode: .drive, hooks: supportedHooks)
+        XCTAssertTrue(ok.ok)
+        XCTAssertEqual(ok.visualOutcome?.status, "triggered")
+        XCTAssertEqual(events, ["boost:on", "down:space", "sleep", "up:space", "boost:off"])
     }
 }

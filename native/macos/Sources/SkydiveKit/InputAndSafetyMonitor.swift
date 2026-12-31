@@ -1915,6 +1915,7 @@ public final class CommandExecutor: @unchecked Sendable {
     private let backgroundSecureFieldChecker: @Sendable (pid_t) -> Bool
     private let localVisualBuffer: LocalVisualRingBuffer?
     private let setLocalControlBoost: (@Sendable (Bool) -> Void)?
+    var isVisualPrimitiveSupported: @Sendable () -> Bool = { true }
     var axTrustedOverride: (@Sendable () -> Bool)?
     var foregroundWindowsOverride: (@Sendable (CGPoint, CGPoint?) -> [SharedPointer.Window])?
     var pointerBoundaryOverride: (@Sendable (CGPoint, Bool, UInt32?) -> CGPoint?)?
@@ -3036,7 +3037,9 @@ public final class CommandExecutor: @unchecked Sendable {
         let held = modifierTracker.activeModifiers(targetPID: targetPID)
         let keyboardActivation = held.isEmpty && NativeGuardian.activationKey(cmd) != nil
         let activatesControl = ["click", "double", "select"].contains(verb) ||
-            (verb == "press" && cmd.element != nil) || keyboardActivation
+            (verb == "press" && cmd.element != nil) ||
+            (verb == "trigger_once" && cmd.visualPrimitive?.clickPoint != nil) ||
+            keyboardActivation
         let bundle: String?
         if mode == .background {
             bundle = inputPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
@@ -4702,456 +4705,100 @@ public final class CommandExecutor: @unchecked Sendable {
         mayDeliver: (CGPoint?) -> Bool,
         permitLive: () -> Bool
     ) -> CommandExecutionOutcome {
-        if mode == .dryRun {
-            return CommandExecutionOutcome(
-                ok: true,
-                observed: ["via": "dry-run", "primitive": verb],
-                visualOutcome: VisualPrimitiveOutcome(
-                    status: verb == "hold_until" ? "released" : "triggered",
-                    trackerState: "tracking",
-                    framesProcessed: 0,
-                    backtrackMs: 0,
-                    leadCompensationMs: 0
-                )
-            )
-        }
-        guard mode == .drive else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "visual_primitive_requires_drive",
-                status: .skipped,
-                code: .executionFailed,
-                visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-            )
-        }
-        guard let spec = cmd.visualPrimitive,
-              spec.operation == verb,
-              spec.timeoutMs.isFinite,
-              spec.timeoutMs >= 50,
-              spec.timeoutMs <= 15_000 else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "invalid_visual_primitive",
-                status: .skipped,
-                code: .executionFailed,
-                visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-            )
-        }
-        guard let visualBuffer = localVisualBuffer else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "unsupported_visual_primitive",
-                status: .skipped,
-                code: .executionFailed,
-                visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-            )
-        }
-        guard isAXTrusted() else {
-            return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-        }
-
-        // Validate action key or click point before enabling high-FPS capture or touching OS input.
-        var resolvedKeyStroke: (name: String, stroke: ResolvedKeyStroke)?
-        var triggerClickPoint: CGPoint?
-        if verb == "hold_until" {
-            guard let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawKey.isEmpty,
-                  let stroke = timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased()) else {
-                return CommandExecutionOutcome(
-                    ok: false,
-                    error: "unsupported_hold_key",
-                    status: .skipped,
-                    code: .executionFailed,
-                    visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-                )
-            }
-            resolvedKeyStroke = (rawKey.lowercased(), stroke)
-        } else if let cp = spec.clickPoint, cp.count == 2, cp[0].isFinite, cp[1].isFinite {
-            triggerClickPoint = CGPoint(x: cp[0], y: cp[1])
-        } else if let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawKey.isEmpty,
-                  let stroke = timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased()) {
-            resolvedKeyStroke = (rawKey.lowercased(), stroke)
-        } else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "invalid_visual_primitive_action",
-                status: .skipped,
-                code: .executionFailed,
-                visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-            )
-        }
-
-        if let clickPt = triggerClickPoint {
-            guard waitForChannelQuiet(.click, generation: generation) else {
-                return CommandExecutionOutcome(
-                    ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
-                    visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
-                )
-            }
-            guard mayDeliver(clickPt) else {
-                return staleInput()
-            }
-        } else {
-            guard waitForChannelQuiet(.keyboard, generation: generation) else {
-                return CommandExecutionOutcome(
-                    ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
-                    visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
-                )
-            }
-            guard canDeliver() else { return staleInput() }
-        }
-
         let frontPID = frontmostPIDProvider()
-        if let inputPID, frontPID != inputPID {
-            return staleInput()
-        }
-        if let frontPID, isPIDProtected(frontPID) {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "protected_app",
-                nackReason: "protected_app",
-                status: .skipped,
-                code: .protectedApp,
-                visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
-            )
-        }
         let holdEpoch = currentHoldEpoch()
         let interruption = currentInterruptionRevision()
         let holdOwner = ModifierTracker.HoldOwner(mode: mode, bundle: targetBundleId, batch: batchSeq)
         let expectedFrameGen = snapshot.frameGen
 
-        func stillBound() -> Bool {
-            guard !isCancelled(generation),
-                  currentHoldEpoch() == holdEpoch,
-                  currentInterruptionRevision() == interruption,
-                  !isHeldForVoice(),
-                  privacyPolicy.evaluate(
-                      frontmostBundleID: frontmostBundleIDProvider(),
-                      secureInputChecker: secureInputChecker
-                  ) == .allowed,
-                  frameFence.currentSnapshot().frameGen == expectedFrameGen else {
-                return false
-            }
-            if let frontPID {
-                guard frontmostPIDProvider() == frontPID, !isPIDProtected(frontPID) else { return false }
-            }
-            if let clickPt = triggerClickPoint {
-                return mayDeliver(clickPt)
-            }
-            return canDeliver()
-        }
-
-        // Enable temporary 20 FPS native local visual tracking strictly for the primitive's lifetime.
-        setLocalControlBoost?(true)
-        defer { setLocalControlBoost?(false) }
-
-        let backtrackFrames = visualBuffer.framesForBacktrack(fromPublishedSeq: spec.referenceFrameSeq)
-        guard !backtrackFrames.isEmpty else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "visual_reference_missing",
-                status: .skipped,
-                code: .staleContext,
-                visualOutcome: VisualPrimitiveOutcome(
-                    status: "lost",
-                    trackerState: "lost",
-                    framesProcessed: 0
-                )
-            )
-        }
-
-        let tracker = TemplateLocalTargetTracker()
-        let bt = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: backtrackFrames, tracker: tracker)
-        var totalVisionMs = bt.backtrackMs
-        var framesProcessed = bt.framesProcessed
-
-        func makeOutcome(
-            ok: Bool,
-            error: String? = nil,
-            status: CommandResultStatus = .succeeded,
-            code: CommandResultCode = .ok,
-            outcomeStatus: String,
-            sample: VisualTrackSample?,
-            leadMs: Double = 0
-        ) -> CommandExecutionOutcome {
-            let finalPt = sample.map { [Double($0.globalPoint.x), Double($0.globalPoint.y)] }
-            return CommandExecutionOutcome(
-                ok: ok,
-                error: error,
-                observed: [
-                    "via": "visual_primitive_v1",
-                    "operation": verb,
-                    "visual_status": outcomeStatus,
-                ],
-                status: status,
-                code: code,
-                observedMonotonicMs: sample?.monotonicMs,
-                localVisionProcessMs: totalVisionMs,
-                visualOutcome: VisualPrimitiveOutcome(
-                    status: outcomeStatus,
-                    trackerState: sample?.state.rawValue ?? tracker.state.rawValue,
-                    framesProcessed: framesProcessed,
-                    backtrackMs: bt.backtrackMs,
-                    leadCompensationMs: leadMs,
-                    finalPoint: finalPt
-                )
-            )
-        }
-
-        switch bt.status {
-        case .initFailed, .lost:
-            return makeOutcome(
-                ok: false,
-                error: "visual_target_lost",
-                status: .skipped,
-                code: .staleContext,
-                outcomeStatus: "lost",
-                sample: bt.latestSample
-            )
-        case .uncertain:
-            return makeOutcome(
-                ok: false,
-                error: "visual_target_uncertain",
-                status: .skipped,
-                code: .staleContext,
-                outcomeStatus: "uncertain",
-                sample: bt.latestSample
-            )
-        case .missedHistorical:
-            // Never retroactively fire or hold on an event that already passed before F_now.
-            return makeOutcome(
-                ok: false,
-                error: "visual_missed_historical",
-                status: .skipped,
-                code: .staleContext,
-                outcomeStatus: "missed_historical",
-                sample: bt.latestSample
-            )
-        case .ready:
-            break
-        }
-
-        guard var lastSample = bt.latestSample else {
-            return makeOutcome(
-                ok: false,
-                error: "visual_target_lost",
-                status: .skipped,
-                code: .staleContext,
-                outcomeStatus: "lost",
-                sample: nil
-            )
-        }
-
-        // Helper to fire trigger_once action cleanly.
-        func fireTriggerOnce(at sample: VisualTrackSample, leadMs: Double) -> CommandExecutionOutcome {
-            guard stillBound() else {
-                return makeOutcome(
-                    ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
-                    outcomeStatus: "cancelled",
-                    sample: sample
-                )
-            }
-            if let clickPt = triggerClickPoint {
-                let clickRes = performCoordinateClick(
-                    at: clickPt,
-                    button: "left",
-                    clickCount: 1,
-                    mode: mode,
-                    targetBundleId: targetBundleId,
-                    preferredPID: frontPID,
-                    inputPID: inputPID,
-                    generation: generation,
-                    authorize: mayDeliver,
-                    permitLive: permitLive,
-                    validate: stillBound
-                )
-                return CommandExecutionOutcome(
-                    ok: clickRes.ok,
-                    error: clickRes.error,
-                    nackReason: clickRes.nackReason,
-                    observed: clickRes.observed,
-                    status: clickRes.status,
-                    code: clickRes.code,
-                    observedMonotonicMs: sample.monotonicMs,
-                    localVisionProcessMs: totalVisionMs,
-                    visualOutcome: VisualPrimitiveOutcome(
-                        status: clickRes.ok ? "triggered" : "cancelled",
-                        trackerState: sample.state.rawValue,
-                        framesProcessed: framesProcessed,
-                        backtrackMs: bt.backtrackMs,
-                        leadCompensationMs: leadMs,
-                        finalPoint: [Double(sample.globalPoint.x), Double(sample.globalPoint.y)]
-                    )
-                )
-            }
-            if let keySpec = resolvedKeyStroke {
-                let flags = modifierTracker.activeModifierFlags(targetPID: nil).union(keySpec.stroke.flags)
-                guard postKey(code: keySpec.stroke.code, keyDown: true, flags: flags, targetPID: nil) else {
-                    return makeOutcome(
-                        ok: false,
-                        error: "effect_unknown",
-                        status: .error,
-                        code: .effectUnknown,
-                        outcomeStatus: "cancelled",
-                        sample: sample
-                    )
-                }
-                Thread.sleep(forTimeInterval: 0.018)
-                _ = postKey(code: keySpec.stroke.code, keyDown: false, flags: flags, targetPID: nil)
-                return makeOutcome(
-                    ok: true,
-                    outcomeStatus: "triggered",
-                    sample: sample,
-                    leadMs: leadMs
-                )
-            }
-            return makeOutcome(
-                ok: false,
-                error: "invalid_visual_primitive_action",
-                status: .error,
-                code: .executionFailed,
-                outcomeStatus: "unsupported",
-                sample: sample
-            )
-        }
-
-        // Handle immediate condition satisfaction right at F_now.
-        if bt.conditionMetAtNow {
-            if verb == "hold_until" {
-                return makeOutcome(
-                    ok: true,
-                    outcomeStatus: "released",
-                    sample: lastSample,
-                    leadMs: bt.leadCompensationMs
-                )
-            }
-            return fireTriggerOnce(at: lastSample, leadMs: bt.leadCompensationMs)
-        }
-
-        // Press key for `hold_until` before entering live tracking loop, with guaranteed paired key-up.
-        var keyFlags: CGEventFlags = []
-        if verb == "hold_until", let keySpec = resolvedKeyStroke {
-            keyFlags = modifierTracker.activeModifierFlags(targetPID: nil).union(keySpec.stroke.flags)
-            guard stillBound(),
-                  beginKeyPress(.key(keySpec.name), code: keySpec.stroke.code, flags: keyFlags,
-                                targetPID: frontPID, generation: generation, owner: holdOwner,
-                                permitLive: permitLive, send: postKey) else {
-                return makeOutcome(
-                    ok: false,
-                    error: isCancelled(generation) ? "cancelled" : "stale_context",
-                    status: .skipped,
-                    code: isCancelled(generation) ? .cancelled : .staleContext,
-                    outcomeStatus: "cancelled",
-                    sample: lastSample
-                )
-            }
-        }
-
-        func releaseHeldKeyIfNeeded() -> Bool {
-            guard verb == "hold_until", let keySpec = resolvedKeyStroke else { return true }
-            guard let press = modifierTracker.takePress(.key(keySpec.name), code: keySpec.stroke.code,
-                                                        preferredPID: frontPID, exactPID: true) else {
-                return false
-            }
-            return press.code.map { postKey(code: $0, keyDown: false, flags: keyFlags, targetPID: press.targetPID) } ?? false
-        }
-
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(spec.timeoutMs) * 1_000_000
-        var lastLocalSeq = lastSample.localSeq
-        var prevSample: VisualTrackSample? = lastSample
-
-        while DispatchTime.now().uptimeNanoseconds < deadlineNs {
-            if !stillBound() {
-                _ = releaseHeldKeyIfNeeded()
-                return makeOutcome(
-                    ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
-                    outcomeStatus: "cancelled",
-                    sample: lastSample
-                )
-            }
-
-            if let latestFrame = visualBuffer.latest(), latestFrame.localSeq > lastLocalSeq {
-                let t0 = SkydiveProtocolConstants.monotonicNowMs()
-                let nextSample = tracker.update(with: latestFrame)
-                totalVisionMs += max(0, SkydiveProtocolConstants.monotonicNowMs() - t0)
-                framesProcessed += 1
-                lastLocalSeq = latestFrame.localSeq
-                let previousForEval = prevSample
-                prevSample = nextSample
-                lastSample = nextSample
-
-                if nextSample.state == .lost {
-                    _ = releaseHeldKeyIfNeeded()
-                    return makeOutcome(
-                        ok: false,
-                        error: "visual_target_lost",
-                        status: .error,
-                        code: .staleContext,
-                        outcomeStatus: "lost",
-                        sample: nextSample
-                    )
-                }
-
-                let eval = VisualPrimitiveEvaluator.evaluateCondition(
-                    spec: spec,
-                    current: nextSample,
-                    previous: previousForEval,
-                    allowLeadCompensation: true
-                )
-                if eval.satisfied {
-                    if verb == "hold_until" {
-                        let released = releaseHeldKeyIfNeeded()
-                        guard released else {
-                            return makeOutcome(
-                                ok: false,
-                                error: "effect_unknown",
-                                status: .error,
-                                code: .effectUnknown,
-                                outcomeStatus: "cancelled",
-                                sample: nextSample,
-                                leadMs: eval.leadAppliedMs
-                            )
+        return withoutActuallyEscaping(canDeliver) { canDeliverEsc in
+            withoutActuallyEscaping(mayDeliver) { mayDeliverEsc in
+                withoutActuallyEscaping(permitLive) { permitLiveEsc in
+                    func stillBound(clickPoint: CGPoint?) -> Bool {
+                        guard !isCancelled(generation),
+                              currentHoldEpoch() == holdEpoch,
+                              currentInterruptionRevision() == interruption,
+                              !isHeldForVoice(),
+                              privacyPolicy.evaluate(
+                                  frontmostBundleID: frontmostBundleIDProvider(),
+                                  secureInputChecker: secureInputChecker
+                              ) == .allowed,
+                              frameFence.currentSnapshot().frameGen == expectedFrameGen else {
+                            return false
                         }
-                        return makeOutcome(
-                            ok: true,
-                            outcomeStatus: "released",
-                            sample: nextSample,
-                            leadMs: eval.leadAppliedMs
-                        )
+                        if let frontPID {
+                            guard frontmostPIDProvider() == frontPID, !isPIDProtected(frontPID) else { return false }
+                        }
+                        if let clickPt = clickPoint {
+                            return mayDeliverEsc(clickPt)
+                        }
+                        return canDeliverEsc()
                     }
-                    return fireTriggerOnce(at: nextSample, leadMs: eval.leadAppliedMs)
+
+                    let hooks = VisualPrimitiveHooks(
+                        isSupported: isVisualPrimitiveSupported,
+                        isAXTrusted: isAXTrusted,
+                        resolveKeyStroke: { [self] rawKey in
+                            timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased())
+                        },
+                        waitForClickQuiet: { [self] in waitForChannelQuiet(.click, generation: generation) },
+                        waitForKeyboardQuiet: { [self] in waitForChannelQuiet(.keyboard, generation: generation) },
+                        isCancelled: { [self] in isCancelled(generation) },
+                        isFrontmostBound: { inputPID == nil || frontPID == inputPID },
+                        isFrontmostProtected: { [self] in frontPID.map(isPIDProtected) == true },
+                        canDeliverKeyboard: canDeliverEsc,
+                        mayDeliverClick: { mayDeliverEsc($0) },
+                        stillBound: stillBound,
+                        setLocalControlBoost: { [self] active in setLocalControlBoost?(active) },
+                        visualBuffer: localVisualBuffer,
+                        pressKeyDown: { [self] keyName, stroke in
+                            let flags = modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
+                            return beginKeyPress(
+                                .key(keyName),
+                                code: stroke.code,
+                                flags: flags,
+                                targetPID: nil,
+                                generation: generation,
+                                owner: holdOwner,
+                                permitLive: permitLiveEsc,
+                                send: postKey
+                            )
+                        },
+                        releaseKeyUp: { [self] keyName, stroke in
+                            guard let press = modifierTracker.takePress(
+                                .key(keyName),
+                                code: stroke.code,
+                                preferredPID: nil,
+                                exactPID: true
+                            ) else {
+                                return false
+                            }
+                            let flags = modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
+                            return press.code.map { postKey(code: $0, keyDown: false, flags: flags, targetPID: press.targetPID) } ?? false
+                        },
+                        sleepInterruptible: { [self] duration in sleepInterruptible(duration, generation: generation) },
+                        performClick: { [self] clickPt in
+                            performCoordinateClick(
+                                at: clickPt,
+                                button: "left",
+                                clickCount: 1,
+                                mode: mode,
+                                targetBundleId: targetBundleId,
+                                preferredPID: frontPID,
+                                inputPID: inputPID,
+                                generation: generation,
+                                authorize: mayDeliverEsc,
+                                permitLive: permitLiveEsc,
+                                validate: { stillBound(clickPoint: clickPt) }
+                            )
+                        },
+                        makeTracker: { TemplateLocalTargetTracker() }
+                    )
+
+                    return VisualPrimitiveRunner.run(verb: verb, cmd: cmd, mode: mode, hooks: hooks)
                 }
             }
-
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            guard nowNs < deadlineNs else { break }
-            let remainingNs = deadlineNs - nowNs
-            Thread.sleep(forTimeInterval: min(Double(remainingNs) / 1_000_000_000.0, 0.008))
         }
-
-        // Timeout reached: safely release held key (if hold_until) and NEVER fire blindly (if trigger_once).
-        _ = releaseHeldKeyIfNeeded()
-        return makeOutcome(
-            ok: false,
-            error: "visual_primitive_timeout",
-            status: .error,
-            code: .staleContext,
-            outcomeStatus: "timeout",
-            sample: lastSample
-        )
     }
 
     private func missingBackgroundTarget(_ inputPID: pid_t?) -> CommandExecutionOutcome {

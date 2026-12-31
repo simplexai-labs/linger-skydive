@@ -377,6 +377,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         self.hotKeyManager = HotKeyManager()
         self.permissionsManager = PermissionsManager()
         self.axObserverMonitor = AXObserverMonitor()
+        self.commandExecutor.isVisualPrimitiveSupported = { [weak self] in
+            self?.stateLock.withLock { self?.supportsVisualPrimitiveV1 ?? false } ?? false
+        }
 
         wireCallbacks()
     }

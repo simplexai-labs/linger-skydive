@@ -1367,6 +1367,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var lastEvaluatedStandardGrid: [UInt8]?
     private var targetFPS: Int32 = 4
     private var localControlBoostActive: Bool = false
+    private var reconfigureGeneration: UInt64 = 0
+    private var reconfigureTask: Task<Void, Never>?
     private var lastJpegPublishMonoMs: Double = 0
     private static let localControlBoostFPS: Double = 20.0
     public let localVisualBuffer = LocalVisualRingBuffer()
@@ -2451,48 +2453,41 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             sampleRate: policy.sampleRate,
             channelCount: policy.channelCount
         )
-        let (changed, currentStream, currentDisplay, fps) = stateLock.withLock {
-            () -> (Bool, SCStream?, CGDirectDisplayID, Int32) in
+        let target: (SCStream, CGDirectDisplayID)? = stateLock.withLock {
             let changed = systemAudioPolicy != safePolicy
             systemAudioPolicy = safePolicy
-            return (changed, stream, activeDisplayID, targetFPS)
+            guard changed, let currentStream = stream, activeDisplayID != 0 else { return nil }
+            return (currentStream, activeDisplayID)
         }
-        if changed, let currentStream, currentDisplay != 0 {
-            Task { [weak self] in
-                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
-            }
+        if let (currentStream, currentDisplay) = target {
+            scheduleStreamReconfiguration(currentStream, displayID: currentDisplay)
         }
     }
 
     public func setFrameRate(_ fps: Int) {
         let clamped = Int32(max(1, min(20, fps)))
-        stateLock.lock()
-        let changed = targetFPS != clamped
-        targetFPS = clamped
-        let currentStream = stream
-        let currentDisplay = activeDisplayID
-        stateLock.unlock()
-
-        if changed, let currentStream, currentDisplay != 0 {
-            Task { [weak self] in
-                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: clamped)
-            }
+        let target: (SCStream, CGDirectDisplayID)? = stateLock.withLock {
+            let changed = targetFPS != clamped
+            targetFPS = clamped
+            guard changed, let currentStream = stream, activeDisplayID != 0 else { return nil }
+            return (currentStream, activeDisplayID)
+        }
+        if let (currentStream, currentDisplay) = target {
+            scheduleStreamReconfiguration(currentStream, displayID: currentDisplay)
         }
     }
 
     /// Toggles adaptive high-rate (20 FPS) local control sampling while keeping
     /// JPEG publication throttled to `targetFPS`.
     public func setLocalControlBoost(_ active: Bool) {
-        let (changed, currentStream, currentDisplay, fps) = stateLock.withLock {
-            () -> (Bool, SCStream?, CGDirectDisplayID, Int32) in
+        let target: (SCStream, CGDirectDisplayID)? = stateLock.withLock {
             let didChange = localControlBoostActive != active
             localControlBoostActive = active
-            return (didChange, stream, activeDisplayID, targetFPS)
+            guard didChange, let currentStream = stream, activeDisplayID != 0 else { return nil }
+            return (currentStream, activeDisplayID)
         }
-        if changed, let currentStream, currentDisplay != 0 {
-            Task { [weak self] in
-                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
-            }
+        if let (currentStream, currentDisplay) = target {
+            scheduleStreamReconfiguration(currentStream, displayID: currentDisplay)
         }
     }
 
@@ -2506,19 +2501,29 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     private func updateCursor(preference: Bool? = nil, reading: Bool? = nil) {
-        stateLock.lock()
-        let before = showsCursor
-        if let preference { cursorPreference = preference }
-        if let reading { readingLabels = reading && captureMode == .drive }
-        let changed = before != showsCursor
-        let currentStream = stream
-        let currentDisplay = activeDisplayID
-        let fps = targetFPS
-        stateLock.unlock()
+        let target: (SCStream, CGDirectDisplayID)? = stateLock.withLock {
+            let before = showsCursor
+            if let preference { cursorPreference = preference }
+            if let reading { readingLabels = reading && captureMode == .drive }
+            guard before != showsCursor, let currentStream = stream, activeDisplayID != 0 else { return nil }
+            return (currentStream, activeDisplayID)
+        }
+        if let (currentStream, currentDisplay) = target {
+            scheduleStreamReconfiguration(currentStream, displayID: currentDisplay)
+        }
+    }
 
-        if changed, let currentStream, currentDisplay != 0 {
-            Task { [weak self] in
-                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
+    /// Serializes stream reconfigurations and drops superseded requests so rapid toggles
+    /// (e.g. `setLocalControlBoost(true)` followed immediately by `false`) always converge
+    /// on the latest configuration instead of applying an out-of-order `updateConfiguration`.
+    private func scheduleStreamReconfiguration(_ targetStream: SCStream, displayID: CGDirectDisplayID) {
+        stateLock.withLock {
+            reconfigureGeneration &+= 1
+            let generation = reconfigureGeneration
+            let previous = reconfigureTask
+            reconfigureTask = Task { [weak self] in
+                await previous?.value
+                await self?.reconfigureStream(targetStream, displayID: displayID, generation: generation)
             }
         }
     }
@@ -4072,21 +4077,36 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return false
     }
 
-    private func reconfigureStream(_ currentStream: SCStream, displayID: CGDirectDisplayID, fps: Int32) async {
+    private func reconfigureStream(_ currentStream: SCStream, displayID: CGDirectDisplayID, generation: UInt64) async {
+        let stillCurrentBeforeFetch = stateLock.withLock {
+            reconfigureGeneration == generation && stream === currentStream && activeDisplayID == displayID
+        }
+        guard stillCurrentBeforeFetch else { return }
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
               let display = content.displays.first(where: { $0.displayID == displayID }) else {
             return
         }
-        let (cropRect, mode, showCursor) = stateLock.withLock {
-            (activeCaptureRect, captureMode, showsCursor)
+        let snapshot = stateLock.withLock {
+            () -> (cropRect: CGRect?, mode: SkydiveMode, showCursor: Bool, fps: Int32)? in
+            guard reconfigureGeneration == generation,
+                  stream === currentStream,
+                  activeDisplayID == displayID else {
+                return nil
+            }
+            return (activeCaptureRect, captureMode, showsCursor, targetFPS)
         }
+        guard let snapshot else { return }
         let cfg = makeConfiguration(
             for: display,
-            cropRect: cropRect,
-            fps: fps,
-            showsCursorOverride: mode == .background ? false : showCursor,
+            cropRect: snapshot.cropRect,
+            fps: snapshot.fps,
+            showsCursorOverride: snapshot.mode == .background ? false : snapshot.showCursor,
             includeSystemAudio: true
         )
+        let stillCurrentBeforeApply = stateLock.withLock {
+            reconfigureGeneration == generation && stream === currentStream && activeDisplayID == displayID
+        }
+        guard stillCurrentBeforeApply else { return }
         try? await currentStream.updateConfiguration(cfg)
     }
 
