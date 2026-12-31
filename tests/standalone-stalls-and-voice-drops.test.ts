@@ -594,7 +594,7 @@ describe("standalone stalls, voice drops, ROI veto, and display stickiness regre
           async *streamFast() {
             fastTurn += 1;
             if (fastTurn === 1) {
-              yield 'type "黄润君"\n';
+              yield 'click 300 120\ntype "黄润君"\n';
               return;
             }
             if (fastTurn === 2) {
@@ -1258,7 +1258,7 @@ describe("standalone stalls, voice drops, ROI veto, and display stickiness regre
           async *streamFast() {
             fastTurn += 1;
             if (fastTurn === 1) {
-              yield 'type "黄润君"\n';
+              yield 'click 300 120\ntype "黄润君"\n';
               return;
             }
             yield 'click 300 120\ntype "黄润君"\ndone "已输入"\n';
@@ -1352,11 +1352,11 @@ describe("standalone stalls, voice drops, ROI veto, and display stickiness regre
           async *streamFast() {
             fastTurn += 1;
             if (fastTurn === 1) {
-              yield 'type "黄润君"\n';
+              yield 'click 300 120\ntype "黄润君"\n';
               return;
             }
             if (fastTurn === 2) {
-              yield "click 600 120\n";
+              yield "click 300 120\n";
               return;
             }
             yield 'click 300 120\ntype "黄润君"\n';
