@@ -111,6 +111,7 @@ import {
 } from "./params.js";
 import {
   MODE_FAST,
+  VISUAL_TARGET_RULE,
   afterSlowTurn,
   buildLiveSystemPrompt,
   fastContinuationTurn,
@@ -4933,13 +4934,25 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
+      const heldKey =
+        guiResults.length === 1 &&
+        lastGui?.ok &&
+        lastGui.command.verb === "hold_key" &&
+        !repeatRequested;
       if (
+        (heldKey || (direction && activeVisualMotion)) &&
+        this.#visualPrimitives?.operations.includes("hold_until")
+      ) {
+        const msg = `If movement should stop at a visible position, use hold_until. ${VISUAL_TARGET_RULE}`;
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      } else if (
         direction &&
         lastGui?.command.verb === "press" &&
         hasActiveMotionAtLatest
       ) {
         const msg =
-          "A tap may barely move the character. For continuous movement use hold_key KEY 500 (adjust duration to distance). Pick a clear path on the latest frame and handle any visible menu first.";
+          "A tap may barely move the target. For continuous movement use a short hold_key and check the latest frame.";
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }

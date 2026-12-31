@@ -188,6 +188,69 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
   },
 });
 
+export const VISUAL_TARGET_RULE =
+  "Use two distinct numeric screen positions. Set target=X,Y to the moving object's current center. The line or region stays fixed. When the view scrolls, track the content moving toward that fixed reference.";
+
+function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
+  const reflex: string[] = [];
+  const arbiter: string[] = [];
+  if (!profile) return { reflex, arbiter };
+
+  const { anchor, conditions, operations } = profile;
+  // Show one complete command shape per action. Keep alternatives out of the template.
+  const formats = [
+    ["cross_x", "cross_x=LINE", "horizontal motion"],
+    ["cross_y", "cross_y=LINE", "vertical motion"],
+    ["enter", "enter=X,Y,W,H", "a region"],
+  ] as const;
+  const [primary, ...others] = formats.filter(([name]) =>
+    conditions.includes(name),
+  );
+  if (!primary || !operations.length || !anchor.length)
+    return { reflex, arbiter };
+
+  const box = anchor.includes("point") ? "" : " bbox=X,Y,W,H";
+  const action = {
+    hold_until:
+      "Hold immediately to move something, then release at the destination",
+    trigger_once:
+      "If the object already moves on its own, wait for the event and tap once",
+  };
+  reflex.push(
+    "- For visual timing, choose by when the key goes DOWN. Use the key from the user or the visible controls.",
+  );
+  for (const op of operations) {
+    reflex.push(
+      `- ${action[op]}:`,
+      `${op} key=NAME target=X,Y${box} ${primary[1]}`,
+    );
+  }
+
+  const holds = operations.includes("hold_until");
+  const triggers = operations.includes("trigger_once");
+  const hints: string[] = [];
+  if (others.length) {
+    const choices = others.map(([, syntax, use]) => `${syntax} for ${use}`);
+    hints.push(`Use ${choices.join(" or ")}.`);
+  }
+  if (triggers)
+    hints.push("For a timed click replace key=NAME with click=X,Y.");
+  if (hints.length) reflex.push(`- ${hints.join(" ")}`);
+  reflex.push(`- ${VISUAL_TARGET_RULE}`);
+
+  const choices = [
+    holds && "hold_until to move until arrival",
+    triggers && "trigger_once to wait for an event",
+  ].filter(Boolean);
+  const plan = [
+    `- For a visible motion goal, start \`next_plan\` with one complete visual command. Prefer ${choices.join(" and ")}.`,
+  ];
+  if (holds)
+    plan.push("Use a timed hold only when no reliable visual stop exists.");
+  arbiter.push(plan.join(" "));
+  return { reflex, arbiter };
+}
+
 export function buildLiveSystemPrompt(options: {
   readonly os: LiveTargetOs | (string & {});
   readonly hostPlatform?: string;
@@ -197,6 +260,7 @@ export function buildLiveSystemPrompt(options: {
 }): string {
   const resolvedOs = normalizeLiveTargetOs(options.os);
   const profile = TARGET_ENVIRONMENT_PROFILES[resolvedOs];
+  const visual = visualActionRules(options.visualPrimitives);
   const hostPlat = options.hostPlatform ?? process.platform;
   const shellNote = hostPlat === "win32" ? WINDOWS_CMD_SHELL_NOTE : "";
   const custom = options.customInstructions?.trim();
@@ -242,13 +306,8 @@ export function buildLiveSystemPrompt(options: {
     scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
-    ...(options.visualPrimitives
-      ? [
-          "- hold_until KEY target=X,Y [bbox=X,Y,W,H] enter=X,Y,W,H|cross_x=X|cross_y=Y [dir=inc|dec] [timeout=MS] — hold KEY locally at high FPS until tracked target reaches condition (auto-releases safely on lost/timeout)",
-          "- trigger_once KEY|click=X,Y target=X,Y [bbox=X,Y,W,H] enter=X,Y,W,H|cross_x=X|cross_y=Y [dir=inc|dec] [timeout=MS] — track target locally and fire one key/click when condition hits (never fires blindly on lost/timeout)",
-        ]
-      : []),
-    "- For simultaneous movement in a foreground game, use one timed hold with a horizontal and a vertical key, e.g. hold_key d+w 550 or hold_key right+up 550 to jump forward. Both release automatically. Use only with no other key held.",
+    "- For diagonal movement use hold_key KEY+KEY MS with one horizontal and one vertical key. Use only with no other key held.",
+    ...visual.reflex,
     canvasShapeDsl,
     hudInkDsl,
     '- escalate "reason" (hand off to Arbiter gear for shell probes or timeline recall) | noop | done "summary"',
@@ -258,7 +317,7 @@ export function buildLiveSystemPrompt(options: {
     "- For nested menu or bookmark paths, check for the outer folder on screen before assuming a filesystem path. Open each visible level once, then inspect the newly revealed items before proceeding.",
     '- Non-action 1-line terminal exits (NO `done` line needed): use `answer "…"` (1–3 crisp sentences) for direct Q&A / screen reading requiring no UI mutation (never fabricate URLs, file paths, or identifiers); use `ask "…"` when required parameters are missing or the request is genuinely ambiguous (if a visible button or menu opens a settings dialog or editor directly, click it first instead of asking upfront); use `refuse "brief factual reason"` ONLY when the screen is legible and you can confirm a hard conflict or unmet condition (e.g., mismatched filename/extension, date/number, color, opposite icon/direction, disabled control, already-unchecked/already-at-limit state, or target clearly absent in this app/OS) — never substitute a conflicting, opposite, or unrelated control just to click. Do NOT `refuse` merely because a high-resolution screen is downscaled or small icons look blurry: emit your best coarse `click X Y` so the 1:1 zoom pass can inspect it. Use `say "…"` only for brief narration paired with an action, never alone to finish a turn.',
     '- Filesystem, git, logs, terminal tasks, or archived timeline lookup: never click around guessing — emit `escalate "exact shell probe or recall_history query"` right away.',
-    "- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey " +
+    "- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may group a short sequence of `click X Y` lines if all targets are visible and fixed, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey " +
       selectAllShortcut +
       '` → `type "…"` → optional `press Enter` / `press Tab`) (still omitting `done`; runtime AX/UIA geometry and focus guards abort remaining steps automatically if the window, focus, dialog, or layout shifts). Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
     `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands — ALWAYS include \`color=coral\` (e.g. \`circle CX CY R color=coral width=5 ttl=10000\` or \`${hudEllipseCall}\` for wide/rectangular widgets); NEVER emit bare \`circle CX CY R\` without \`color=\` on non-canvas apps. Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
@@ -274,6 +333,7 @@ export function buildLiveSystemPrompt(options: {
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
     `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, \`run_shell <command>\`, or \`run_code <js>\` (isolated deterministic JS sandbox with \`math\`, \`json\`, \`csv\`, \`dom\`, \`text\` helpers returning structured JSON).${shellNote}`,
     `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
+    ...visual.arbiter,
     "",
     "## Ambient Screen-Change Watch",
     'On `Trigger: screen change` turns without user input, emit `noop` unless an active watch condition fired or immediate assistance is warranted (`say "…"` or 1 action).',
@@ -338,7 +398,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 // Detailed action and refusal semantics live in the session system prompt.
 // The immediate reminder remains last, including for custom system prompts.
 export const REFLEX_OUTPUT_CONTRACT =
-  'Emit EXACTLY ONE mutating GUI command WITHOUT done and inspect its effect next, or a HUD batch ending with done, or close in ONE line without done via answer "…", ask "…" or refuse "…" (verified conflict, absent target or already satisfied; inspect blurry targets via coarse click). Output raw DSL lines only.';
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done by default. Only group actions under the static keypad/grid or verified form rules. Inspect the result next. Alternatively emit a HUD batch ending with done, or close in ONE line without done via answer "…", ask "…" or refuse "…" (verified conflict, absent target or already satisfied; inspect blurry targets via coarse click). Output raw DSL lines only.';
 
 export function withObservationHint(text: string, hint: string): string {
   const footer = "\n" + REFLEX_OUTPUT_CONTRACT;

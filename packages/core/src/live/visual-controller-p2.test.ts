@@ -10,7 +10,12 @@ import {
   type CompanionExecutorTransport,
 } from "./companion-executor.js";
 import { LIVE_HELD_INPUT_VERBS, parseLiveCommand } from "./grammar.js";
-import { buildLiveSystemPrompt } from "./prompts.js";
+import {
+  buildLiveSystemPrompt,
+  MODE_SLOW,
+  REFLEX_OUTPUT_CONTRACT,
+  VISUAL_TARGET_RULE,
+} from "./prompts.js";
 import type { LiveFrame } from "./types.js";
 
 function makeFrame(seq: number): LiveFrame {
@@ -98,6 +103,40 @@ describe("P2 visual primitive grammar", () => {
     });
   });
 
+  it("accepts named keys and rejects ambiguous or unfilled controls", () => {
+    const target = "target=265,512 cross_x=487";
+    expect(parseLiveCommand(`hold_until key=A ${target}`)?.args).toMatchObject({
+      key: "A",
+      targetX: 265,
+      targetY: 512,
+      threshold: 487,
+    });
+    expect(parseLiveCommand(`trigger_once key=space ${target}`)?.args.key).toBe(
+      "space",
+    );
+    for (const input of [
+      "KEY W",
+      "key=NAME",
+      "KEY press=space",
+      "a key=d",
+      "key=a key=d",
+    ]) {
+      expect(
+        parseLiveCommand(`trigger_once ${input} ${target}`),
+      ).toBeUndefined();
+    }
+  });
+
+  it("rejects zero-distance holds without suppressing an immediate trigger", () => {
+    for (const line of ["cross_x=250", "cross_y=390"]) {
+      const spec = `target=250,390 ${line}`;
+      expect(parseLiveCommand(`hold_until key=a ${spec}`)).toBeUndefined();
+      expect(parseLiveCommand(`trigger_once key=b ${spec}`)?.verb).toBe(
+        "trigger_once",
+      );
+    }
+  });
+
   it("rejects malformed or ambiguous visual primitive syntax", () => {
     // Missing condition
     expect(parseLiveCommand("hold_until space target=200,300")).toBeUndefined();
@@ -132,14 +171,59 @@ describe("P2 prompt capability gating", () => {
     });
     expect(baseline).not.toContain("hold_until");
     expect(baseline).not.toContain("trigger_once");
+    expect(baseline).not.toContain(VISUAL_TARGET_RULE);
 
     const enabled = buildLiveSystemPrompt({
       os: "macos",
       coordinateSpace: "norm1000",
       visualPrimitives: DEFAULT_VISUAL_PRIMITIVE_PROFILE,
     });
-    expect(enabled).toContain("hold_until");
-    expect(enabled).toContain("trigger_once");
+    expect(enabled.split(VISUAL_TARGET_RULE)).toHaveLength(2);
+    const visualLines = enabled
+      .split("\n")
+      .filter((line) => !baseline.includes(line));
+    expect(visualLines.join("\n")).not.toMatch(/\b(player|camera|item)\b/i);
+    const [reflex, arbiter] = enabled.split(MODE_SLOW);
+    for (const op of DEFAULT_VISUAL_PRIMITIVE_PROFILE.operations) {
+      expect(reflex).toContain(`${op} key=NAME target=X,Y cross_x=LINE`);
+      expect(arbiter).toContain(op);
+    }
+  });
+
+  it("only offers negotiated actions, anchors and conditions", () => {
+    const prompt = buildLiveSystemPrompt({
+      os: "macos",
+      visualPrimitives: {
+        ...DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+        operations: ["trigger_once"],
+        conditions: ["enter"],
+        anchor: ["point"],
+      },
+    });
+    expect(prompt).toContain("trigger_once key=NAME target=X,Y enter=X,Y,W,H");
+    expect(prompt).toContain(VISUAL_TARGET_RULE);
+    expect(prompt).not.toMatch(/hold_until|bbox=|cross_[xy]=|dir=inc/);
+  });
+
+  it("only requires a box when point tracking is unavailable", () => {
+    const prompt = buildLiveSystemPrompt({
+      os: "macos",
+      visualPrimitives: {
+        ...DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+        operations: ["hold_until"],
+        conditions: ["cross_y"],
+        anchor: ["bbox"],
+      },
+    });
+    expect(prompt).toContain(
+      "hold_until key=NAME target=X,Y bbox=X,Y,W,H cross_y=LINE",
+    );
+    expect(prompt).not.toMatch(/trigger_once|cross_x=|enter=/);
+  });
+
+  it("keeps the allowed short sequences in the final Reflex reminder", () => {
+    expect(REFLEX_OUTPUT_CONTRACT).toContain("static keypad");
+    expect(REFLEX_OUTPUT_CONTRACT).toContain("verified form");
   });
 });
 

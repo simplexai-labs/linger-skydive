@@ -1659,6 +1659,10 @@ function parseVerbArgs(
         if (thresh === undefined || !Number.isFinite(thresh)) {
           throw new ArgError("invalid_threshold");
         }
+        const start = crossXRaw !== undefined ? args.targetX : args.targetY;
+        if (verb === "hold_until" && start === thresh) {
+          throw new ArgError("target_already_on_stop_line");
+        }
         args.condition = crossXRaw !== undefined ? "cross_x" : "cross_y";
         args.threshold = thresh;
         const dirRaw = (
@@ -1694,32 +1698,34 @@ function parseVerbArgs(
 
       const clickOpt = optMap.get("click")?.text;
       const keyOpt = optMap.get("key");
-      const keyTokens =
-        positionalRaw.length > 0 ? positionalRaw : keyOpt ? [keyOpt] : [];
-
-      if (verb === "hold_until") {
-        if (clickOpt !== undefined) {
+      // A visual action has one key or one click. Never join stray tokens into a key.
+      if (
+        optMap.size !== options.length ||
+        positionalRaw.length > 1 ||
+        (keyOpt && positionalRaw.length > 0)
+      ) {
+        throw new ArgError("ambiguous_trigger_action");
+      }
+      const keyToken = keyOpt ?? positionalRaw[0];
+      if (clickOpt !== undefined) {
+        if (verb === "hold_until") {
           throw new ArgError("unsupported_hold_target");
         }
-        const key = normalizeKeyCombo(keyTokens);
-        if (!key || key === "mouse") throw new ArgError("missing_key");
-        args.key = key;
+        if (keyToken) throw new ArgError("ambiguous_trigger_action");
+        const clickPt = parseTuple(clickOpt, 2, "invalid_click");
+        if (clickPt[0]! < 0 || clickPt[1]! < 0) {
+          throw new ArgError("invalid_click");
+        }
+        args.clickX = clickPt[0]!;
+        args.clickY = clickPt[1]!;
       } else {
-        if (clickOpt !== undefined && keyTokens.length > 0) {
-          throw new ArgError("ambiguous_trigger_action");
+        const key = keyToken && normalizeKeyCombo([keyToken]);
+        if (!key || /^(mouse|key|name)$/i.test(key) || key.includes("+")) {
+          throw new ArgError(
+            verb === "hold_until" ? "missing_key" : "missing_action",
+          );
         }
-        if (clickOpt !== undefined) {
-          const clickPt = parseTuple(clickOpt, 2, "invalid_click");
-          if (clickPt[0]! < 0 || clickPt[1]! < 0) {
-            throw new ArgError("invalid_click");
-          }
-          args.clickX = clickPt[0]!;
-          args.clickY = clickPt[1]!;
-        } else {
-          const key = normalizeKeyCombo(keyTokens);
-          if (!key || key === "mouse") throw new ArgError("missing_action");
-          args.key = key;
-        }
+        args.key = key;
       }
       return { kind: "gui", args };
     }
