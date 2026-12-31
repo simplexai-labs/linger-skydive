@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 
@@ -77,6 +78,9 @@ public final class TemplateLocalTargetTracker: LocalTargetTracker {
     private var smoothVelX: Double = 0
     private var smoothVelY: Double = 0
     private var hasVelocity: Bool = false
+
+    // Single reusable scratch workspace for zero-allocation vDSP 2D NCC search.
+    private var scratch: [Float] = []
 
     public init() {}
 
@@ -231,77 +235,38 @@ public final class TemplateLocalTargetTracker: LocalTargetTracker {
         let minY = max(patchRadiusY, centerY - searchRadius)
         let maxY = min(frame.height - 1 - patchRadiusY, centerY + searchRadius)
 
-        var bestX = centerX
-        var bestY = centerY
-        var bestNcc: Double = -1.0
-
-        // Keep top coarse candidates so 1px refinement catches odd-pixel sharp targets.
-        var coarseCandidates: [(x: Int, y: Int, ncc: Double)] = []
-        coarseCandidates.reserveCapacity(((maxX - minX) / 2 + 2) * ((maxY - minY) / 2 + 2))
-
-        var sy = minY
-        while sy <= maxY {
-            var sx = minX
-            while sx <= maxX {
-                let ncc = computeNcc(gray: frame.gray, width: frame.width, cx: sx, cy: sy)
-                coarseCandidates.append((sx, sy, ncc))
-                if ncc > bestNcc {
-                    bestNcc = ncc
-                    bestX = sx
-                    bestY = sy
-                }
-                sx += 2
-            }
-            sy += 2
+        guard minX <= maxX, minY <= maxY else {
+            uncertainStreak = Self.maxConsecutiveUncertain
+            state = .lost
+            smoothVelX = 0
+            smoothVelY = 0
+            hasVelocity = false
+            let sample = VisualTrackSample(
+                localSeq: frame.localSeq,
+                monotonicMs: frame.captureMonotonicMs,
+                globalPoint: prev.globalPoint,
+                gridPoint: prev.gridPoint,
+                velocityGlobalPerSec: .zero,
+                confidence: 0,
+                secondPeakConfidence: 0,
+                state: .lost
+            )
+            lastSample = sample
+            return sample
         }
 
-        // Also evaluate exact 1px neighborhood around predicted center (+/-4px) so
-        // tiny 1px-thin moving sprites cannot alias between stride-2 coarse samples.
-        let finePredMinX = max(minX, centerX - 4)
-        let finePredMaxX = min(maxX, centerX + 4)
-        let finePredMinY = max(minY, centerY - 4)
-        let finePredMaxY = min(maxY, centerY + 4)
-        if finePredMinY <= finePredMaxY && finePredMinX <= finePredMaxX {
-            for fy in finePredMinY...finePredMaxY {
-                for fx in finePredMinX...finePredMaxX {
-                    let ncc = computeNcc(gray: frame.gray, width: frame.width, cx: fx, cy: fy)
-                    if ncc > bestNcc {
-                        bestNcc = ncc
-                        bestX = fx
-                        bestY = fy
-                    }
-                }
-            }
-        }
-
-        // Refine 1px neighborhood around top-3 distinct coarse peaks.
-        coarseCandidates.sort { $0.ncc > $1.ncc }
-        var refinedCenters: [(x: Int, y: Int)] = []
-        for cand in coarseCandidates {
-            if refinedCenters.count >= 3 { break }
-            let distinct = refinedCenters.allSatisfy { hypot(Double($0.x - cand.x), Double($0.y - cand.y)) >= 4.0 }
-            if !distinct { continue }
-            refinedCenters.append((cand.x, cand.y))
-            for fy in max(minY, cand.y - 1)...min(maxY, cand.y + 1) {
-                for fx in max(minX, cand.x - 1)...min(maxX, cand.x + 1) {
-                    let ncc = computeNcc(gray: frame.gray, width: frame.width, cx: fx, cy: fy)
-                    if ncc > bestNcc {
-                        bestNcc = ncc
-                        bestX = fx
-                        bestY = fy
-                    }
-                }
-            }
-        }
-
-        // Competing distant peak check (distance >= 5 grid px).
-        var secondPeakNcc: Double = -1.0
-        for cand in coarseCandidates {
-            if hypot(Double(cand.x - bestX), Double(cand.y - bestY)) >= 5.0 {
-                secondPeakNcc = max(secondPeakNcc, cand.ncc)
-                break // coarseCandidates is sorted descending
-            }
-        }
+        let match = searchBestMatch(
+            gray: frame.gray,
+            width: frame.width,
+            minX: minX,
+            maxX: maxX,
+            minY: minY,
+            maxY: maxY
+        )
+        let bestX = match.bestX
+        let bestY = match.bestY
+        let bestNcc = match.bestNcc
+        let secondPeakNcc = match.secondPeakNcc
 
         let nextState: VisualTrackerState
         if bestNcc >= Self.minTrackingConfidence &&
@@ -393,34 +358,174 @@ public final class TemplateLocalTargetTracker: LocalTargetTracker {
         return (raw, norm, std)
     }
 
-    private func computeNcc(gray: [UInt8], width: Int, cx: Int, cy: Int) -> Double {
+    /// Vectorized exact 1px 2D NCC across `[minX...maxX] x [minY...maxY]` via Accelerate vDSP.
+    /// Runs at SIMD speed in both Debug (`swift test`) and Release builds without stride-2 aliasing.
+    private func searchBestMatch(
+        gray: [UInt8],
+        width: Int,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int
+    ) -> (bestX: Int, bestY: Int, bestNcc: Double, secondPeakNcc: Double) {
         let pw = patchRadiusX * 2 + 1
         let ph = patchRadiusY * 2 + 1
-        let count = Float(pw * ph)
-        var sum: Float = 0
-        var sumSq: Float = 0
-        var dot: Float = 0
-        var k = 0
-        let startY = cy - patchRadiusY
-        let endY = cy + patchRadiusY
-        let startX = cx - patchRadiusX
-        let endX = cx + patchRadiusX
-        for py in startY...endY {
-            var gIdx = py * width + startX
-            for _ in startX...endX {
-                let v = Float(gray[gIdx])
-                sum += v
-                sumSq += v * v
-                dot += templateZeroMean[k] * v
-                gIdx += 1
-                k += 1
+        let outW = maxX - minX + 1
+        let outH = maxY - minY + 1
+        let roiMinX = minX - patchRadiusX
+        let roiMinY = minY - patchRadiusY
+        let roiW = outW + pw - 1
+        let roiH = outH + ph - 1
+        let roiCount = roiW * roiH
+        let rowSpan = (roiH - 1) * roiW + outW
+        let outSpan = (outH - 1) * roiW + outW
+        let outCount = outW * outH
+
+        // Partition one contiguous scratch buffer into non-overlapping slices.
+        let onesOff = 0
+        let roiOff = onesOff + pw
+        let sqOff = roiOff + roiCount
+        let rSumOff = sqOff + roiCount
+        let rSumSqOff = rSumOff + rowSpan
+        let bSumOff = rSumSqOff + rowSpan
+        let bSumSqOff = bSumOff + outSpan
+        let dotOff = bSumSqOff + outSpan
+        let convOff = dotOff + outSpan
+        let varOff = convOff + outSpan
+        let nccOff = varOff + outSpan
+        let totalFloats = nccOff + outCount
+        if scratch.count < totalFloats {
+            scratch = [Float](repeating: 0, count: totalFloats)
+        }
+
+        let patchPixels = Float(pw * ph)
+        let invNegCount: Float = -1.0 / patchPixels
+        // Reject near-constant patches (std <= ~0.03 gray levels) to avoid Float cancellation noise.
+        let minVariance: Float = 1e-3 * patchPixels
+        let invTemplateNorm: Float = 1.0 / templateNorm
+
+        var bestOx = 0
+        var bestOy = 0
+        var bestNcc: Float = -2.0
+        var secondPeakNcc: Float = -1.0
+
+        gray.withUnsafeBufferPointer { grayBuf in
+            templateZeroMean.withUnsafeBufferPointer { tplBuf in
+                scratch.withUnsafeMutableBufferPointer { work in
+                    guard let grayPtr = grayBuf.baseAddress,
+                          let tplPtr = tplBuf.baseAddress,
+                          let base = work.baseAddress else {
+                        return
+                    }
+
+                    let onesPtr = base + onesOff
+                    let roiPtr = base + roiOff
+                    let sqPtr = base + sqOff
+                    let rSumPtr = base + rSumOff
+                    let rSumSqPtr = base + rSumSqOff
+                    let bSumPtr = base + bSumOff
+                    let bSumSqPtr = base + bSumSqOff
+                    let dotPtr = base + dotOff
+                    let convPtr = base + convOff
+                    let varPtr = base + varOff
+                    let nccPtr = base + nccOff
+
+                    var one: Float = 1.0
+                    vDSP_vfill(&one, onesPtr, 1, vDSP_Length(pw))
+
+                    // 1) Extract ROI UInt8 -> Float centered near 0 (-128 keeps squares exact in Float).
+                    for r in 0..<roiH {
+                        vDSP_vfltu8(
+                            grayPtr + (roiMinY + r) * width + roiMinX,
+                            1,
+                            roiPtr + r * roiW,
+                            1,
+                            vDSP_Length(roiW)
+                        )
+                    }
+                    var shift: Float = -128.0
+                    vDSP_vsadd(roiPtr, 1, &shift, roiPtr, 1, vDSP_Length(roiCount))
+                    vDSP_vsq(roiPtr, 1, sqPtr, 1, vDSP_Length(roiCount))
+
+                    // 2) Horizontal sliding sums via correlation with all-ones kernel (zero running-sum drift).
+                    vDSP_conv(roiPtr, 1, onesPtr, 1, rSumPtr, 1, vDSP_Length(rowSpan), vDSP_Length(pw))
+                    vDSP_conv(sqPtr, 1, onesPtr, 1, rSumSqPtr, 1, vDSP_Length(rowSpan), vDSP_Length(pw))
+
+                    // 3) Vertical accumulation across ph rows for box sum & box sum-of-squares.
+                    bSumPtr.update(from: rSumPtr, count: outSpan)
+                    bSumSqPtr.update(from: rSumSqPtr, count: outSpan)
+                    if ph > 1 {
+                        for dy in 1..<ph {
+                            let off = dy * roiW
+                            vDSP_vadd(bSumPtr, 1, rSumPtr + off, 1, bSumPtr, 1, vDSP_Length(outSpan))
+                            vDSP_vadd(bSumSqPtr, 1, rSumSqPtr + off, 1, bSumSqPtr, 1, vDSP_Length(outSpan))
+                        }
+                    }
+
+                    // 4) 2D correlation with zero-mean template (positive filter stride = correlation).
+                    vDSP_conv(roiPtr, 1, tplPtr, 1, dotPtr, 1, vDSP_Length(outSpan), vDSP_Length(pw))
+                    if ph > 1 {
+                        for dy in 1..<ph {
+                            vDSP_conv(
+                                roiPtr + dy * roiW,
+                                1,
+                                tplPtr + dy * pw,
+                                1,
+                                convPtr,
+                                1,
+                                vDSP_Length(outSpan),
+                                vDSP_Length(pw)
+                            )
+                            vDSP_vadd(dotPtr, 1, convPtr, 1, dotPtr, 1, vDSP_Length(outSpan))
+                        }
+                    }
+
+                    // 5) Patch variance: sumSq - (sum^2) / count.
+                    var kInvNeg = invNegCount
+                    vDSP_vsq(bSumPtr, 1, convPtr, 1, vDSP_Length(outSpan))
+                    vDSP_vsma(convPtr, 1, &kInvNeg, bSumSqPtr, 1, varPtr, 1, vDSP_Length(outSpan))
+
+                    // 6) Normalize into compact outH x outW NCC grid and locate global maximum.
+                    var gridIdx = 0
+                    for oy in 0..<outH {
+                        let rowBase = oy * roiW
+                        for ox in 0..<outW {
+                            let idx = rowBase + ox
+                            let v = varPtr[idx]
+                            let val: Float = v > minVariance
+                                ? dotPtr[idx] * (invTemplateNorm / sqrtf(v))
+                                : 0.0
+                            nccPtr[gridIdx] = val
+                            if val > bestNcc {
+                                bestNcc = val
+                                bestOx = ox
+                                bestOy = oy
+                            }
+                            gridIdx += 1
+                        }
+                    }
+
+                    // 7) Competing distant peak check (Euclidean distance >= 5 grid px).
+                    gridIdx = 0
+                    for oy in 0..<outH {
+                        let dy = oy - bestOy
+                        let dy2 = dy * dy
+                        for ox in 0..<outW {
+                            let dx = ox - bestOx
+                            if dx * dx + dy2 >= 25 {
+                                let val = nccPtr[gridIdx]
+                                if val > secondPeakNcc {
+                                    secondPeakNcc = val
+                                }
+                            }
+                            gridIdx += 1
+                        }
+                    }
+                }
             }
         }
-        let mean = sum / count
-        let variance = max(Float(0), sumSq - count * mean * mean)
-        let candNorm = sqrt(variance)
-        guard candNorm > 1e-3, templateNorm > 1e-3 else { return 0 }
-        return Double(dot / (templateNorm * candNorm))
+
+        return (minX + bestOx, minY + bestOy, Double(bestNcc), Double(secondPeakNcc))
     }
 }
 

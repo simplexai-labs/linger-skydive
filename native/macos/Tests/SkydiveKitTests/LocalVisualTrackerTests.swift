@@ -172,4 +172,75 @@ final class LocalVisualTrackerTests: XCTestCase {
         let s2 = tracker.update(with: f2)
         XCTAssertTrue(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: s2, previous: s1, allowLeadCompensation: true).satisfied)
     }
+
+    func testDenseBacktrackAndOddPixelTwinPeakPrecisionStayWellUnderBudget() {
+        // 15-frame backtrack (~750ms at 20 FPS) must finish comfortably within the 30ms budget
+        // even in Debug builds, while tracking odd-pixel shifts without stride-2 aliasing.
+        let frames = (0..<15).map { i in
+            makeFrame(
+                localSeq: UInt64(i + 1),
+                publishedSeq: i == 0 ? 50 : nil,
+                monoMs: Double(5000 + i * 50),
+                spriteX: 40 + i * 3,
+                spriteY: 90 + (i % 2)
+            )
+        }
+        let spec = VisualPrimitiveSpec(
+            operation: "trigger_once",
+            condition: "cross_x",
+            anchor: VisualPrimitiveAnchor(x: 160, y: 360),
+            threshold: 800,
+            direction: "increasing",
+            referenceFrameSeq: 50,
+            timeoutMs: 1500,
+            key: "space"
+        )
+        let tracker = TemplateLocalTargetTracker()
+        let result = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: frames, tracker: tracker)
+        XCTAssertEqual(result.status, .ready)
+        XCTAssertEqual(result.framesProcessed, 15)
+        XCTAssertLessThanOrEqual(result.backtrackMs, 30.0)
+        XCTAssertEqual(result.latestSample?.gridPoint, CGPoint(x: 40 + 14 * 3, y: 90))
+
+        // Competing distant twin peak must be detected at full 1px resolution, and flat bright
+        // occlusion must fail closed to `.lost` with zero confidence.
+        let f0 = makeFrame(localSeq: 1, publishedSeq: 60, monoMs: 6000, spriteX: 100, spriteY: 90)
+        var twinGray = makeScene(spriteX: 103, spriteY: 91)
+        let twinOverlay = makeScene(spriteX: 115, spriteY: 91)
+        for i in 0..<twinGray.count where twinOverlay[i] > 56 {
+            twinGray[i] = twinOverlay[i]
+        }
+        let fTwin = LocalVisualFrame(
+            localSeq: 2,
+            publishedSeq: nil,
+            frameGen: 1,
+            displayID: 1,
+            displayRect: Self.displayRect,
+            scale: 2.0,
+            captureMonotonicMs: 6050,
+            width: Self.gridW,
+            height: Self.gridH,
+            gray: twinGray
+        )
+        let flat255 = LocalVisualFrame(
+            localSeq: 3,
+            publishedSeq: nil,
+            frameGen: 1,
+            displayID: 1,
+            displayRect: Self.displayRect,
+            scale: 2.0,
+            captureMonotonicMs: 6100,
+            width: Self.gridW,
+            height: Self.gridH,
+            gray: [UInt8](repeating: 255, count: Self.gridW * Self.gridH)
+        )
+        let twinTracker = TemplateLocalTargetTracker()
+        XCTAssertTrue(twinTracker.initialize(on: f0, globalAnchor: CGPoint(x: 400, y: 360), globalBbox: nil))
+        let twinSample = twinTracker.update(with: fTwin)
+        XCTAssertGreaterThan(twinSample.confidence, 0.98)
+        XCTAssertGreaterThan(twinSample.secondPeakConfidence, 0.95)
+        let flatSample = twinTracker.update(with: flat255)
+        XCTAssertEqual(flatSample.state, .lost)
+        XCTAssertEqual(flatSample.confidence, 0.0)
+    }
 }
