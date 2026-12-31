@@ -8,6 +8,7 @@ import {
   type LedgerImage,
 } from "./ledger.js";
 import { resolveLiveParams } from "./params.js";
+import { fastContinuationTurn } from "./prompts.js";
 
 function makeImage(
   seq: number,
@@ -481,5 +482,88 @@ describe("LiveLedger", () => {
       lastMsg?.content as ReadonlyArray<{ type: string }>
     ).filter((p) => p.type === "image_url");
     expect(imgParts).toHaveLength(1);
+  });
+});
+
+describe("prefix stability across replanning and rewrites", () => {
+  it("puts the task and mode before the volatile observation fields", () => {
+    const turn = (ts: number) =>
+      fastContinuationTurn({
+        goal: "Inspect the new files",
+        step: 2,
+        maxSteps: 12,
+        burst: 2,
+        maxBurst: 4,
+        ts,
+        previous: [],
+        frame: undefined,
+        surfaceMode: "guide",
+      });
+    const prompt = turn(1);
+    expect(prompt).toMatch(
+      /GUIDE[\s\S]+Goal: Inspect the new files\nTimestamp:/,
+    );
+    expect(turn(2000).split("Timestamp:")[0]).toBe(
+      prompt.split("Timestamp:")[0],
+    );
+  });
+
+  it("prepares one final idle prefix, even when both history and old images need trimming", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "shared",
+      reserveOutputTokens: 1000,
+      params: resolveLiveParams({
+        contextWindowTokens: 64000,
+        localImageStripThreshold: 8,
+        localImageKeepTurns: 4,
+      }),
+    });
+    for (let i = 0; i < 62; i++) {
+      ledger.appendUser("Check the new view", [makeImage(i)]);
+      ledger.appendAssistant("wait 120");
+    }
+    expect(ledger.rolloverIfIdle()).toBe(true);
+    const prefix = ledger.messages();
+    expect(ledger.takePrefillRequest()).toBeDefined();
+    expect(ledger.rolloverIfIdle()).toBe(false);
+    expect(ledger.stats().attachedImages).toBe(4);
+    expect(ledger.takePrefillRequest()).toBeUndefined();
+    expect(ledger.messages()).toEqual(prefix);
+  });
+
+  it("drops repeated generated instructions only in rewritten history, keeping the current prompt and user text", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "shared",
+      reserveOutputTokens: 1000,
+      params: resolveLiveParams({ contextWindowTokens: 24000 }),
+    });
+    const turn = (step: number) =>
+      fastContinuationTurn({
+        goal: "Check receipts",
+        step,
+        maxSteps: 500,
+        burst: 1,
+        maxBurst: 4,
+        ts: step,
+        frame: undefined,
+        previous: [],
+      });
+    for (let i = 1; i <= 180; i++) {
+      ledger.appendUser(turn(i), [], { tag: "fast_continuation" });
+      ledger.appendAssistant("wait 120");
+    }
+    const literal = turn(181);
+    ledger.appendUser(literal);
+    ledger.appendAssistant("wait 120");
+    ledger.appendUser(turn(182), [], { tag: "fast_continuation" });
+    const before = ledger.messages();
+    expect(ledger.evictIfNeeded()).toBe(true);
+    const history = ledger.turns.filter((t) => t.tag === "fast_continuation");
+    expect(history.length).toBeGreaterThan(2);
+    expect(history[0]?.text).toContain("Goal: Check receipts");
+    expect(history[0]?.text).not.toContain("Output raw DSL");
+    expect(ledger.turns.at(-3)?.text).toBe(literal);
+    expect(ledger.turns.at(-1)?.text).toBe(turn(182));
+    expect(JSON.stringify(before)).toContain("Output raw DSL");
   });
 });

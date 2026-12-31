@@ -292,11 +292,15 @@ function header(
   gearTag: string,
   ts: number,
   surfaceMode?: SkydiveMode,
+  objective?: string,
 ): string[] {
-  const base = [gearTag, `Timestamp: ${formatLocalIso(ts)}`];
+  const base = [gearTag];
   if (surfaceMode === "guide") {
     base.push(GUIDE_MODE_TURN_NOTICE);
   }
+  // Keep re-plans of the same objective identical until the observation changes.
+  if (objective) base.push(objective);
+  base.push(`Timestamp: ${formatLocalIso(ts)}`);
   return base;
 }
 
@@ -323,8 +327,10 @@ function formatExecuted(line: ExecutedLineInfo): string {
   return `  ${at}${line.raw} -> ${status}`;
 }
 
-const REFLEX_OUTPUT_CONTRACT =
-  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or close in ONE line without done via answer "…" (pure Q&A), ask "…" (missing required info), or refuse "…" (confirmed hard conflict, already-satisfied state, or clearly absent target — never refuse merely because tiny icons look blurry; emit a coarse click instead). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
+// Detailed action and refusal semantics live in the session system prompt.
+// The immediate reminder remains last, including for custom system prompts.
+export const REFLEX_OUTPUT_CONTRACT =
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done and inspect its effect next, or a HUD batch ending with done, or close in ONE line without done via answer "…", ask "…" or refuse "…" (verified conflict, absent target or already satisfied; inspect blurry targets via coarse click). Output raw DSL lines only.';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
@@ -380,8 +386,12 @@ export function firstTaskTurn(input: {
       ? formatMsSinceLastAction(input.msSinceLastAction)
       : undefined;
   return [
-    ...header(MODE_FAST, input.ts, input.surfaceMode),
-    `User request (${input.source}): ${input.request}`,
+    ...header(
+      MODE_FAST,
+      input.ts,
+      input.surfaceMode,
+      `User request (${input.source}): ${input.request}`,
+    ),
     `Initial frame seq: ${effectiveFrame ? String(effectiveFrame.seq) : "none"}`,
     resolutionNote(effectiveFrame, input.coordinateSpace),
     ...(msLine ? [msLine] : []),
@@ -412,8 +422,12 @@ export function newTaskTurn(input: {
       ? formatMsSinceLastAction(input.msSinceLastAction)
       : undefined;
   return [
-    ...header(MODE_FAST, input.ts, input.surfaceMode),
-    `New user request (${input.source}): ${input.request}`,
+    ...header(
+      MODE_FAST,
+      input.ts,
+      input.surfaceMode,
+      `New user request (${input.source}): ${input.request}`,
+    ),
     resolutionNote(effectiveFrame, input.coordinateSpace),
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
@@ -469,8 +483,7 @@ export function fastContinuationTurn(
       ? formatMsSinceLastAction(input.msSinceLastAction)
       : undefined;
   const lines = [
-    ...header(MODE_FAST, input.ts, input.surfaceMode),
-    `Goal: ${input.goal}`,
+    ...header(MODE_FAST, input.ts, input.surfaceMode, `Goal: ${input.goal}`),
     resolutionNote(effectiveFrame, input.coordinateSpace),
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps, input.burst, input.maxBurst),
@@ -546,8 +559,7 @@ export function afterSlowTurn(input: {
       ? formatMsSinceLastAction(input.msSinceLastAction)
       : undefined;
   const lines = [
-    ...header(MODE_FAST, input.ts, input.surfaceMode),
-    `Goal: ${input.goal}`,
+    ...header(MODE_FAST, input.ts, input.surfaceMode, `Goal: ${input.goal}`),
     resolutionNote(effectiveFrame, input.coordinateSpace),
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
@@ -640,8 +652,7 @@ export function slowReflectTurn(
 ): string {
   const isNorm = input.coordinateSpace === "norm1000";
   const lines = [
-    ...header(MODE_SLOW, input.ts, input.surfaceMode),
-    `Goal: ${input.goal}`,
+    ...header(MODE_SLOW, input.ts, input.surfaceMode, `Goal: ${input.goal}`),
     stepLine(input.step, input.maxSteps),
   ];
   if (input.executed.length > 0) {

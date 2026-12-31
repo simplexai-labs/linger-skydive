@@ -150,8 +150,11 @@ imported from `planner-loop`.
   Eviction happens **only** at these watermarks (hysteresis) so the prefix stays
   stable between evictions.
 - After a task ends, compact to the target if projected usage reaches 85% of
-  the input budget. Below that watermark the local idle path prunes above
-  8 images, keeping the latest 4 image-bearing turns by default.
+  the input budget. In the same idle pass, prune local images above 8, keeping
+  the latest 4 image-bearing turns by default. Finish both edits before prefill.
+  During compaction only, older generated continuation and post-planner turns
+  may shed the exact repeated output reminder. Preserve user-authored text,
+  the latest complete pair and the pending request.
 - A prefix rewrite can queue one background prefill batch per `prefixEpoch`.
   Idle rollover and idle frame compaction share this queue. Dispatch consumes
   the request before either template starts (max_tokens=1 per template).
@@ -253,8 +256,9 @@ violet, white, ink.
 6. Proactive mode: when a turn is triggered by a screen change, report only if
    a watch is active or help is clearly needed; else `noop`.
 
-Per-turn user text (all begin with the mode tag, then `Timestamp:` ISO local
-time with ms):
+Per-turn user text begins with the gear tag. Put the guide notice and current
+request or goal, when present, before the volatile `Timestamp:` (ISO local
+time with ms) and observations. Keep the output reminder at the end.
 
 | Turn kind                    | Must contain                                                                                                                                                                                                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -335,6 +339,18 @@ superseded by final input.
 - `pushLive({speech?, frame?, ratio?})` — feed an active task.
 - `stop(reason)`, `softPause(bool)` (barge-in pause of dispatch without losing
   the stream; auto-resume after 6 s).
+
+For a connected companion, a silent foreground task can emit one visual status
+after two seconds. This does not enter the ledger or speech queue. An explicit
+progress query can report elapsed time or pending work before the first receipt.
+Only verified receipts can support claims about an action's result.
+
+Calibrated JEV is preferred. If discovery fails, an active foreground task
+can route a final follow-up via the selected local or private LAN OpenAI Chat
+endpoint. Use a separate text-only label request with no tools, redirects or
+provider fallback. Keep stop, echo and confirmation handling local. An invalid
+or timed-out follow-up decision invalidates queued inputs and asks the original
+task to reconsider the utterance. An idle host sends no such chat request.
 
 ### 9.2 Initial frame
 
