@@ -645,7 +645,11 @@ export class LiveTriggerRouter {
 
   // Only a closed, literal app request can run ahead of the final JEV
   // decision. Never route a partial through the general GUI/model fallback.
-  earlyApp(text: string) {
+  earlyApp(rawText: string) {
+    // Stop scoring new partials once the launch has settled for this utterance.
+    if (this.#instantExecutedKeys.size && !this.#inFlightInstantPromise) return;
+    // Normalize hesitations for matching only. JEV still sees the original speech.
+    const text = rawText.replace(/[ ,，]*[呃嗯]+[ ,，]*/gu, "");
     if (
       isDestructiveOrIrreversibleUtterance(text) ||
       /[“”"'‘’「」?？\r\n]|不要|不用|别|改成|不对|不是|等一下|等等|先等|算了|撤销|取消|先不|停止|停下|或者|还是|能不能|\b(?:not|no|never|wait|actually|instead|cancel|stop|unless|or|maybe|should)\b/iu.test(
@@ -658,10 +662,10 @@ export class LiveTriggerRouter {
       // An explicit "search in my browser" can prepare that application.
       // Never infer an app from an unqualified search or query fragment.
       .replace(
-        /^(?:呃|嗯|帮我|请|现在)*在(?:我的)?(?:那个)?(浏览器|Chrome|Safari)(?:里|里面|中)?(?:去|帮我)?(?:搜一下|搜索|搜一搜|查一下)/iu,
+        /^(?:帮我|请|现在)*在(?:我的)?(?:那个)?(浏览器|Chrome|Safari)(?:里|里面|中)?(?:去|帮我)?(?:搜一下|搜索|搜一搜|查一下)/iu,
         "打开$1然后",
       )
-      .replace(/打开(?:一下)?(?:我的)?(?:那个)?(?:呃|嗯)?/u, "打开")
+      .replace(/打开(?:一下)?(?:我的)?(?:那个)?/u, "打开")
       .split(
         /[,，。]|然后|接着|再帮我|并且|并搜|搜索|查一下|算一下|\s+(?:and|then)\b/iu,
         1,
@@ -691,7 +695,6 @@ export class LiveTriggerRouter {
       cmd.raw !== expected.raw ||
       !this.#instantExecutor ||
       this.#loop?.state !== "idle" ||
-      this.#instantExecutedKeys.size ||
       this.#inFlightInstantPromise
     )
       return;

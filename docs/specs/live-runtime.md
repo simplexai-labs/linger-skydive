@@ -506,8 +506,13 @@ For every ingested frame compute ratio vs previous ingested frame.
 
 `voice.partial_transcript` / realtime partials:
 
-- Ignore fillers and text shorter than 3 chars; at most 5 speculative runs per
-  utterance.
+- With JEV active, only a stable, explicit app request can open an app early.
+  A validated raw score from the selected local or private LAN model can
+  authorize a browser launch only. Other apps require a calibrated score.
+  Ignore Chinese hesitations such as 呃 and 嗯 when matching the request.
+  Send the original transcript to JEV. Search terms wait for the final.
+- Without JEV, ignore fillers and text shorter than 3 characters. Limit
+  speculative runs to 5 per utterance.
 - First try the zero-model instant matcher (`voice/speculative-preact.ts`):
   open app/site or clear overlay ⇒ execute directly, dedup per utterance.
 - Else if a speculative run is in flight queue only the newest partial; else

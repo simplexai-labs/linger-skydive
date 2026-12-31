@@ -49,6 +49,8 @@ export interface IntentInput {
 export interface IntentScore {
   choice: VoiceIntent;
   calibrated?: boolean;
+  /** Raw score validated against the selected local or private LAN model. */
+  localRaw?: true;
   transition?: keyof typeof transitions;
   confidence: number;
   margin: number;
@@ -363,6 +365,7 @@ function parseScore<K extends string>(
   return {
     choice: a.choice as K,
     calibrated: a.calibrated,
+    ...(allowRaw && { localRaw: true }),
     confidence: a.confidence,
     margin: a.margin,
     reusedTokens: data.kv_cache?.reused_tokens ?? 0,

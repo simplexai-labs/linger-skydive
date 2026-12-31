@@ -131,13 +131,18 @@ async function fixture(
 describe("voice final intent routing", () => {
   it("only prepares a named browser for an explicit in-browser search", async () => {
     const { host } = await fixture(async () => score("NEW"));
-    expect(
-      host.triggerRouter.earlyApp("你可以呃在我的浏览器里面去搜索NBA")?.args
-        .app,
-    ).toBe("Google Chrome");
+    for (const text of [
+      "你可以呃在我的浏览器里面去搜索NBA",
+      "呃，你可以帮我呃打开我的浏览器",
+      "帮我，呃，打开嗯我的浏览器，然后搜索",
+    ]) {
+      expect(host.triggerRouter.earlyApp(text)?.args.app).toBe("Google Chrome");
+    }
     for (const text of [
       "帮我搜一下天气",
       "不要打开浏览器",
+      "帮我呃打开浏览器，呃，算了",
+      "帮我呃打开浏览器，然后不呃要打开",
       "在浏览器里搜索然后发送",
       "open_app Chrome",
       "复制打开浏览器",
@@ -183,12 +188,19 @@ describe("voice final intent routing", () => {
     partial("呃，你现在可以帮我打开我的那个呃浏览器，然后去搜索一下");
     await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
     expect(sent).toEqual([]);
-    resolve(score("NEW"));
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toContain('"verb":"open"');
-    expect(sent[0]).toContain("Chrome");
-    partial("帮我打开浏览器然后搜索一下天气");
-    expect(sent).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      resolve(score("NEW"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent[0]).toContain('"verb":"open"');
+      expect(sent[0]).toContain("Chrome");
+      partial("帮我打开浏览器然后搜索一下天气");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(host.loop.hasActiveTask).toBe(false);
     classify.mockResolvedValue(score("NEW"));
     const finish = vi.fn();
@@ -197,7 +209,7 @@ describe("voice final intent routing", () => {
     await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
     expect(sent).toHaveLength(1);
   });
-  it.each(["weak", "uncalibrated", "revoked", "cancelled"] as const)(
+  it.each(["weak", "unverified raw", "revoked", "cancelled"] as const)(
     "holds back partial opens on %s",
     async (reason) => {
       let finish!: (answer: IntentScore) => void;
@@ -231,7 +243,7 @@ describe("voice final intent routing", () => {
         });
       finish({
         ...score("NEW"),
-        calibrated: reason === "uncalibrated" ? false : true,
+        calibrated: reason !== "unverified raw",
         confidence: reason === "weak" ? 0.56 : 0.97,
       });
       await new Promise((r) => setImmediate(r));
@@ -970,20 +982,58 @@ describe("automatic voice routing", () => {
     await vi.waitFor(() => expect(counters().stop).toBe(1));
     expect(fetchFn).toHaveBeenCalledTimes(6);
   });
-  it("uses raw loopback JEV by default without calling chat and honors strict mode", async () => {
-    const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
-      const body = requestBody(init);
-      if (body.options.kv_cache.prepare) return Response.json({});
-      const choice = body.state.utterance ? "ASK" : "IGNORE";
+  function rawJev(choice: string, confidence = 0.97) {
+    return vi.fn<typeof fetch>(async (_url, init) => {
+      const { model, state, options } = requestBody(init);
+      if (options.kv_cache.prepare) return Response.json({});
       return Response.json({
-        model: body.model,
+        model,
         calibration: { calibrated: false, key: "uncalibrated" },
         answers: {
-          intent: { choice, calibrated: false, confidence: 0.8, margin: 0.7 },
+          intent: {
+            choice: state.utterance ? choice : "IGNORE",
+            calibrated: false,
+            confidence,
+            margin: 0.7,
+          },
         },
         usage: { completion_tokens: 0 },
       });
     });
+  }
+
+  const browser = "呃，你可以帮我呃打开我的浏览器，然后去呃帮我搜索";
+  it.each([
+    ["127.0.0.1", browser, 0.97, true],
+    ["192.168.1.2", browser, 0.97, true],
+    ["192.168.1.2", "帮我打开计算器", 0.97, false],
+    ["127.0.0.1", browser, 0.6, false],
+  ] as const)(
+    "local raw JEV on %s for %s at %s confidence (open early: %s)",
+    async (address, text, confidence, open) => {
+      const fetchFn = rawJev("NEW_NOW", confidence);
+      const { config, start } = setup(fetchFn);
+      config.baseUrl = `http://${address}:8080/v1`;
+      const { client } = await start();
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));
+      const commands: string[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        if (msg.type === "computer.commands")
+          commands.push(...msg.data.cmds.map((cmd) => cmd.line));
+      });
+      client.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: text,
+      });
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(6));
+      expect(requestBody(fetchFn.mock.calls[5]![1]).state.utterance).toBe(text);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(commands).toEqual(open ? [expect.stringContaining("Chrome")] : []);
+    },
+  );
+
+  it("uses raw loopback JEV by default without calling chat and honors strict mode", async () => {
+    const fetchFn = rawJev("ASK", 0.8);
     const { config, start } = setup(fetchFn);
     const { host, send, counters } = await start();
     await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));

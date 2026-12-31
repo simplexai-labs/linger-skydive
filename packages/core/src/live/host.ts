@@ -5099,12 +5099,16 @@ export class LiveSkydiveHost extends EventEmitter {
       );
       void classify(input, signal)
         .then(async (score) => {
+          const localBrowser =
+            score.localRaw &&
+            typeof command.args.app === "string" &&
+            isKnownBrowserSurface({ frontmostApp: command.args.app });
           if (
             signal.aborted ||
             this.#partialApp !== request ||
             classify !== this.#voiceIntent ||
             score.choice !== "NEW" ||
-            score.calibrated !== true ||
+            (score.calibrated !== true && !localBrowser) ||
             (score.transition && score.transition !== "NOW") ||
             score.confidence < 0.85 ||
             score.margin < 0.5 ||
