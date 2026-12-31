@@ -103,9 +103,19 @@ final class CapsuleUXPolishTests: XCTestCase {
         XCTAssertFalse(controller.isRecordingIndicatorVisibleForTesting)
         let idleMicRightOffset = idleFrame.width - controller.micButtonCenterInCapsuleForTesting.x
         XCTAssertEqual(idleMicRightOffset, 18.0, accuracy: 0.5)
+        let idleMicScreenX = idleFrame.minX + controller.micButtonCenterInCapsuleForTesting.x
         try saveRetinaSnap("01-capsule-idle.png")
 
-        // 2. Recording (active) state: compact pill, animated dots + live pickup indicator,
+        // The capsule and its action slot must not move between states, so a second click
+        // without moving the pointer stops a recording started by mistake.
+        func assertActionSlotDidNotMove(_ button: CGPoint, _ state: String, line: UInt = #line) {
+            let frame = controller.capsuleFrameForTesting
+            XCTAssertEqual(frame.minX, idleFrame.minX, accuracy: 0.5, state, line: line)
+            XCTAssertEqual(frame.width, idleFrame.width, accuracy: 0.5, state, line: line)
+            XCTAssertEqual(frame.minX + button.x, idleMicScreenX, accuracy: 0.5, state, line: line)
+        }
+
+        // 2. Recording (active) state: idle width, animated dots + live pickup indicator,
         //    Stop visible ONLY at exact same trailing slot (18pt from right edge), Mic hidden.
         controller.updateState(.listening, label: "Listening", detail: nil)
         controller.updateMicrophone(.listening)
@@ -113,8 +123,7 @@ final class CapsuleUXPolishTests: XCTestCase {
         try await Task.sleep(nanoseconds: 220_000_000)
 
         let recFrame = controller.capsuleFrameForTesting
-        XCTAssertEqual(recFrame.width, OverlayWindowController.compactRecordingWidth, accuracy: 1.0)
-        XCTAssertLessThan(recFrame.width, idleFrame.width * 0.5, "Recording pill must be dramatically shorter")
+        assertActionSlotDidNotMove(controller.stopButtonCenterInCapsuleForTesting, "recording")
         XCTAssertFalse(controller.isMicButtonVisibleForTesting, "Mic icon must never appear alongside Stop during recording")
         XCTAssertTrue(controller.isStopButtonVisibleForTesting, "Recording state must show Stop icon")
         XCTAssertTrue(controller.isRecordingIndicatorVisibleForTesting, "Recording dots must replace Control computer on the left")
@@ -134,6 +143,9 @@ final class CapsuleUXPolishTests: XCTestCase {
         controller.clickRecordingIndicatorForTesting()
         XCTAssertEqual(dispatchedMicActions.last, .mute)
         try saveRetinaSnap("02-capsule-recording-active.png")
+        controller.clickCapsuleBackgroundForTesting()
+        XCTAssertFalse(controller.isEditorVisibleForTesting, "A click beside Stop must not replace recording with the editor")
+        XCTAssertTrue(controller.isRecordingIndicatorVisibleForTesting)
 
         // 3. Muted state: dot animation stopped, muted glyph visible, click dispatches .unmute.
         controller.updateMicrophone(.muted)
@@ -141,7 +153,7 @@ final class CapsuleUXPolishTests: XCTestCase {
         try await Task.sleep(nanoseconds: 220_000_000)
 
         let mutedFrame = controller.capsuleFrameForTesting
-        XCTAssertEqual(mutedFrame.width, OverlayWindowController.compactMutedWidth, accuracy: 1.0)
+        assertActionSlotDidNotMove(controller.stopButtonCenterInCapsuleForTesting, "muted")
         XCTAssertFalse(controller.isMicButtonVisibleForTesting)
         XCTAssertTrue(controller.isStopButtonVisibleForTesting)
         XCTAssertTrue(controller.isRecordingIndicatorVisibleForTesting)
@@ -166,13 +178,13 @@ final class CapsuleUXPolishTests: XCTestCase {
         controller.clickRecordingIndicatorForTesting()
         XCTAssertEqual(dispatchedMicActions.last, .cancel)
 
-        // 4. Working state: compact pill ("Working [■]"), Stop ONLY on right, no duplicate sub-pill.
+        // 4. Working state: idle width ("Working [■]"), Stop ONLY on right, no duplicate sub-pill.
         controller.updateMicrophone(.off)
         controller.updateState(.working, label: "Working", detail: nil)
         try await Task.sleep(nanoseconds: 260_000_000)
 
         let workingFrame = controller.capsuleFrameForTesting
-        XCTAssertLessThanOrEqual(workingFrame.width, 130.0, "Working pill must use compact proportions")
+        assertActionSlotDidNotMove(controller.stopButtonCenterInCapsuleForTesting, "working")
         XCTAssertEqual(controller.displayedCapsuleStateTextForTesting, "Working")
         XCTAssertFalse(controller.isMicButtonVisibleForTesting)
         XCTAssertTrue(controller.isStopButtonVisibleForTesting)

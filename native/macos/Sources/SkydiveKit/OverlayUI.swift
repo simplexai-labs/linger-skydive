@@ -1538,9 +1538,6 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public static let capsuleHeight: CGFloat = 36
     public static let compactIdleWidth: CGFloat = 240
-    public static let compactActiveWidth: CGFloat = 114
-    public static let compactRecordingWidth: CGFloat = 94
-    public static let compactMutedWidth: CGFloat = 102
     public static let expandedComposerWidth: CGFloat = 429
     public static let showsModeChip: Bool = false
     public static let dragThresholdPt: CGFloat = 3.5
@@ -1738,13 +1735,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     public static func capsuleWidth(isComposerOpen: Bool, state: BuddyState) -> CGFloat {
-        if isComposerOpen {
-            return expandedComposerWidth
-        }
-        if state == .listening {
-            return compactRecordingWidth
-        }
-        return shouldShowStopButton(for: state) ? compactActiveWidth : compactIdleWidth
+        isComposerOpen ? expandedComposerWidth : compactIdleWidth
     }
 
     private var isRecordingMicState: Bool {
@@ -3435,7 +3426,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             }
             self.dragStartCapsuleScreenOrigin = nil
             self.dragStartMouseScreenPoint = nil
-            if !didDrag && !self.isEditorEffectivelyVisible {
+            // Opening the editor pauses the mic and drops buffered speech, so a click that
+            // misses Stop or the dots must not open it.
+            if !didDrag && !self.isEditorEffectivelyVisible && !self.isCompactRecordingMode {
                 self.setComposerOpen(true)
             }
             self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
@@ -4267,20 +4260,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         let lineSpace = compact - centerX - 68
         let expanded = showEditor && composerField?.needsExpansion(available: lineSpace) == true
 
-        let targetWidth: CGFloat
-        if compactRecording {
-            let isMuted = (micStatus == .muted || micStatus == .paused)
-            targetWidth = min(limit, isMuted ? Self.compactMutedWidth : Self.compactRecordingWidth)
-        } else if compactWorking {
-            let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-            let textW = ceil((compactWorkingCapsuleTitle() as NSString).size(withAttributes: [.font: font]).width)
-            let fitWidth = max(Self.compactActiveWidth, min(188, 16 + textW + 14 + 24 + 6))
-            targetWidth = min(limit, fitWidth)
-        } else if expanded {
-            targetWidth = min(limit, Self.expandedComposerWidth)
-        } else {
-            targetWidth = compact
-        }
+        // Recording and working keep the idle width. The capsule is centered on its anchor, so
+        // any narrower width would move Stop away from the pointer that just clicked Mic.
+        let targetWidth = expanded ? min(limit, Self.expandedComposerWidth) : compact
 
         // Single fixed right-side action slot: Mic (idle) OR Stop (recording/working) — never both.
         let trailing: CGFloat = 38 + (showSend ? 30 : 0)
@@ -4360,8 +4342,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
             self.recordingStatusButton?.isHidden = !compactRecording
             if compactRecording {
-                let recW = max(44, targetWidth - 30 - 14 - 8)
-                self.recordingStatusButton?.frame = NSRect(x: 14, y: 4, width: recW, height: 28)
+                // Only the dots toggle mute. The rest of the capsule stays draggable.
+                self.recordingStatusButton?.frame = NSRect(x: 14, y: 4, width: 58, height: 28)
             }
 
             self.composerViewport?.isHidden = !showEditor
@@ -4919,6 +4901,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public var isEditorVisibleForTesting: Bool {
         composerViewport.map { !$0.isHidden } ?? false
+    }
+
+    func clickCapsuleBackgroundForTesting() {
+        capsuleView?.onDragEnded?(.zero, false)
     }
 
     func clickRecordingIndicatorForTesting() {

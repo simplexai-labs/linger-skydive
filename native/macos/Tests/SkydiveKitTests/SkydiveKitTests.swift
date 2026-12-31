@@ -1858,13 +1858,13 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .waiting))
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .paused))
 
-        // Active working/listening pill compacts dramatically compared to idle/expanded composer.
+        // Recording and working keep the idle width so Stop stays where Mic was clicked.
         let idleW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .idle)
         let activeW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .working)
         let listeningW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .listening)
         let expandedW = OverlayWindowController.capsuleWidth(isComposerOpen: true, state: .idle)
-        XCTAssertLessThan(listeningW, idleW)
-        XCTAssertLessThan(activeW, idleW)
+        XCTAssertEqual(listeningW, idleW)
+        XCTAssertEqual(activeW, idleW)
         XCTAssertLessThan(idleW, expandedW)
 
         // Send arrow icon hidden when composer closed or empty; visible only when non-empty
