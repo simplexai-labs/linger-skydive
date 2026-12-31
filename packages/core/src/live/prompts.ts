@@ -196,13 +196,23 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
   const arbiter: string[] = [];
   if (!profile) return { reflex, arbiter };
 
-  const { anchor, conditions, operations } = profile;
+  const { anchor, conditions, operations, max_targets } = profile;
   // Show one complete command shape per action. Keep alternatives out of the template.
   const formats = [
     ["cross_x", "cross_x=LINE", "horizontal motion"],
     ["cross_y", "cross_y=LINE", "vertical motion"],
     ["enter", "enter=X,Y,W,H", "a region"],
   ] as const;
+  const relativeFormats =
+    max_targets >= 2
+      ? (
+          [
+            ["gap_x_lt", "gap_x_lt=D", "horizontal separation"],
+            ["gap_y_lt", "gap_y_lt=D", "vertical separation"],
+            ["dist_lt", "dist_lt=D", "2D separation"],
+          ] as const
+        ).filter(([name]) => conditions.includes(name))
+      : [];
   const [primary, ...others] = formats.filter(([name]) =>
     conditions.includes(name),
   );
@@ -212,12 +222,12 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
   const box = anchor.includes("point") ? "" : " bbox=X,Y,W,H";
   const action = {
     hold_until:
-      "Hold immediately to move something, then release at the destination",
+      "Hold immediately to move something (single key or K1+K2 pair), then release at the destination",
     trigger_once:
-      "If the object already moves on its own, wait for the event and tap once",
+      "Watch for a visual event and act once (add hold_ms=180..300 when duration matters, or while_held=KEY to keep moving while watching)",
   };
   reflex.push(
-    "- For visual timing, choose by when the key goes DOWN. Use the key from the user or the visible controls.",
+    "- For visual timing, prefer native visual closed-loop commands over repeated blind timed holds whenever a visible stop line, zone, or approaching object defines when to act. Use the key from the user or the visible controls.",
   );
   for (const op of operations) {
     reflex.push(
@@ -233,6 +243,12 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
     const choices = others.map(([, syntax, use]) => `${syntax} for ${use}`);
     hints.push(`Use ${choices.join(" or ")}.`);
   }
+  if (relativeFormats.length) {
+    const relChoices = relativeFormats.map(([, syntax]) => syntax).join(" / ");
+    hints.push(
+      `When two moving objects close in on each other (even while the view scrolls), add ref_target=X2,Y2 with ${relChoices}.`,
+    );
+  }
   if (triggers)
     hints.push("For a timed click replace key=NAME with click=X,Y.");
   if (hints.length) reflex.push(`- ${hints.join(" ")}`);
@@ -240,13 +256,14 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
 
   const choices = [
     holds && "hold_until to move until arrival",
-    triggers && "trigger_once to wait for an event",
+    triggers &&
+      "trigger_once (with while_held=KEY and hold_ms=MS when acting while moving)",
   ].filter(Boolean);
   const plan = [
-    `- For a visible motion goal, start \`next_plan\` with one complete visual command. Prefer ${choices.join(" and ")}.`,
+    `- For any visible motion destination or approaching hazard/target, start \`next_plan\` with one complete executable visual command rather than repeated timed \`hold_key\` bursts. Prefer ${choices.join(" and ")}${relativeFormats.length ? " (use ref_target=X2,Y2 with gap_x_lt=D or dist_lt=D when two visible objects move toward each other)" : ""}.`,
   ];
   if (holds)
-    plan.push("Use a timed hold only when no reliable visual stop exists.");
+    plan.push("Use a timed hold only when no reliable visual cue exists.");
   arbiter.push(plan.join(" "));
   return { reflex, arbiter };
 }

@@ -160,6 +160,73 @@ describe("P2 visual primitive grammar", () => {
     expect(
       parseLiveCommand("trigger_once space target=200,300 enter=500,300,0,50"),
     ).toBeUndefined();
+    // OS shortcut combos are forbidden on hold_until / while_held
+    expect(
+      parseLiveCommand("hold_until key=cmd+w target=200,300 cross_x=500"),
+    ).toBeUndefined();
+    expect(
+      parseLiveCommand(
+        "trigger_once key=space while_held=ctrl+c target=200,300 cross_x=500",
+      ),
+    ).toBeUndefined();
+    // Relative condition requires ref_target and positive distance
+    expect(
+      parseLiveCommand("trigger_once key=up target=200,300 gap_x_lt=80"),
+    ).toBeUndefined();
+    expect(
+      parseLiveCommand(
+        "trigger_once key=up target=200,300 ref_target=400,300 dist_lt=0",
+      ),
+    ).toBeUndefined();
+    // Duplicate key between while_held and trigger key is forbidden
+    expect(
+      parseLiveCommand(
+        "trigger_once key=right while_held=right target=200,300 cross_x=500",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("parses combo hold_until, timed hold_ms + while_held trigger_once, and 2-target relative conditions", () => {
+    const comboHold = parseLiveCommand(
+      "hold_until key=ArrowRight+ArrowUp target=220,520 enter=600,400,80,80 timeout=2500",
+    );
+    expect(comboHold?.args).toMatchObject({
+      key: "right+up",
+      targetX: 220,
+      targetY: 520,
+      condition: "enter",
+      region: [600, 400, 80, 80],
+      timeoutMs: 2500,
+    });
+
+    const relTrigger = parseLiveCommand(
+      "trigger_once key=ArrowUp hold_ms=220 while_held=ArrowRight target=220,680 ref_target=540,680 ref_bbox=520,660,40,40 gap_x_lt=90 timeout=3000",
+    );
+    expect(relTrigger?.verb).toBe("trigger_once");
+    expect(relTrigger?.args).toMatchObject({
+      key: "up",
+      holdMs: 220,
+      whileHeld: "right",
+      targetX: 220,
+      targetY: 680,
+      refTargetX: 540,
+      refTargetY: 680,
+      refBbox: [520, 660, 40, 40],
+      condition: "gap_x_lt",
+      threshold: 90,
+      timeoutMs: 3000,
+    });
+
+    const distTrigger = parseLiveCommand(
+      "trigger_once key=space hold_ms=180 while_held=d+w target=300,400 ref_target=460,480 dist_lt=75",
+    );
+    expect(distTrigger?.args).toMatchObject({
+      key: "space",
+      holdMs: 180,
+      whileHeld: "d+w",
+      condition: "dist_lt",
+      threshold: 75,
+    });
   });
 });
 
@@ -357,5 +424,69 @@ describe("P2 CompanionExecutor visual primitive dispatch and fail-closed fallbac
     expect(resMissed.visualOutcome?.status).toBe("missed_historical");
     // Exactly 1 additional dispatch (zero auto-retries on stale_context).
     expect(dispatched).toHaveLength(2);
+
+    // 3. 2-target relative gap_x_lt with hold_ms and while_held projects second_anchor and scaled threshold
+    nextReceiptFactory = (cmdId) => ({
+      cmd_id: cmdId,
+      ok: true,
+      status: "succeeded",
+      code: "ok",
+      observed_monotonic_ms: 2500,
+      local_vision_process_ms: 8.2,
+      visual_outcome: {
+        status: "triggered",
+        tracker_state: "tracking",
+        frames_processed: 9,
+        backtrack_ms: 3.8,
+        lead_compensation_ms: 35,
+        final_point: [360, 550],
+        second_final_point: [490, 550],
+        tracker_backend: "hybrid_vision_ncc",
+      },
+    });
+    const relCmd = parseLiveCommand(
+      "trigger_once key=ArrowUp hold_ms=220 while_held=ArrowRight target=250,680 ref_target=500,680 gap_x_lt=100 timeout=2500",
+    )!;
+    const resRel = await executor.execute(relCmd, makeFrame(15), ac.signal);
+    expect(resRel.ok).toBe(true);
+    expect(resRel.visualOutcome?.tracker_backend).toBe("hybrid_vision_ncc");
+    expect(resRel.visualOutcome?.second_final_point).toEqual([490, 550]);
+    const relVp = dispatched[2]!.cmds[0]!.visual_primitive;
+    expect(relVp?.condition).toBe("gap_x_lt");
+    expect(relVp?.second_anchor?.x).toBeCloseTo(720, 0); // 0.50 * 1440
+    expect(relVp?.threshold).toBeCloseTo(144, 0); // 100 / 1000 * 1440
+    expect(relVp?.hold_ms).toBe(220);
+    expect(relVp?.while_held).toBe("right");
+  });
+
+  it("fails closed when a 2-target relative condition is dispatched to a max_targets=1 companion", async () => {
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson: (type, data) => {
+          sent.push({ type, data });
+          return true;
+        },
+      },
+      targetOs: "macos",
+      getCoordinateSpace: () => "norm1000",
+      getVisualPrimitives: () => ({
+        ...DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+        max_targets: 1,
+      }),
+    });
+    executor.onFrameMeta(makeMeta(10));
+    const relCmd = parseLiveCommand(
+      "trigger_once key=up target=200,500 ref_target=500,500 gap_x_lt=80",
+    )!;
+    const res = await executor.execute(
+      relCmd,
+      makeFrame(10),
+      new AbortController().signal,
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("unsupported_visual_primitive");
+    expect(sent.filter((m) => m.type === "computer.commands")).toHaveLength(0);
   });
 });

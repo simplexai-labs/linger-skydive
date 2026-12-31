@@ -345,7 +345,13 @@ export function isClickPacingArgs(value: unknown): value is ClickPacingArgs {
 }
 
 export type VisualPrimitiveOperation = "hold_until" | "trigger_once";
-export type VisualPrimitiveCondition = "enter" | "cross_x" | "cross_y";
+export type VisualPrimitiveCondition =
+  | "enter"
+  | "cross_x"
+  | "cross_y"
+  | "dist_lt"
+  | "gap_x_lt"
+  | "gap_y_lt";
 export type VisualPrimitiveAnchorKind = "point" | "bbox";
 
 export interface VisualPrimitiveCapabilityProfile {
@@ -366,7 +372,9 @@ export interface ComputerCommandVisualPrimitive {
   readonly operation: VisualPrimitiveOperation;
   readonly condition: VisualPrimitiveCondition;
   readonly anchor: VisualPrimitiveTargetAnchor;
-  /** Target region [x, y, w, h] for `enter`, or threshold value for `cross_x` / `cross_y` (frame pixel coords). */
+  /** Optional second tracked target (`ref_target`) for relative conditions (`dist_lt`, `gap_x_lt`, `gap_y_lt`). */
+  readonly second_anchor?: VisualPrimitiveTargetAnchor;
+  /** Target region [x, y, w, h] for `enter`, or threshold value for `cross_*` / relative distance conditions. */
   readonly region?: readonly [number, number, number, number];
   readonly threshold?: number;
   /** Optional direction for `cross_x` / `cross_y`: `increasing` (>=) or `decreasing` (<=). */
@@ -375,9 +383,13 @@ export interface ComputerCommandVisualPrimitive {
   readonly reference_frame_seq: number;
   /** Maximum active tracking duration in milliseconds. */
   readonly timeout_ms: number;
-  /** Action key (for `hold_until` / `trigger_once`) or click target (`trigger_once`). */
+  /** Action key (or safe 2-key combo for `hold_until`) or click target (`trigger_once`). */
   readonly key?: string;
   readonly click_point?: readonly [number, number];
+  /** Optional trigger hold duration in milliseconds (`18..1000`, `trigger_once` only). */
+  readonly hold_ms?: number;
+  /** Optional background key (or safe 2-key combo) kept held while watching (`trigger_once` only). */
+  readonly while_held?: string;
 }
 
 export type VisualPrimitiveOutcomeStatus =
@@ -397,6 +409,8 @@ export interface VisualPrimitiveOutcome {
   readonly backtrack_ms?: number;
   readonly lead_compensation_ms?: number;
   readonly final_point?: readonly [number, number];
+  readonly second_final_point?: readonly [number, number];
+  readonly tracker_backend?: string;
 }
 
 export interface ComputerCommandItem {

@@ -243,6 +243,8 @@ describe("P0 visual_primitive_v1 negotiation and wire validation", () => {
           backtrack_ms: 6.1,
           lead_compensation_ms: 48,
           final_point: [318, 180],
+          second_final_point: [420, 180],
+          tracker_backend: "hybrid_vision_ncc",
         },
       },
     });
@@ -291,5 +293,55 @@ describe("P0 visual_primitive_v1 negotiation and wire validation", () => {
         },
       }),
     ).toThrow(/Invalid computer\.commands payload/);
+
+    // 2-target relative condition with hold_ms and while_held validates cleanly.
+    const relEnv = validateHostMessage({
+      type: "computer.commands",
+      id: "6",
+      seq: 6,
+      ts: 1007,
+      data: {
+        cmd_id: "cmd-rel",
+        mode: "drive",
+        frame_seq: 11,
+        frame_gen: 1,
+        cmds: [
+          {
+            line: "trigger_once key=up hold_ms=220 while_held=right target=200,600 ref_target=480,600 gap_x_lt=80",
+            verb: "trigger_once",
+            args: ["up"],
+            visual_primitive: {
+              operation: "trigger_once",
+              condition: "gap_x_lt",
+              anchor: { x: 200, y: 600 },
+              second_anchor: { x: 480, y: 600 },
+              threshold: 80,
+              reference_frame_seq: 11,
+              timeout_ms: 2500,
+              key: "up",
+              hold_ms: 220,
+              while_held: "right",
+            },
+          },
+        ],
+      },
+    });
+    expect(relEnv.type).toBe("computer.commands");
+
+    // max_targets: 1 strips 2-target relative conditions automatically during negotiation.
+    const singleTargetNeg = negotiateSkydiveCapabilities(
+      [...DEFAULT_HOST_CAPABILITIES, "visual_primitive_v1"],
+      [...DEFAULT_COMPANION_CAPABILITIES, "visual_primitive_v1"],
+      DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+      {
+        ...DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+        max_targets: 1,
+      },
+    );
+    expect(singleTargetNeg.visualPrimitives?.conditions).toEqual([
+      "enter",
+      "cross_x",
+      "cross_y",
+    ]);
   });
 });

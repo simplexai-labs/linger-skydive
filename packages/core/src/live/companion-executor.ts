@@ -568,7 +568,8 @@ export interface CompanionExecutorOptions {
   readonly metrics?: Pick<
     LiveMetrics,
     "recordCommandDispatched" | "recordLeaseAcquired"
-  >;
+  > &
+    Partial<Pick<LiveMetrics, "recordVisualPrimitiveOutcome">>;
   readonly logger?: SkydiveLogger;
   readonly clock?: LiveClock;
   readonly randomId?: () => string;
@@ -1186,7 +1187,8 @@ export class CompanionExecutor implements LiveExecutor {
       ) => void)
     | undefined;
   readonly #metrics:
-    | Pick<LiveMetrics, "recordCommandDispatched" | "recordLeaseAcquired">
+    | (Pick<LiveMetrics, "recordCommandDispatched" | "recordLeaseAcquired"> &
+        Partial<Pick<LiveMetrics, "recordVisualPrimitiveOutcome">>)
     | undefined;
   readonly #logger: SkydiveLogger;
   readonly #clock: LiveClock;
@@ -3061,11 +3063,19 @@ export class CompanionExecutor implements LiveExecutor {
       const profile = this.#getVisualPrimitives?.();
       const cond = String(cmd.args.condition ?? "") as VisualPrimitiveCondition;
       const requiredAnchor = Array.isArray(cmd.args.bbox) ? "bbox" : "point";
+      const needsSecondTarget =
+        cond === "dist_lt" || cond === "gap_x_lt" || cond === "gap_y_lt";
+      const secondRequiredAnchor = Array.isArray(cmd.args.refBbox)
+        ? "bbox"
+        : "point";
       if (
         !profile ||
         !profile.operations.includes(cmd.verb) ||
         !profile.conditions.includes(cond) ||
-        !profile.anchor.includes(requiredAnchor)
+        !profile.anchor.includes(requiredAnchor) ||
+        (needsSecondTarget &&
+          (profile.max_targets < 2 ||
+            !profile.anchor.includes(secondRequiredAnchor)))
       ) {
         // Fail closed: never silently degrade closed-loop primitives to blind open-loop input.
         return refuse("unsupported_visual_primitive");
@@ -5126,19 +5136,29 @@ export class CompanionExecutor implements LiveExecutor {
         ) {
           return undefined;
         }
-        const anchorPt = this.#projectPoint(targetX, targetY, frame);
-        let bbox: readonly [number, number, number, number] | undefined;
-        if (Array.isArray(cmd.args.bbox) && cmd.args.bbox.length === 4) {
-          const [bx, by, bw, bh] = cmd.args.bbox;
+        const projectBbox = (
+          raw: unknown,
+        ): readonly [number, number, number, number] | undefined => {
+          if (!Array.isArray(raw) || raw.length !== 4) return undefined;
+          const [bx, by, bw, bh] = raw as readonly number[];
           const b0 = this.#projectPoint(bx!, by!, frame);
           const b1 = this.#projectPoint(bx! + bw!, by! + bh!, frame);
-          bbox = [
+          return [
             b0.gx,
             b0.gy,
             Math.max(1, round2(b1.gx - b0.gx)),
             Math.max(1, round2(b1.gy - b0.gy)),
           ];
-        }
+        };
+        const anchorPt = this.#projectPoint(targetX, targetY, frame);
+        const bbox = projectBbox(cmd.args.bbox);
+        let secondAnchor:
+          | {
+              readonly x: number;
+              readonly y: number;
+              readonly bbox?: readonly [number, number, number, number];
+            }
+          | undefined;
         let region: readonly [number, number, number, number] | undefined;
         let threshold: number | undefined;
         if (cond === "enter") {
@@ -5161,6 +5181,44 @@ export class CompanionExecutor implements LiveExecutor {
             cond === "cross_x"
               ? this.#projectPoint(rawThresh, targetY, frame).gx
               : this.#projectPoint(targetX, rawThresh, frame).gy;
+        } else if (
+          cond === "dist_lt" ||
+          cond === "gap_x_lt" ||
+          cond === "gap_y_lt"
+        ) {
+          const refX = Number(cmd.args.refTargetX ?? NaN);
+          const refY = Number(cmd.args.refTargetY ?? NaN);
+          const rawThresh = Number(cmd.args.threshold ?? NaN);
+          if (
+            !Number.isFinite(refX) ||
+            !Number.isFinite(refY) ||
+            !Number.isFinite(rawThresh) ||
+            rawThresh <= 0
+          ) {
+            return undefined;
+          }
+          const refPt = this.#projectPoint(refX, refY, frame);
+          const refBbox = projectBbox(cmd.args.refBbox);
+          secondAnchor = {
+            x: refPt.gx,
+            y: refPt.gy,
+            ...(refBbox ? { bbox: refBbox } : {}),
+          };
+          const { activeRect, frameW, frameH } =
+            this.#resolveFrameMosaicGeometry(frame);
+          const isNorm = this.#getCoordinateSpace() === "norm1000";
+          const scaleX = activeRect[2] / (isNorm ? 1000 : Math.max(1, frameW));
+          const scaleY = activeRect[3] / (isNorm ? 1000 : Math.max(1, frameH));
+          if (cond === "gap_x_lt") {
+            threshold = Math.max(1, round2(rawThresh * scaleX));
+          } else if (cond === "gap_y_lt") {
+            threshold = Math.max(1, round2(rawThresh * scaleY));
+          } else {
+            threshold = Math.max(
+              1,
+              round2(rawThresh * Math.sqrt(Math.max(1e-6, scaleX * scaleY))),
+            );
+          }
         } else {
           return undefined;
         }
@@ -5173,6 +5231,18 @@ export class CompanionExecutor implements LiveExecutor {
         const key =
           typeof cmd.args.key === "string" && cmd.args.key.trim().length > 0
             ? cmd.args.key.trim().toLowerCase()
+            : undefined;
+        const holdMs =
+          cmd.verb === "trigger_once" &&
+          typeof cmd.args.holdMs === "number" &&
+          Number.isFinite(cmd.args.holdMs)
+            ? Math.round(cmd.args.holdMs)
+            : undefined;
+        const whileHeld =
+          cmd.verb === "trigger_once" &&
+          typeof cmd.args.whileHeld === "string" &&
+          cmd.args.whileHeld.trim().length > 0
+            ? cmd.args.whileHeld.trim().toLowerCase()
             : undefined;
         let clickPoint: readonly [number, number] | undefined;
         let target: ComputerCommandTargetPoint | undefined;
@@ -5202,6 +5272,7 @@ export class CompanionExecutor implements LiveExecutor {
             y: anchorPt.gy,
             ...(bbox ? { bbox } : {}),
           },
+          ...(secondAnchor ? { second_anchor: secondAnchor } : {}),
           ...(region ? { region } : {}),
           ...(threshold !== undefined ? { threshold } : {}),
           ...(direction ? { direction } : {}),
@@ -5209,6 +5280,8 @@ export class CompanionExecutor implements LiveExecutor {
           timeout_ms: Math.round(timeoutMs),
           ...(key ? { key } : {}),
           ...(clickPoint ? { click_point: clickPoint } : {}),
+          ...(holdMs !== undefined ? { hold_ms: holdMs } : {}),
+          ...(whileHeld ? { while_held: whileHeld } : {}),
         };
         return {
           cmds: [
@@ -5221,7 +5294,10 @@ export class CompanionExecutor implements LiveExecutor {
             },
           ],
           ...(landing ? { landing } : {}),
-          holdsInput: cmd.verb === "hold_until",
+          holdsInput:
+            cmd.verb === "hold_until" ||
+            whileHeld !== undefined ||
+            (holdMs !== undefined && holdMs > 30),
           releasesMouse: false,
         };
       }
@@ -6454,6 +6530,10 @@ export class CompanionExecutor implements LiveExecutor {
           );
           clickPt = [projected.gx, projected.gy];
         }
+        const whileHeldCombo =
+          typeof cmd.args.whileHeld === "string"
+            ? cmd.args.whileHeld.trim().toLowerCase()
+            : "";
         if (clickPt) {
           parsed = {
             line: cmd.raw,
@@ -6462,17 +6542,22 @@ export class CompanionExecutor implements LiveExecutor {
             args: [clickPt[0], clickPt[1], "left"],
             targetPoint: [clickPt[0], clickPt[1]],
             clickCount: 1,
+            ...(whileHeldCombo ? { keys: splitCombo(whileHeldCombo) } : {}),
           };
         } else {
           const combo = String(cmd.args.key ?? "")
             .trim()
             .toLowerCase();
+          const allKeys = [
+            ...splitCombo(whileHeldCombo),
+            ...splitCombo(combo),
+          ];
           parsed = {
             line: cmd.raw,
-            verb: "press",
+            verb: whileHeldCombo ? "hold" : "press",
             category: "acting",
-            args: [combo],
-            keys: splitCombo(combo),
+            args: [whileHeldCombo ? `${whileHeldCombo}+${combo}` : combo],
+            keys: allKeys,
           };
         }
         break;
@@ -6912,6 +6997,13 @@ export class CompanionExecutor implements LiveExecutor {
   ): LiveActionResult {
     const finishedAt = Math.max(startedAt, this.#clock());
     this.#metrics?.recordCommandDispatched(ok);
+    if (command.verb === "hold_until" || command.verb === "trigger_once") {
+      this.#metrics?.recordVisualPrimitiveOutcome?.(
+        command.verb,
+        nativeTiming?.visualOutcome?.status ?? error,
+        ok,
+      );
+    }
     return {
       command,
       ok,

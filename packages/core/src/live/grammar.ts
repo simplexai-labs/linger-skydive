@@ -92,6 +92,8 @@ export const LIVE_HOLD_KEY_MAX_MS = 10_000;
 export const LIVE_VISUAL_PRIMITIVE_MIN_TIMEOUT_MS = 100;
 export const LIVE_VISUAL_PRIMITIVE_MAX_TIMEOUT_MS = 10_000;
 export const LIVE_VISUAL_PRIMITIVE_DEFAULT_TIMEOUT_MS = 2_000;
+export const LIVE_VISUAL_PRIMITIVE_MIN_HOLD_MS = 18;
+export const LIVE_VISUAL_PRIMITIVE_MAX_HOLD_MS = 1_000;
 
 export const LIVE_GRAMMAR_VERBS = [
   "say",
@@ -985,6 +987,14 @@ const KEY_TOKEN_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   删除键: "delete",
   esc键: "escape",
   tab键: "tab",
+  arrowup: "up",
+  arrowdown: "down",
+  arrowleft: "left",
+  arrowright: "right",
+  uparrow: "up",
+  downarrow: "down",
+  leftarrow: "left",
+  rightarrow: "right",
   方向上: "up",
   方向下: "down",
   方向左: "left",
@@ -1012,7 +1022,10 @@ function normalizeKeyPart(rawPart: string): string {
 
 /** One horizontal and one vertical movement key, never a shortcut or modifier. */
 export function movementPair(key: string): [string, string] | undefined {
-  const keys = key.toLowerCase().split("+");
+  const keys = key
+    .toLowerCase()
+    .split("+")
+    .map((part) => normalizeKeyPart(part).toLowerCase());
   if (keys.length !== 2) return undefined;
   const [first, second] = keys as [string, string];
   if (
@@ -1023,6 +1036,51 @@ export function movementPair(key: string): [string, string] | undefined {
   )
     return [first, second];
   return undefined;
+}
+
+const DISALLOWED_VISUAL_COMBO_MODIFIERS = new Set([
+  "cmd",
+  "command",
+  "meta",
+  "super",
+  "win",
+  "ctrl",
+  "control",
+  "opt",
+  "option",
+  "alt",
+  "fn",
+  "function",
+]);
+
+/** Validates 1 key or (when `allowCombo`) 2 distinct safe non-shortcut keys for visual primitives. */
+function normalizeVisualKeySpec(
+  token: Token | undefined,
+  allowCombo: boolean,
+): string | undefined {
+  if (!token) return undefined;
+  const raw = normalizeKeyCombo([token]);
+  if (!raw) return undefined;
+  const parts = raw
+    .split("+")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length === 0 || parts.length > (allowCombo ? 2 : 1)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (/^(mouse|key|name)$/i.test(lower)) return undefined;
+    if (parts.length > 1 && DISALLOWED_VISUAL_COMBO_MODIFIERS.has(lower)) {
+      return undefined;
+    }
+    if (seen.has(lower)) return undefined;
+    seen.add(lower);
+    normalized.push(part);
+  }
+  return normalized.join("+");
 }
 
 function normalizeKeyCombo(tokens: readonly Token[]): string {
@@ -1637,46 +1695,101 @@ function parseVerbArgs(
         args.bbox = bbox;
       }
 
+      const refTargetRaw =
+        optMap.get("ref_target")?.text ?? optMap.get("target2")?.text;
+      if (refTargetRaw !== undefined) {
+        const refTuple = parseTuple(refTargetRaw, 2, "invalid_ref_target");
+        if (refTuple[0]! < 0 || refTuple[1]! < 0) {
+          throw new ArgError("invalid_ref_target");
+        }
+        args.refTargetX = refTuple[0]!;
+        args.refTargetY = refTuple[1]!;
+      }
+
+      const refBboxRaw =
+        optMap.get("ref_bbox")?.text ?? optMap.get("bbox2")?.text;
+      if (refBboxRaw !== undefined) {
+        if (refTargetRaw === undefined) {
+          throw new ArgError("invalid_ref_bbox");
+        }
+        const refBbox = parseTuple(refBboxRaw, 4, "invalid_ref_bbox");
+        if (refBbox[2]! <= 0 || refBbox[3]! <= 0) {
+          throw new ArgError("invalid_ref_bbox");
+        }
+        args.refBbox = refBbox;
+      }
+
       const enterRaw = optMap.get("enter")?.text;
       const crossXRaw = optMap.get("cross_x")?.text;
       const crossYRaw = optMap.get("cross_y")?.text;
+      const distLtRaw = optMap.get("dist_lt")?.text;
+      const gapXLtRaw = optMap.get("gap_x_lt")?.text;
+      const gapYLtRaw = optMap.get("gap_y_lt")?.text;
       const condCount =
         (enterRaw !== undefined ? 1 : 0) +
         (crossXRaw !== undefined ? 1 : 0) +
-        (crossYRaw !== undefined ? 1 : 0);
+        (crossYRaw !== undefined ? 1 : 0) +
+        (distLtRaw !== undefined ? 1 : 0) +
+        (gapXLtRaw !== undefined ? 1 : 0) +
+        (gapYLtRaw !== undefined ? 1 : 0);
       if (condCount !== 1) throw new ArgError("invalid_condition");
 
-      if (enterRaw !== undefined) {
-        const region = parseTuple(enterRaw, 4, "invalid_region");
-        if (region[2]! <= 0 || region[3]! <= 0) {
-          throw new ArgError("invalid_region");
+      const isRelative =
+        distLtRaw !== undefined ||
+        gapXLtRaw !== undefined ||
+        gapYLtRaw !== undefined;
+      if (isRelative) {
+        if (refTargetRaw === undefined) {
+          throw new ArgError("missing_ref_target");
         }
-        args.condition = "enter";
-        args.region = region;
-      } else {
-        const threshRaw = crossXRaw ?? crossYRaw!;
-        const thresh = parseNumberToken(threshRaw);
-        if (thresh === undefined || !Number.isFinite(thresh)) {
+        const rawDist = distLtRaw ?? gapXLtRaw ?? gapYLtRaw!;
+        const thresh = parseNumberToken(rawDist);
+        if (thresh === undefined || !Number.isFinite(thresh) || thresh <= 0) {
           throw new ArgError("invalid_threshold");
         }
-        const start = crossXRaw !== undefined ? args.targetX : args.targetY;
-        if (verb === "hold_until" && start === thresh) {
-          throw new ArgError("target_already_on_stop_line");
-        }
-        args.condition = crossXRaw !== undefined ? "cross_x" : "cross_y";
+        args.condition =
+          distLtRaw !== undefined
+            ? "dist_lt"
+            : gapXLtRaw !== undefined
+              ? "gap_x_lt"
+              : "gap_y_lt";
         args.threshold = thresh;
-        const dirRaw = (
-          optMap.get("dir")?.text ?? optMap.get("direction")?.text
-        )
-          ?.trim()
-          .toLowerCase();
-        if (dirRaw !== undefined) {
-          if (dirRaw === "inc" || dirRaw === "increasing") {
-            args.direction = "increasing";
-          } else if (dirRaw === "dec" || dirRaw === "decreasing") {
-            args.direction = "decreasing";
-          } else {
-            throw new ArgError("invalid_direction");
+      } else {
+        if (refTargetRaw !== undefined) {
+          throw new ArgError("unexpected_ref_target");
+        }
+        if (enterRaw !== undefined) {
+          const region = parseTuple(enterRaw, 4, "invalid_region");
+          if (region[2]! <= 0 || region[3]! <= 0) {
+            throw new ArgError("invalid_region");
+          }
+          args.condition = "enter";
+          args.region = region;
+        } else {
+          const threshRaw = crossXRaw ?? crossYRaw!;
+          const thresh = parseNumberToken(threshRaw);
+          if (thresh === undefined || !Number.isFinite(thresh)) {
+            throw new ArgError("invalid_threshold");
+          }
+          const start = crossXRaw !== undefined ? args.targetX : args.targetY;
+          if (verb === "hold_until" && start === thresh) {
+            throw new ArgError("target_already_on_stop_line");
+          }
+          args.condition = crossXRaw !== undefined ? "cross_x" : "cross_y";
+          args.threshold = thresh;
+          const dirRaw = (
+            optMap.get("dir")?.text ?? optMap.get("direction")?.text
+          )
+            ?.trim()
+            .toLowerCase();
+          if (dirRaw !== undefined) {
+            if (dirRaw === "inc" || dirRaw === "increasing") {
+              args.direction = "increasing";
+            } else if (dirRaw === "dec" || dirRaw === "decreasing") {
+              args.direction = "decreasing";
+            } else {
+              throw new ArgError("invalid_direction");
+            }
           }
         }
       }
@@ -1691,14 +1804,44 @@ function parseVerbArgs(
         }
         timeoutMs = Math.max(
           LIVE_VISUAL_PRIMITIVE_MIN_TIMEOUT_MS,
-          Math.min(LIVE_VISUAL_PRIMITIVE_MAX_TIMEOUT_MS, Math.round(parsedTimeout)),
+          Math.min(
+            LIVE_VISUAL_PRIMITIVE_MAX_TIMEOUT_MS,
+            Math.round(parsedTimeout),
+          ),
         );
       }
       args.timeoutMs = timeoutMs;
 
+      const holdMsToken = optMap.get("hold_ms")?.text;
+      if (holdMsToken !== undefined) {
+        if (verb !== "trigger_once") {
+          throw new ArgError("unsupported_hold_ms");
+        }
+        const parsedHold = parsePositiveHoldMs(holdMsToken);
+        if (parsedHold === undefined) {
+          throw new ArgError("invalid_hold_ms");
+        }
+        args.holdMs = Math.max(
+          LIVE_VISUAL_PRIMITIVE_MIN_HOLD_MS,
+          Math.min(LIVE_VISUAL_PRIMITIVE_MAX_HOLD_MS, Math.round(parsedHold)),
+        );
+      }
+
+      const whileHeldOpt = optMap.get("while_held");
+      if (whileHeldOpt !== undefined) {
+        if (verb !== "trigger_once") {
+          throw new ArgError("unsupported_while_held");
+        }
+        const normalizedWhileHeld = normalizeVisualKeySpec(whileHeldOpt, true);
+        if (!normalizedWhileHeld) {
+          throw new ArgError("invalid_while_held");
+        }
+        args.whileHeld = normalizedWhileHeld;
+      }
+
       const clickOpt = optMap.get("click")?.text;
       const keyOpt = optMap.get("key");
-      // A visual action has one key or one click. Never join stray tokens into a key.
+      // A visual action has one key (or safe 2-key combo on hold_until) or one click.
       if (
         optMap.size !== options.length ||
         positionalRaw.length > 1 ||
@@ -1711,6 +1854,9 @@ function parseVerbArgs(
         if (verb === "hold_until") {
           throw new ArgError("unsupported_hold_target");
         }
+        if (holdMsToken !== undefined) {
+          throw new ArgError("unsupported_hold_ms");
+        }
         if (keyToken) throw new ArgError("ambiguous_trigger_action");
         const clickPt = parseTuple(clickOpt, 2, "invalid_click");
         if (clickPt[0]! < 0 || clickPt[1]! < 0) {
@@ -1719,11 +1865,20 @@ function parseVerbArgs(
         args.clickX = clickPt[0]!;
         args.clickY = clickPt[1]!;
       } else {
-        const key = keyToken && normalizeKeyCombo([keyToken]);
-        if (!key || /^(mouse|key|name)$/i.test(key) || key.includes("+")) {
+        const key = normalizeVisualKeySpec(keyToken, verb === "hold_until");
+        if (!key) {
           throw new ArgError(
             verb === "hold_until" ? "missing_key" : "missing_action",
           );
+        }
+        if (typeof args.whileHeld === "string") {
+          const heldParts = args.whileHeld
+            .toLowerCase()
+            .split("+")
+            .filter(Boolean);
+          if (heldParts.includes(key.toLowerCase())) {
+            throw new ArgError("duplicate_while_held_key");
+          }
         }
         args.key = key;
       }
