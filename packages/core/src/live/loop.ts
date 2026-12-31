@@ -242,6 +242,8 @@ export interface LiveLoopOptions {
   readonly tokenBudgetGuard?: TokenBudgetGuard;
   /** Optional token budget overrides used when `tokenBudgetGuard` is not supplied. */
   readonly tokenBudget?: Partial<TokenBudgetGuardOptions>;
+  /** Defer optional prefix warmup while foreground speech needs the model. */
+  readonly isVoiceIntentPending?: () => boolean;
   /** Optional `/v1/loads` idle probe callback used by the HOL-blocking preencode guard. */
   readonly isServerIdle?: (
     signal?: AbortSignal,
@@ -855,6 +857,7 @@ export class LiveLoop {
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
   #prefillAbort: AbortController | undefined;
+  readonly #isVoiceIntentPending?: () => boolean;
   #preencodeAbort: AbortController | undefined;
   #aotCompactAbort: AbortController | undefined;
   #aotCompacting = false;
@@ -901,6 +904,7 @@ export class LiveLoop {
     this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#isServerIdle = options.isServerIdle;
+    this.#isVoiceIntentPending = options.isVoiceIntentPending;
     this.#sessionId =
       options.sessionId?.trim() || `loop_${randomUUID().slice(0, 12)}`;
     this.#priority = options.priority ?? "foreground";
@@ -1225,7 +1229,7 @@ export class LiveLoop {
           : {}),
       }),
     );
-    if (changed) this.#cancelPrefill();
+    if (changed) this.cancelBackgroundPrefill();
     return changed;
   }
 
@@ -1730,7 +1734,7 @@ export class LiveLoop {
       return this.#syntheticCompletion("task", "cancelled", "closed");
     }
     const trimmed = text.trim();
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.#cancelPreencode();
     this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
@@ -1796,7 +1800,7 @@ export class LiveLoop {
       return this.#syntheticCompletion("speculative", "cancelled", "closed");
     }
     const trimmed = text.trim();
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.#cancelPreencode();
     this.#cancelAotCompaction();
     this.#consecutiveWatchNoops = 0;
@@ -1880,7 +1884,7 @@ export class LiveLoop {
       return this.#syntheticCompletion("watch", "noop", "watch_backoff");
     }
 
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.#cancelPreencode();
     this.#cancelAotCompaction();
     return this.#launchRun({
@@ -1959,7 +1963,7 @@ export class LiveLoop {
   }
 
   async stop(reason = "user_stop"): Promise<void> {
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", reason);
@@ -1984,7 +1988,7 @@ export class LiveLoop {
   }
 
   clearMemory(): void {
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.clearObservations();
     this.#cancelAotCompaction();
     this.#ledger.reset();
@@ -2034,7 +2038,7 @@ export class LiveLoop {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", "closed");
@@ -8985,7 +8989,7 @@ export class LiveLoop {
     return out;
   }
 
-  #cancelPrefill(): void {
+  cancelBackgroundPrefill(): void {
     if (!this.#prefillAbort) return;
     this.#prefillAbort.abort();
     this.#prefillAbort = undefined;
@@ -9254,13 +9258,14 @@ export class LiveLoop {
   }
 
   #maybeStartBackgroundPrefill(): boolean {
-    if (!this.#params.prefillOnRollover) return false;
+    if (!this.#params.prefillOnRollover || this.#isVoiceIntentPending?.())
+      return false;
     // A new input can cancel either template. Retrying the batch on every
     // append would compete with foreground requests for the same prefix.
     const epoch = this.#ledger.takePrefillRequest();
     if (epoch === undefined) return false;
 
-    this.#cancelPrefill();
+    this.cancelBackgroundPrefill();
     const ac = new AbortController();
     this.#prefillAbort = ac;
     const messages = this.#ledger.messages();

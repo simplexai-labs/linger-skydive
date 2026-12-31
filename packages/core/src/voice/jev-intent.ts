@@ -48,16 +48,20 @@ export interface IntentInput {
 
 export interface IntentScore {
   choice: VoiceIntent;
+  calibrated?: boolean;
   transition?: keyof typeof transitions;
   confidence: number;
   margin: number;
   reusedTokens: number;
   prefixTokens: number;
   promptTokens: number;
+  /** Model server prompt processing time, when provided. */
+  promptMs?: number;
 }
 
 export interface VoiceIntentClassifier {
   (input: IntentInput, signal: AbortSignal): Promise<IntentScore>;
+  probeCalibrated?: boolean;
   prepare?: (signal: AbortSignal) => Promise<void>;
   transition?: (
     input: IntentInput,
@@ -187,7 +191,7 @@ export function parseTransitionScore(raw: unknown): TransitionScore {
   return parseScore(raw, transitions);
 }
 
-// One calibrated JEV choice for a pair of semantic intent and execution
+// One JEV choice for a pair of semantic intent and execution
 // relation. Only task lifecycle selects a stable prompt. No transcript rules.
 const jointLabels = {
   IGNORE: { choice: "IGNORE" },
@@ -298,47 +302,100 @@ export function parseActiveFollowUp(
   return jointLabels[label as keyof typeof ongoing.criteria];
 }
 
-export function parseJointScore(raw: unknown, input: IntentInput): IntentScore {
+export function parseJointScore(
+  raw: unknown,
+  input: IntentInput,
+  uncalibratedModel?: string,
+): IntentScore {
   const labels = jointPrompt(input).criteria;
-  const result = parseScore<keyof typeof jointLabels>(raw, labels);
+  const result = parseScore<keyof typeof jointLabels>(
+    raw,
+    labels,
+    uncalibratedModel,
+  );
   return { ...result, ...jointLabels[result.choice] };
 }
 
 function parseScore<K extends string>(
   raw: unknown,
   labels: Partial<Record<K, string>>,
+  uncalibratedModel?: string,
 ): Omit<IntentScore, "choice" | "transition"> & { choice: K } {
   const data = raw as {
+    model?: string;
+    calibration?: { calibrated?: boolean; key?: string };
     answers?: {
       intent?: Partial<Omit<IntentScore, "choice" | "transition">> & {
         choice?: string;
         calibrated?: boolean;
       };
     };
+    timings?: { prompt_ms?: number };
     stable_prefix_tokens?: number;
     kv_cache?: { reused_tokens?: number };
     usage?: { prompt_tokens?: number; completion_tokens?: number };
   } | null;
   const a = data?.answers?.intent;
+  // Missing calibration metadata is never an opt-in. Check every response,
+  // including the initial empty probe, against the selected model.
+  const allowRaw =
+    !!uncalibratedModel &&
+    data?.model === uncalibratedModel &&
+    data.calibration?.key === "uncalibrated" &&
+    data.calibration.calibrated === false &&
+    a?.calibrated === false;
   const valid = (n: unknown): n is number =>
     typeof n === "number" && n >= 0 && n <= 1;
   if (
-    a?.calibrated !== true ||
+    !a ||
+    (a.calibrated !== true && !allowRaw) ||
     typeof a.choice !== "string" ||
     !Object.hasOwn(labels, a.choice) ||
     !valid(a.confidence) ||
     !valid(a.margin) ||
-    data?.usage?.completion_tokens !== 0
+    data?.usage?.completion_tokens !== 0 ||
+    (a.calibrated &&
+      (data.calibration?.calibrated === false ||
+        data.calibration?.key === "uncalibrated"))
   )
     throw new Error("invalid_voice_decision");
+  const promptMs = data.timings?.prompt_ms;
   return {
     choice: a.choice as K,
+    calibrated: a.calibrated,
     confidence: a.confidence,
     margin: a.margin,
     reusedTokens: data.kv_cache?.reused_tokens ?? 0,
     prefixTokens: data.stable_prefix_tokens ?? 0,
     promptTokens: data.usage.prompt_tokens ?? 0,
+    ...(typeof promptMs === "number" &&
+      Number.isFinite(promptMs) &&
+      promptMs >= 0 && { promptMs }),
   };
+}
+
+/** Only call for a selected local/private API or a validated loopback override. */
+export function allowLocalRawJev(
+  baseUrl: string,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (
+    !model ||
+    env.SKYDIVE_JEV_ROUTING === "strict" ||
+    env.SKYDIVE_JEV_ROUTING === "off"
+  )
+    return false;
+  // If an existing deployment is pinned, never widen its scope on upgrade.
+  const pinnedUrl = env.SKYDIVE_JEV_UNCALIBRATED_BASE_URL?.trim().replace(
+    /\/+$/,
+    "",
+  );
+  const pinnedModel = env.SKYDIVE_JEV_UNCALIBRATED_MODEL?.trim();
+  return (
+    (!pinnedUrl && !pinnedModel) ||
+    (baseUrl === pinnedUrl && model === pinnedModel)
+  );
 }
 
 /** A separate, explicitly configured loopback endpoint takes precedence over discovery. */
@@ -347,16 +404,18 @@ export function voiceIntentFromEnv(
 ): VoiceIntentClassifier | undefined {
   const url = env.SKYDIVE_JEV_BASE_URL?.trim();
   if (!url || env.SKYDIVE_JEV_ROUTING === "off") return;
-  let endpoint: string;
+  let baseUrl: string;
   try {
-    endpoint = normalizeLoopbackApiV1BaseUrl(url) + "/classifier";
+    baseUrl = normalizeLoopbackApiV1BaseUrl(url);
   } catch {
     return;
   }
   const key = env.SKYDIVE_JEV_API_KEY?.trim();
+  const model = env.SKYDIVE_JEV_MODEL?.trim();
   return createJevClassifier({
-    endpoint,
-    model: env.SKYDIVE_JEV_MODEL?.trim(),
+    endpoint: baseUrl + "/classifier",
+    model,
+    allowUncalibrated: allowLocalRawJev(baseUrl, model, env),
     headers: key ? { authorization: "Bearer " + key } : {},
     fetchFn: loopbackFetch,
     joint: env.SKYDIVE_JEV_ROUTING !== "serial",
@@ -366,9 +425,8 @@ export function voiceIntentFromEnv(
 /** Invalid explicit settings must not fall through to a different endpoint. */
 export function hostVoiceIntentFromEnv(env: NodeJS.ProcessEnv) {
   if (env.SKYDIVE_JEV_ROUTING === "off") return false;
-  return env.SKYDIVE_JEV_BASE_URL?.trim()
-    ? (voiceIntentFromEnv(env) ?? false)
-    : undefined;
+  if (env.SKYDIVE_JEV_BASE_URL?.trim()) return voiceIntentFromEnv(env) ?? false;
+  return env.SKYDIVE_JEV_ROUTING === "strict" ? ("strict" as const) : undefined;
 }
 
 const empty: IntentInput = {
@@ -385,6 +443,7 @@ const empty: IntentInput = {
 export interface JevConnection {
   endpoint: string;
   model?: string;
+  allowUncalibrated?: boolean;
   headers: Readonly<Record<string, string>>;
   fetchFn: typeof fetch;
   joint?: boolean;
@@ -396,7 +455,7 @@ class JevHttpError extends Error {
   }
 }
 
-// A prepare response or a generic HTTP 200 cannot prove calibrated scoring.
+// A prepare response or a generic HTTP 200 cannot prove valid scoring.
 // Validate an empty, data-free choice using the selected model before exposing
 // the classifier to the host. Older deployments can score without KV snapshots.
 export async function detectJev(
@@ -405,20 +464,27 @@ export async function detectJev(
 ): Promise<VoiceIntentClassifier> {
   let classifier = createJevClassifier(connection);
   try {
-    await classifier(empty, signal);
+    classifier.probeCalibrated = (await classifier(empty, signal)).calibrated;
   } catch (err) {
     if (!(err instanceof JevHttpError) || ![400, 422, 503].includes(err.status))
       throw err;
     signal.throwIfAborted();
     classifier = createJevClassifier(connection, false);
-    await classifier(empty, signal);
+    classifier.probeCalibrated = (await classifier(empty, signal)).calibrated;
   }
   signal.throwIfAborted();
   return classifier;
 }
 
 function createJevClassifier(
-  { endpoint, model, headers, fetchFn, joint = true }: JevConnection,
+  {
+    endpoint,
+    model,
+    headers,
+    fetchFn,
+    joint = true,
+    allowUncalibrated,
+  }: JevConnection,
   cache = true,
 ): VoiceIntentClassifier {
   const post = async (body: object, signal: AbortSignal): Promise<unknown> => {
@@ -438,7 +504,11 @@ function createJevClassifier(
   };
   const classify: VoiceIntentClassifier = async (input, signal) =>
     joint
-      ? parseJointScore(await post(jointRequest(input, cache), signal), input)
+      ? parseJointScore(
+          await post(jointRequest(input, cache), signal),
+          input,
+          allowUncalibrated ? model : undefined,
+        )
       : parseIntentScore(await post(intentRequest(input, cache), signal));
   if (!joint)
     classify.transition = async (input, signal) =>

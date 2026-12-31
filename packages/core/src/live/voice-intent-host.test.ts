@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 async function fixture(
-  voiceIntent?: VoiceIntentClassifier | false,
+  voiceIntent?: LiveSkydiveHostOptions["voiceIntent"],
   spokenRepliesEnabled = false,
   pending?: Promise<void>,
   fail = false,
@@ -36,6 +36,7 @@ async function fixture(
   screen: "granted" | "denied" = "granted",
 ) {
   const synthesized: string[] = [];
+  const prefill = vi.fn(async (_messages: unknown, _signal: AbortSignal) => {});
   const pair = createInMemoryCompanionTransportPair();
   const host = (cleanup = new LiveSkydiveHost({
     transport: pair.hostTransport,
@@ -69,7 +70,7 @@ async function fixture(
           elapsedMs: 1,
         };
       },
-      async prefill() {},
+      prefill,
       async detectMaxModelLen() {
         return 8192;
       },
@@ -101,7 +102,7 @@ async function fixture(
   const send = (text: string) =>
     client.sendEnvelope("input.text", { source: "voice", text });
   const counters = () => host.getFullDuplexRuntimeSnapshot().voiceTriage;
-  return { host, client, send, counters, says, synthesized, pair };
+  return { host, client, send, counters, says, synthesized, pair, prefill };
 }
 
 describe("voice final intent routing", () => {
@@ -121,6 +122,35 @@ describe("voice final intent routing", () => {
     expect(amend).toHaveBeenCalledOnce();
     expect(note.mock.calls[0]?.[0]).toMatchObject({ wakeWait: false });
   });
+  it.each(["isVadActive", "hasInFlightStt"] as const)(
+    "defers idle prefill while %s and cancels it before a direct JEV final",
+    async (state) => {
+      const classify = vi.fn<VoiceIntentClassifier>(async () => score("ASK"));
+      const { host, send, prefill } = await fixture(classify);
+      host.loop.ledger.appendUser("First request");
+      host.loop.ledger.appendAssistant("done");
+      host.loop.setCustomInstructions("Be concise");
+      const busy = vi.spyOn(host.voice, state, "get").mockReturnValue(true);
+      await host.runTurn("Inspect the menu");
+      expect(prefill).not.toHaveBeenCalled();
+      expect(host.loop.ledger.needsPrefill).toBe(true);
+      busy.mockReturnValue(false);
+      prefill.mockImplementationOnce(
+        (_, signal) =>
+          new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          ),
+      );
+      await host.runTurn("Next request");
+      expect(prefill).toHaveBeenCalledOnce();
+      const signal = prefill.mock.calls[0]![1];
+      expect(signal.aborted).toBe(false);
+      send("进展怎么样？");
+      await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
+      expect(signal.aborted).toBe(true);
+    },
+  );
+
   it("answers repeated ASK in text without steering, resubmitting or synthesizing speech", async () => {
     vi.spyOn(VoiceProgress.prototype, "answer").mockReturnValue(
       "已点击「日历」。",
@@ -598,7 +628,46 @@ describe("automatic voice routing", () => {
     await vi.waitFor(() => expect(counters().stop).toBe(1));
     expect(fetchFn).toHaveBeenCalledTimes(6);
   });
-  it.each(["missing", "uncalibrated", "network", "disabled"])(
+  it("uses raw loopback JEV by default without calling chat and honors strict mode", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = requestBody(init);
+      if (body.options.kv_cache.prepare) return Response.json({});
+      const choice = body.state.utterance ? "ASK" : "IGNORE";
+      return Response.json({
+        model: body.model,
+        calibration: { calibrated: false, key: "uncalibrated" },
+        answers: {
+          intent: { choice, calibrated: false, confidence: 0.8, margin: 0.7 },
+        },
+        usage: { completion_tokens: 0 },
+      });
+    });
+    const { config, start } = setup(fetchFn);
+    const { host, send, counters } = await start();
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));
+    vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
+    send("进度如何？");
+    await vi.waitFor(() => expect(counters().progress_query).toBe(1));
+    expect(fetchFn).toHaveBeenCalledTimes(6);
+    for (const [url] of fetchFn.mock.calls)
+      expect(url).toBe(config.baseUrl + "/classifier");
+    await host.stop();
+    fetchFn.mockClear();
+    const strict = await fixture(
+      "strict",
+      false,
+      undefined,
+      false,
+      undefined,
+      () => config,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    strict.send("进度如何？");
+    await vi.waitFor(() => expect(strict.counters().new_task).toBe(1));
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it.each(["missing", "incomplete raw profile", "network", "disabled"])(
     "keeps unbound turns local when discovery is %s",
     async (kind) => {
       const fetchFn = vi.fn<typeof fetch>(async () => {
@@ -782,7 +851,7 @@ describe("feedback during a pending foreground request", () => {
     },
   );
 
-  it("routes an active follow-up through chat if a 200 probe is uncalibrated", async () => {
+  it("routes an active follow-up through chat if a 200 probe lacks the raw model and profile", async () => {
     const fetchFn = vi.fn<typeof fetch>(async (url) =>
       typeof url === "string" && url.endsWith("/classifier")
         ? Response.json({

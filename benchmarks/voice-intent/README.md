@@ -8,19 +8,42 @@ and when the selected model changes. They send an empty choice request to the se
 aliases and gateway paths. Discovery is limited to local and private network
 OpenAI-compatible services and recognized PolyStrata endpoints. It does not
 search other ports or follow redirects. It never includes a transcript,
-task history or images. A calibrated choice and zero generated tokens are
-required. Scoring can also work without KV snapshots.
+task history or images. Each result must name an offered label, have valid
+confidence and margin values, and report zero generated tokens. The server
+can score without KV snapshots.
 
-During discovery and on an unsupported endpoint, the original five-way
-rules run synchronously. Successful discovery enables a single joint request
-per eligible final. The service receives the final transcript and bounded
-task context. With a forwarded API, this includes the upstream service.
-Use `SKYDIVE_JEV_ROUTING=off` to disable discovery and classification.
+- `SKYDIVE_JEV_ROUTING=auto` (default) accepts calibrated JEV results. On
+  local and private LAN endpoints it also accepts raw joint scores when
+  `model` matches the requested ID, `calibration.key` is `uncalibrated`,
+  and both `calibration.calibrated` and `answers.intent.calibrated` are
+  explicitly false. These checks apply to the probe and every subsequent
+  result. Hosted endpoints still require calibration.
+- `SKYDIVE_JEV_ROUTING=strict` requires calibration everywhere.
+- `SKYDIVE_JEV_ROUTING=off` disables JEV discovery and chat follow-up routing.
+
+To limit raw scores to one deployment, set both
+`SKYDIVE_JEV_UNCALIBRATED_BASE_URL` and `SKYDIVE_JEV_UNCALIBRATED_MODEL`.
+A partial or mismatched pair requires calibration. These variables never
+select or redirect the endpoint. Leave both unset to use the default scope.
+
+The discovery and intent logs include `calibrated`. Raw confidence reflects
+model preference and may be unreliable as a probability. Successful requests log
+elapsed `ms` and server `promptMs` when available. Fallback logs include the
+route, elapsed time and task status. With JEV active the host cancels idle
+prefix warmup when speech starts and defers new warmup while listening to
+an utterance, transcribing it or waiting for its classification.
+
+If discovery fails, an active task can use the selected local chat model
+for follow-ups. Other utterances use local triage. Successful discovery
+enables a single joint request per eligible final. The service receives the
+final transcript and bounded task context. With a forwarded API, this
+includes the upstream service.
 
 An explicit `SKYDIVE_JEV_BASE_URL` selects a separate trusted HTTP loopback
 classifier and skips discovery. Its optional `SKYDIVE_JEV_MODEL` and
-`SKYDIVE_JEV_API_KEY` are independent of the selected model. The host does
-not launch or reconfigure the model server. Use `SKYDIVE_JEV_ROUTING=serial`
+`SKYDIVE_JEV_API_KEY` are independent of the selected model. Set the model
+ID to use raw joint scores with this override. The host leaves the model
+server configuration unchanged. Use `SKYDIVE_JEV_ROUTING=serial`
 with this override only to compare the older two-stage path. Both stages
 share the 450 ms deadline. A failed secondary score leaves the request
 unexecuted.
@@ -41,7 +64,7 @@ A progress query never authorizes a pending action. No explicit confirmation
 comes from a model score.
 
 By default, JEV scores one choice combining intent with
-the applicable scheduling decision. It supplies one calibrated score per
+the applicable scheduling decision. It supplies one score per
 pair. Idle, ongoing, completed and interrupted tasks have separate fixed
 prefixes. Only task lifecycle selects the prefix. All state values and the
 transcript stay after the stable boundary. A new final arriving during a

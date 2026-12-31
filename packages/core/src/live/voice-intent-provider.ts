@@ -4,6 +4,7 @@ import {
 } from "../transport/loopback-http.js";
 import {
   activeFollowUpMessages,
+  allowLocalRawJev,
   parseActiveFollowUp,
   type IntentInput,
   type JevConnection,
@@ -18,6 +19,7 @@ import {
  * inferred port, another provider or a public hostname containing a keyword. */
 export function voiceIntentConnection(
   cfg: ResolvedLiveModelConfig,
+  env: NodeJS.ProcessEnv = process.env,
 ): JevConnection | undefined {
   if (
     cfg.transport !== "http" ||
@@ -62,6 +64,7 @@ export function voiceIntentConnection(
   return {
     endpoint: base.href,
     model: cfg.model,
+    allowUncalibrated: local && allowLocalRawJev(cfg.baseUrl, cfg.model, env),
     headers: Object.fromEntries(headers.entries()),
     fetchFn:
       cfg.fetchFn ??

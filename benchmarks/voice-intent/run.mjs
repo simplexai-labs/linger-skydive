@@ -4,6 +4,7 @@ import { followups } from "./followups.mjs";
 import { interrupted } from "./interrupted.mjs";
 import {
   INTENT_TIMEOUT_MS,
+  allowLocalRawJev,
   parseIntentScore,
   jointRequest,
   parseJointScore,
@@ -27,7 +28,8 @@ const env = process.env;
 const joint = env.SKYDIVE_JEV_ROUTING !== "serial";
 const url = normalizeLoopbackApiV1BaseUrl(env.SKYDIVE_JEV_BASE_URL);
 const repetitions = Number(env.REPS || 1);
-const model = env.SKYDIVE_JEV_MODEL;
+const model = env.SKYDIVE_JEV_MODEL?.trim();
+const rawModel = allowLocalRawJev(url, model, env) ? model : undefined;
 const rows = cases(dir);
 if (env.FOLLOW_UPS) rows.push(...followups());
 if (env.INTERRUPTED) rows.push(...interrupted());
@@ -144,7 +146,7 @@ for (let rep = 0; rep < repetitions; rep++) {
           joint ? jointRequest(input, cache) : intentRequest(input, cache),
         );
         const score = joint
-          ? parseJointScore(data, input)
+          ? parseJointScore(data, input, rawModel)
           : parseIntentScore(data);
         let scheduling;
         if (
