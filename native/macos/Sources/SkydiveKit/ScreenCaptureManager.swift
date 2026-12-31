@@ -1366,7 +1366,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var idleMotionMask = IdlePersistentMotionMask()
     private var lastEvaluatedStandardGrid: [UInt8]?
     private var targetFPS: Int32 = 4
-    private var localControlBoostActive: Bool = false
+    private var primitiveBoostActive: Bool = false
+    private var drivingTurnBoostActive: Bool = false
+    private var localControlBoostActive: Bool { primitiveBoostActive || drivingTurnBoostActive }
     private var reconfigureGeneration: UInt64 = 0
     private var reconfigureTask: Task<Void, Never>?
     private var lastJpegPublishMonoMs: Double = 0
@@ -2480,10 +2482,22 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     /// Toggles adaptive high-rate (20 FPS) local control sampling while keeping
     /// JPEG publication throttled to `targetFPS`.
     public func setLocalControlBoost(_ active: Bool) {
+        updateLocalControlBoost { primitiveBoostActive = active }
+    }
+
+    /// Pre-warms 20 FPS local capture during active driving turns when `visual_primitive_v1`
+    /// is negotiated so `F0 -> F_now` trajectories are already dense before a primitive fires.
+    public func setDrivingTurnLocalBoost(_ active: Bool) {
+        updateLocalControlBoost { drivingTurnBoostActive = active }
+    }
+
+    private func updateLocalControlBoost(_ mutate: () -> Void) {
         let target: (SCStream, CGDirectDisplayID)? = stateLock.withLock {
-            let didChange = localControlBoostActive != active
-            localControlBoostActive = active
-            guard didChange, let currentStream = stream, activeDisplayID != 0 else { return nil }
+            let before = localControlBoostActive
+            mutate()
+            guard before != localControlBoostActive, let currentStream = stream, activeDisplayID != 0 else {
+                return nil
+            }
             return (currentStream, activeDisplayID)
         }
         if let (currentStream, currentDisplay) = target {
@@ -4766,13 +4780,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         guard let (fenceSnap, seq, replaced, peek, verification, observed, localClearEpoch) = publication else { return }
 
-        if tier == .standard, let localGray = LocalVisualRingBuffer.downsampleGrayscale(from: encoded.image) {
+        if tier == .standard, let compact = LocalVisualRingBuffer.downsampleCompactBGRAAndGray(from: encoded.image) {
             let stillValid = stateLock.withLock {
                 isRunning && self.stream === stream && streamEpoch == epoch && lastSuppressedReason == nil
             }
             if stillValid {
                 localVisualBuffer.append(
-                    gray: localGray,
+                    gray: compact.gray,
+                    bgra: compact.bgra,
                     displayID: currentDisplayID,
                     displayRect: displayRect,
                     scale: scale,
@@ -4912,7 +4927,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let clearEpochAtCapture = localVisualBuffer.currentClearEpoch()
         guard let masks = redaction(for: frontInfo.pid) else { return }
         guard let original = frameImage(pixelBuffer),
-              let redacted = CaptureRedaction.masking(original, in: displayRect, fields: masks.fields) else {
+              let compact = LocalVisualRingBuffer.downsampleCompactBGRAAndGray(
+                from: original,
+                displayRect: displayRect,
+                redactionFields: masks.fields
+              ) else {
             return
         }
         guard masks.valid() else { return }
@@ -4921,7 +4940,6 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             _ = captureAllowed(frontBundle: liveFrontBundle)
             return
         }
-        guard let gray = LocalVisualRingBuffer.downsampleGrayscale(from: redacted) else { return }
         let frameGen: UInt64? = stateLock.withLock {
             guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
                   composerGate.accepts(captureMonoMs), streamEpoch == epoch,
@@ -4930,7 +4948,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         guard let frameGen else { return }
         localVisualBuffer.append(
-            gray: gray,
+            gray: compact.gray,
+            bgra: compact.bgra,
             displayID: displayID,
             displayRect: displayRect,
             scale: scale,

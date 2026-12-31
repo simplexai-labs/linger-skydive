@@ -483,4 +483,76 @@ final class LocalVisualTrackerTests: XCTestCase {
         )
         XCTAssertTrue(hidPayload.usesPhysicalHID)
     }
+
+    func testTwoTargetRelativeGapXTriggersAsObjectsCloseAndCancelsScroll() {
+        let frames = (0..<5).map { i -> LocalVisualFrame in
+            var buf = makeScene(spriteX: 80, spriteY: 90, bgShiftX: -i * 6)
+            let bx = 160 - i * 15
+            for dy in -6...6 {
+                let py = 90 + dy
+                for dx in -6...6 {
+                    let px = bx + dx
+                    guard px >= 0, px < Self.gridW, py >= 0, py < Self.gridH else { continue }
+                    let v: UInt8 = (dx + dy) % 2 == 0 ? 245 : 70
+                    buf[py * Self.gridW + px] = v
+                }
+            }
+            return LocalVisualFrame(
+                localSeq: UInt64(i + 1),
+                publishedSeq: i == 0 ? 50 : nil,
+                frameGen: 1,
+                displayID: 1,
+                displayRect: Self.displayRect,
+                scale: 2.0,
+                captureMonotonicMs: Double(5000 + i * 50),
+                width: Self.gridW,
+                height: Self.gridH,
+                gray: buf,
+                globalMotionDx: -6,
+                globalMotionDy: 0,
+                globalMotionConfidence: 0.85
+            )
+        }
+        let spec = VisualPrimitiveSpec(
+            operation: "trigger_once",
+            condition: "gap_x_lt",
+            anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+            secondAnchor: VisualPrimitiveAnchor(x: 640, y: 360),
+            threshold: 100,
+            referenceFrameSeq: 50,
+            timeoutMs: 2000,
+            key: "up",
+            holdMs: 220,
+            whileHeld: "right"
+        )
+        let t1 = TemplateLocalTargetTracker()
+        let t2 = TemplateLocalTargetTracker()
+        let bt = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: frames, tracker: t1, secondTracker: t2)
+        XCTAssertEqual(bt.status, .ready)
+        XCTAssertTrue(bt.conditionMetAtNow)
+        XCTAssertNotNil(bt.latestSecondSample)
+        XCTAssertLessThanOrEqual(abs((bt.latestSample?.globalPoint.x ?? 0) - 320), 6.0)
+        XCTAssertLessThanOrEqual(abs((bt.latestSecondSample?.globalPoint.x ?? 0) - 400), 8.0)
+    }
+
+    func testRelativeConditionRejectsSeparatingAndStationaryPairsInsideThreshold() {
+        let spec = VisualPrimitiveSpec(
+            operation: "trigger_once",
+            condition: "gap_x_lt",
+            anchor: VisualPrimitiveAnchor(x: 300, y: 360),
+            secondAnchor: VisualPrimitiveAnchor(x: 370, y: 360),
+            threshold: 100,
+            referenceFrameSeq: 60,
+            timeoutMs: 1500,
+            key: "space"
+        )
+        let prevA = VisualTrackSample(localSeq: 1, monotonicMs: 1000, globalPoint: CGPoint(x: 300, y: 360), gridPoint: CGPoint(x: 75, y: 90), velocityGlobalPerSec: .zero, confidence: 0.95, secondPeakConfidence: 0.3, state: .tracking)
+        let prevB = VisualTrackSample(localSeq: 1, monotonicMs: 1000, globalPoint: CGPoint(x: 370, y: 360), gridPoint: CGPoint(x: 92.5, y: 90), velocityGlobalPerSec: .zero, confidence: 0.95, secondPeakConfidence: 0.3, state: .tracking)
+        let sepB = VisualTrackSample(localSeq: 2, monotonicMs: 1050, globalPoint: CGPoint(x: 390, y: 360), gridPoint: CGPoint(x: 97.5, y: 90), velocityGlobalPerSec: CGVector(dx: 400, dy: 0), confidence: 0.95, secondPeakConfidence: 0.3, state: .tracking)
+        XCTAssertFalse(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: prevA, previous: prevA, currentSecond: sepB, previousSecond: prevB, allowLeadCompensation: true).satisfied)
+        XCTAssertFalse(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: prevA, previous: prevA, currentSecond: prevB, previousSecond: prevB, allowLeadCompensation: true).satisfied)
+        let outsideB = VisualTrackSample(localSeq: 1, monotonicMs: 1000, globalPoint: CGPoint(x: 440, y: 360), gridPoint: CGPoint(x: 110, y: 90), velocityGlobalPerSec: .zero, confidence: 0.95, secondPeakConfidence: 0.3, state: .tracking)
+        let insideB = VisualTrackSample(localSeq: 2, monotonicMs: 1050, globalPoint: CGPoint(x: 390, y: 360), gridPoint: CGPoint(x: 97.5, y: 90), velocityGlobalPerSec: CGVector(dx: -1000, dy: 0), confidence: 0.95, secondPeakConfidence: 0.3, state: .tracking)
+        XCTAssertTrue(VisualPrimitiveEvaluator.evaluateCondition(spec: spec, current: prevA, previous: prevA, currentSecond: insideB, previousSecond: outsideB, allowLeadCompensation: true).satisfied)
+    }
 }

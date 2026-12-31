@@ -1917,6 +1917,7 @@ public final class CommandExecutor: @unchecked Sendable {
     private let backgroundSecureFieldChecker: @Sendable (pid_t) -> Bool
     private let localVisualBuffer: LocalVisualRingBuffer?
     private let setLocalControlBoost: (@Sendable (Bool) -> Void)?
+    public var visualTrackerFactory: @Sendable () -> LocalTargetTracker = { HybridLocalTargetTracker() }
     var isVisualPrimitiveSupported: @Sendable () -> Bool = { true }
     var axTrustedOverride: (@Sendable () -> Bool)?
     var foregroundWindowsOverride: (@Sendable (CGPoint, CGPoint?) -> [SharedPointer.Window])?
@@ -4709,9 +4710,46 @@ public final class CommandExecutor: @unchecked Sendable {
         var visualBuffer: LocalVisualRingBuffer? { executor.localVisualBuffer }
         func isSupported() -> Bool { executor.isVisualPrimitiveSupported() }
         func isAXTrusted() -> Bool { executor.isAXTrusted() }
+        private static let disallowedComboModifiers: Set<String> = [
+            "cmd", "command", "meta", "super", "win",
+            "ctrl", "control", "opt", "option", "alt", "fn", "function",
+        ]
+
         func resolveHoldKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? { executor.timedKeyStroke(rawKey) }
         func resolveTriggerKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? {
             executor.timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased())
+        }
+        func resolveVisualKeys(_ rawKey: String, allowCombo: Bool, holdWhitelistOnly: Bool) -> [(name: String, stroke: ResolvedKeyStroke)]? {
+            let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return nil }
+            let parts = trimmed.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !parts.isEmpty, parts.count <= (allowCombo ? 2 : 1) else { return nil }
+            var seen = Set<String>()
+            var resolved: [(name: String, stroke: ResolvedKeyStroke)] = []
+            for rawPart in parts {
+                let canonical: String
+                switch rawPart {
+                case "arrowup", "uparrow": canonical = "up"
+                case "arrowdown", "downarrow": canonical = "down"
+                case "arrowleft", "leftarrow": canonical = "left"
+                case "arrowright", "rightarrow": canonical = "right"
+                default: canonical = rawPart
+                }
+                if parts.count > 1 && Self.disallowedComboModifiers.contains(canonical) {
+                    return nil
+                }
+                guard seen.insert(canonical).inserted else { return nil }
+                if canonical == "shift", let shiftCode = ModifierTracker.keyCodeForModifier("shift") {
+                    resolved.append((canonical, ResolvedKeyStroke(code: shiftCode, flags: [.maskShift])))
+                } else if let stroke = holdWhitelistOnly
+                    ? executor.timedKeyStroke(canonical)
+                    : (executor.timedKeyStroke(canonical) ?? KeyboardLayout.shared.resolveStroke(canonical)) {
+                    resolved.append((canonical, stroke))
+                } else {
+                    return nil
+                }
+            }
+            return resolved
         }
         func waitForClickQuiet() -> Bool { executor.waitForChannelQuiet(.click, generation: generation) }
         func waitForKeyboardQuiet() -> Bool { executor.waitForChannelQuiet(.keyboard, generation: generation) }
@@ -4741,9 +4779,10 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         func setLocalControlBoost(_ active: Bool) { executor.setLocalControlBoost?(active) }
         func pressKeyDown(name: String, stroke: ResolvedKeyStroke, permitLive: () -> Bool) -> Bool {
+            let kind: HeldInputKind = name == "shift" ? .modifier("shift") : .key(name)
             let flags = executor.modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
             return executor.beginKeyPress(
-                .key(name),
+                kind,
                 code: stroke.code,
                 flags: flags,
                 targetPID: nil,
@@ -4754,8 +4793,9 @@ public final class CommandExecutor: @unchecked Sendable {
             )
         }
         func releaseKeyUp(name: String, stroke: ResolvedKeyStroke) -> Bool {
+            let kind: HeldInputKind = name == "shift" ? .modifier("shift") : .key(name)
             guard let press = executor.modifierTracker.takePress(
-                .key(name),
+                kind,
                 code: stroke.code,
                 preferredPID: nil,
                 exactPID: true
@@ -4790,7 +4830,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 validate: validate
             )
         }
-        func makeTracker() -> LocalTargetTracker { TemplateLocalTargetTracker() }
+        func makeTracker() -> LocalTargetTracker { executor.visualTrackerFactory() }
     }
 
     private func executeVisualPrimitive(

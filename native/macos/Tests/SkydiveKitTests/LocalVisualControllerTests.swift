@@ -86,6 +86,55 @@ final class LocalVisualControllerTests: XCTestCase {
         XCTAssertGreaterThan(motion.confidence, 0.7)
     }
 
+    func testSparseGlobalMotionEstimatesFastLargeScrollShift() {
+        let prev = makeTexturedGrid(shiftX: 0, shiftY: 0)
+        let curr = makeTexturedGrid(shiftX: -20, shiftY: 12)
+        let motion = LocalVisualRingBuffer.estimateSparseGlobalMotion(
+            prev: prev,
+            curr: curr,
+            width: 320,
+            height: 180
+        )
+        XCTAssertEqual(motion.dx, -20, accuracy: 1.5)
+        XCTAssertEqual(motion.dy, 12, accuracy: 1.5)
+        XCTAssertGreaterThan(motion.confidence, 0.65)
+    }
+
+    func testCompactBGRAAndGrayRedactionMasksBeforeExtraction() {
+        let w = 640, h = 360
+        var pixels = [UInt8](repeating: 220, count: w * h * 4)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let image: CGImage = pixels.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(
+                data: buf.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo
+            )!
+            return ctx.makeImage()!
+        }
+        let displayRect = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let secretRect = CGRect(x: 320, y: 180, width: 200, height: 100)
+        guard let compact = LocalVisualRingBuffer.downsampleCompactBGRAAndGray(
+            from: image,
+            displayRect: displayRect,
+            redactionFields: [secretRect]
+        ) else {
+            return XCTFail("Expected compact BGRA and gray extraction to succeed")
+        }
+        // Center of redacted box: global (420, 230) -> grid (105, 57)
+        let idx = 57 * 320 + 105
+        XCTAssertEqual(compact.gray[idx], 0)
+        XCTAssertEqual(compact.bgra[idx * 4], 0)
+        XCTAssertEqual(compact.bgra[idx * 4 + 1], 0)
+        XCTAssertEqual(compact.bgra[idx * 4 + 2], 0)
+        // Outside redacted box stays bright.
+        XCTAssertGreaterThan(compact.gray[10 * 320 + 10], 180)
+    }
+
     func testRatesSeparateNativeCaptureAndLocalControlFps() {
         let buffer = LocalVisualRingBuffer(capacity: 32)
         let rect = CGRect(x: 0, y: 0, width: 1280, height: 720)
