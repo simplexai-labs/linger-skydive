@@ -1004,6 +1004,21 @@ function normalizeKeyPart(rawPart: string): string {
   return alias ?? trimmed;
 }
 
+/** One horizontal and one vertical movement key, never a shortcut or modifier. */
+export function movementPair(key: string): [string, string] | undefined {
+  const keys = key.toLowerCase().split("+");
+  if (keys.length !== 2) return undefined;
+  const [first, second] = keys as [string, string];
+  if (
+    (/^[ad]$/.test(first) && /^[ws]$/.test(second)) ||
+    (/^[ws]$/.test(first) && /^[ad]$/.test(second)) ||
+    (/^(left|right)$/.test(first) && /^(up|down)$/.test(second)) ||
+    (/^(up|down)$/.test(first) && /^(left|right)$/.test(second))
+  )
+    return [first, second];
+  return undefined;
+}
+
 function normalizeKeyCombo(tokens: readonly Token[]): string {
   return tokens
     .map(normalizeSingleKeyToken)

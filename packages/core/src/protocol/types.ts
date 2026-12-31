@@ -255,6 +255,7 @@ export interface SessionCreatedData {
   readonly protocol_version?: number;
   readonly protocol_minor?: number;
   readonly visible?: boolean;
+  readonly voice_input_enabled?: boolean;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly anchor?: SkydiveAnchor;
   readonly frame_rate?: number;
@@ -497,6 +498,7 @@ export interface SettingsResponseData {
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
+  readonly voice_input_enabled?: boolean;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;

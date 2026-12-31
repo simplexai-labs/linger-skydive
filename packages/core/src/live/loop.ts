@@ -37,6 +37,8 @@ import {
   commandSignature,
   isExplicitRepeatRequest,
   isUserCorrectionUtterance,
+  rejectedClickRadius,
+  sameClickAction,
   type ClickPointRecord,
   type PointerClickVerb,
   type RejectedClickReason,
@@ -48,6 +50,7 @@ import {
   isTerminalReplyVerb,
   matchInstantLiveClear,
   matchStandaloneInstantCommand,
+  movementPair,
   parseLiveCommand,
 } from "./grammar.js";
 import {
@@ -362,12 +365,66 @@ function parsePointerClickAction(cmd: LiveCommand):
   };
 }
 
+type MenuClick = ClickPointRecord & {
+  readonly reason: "menu_opened" | "menu_selection";
+  readonly expiresAt: number;
+};
+
+function nextMenuClick(
+  point: ClickPointRecord,
+  opened: boolean,
+  previous?: MenuClick,
+): MenuClick | undefined {
+  if (opened)
+    return { ...point, reason: "menu_opened", expiresAt: point.ts + 10_000 };
+  if (!previous || point.ts > previous.expiresAt) return;
+  // A submenu can appear on hover, with no menu-open event on the next
+  // click. Cover that short chain without extending it on every new click.
+  return {
+    ...point,
+    reason: "menu_selection",
+    expiresAt: Math.min(previous.expiresAt, point.ts + 2_500),
+  };
+}
+
+function menuClickNote(trigger: Pick<MenuClick, "x" | "y" | "reason">): string {
+  if (trigger.reason === "menu_selection") {
+    return `Clicked a possible menu item at (${Math.round(trigger.x)}, ${Math.round(trigger.y)}). The menu can linger while the destination loads. Inspect a fresh frame before acting and avoid clicking that position again.`;
+  }
+  return `A menu opened at (${Math.round(trigger.x)}, ${Math.round(trigger.y)}). Clicking its trigger again can close it. Check the new menu against the goal. For a nested item, move to its parent row and inspect the submenu. If opening this menu was the entire goal, verify it and finish.`;
+}
+
 function isSingleEscapePressCommand(cmd: LiveCommand): boolean {
   return (
     cmd.kind === "gui" &&
     cmd.verb === "press" &&
     /^(?:escape|esc)$/i.test(String(cmd.args.key ?? ""))
   );
+}
+
+const GAME_MOVEMENT_GOAL_RE =
+  /\b(?:wasd|dodge|gameplay|platformer)\b|走位|躲避|打怪|闯关/iu;
+// Board games can stop pushing frames between moves. A tap there is a
+// discrete selection, so it must not trigger a continuous movement hint.
+const GAME_SELECTION_GOAL_RE = /\b(?:game|puzzle)\b|游戏|棋盘/iu;
+
+/** Ordinary taps can type text or navigate menus. Only treat them as
+ * movement for game controls, and never fold a key release into a hold. */
+function movementKey(cmd: LiveCommand, goal: string): string | undefined {
+  if (cmd.verb !== "hold_key") {
+    if (
+      cmd.verb !== "press" &&
+      cmd.verb !== "key_down" &&
+      cmd.verb !== "key_up"
+    )
+      return undefined;
+    if (!GAME_MOVEMENT_GOAL_RE.test(goal)) return undefined;
+  }
+  const key = String(cmd.args.key ?? "").toLowerCase();
+  if (cmd.verb === "hold_key" && movementPair(key)) return key;
+  return /^(?:[wasd]|(?:arrow)?(?:up|down|left|right))$/.test(key)
+    ? key.replace(/^arrow/, "")
+    : undefined;
 }
 
 interface FastStepOutcome {
@@ -399,7 +456,7 @@ interface FastStepOutcome {
     readonly y: number;
     readonly matchedX: number;
     readonly matchedY: number;
-    readonly reason: RejectedClickReason;
+    readonly reason: RejectedClickReason | MenuClick["reason"];
   };
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
@@ -3006,6 +3063,8 @@ export class LiveLoop {
     let allowRecoveryRoi = false;
     let consecutiveRejectedClickBlocks = 0;
     let lastStepSingleClick: ClickPointRecord | undefined;
+    // Successful toggles are transient, never part of cross-task rejection memory.
+    let recentMenuClick: MenuClick | undefined;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
@@ -3194,11 +3253,14 @@ export class LiveLoop {
                 pendingFrames[0].jpeg,
               ) === true);
       const stepTs = this.#clock();
+      // Only steering, not screen-change notes or passive audio, renews the
+      // allowance for repeated actions. Draining clears the speech flags.
+      if (this.#hasUrgentLiveSpeech) consecutiveSuppressedCycles = 0;
       const drainedNotes = this.#drainLiveNotes();
       const hadLiveNotes = drainedNotes.length > 0;
       const effectiveGoal = resolveEffectiveGoal();
       const continuationGoal = resolveContinuationGoal();
-      const allowRejectedClickRepeat =
+      const repeatRequested =
         explicitRepeat || isExplicitRepeatRequest(effectiveGoal);
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
@@ -3246,16 +3308,31 @@ export class LiveLoop {
           : undefined);
       pendingMotionSummary = undefined;
 
-      const rejectedClickWarning = allowRejectedClickRepeat
+      const rejectedClickWarning = repeatRequested
         ? undefined
         : this.#rejectedClicks.formatWarning(
             this.#rejectedClickScope(currentFrame, coordSpace),
             stepTs,
           );
+      if (recentMenuClick) {
+        const scope = this.#rejectedClickScope(currentFrame, coordSpace);
+        if (
+          repeatRequested ||
+          recentMenuClick.app !== scope.app ||
+          recentMenuClick.displayId !== scope.displayId ||
+          recentMenuClick.coordSpace !== coordSpace ||
+          stepTs > recentMenuClick.expiresAt
+        ) {
+          recentMenuClick = undefined;
+        }
+      }
+      const stepNotes = recentMenuClick
+        ? [...drainedNotes, menuClickNote(recentMenuClick)]
+        : drainedNotes;
       const turn1Notes =
         rejectedClickWarning !== undefined
-          ? [...drainedNotes, rejectedClickWarning]
-          : drainedNotes;
+          ? [...stepNotes, rejectedClickWarning]
+          : stepNotes;
 
       if (turnIndex === 1) {
         const surfaceMode = this.#getMode();
@@ -3360,7 +3437,7 @@ export class LiveLoop {
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
           ...(prevStale ? { stale: true } : {}),
-          liveNotes: drainedNotes,
+          liveNotes: stepNotes,
           ...(activePlan !== undefined ? { activePlan } : {}),
           ...(continuationWarnings.length > 0
             ? { warnings: continuationWarnings }
@@ -3432,7 +3509,7 @@ export class LiveLoop {
               permitted,
             )
           : undefined;
-      if (control && !allowRejectedClickRepeat) {
+      if (control && !repeatRequested) {
         const controlClick = parsePointerClickAction(control.command);
         if (
           controlClick &&
@@ -3516,7 +3593,8 @@ export class LiveLoop {
           (activePlan === undefined ||
             (allowRecoveryRoi && singleTargetActivePlan)) &&
           step < stepLimit,
-        allowRejectedClickRepeat,
+        allowRejectedClickRepeat: repeatRequested,
+        recentMenuClick,
         abortedTargetSeqs,
         targetAbortState,
         onFirstAction,
@@ -3856,6 +3934,32 @@ export class LiveLoop {
 
       // Post-action settle + fresh-frame wait (§9.5).
       const lastGui = guiResults.at(-1);
+      const movement =
+        guiResults.length === 1 && lastGui?.ok && !repeatRequested
+          ? movementKey(lastGui.command, effectiveGoal)
+          : undefined;
+      const pairedMovement = movement?.includes("+") === true;
+      const timedGameMove =
+        pairedMovement ||
+        (movement !== undefined &&
+          lastGui?.command.verb === "hold_key" &&
+          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal));
+      const boardTap =
+        guiResults.length === 1 &&
+        lastGui?.ok &&
+        !repeatRequested &&
+        lastGui.command.verb === "press" &&
+        /^(?:arrow)?(?:up|down|left|right)$/i.test(
+          String(lastGui.command.args.key ?? ""),
+        ) &&
+        !movement &&
+        GAME_SELECTION_GOAL_RE.test(effectiveGoal);
+      const direction =
+        !pairedMovement &&
+        (lastGui?.command.verb === "hold_key" ||
+          lastGui?.command.verb === "press")
+          ? movement
+          : undefined;
       if (lastGui) {
         if (
           (succeededGuiResults.length > 0 || stepRes.sawDone) &&
@@ -3941,7 +4045,11 @@ export class LiveLoop {
           slowWarnings.push(
             "The latest text input may already have taken effect. Do not retype it. Verify the field on the fresh screen before proceeding. If the result is unclear, pause and tell the user.",
           );
-        } else if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
+        } else if (
+          companionAlreadyDeliveredFreshFrame &&
+          latestBeforeWait &&
+          !boardTap
+        ) {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
           // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
@@ -3973,7 +4081,10 @@ export class LiveLoop {
             consecutiveStaleContextSteps = 0;
           }
         } else {
-          if (!nativeSettled) {
+          // Key delivery can settle before the tiles finish sliding. Give
+          // discrete board taps the normal GUI settle interval, then read
+          // the latest board instead of planning from an intermediate tile.
+          if (!nativeSettled || boardTap) {
             await this.#sleep(this.#params.postActionSettleMs, signal);
             if (signal.aborted) {
               return {
@@ -4015,6 +4126,42 @@ export class LiveLoop {
             const latest = this.#frames.latest();
             if (latest && latest !== freshRes.frame && isPostAction(latest))
               postFrame = latest;
+          }
+          // A stationary board or a reward screen can pause the stream.
+          // Probe once for a new capture without replaying the input.
+          const gameSelection =
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !repeatRequested &&
+            (lastGui.command.verb === "click" ||
+              lastGui.command.verb === "press") &&
+            (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
+              GAME_SELECTION_GOAL_RE.test(effectiveGoal));
+          if (
+            !postFrame &&
+            (movement || gameSelection) &&
+            executionFrame &&
+            this.#observations?.contains(executionFrame) &&
+            this.#frames.captureForPreflight &&
+            !stepHadPreempted
+          ) {
+            const probe = await this.#frames
+              .captureForPreflight({ signal, timeoutMs: 200 })
+              .catch(() => undefined);
+            if (signal.aborted) break;
+            if (
+              !probe ||
+              !this.#observations.contains(executionFrame) ||
+              !this.#observations.contains(probe) ||
+              !isPostAction(probe)
+            ) {
+              return {
+                steps: reportedSteps(),
+                status: "paused",
+                reason: "stale_context",
+              };
+            }
+            postFrame = probe;
           }
           if (postFrame) {
             currentFrame = postFrame;
@@ -4157,12 +4304,20 @@ export class LiveLoop {
             },
           );
           measuredActionLumaDiff = actionLumaDiff;
-          if (actionLumaDiff !== undefined && actionLumaDiff >= 0.012) {
+          // A small sprite on a stationary background can move farther than
+          // its width without triggering the global live-frame threshold.
+          if (
+            actionLumaDiff !== undefined &&
+            actionLumaDiff >= (timedGameMove ? 0.001 : 0.012)
+          ) {
             screenMovedDuringAction = true;
           }
         }
 
-        if (
+        const menuOpened = lastGui.ok && lastGui.menuOpened === true;
+        if (menuOpened) {
+          consecutiveStaticNoProgressGuiSteps = 0;
+        } else if (
           !explicitRepeat &&
           !stepHadError &&
           executionFrame !== undefined &&
@@ -4191,7 +4346,10 @@ export class LiveLoop {
         const roiVerifiedStep =
           hasNonHoverGuiAction &&
           (stepRes.roiZoomUsed === true || awaitingSlowRoiVerification);
-        if (roiVerifiedStep) {
+        if (menuOpened) {
+          awaitingSlowRoiVerification = false;
+          postRoiZoomMisses = 0;
+        } else if (roiVerifiedStep) {
           awaitingSlowRoiVerification = false;
           const postRoiMissed =
             stepHadError ||
@@ -4219,14 +4377,17 @@ export class LiveLoop {
         const isSingleEscapePress =
           guiResults.length === 1 &&
           isSingleEscapePressCommand(guiResults[0]!.command);
-        const singleClickAction =
-          guiResults.length === 1
-            ? parsePointerClickAction(guiResults[0]!.command)
-            : undefined;
+        const singleClickAction = guiResults
+          .slice(0, -1)
+          .every((r) => r.command.verb === "move")
+          ? parsePointerClickAction(lastGui.command)
+          : undefined;
         const isSinglePointerClick = singleClickAction !== undefined;
 
+        const previousMenuClick = recentMenuClick;
+        if (hasNonHoverGuiAction) recentMenuClick = undefined;
         if (singleClickAction !== undefined) {
-          if (guiResults[0]!.ok) {
+          if (lastGui.ok) {
             lastStepSingleClick = {
               ...singleClickAction,
               ...this.#rejectedClickScope(executionFrame, coordSpace),
@@ -4236,6 +4397,16 @@ export class LiveLoop {
               ts: this.#clock(),
             };
             this.#lastClickRecord = lastStepSingleClick;
+            if (!repeatRequested) {
+              recentMenuClick = nextMenuClick(
+                lastStepSingleClick,
+                menuOpened,
+                previousMenuClick,
+              );
+            }
+            if (recentMenuClick) {
+              slowWarnings.push(menuClickNote(recentMenuClick));
+            }
           } else {
             lastStepSingleClick = undefined;
           }
@@ -4258,11 +4429,18 @@ export class LiveLoop {
           allowRecoveryRoi = false;
         }
 
-        if (!explicitRepeat) {
-          const stepSig = guiResults
-            .map((r) => commandSignature(r.command.raw))
-            .join(" | ");
-          cyclePeriod = cycleWindow.push(stepSig);
+        if (!repeatRequested) {
+          const stepSig = direction
+            ? `movement ${direction}`
+            : guiResults
+                .map((r) => commandSignature(r.command.raw))
+                .join(" | ");
+          // A full loop around a square takes four moves. Never extend
+          // detection to four-step workflows involving clicks or typing.
+          const movementOnly =
+            direction &&
+            cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
+          cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
 
           if (isSinglePointerClick) {
             const clickRadius =
@@ -4278,9 +4456,9 @@ export class LiveLoop {
                 : screenMovedDuringAction;
             const nearPeriod = nearClickWindow.push(
               {
-                verb: guiResults[0]!.command.verb,
-                x: Number(guiResults[0]!.command.args.x),
-                y: Number(guiResults[0]!.command.args.y),
+                verb: singleClickAction.verb,
+                x: singleClickAction.x,
+                y: singleClickAction.y,
               },
               clickRadius,
               nearClickMoved,
@@ -4295,8 +4473,10 @@ export class LiveLoop {
       } else if (stepRes.rejectedClickBlocked !== undefined) {
         lastStepSingleClick = undefined;
         consecutiveRejectedClickBlocks += 1;
-        allowRecoveryRoi = true;
-        if (!allowRejectedClickRepeat && consecutiveRejectedClickBlocks >= 2) {
+        allowRecoveryRoi =
+          stepRes.rejectedClickBlocked.reason !== "menu_opened" &&
+          stepRes.rejectedClickBlocked.reason !== "menu_selection";
+        if (!repeatRequested && consecutiveRejectedClickBlocks >= 2) {
           cyclePeriod = Math.max(cyclePeriod, 1);
         }
       } else if (stepRes.roiVetoed !== undefined) {
@@ -4537,10 +4717,14 @@ export class LiveLoop {
         formatMotionKinematicsNote(nextMotionKinematics);
       const hasActiveMotionAtLatest =
         nextMotionKinematics?.isActiveAtLatest === true;
+      // Keep full motion analysis but only send the newest view after movement.
+      // Older views increase prefill latency and can show stale targets.
       const nextMotionFrames =
-        candidateFrames.length > 1
-          ? await this.#sampleMotionFrames(candidateFrames)
-          : candidateFrames;
+        boardTap || (movement && hasActiveMotionAtLatest)
+          ? candidateFrames.slice(-1)
+          : candidateFrames.length > 1
+            ? await this.#sampleMotionFrames(candidateFrames)
+            : candidateFrames;
       if (nextMotionFrames.length > 0) {
         const newestMotion = nextMotionFrames[nextMotionFrames.length - 1]!;
         if (!currentFrame || newestMotion.seq >= currentFrame.seq) {
@@ -4557,27 +4741,54 @@ export class LiveLoop {
       const heldWithActiveChange =
         this.#executor.isMouseHeld === true &&
         (hasActiveMotionAtLatest || screenMovedDuringAction);
-      const realtimeStreamActive =
+      // A run and jump can return to the starting view on respawn. Keep
+      // evidence of movement throughout the burst, including the run-up.
+      const activeVisualMotion =
         hasActiveMotionAtLatest ||
-        liveAudioStreamActive ||
+        (timedGameMove && screenMovedDuringAction) ||
         heldWithActiveChange;
-      if (drainedNotes.length > 0) {
-        consecutiveSuppressedCycles = 0;
-      }
+      const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
+      const repeatedDirection = direction !== undefined && cyclePeriod === 1;
+      const repeatedRoute = direction !== undefined && cyclePeriod === 4;
       const canSuppressCycle =
         cyclePeriod > 0 &&
         realtimeStreamActive &&
         screenMovedDuringAction &&
-        consecutiveSuppressedCycles < 4;
+        consecutiveSuppressedCycles <
+          (repeatedDirection || repeatedRoute ? 1 : 4);
       if (canSuppressCycle) {
         consecutiveSuppressedCycles += 1;
       } else if (cyclePeriod === 0) {
         consecutiveSuppressedCycles = 0;
       }
       const effectiveCyclePeriod = canSuppressCycle ? 0 : cyclePeriod;
+      if (movement && lastGui?.command.verb === "key_down") {
+        const msg = `Movement key ${movement} was pressed down. Release it with key_up before a menu or an unrelated action. For a timed move use hold_key KEY MS so release does not wait for another model turn.`;
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      }
+      if (
+        direction &&
+        lastGui?.command.verb === "press" &&
+        hasActiveMotionAtLatest
+      ) {
+        const msg =
+          "A tap may barely move the character. For continuous movement use hold_key KEY 500 (adjust duration to distance). Pick a clear path on the latest frame and handle any visible menu first.";
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      }
+      const directionWarning = repeatedDirection
+        ? `Same direction (${direction}) repeated. Inspect the newest frame for a menu or obstacle. Choose a different clear route now unless the task specifically requires this direction.`
+        : repeatedRoute
+          ? "The same four moves repeated twice. Check progress on the latest frame. Break the loop by aiming for a visible target along a safe route, adjusting direction and duration to its distance."
+          : undefined;
+      if (canSuppressCycle && directionWarning)
+        nextTurnWarnings.push(directionWarning);
       if (effectiveCyclePeriod > 0) {
         allowRecoveryRoi = true;
-        const msg = `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
+        const msg =
+          directionWarning ??
+          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -4614,9 +4825,7 @@ export class LiveLoop {
       }
       if (realtimeStreamActive) {
         consecutiveStaticNoProgressGuiSteps = 0;
-        if (hasActiveMotionAtLatest || heldWithActiveChange) {
-          burstHadActiveMotion = true;
-        }
+        if (activeVisualMotion) burstHadActiveMotion = true;
       }
       const staticNoProgressReached =
         !realtimeStreamActive &&
@@ -4703,6 +4912,16 @@ export class LiveLoop {
             "Pointer stayed at the same coordinates while targets are moving — re-locate the moving target on the latest frame and move to its new lead coordinates.",
           );
         }
+        // Use the existing local image budget between timed moves. Keeping
+        // dozens of obsolete scenes in the prompt delays the next input.
+        if (
+          movement &&
+          lastGui?.command.verb !== "key_down" &&
+          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) &&
+          !this.#isRemote() &&
+          this.#params.fastImageStripThreshold > 0
+        )
+          this.#ledger.pruneOldImages();
         pendingFrames = nextMotionFrames;
         pendingMotionSummary = nextMotionSummary;
         continue;
@@ -4977,9 +5196,12 @@ export class LiveLoop {
         const mx = String(stepRes.rejectedClickBlocked.matchedX);
         const my = String(stepRes.rejectedClickBlocked.matchedY);
         slowWarnings.push(
-          `Blocked repeat click at (${bx}, ${by}) before OS dispatch because (${mx}, ${my}) was previously rejected/reverted (${stepRes.rejectedClickBlocked.reason}). Do NOT propose (${bx}, ${by}) again. Inspect a different region with \`roi_zoom X Y W H\` or report stuck if the target cannot be found.`,
+          stepRes.rejectedClickBlocked.reason === "menu_opened" ||
+            stepRes.rejectedClickBlocked.reason === "menu_selection"
+            ? `Blocked repeat click at (${bx}, ${by}). ${menuClickNote({ reason: stepRes.rejectedClickBlocked.reason, x: stepRes.rejectedClickBlocked.matchedX, y: stepRes.rejectedClickBlocked.matchedY })}`
+            : `Blocked repeat click at (${bx}, ${by}) before OS dispatch because (${mx}, ${my}) was previously rejected/reverted (${stepRes.rejectedClickBlocked.reason}). Do NOT propose (${bx}, ${by}) again. Inspect a different region with \`roi_zoom X Y W H\` or report stuck if the target cannot be found.`,
         );
-      } else if (stepRes.roiVetoed === undefined && !allowRejectedClickRepeat) {
+      } else if (stepRes.roiVetoed === undefined && !repeatRequested) {
         const activeRejectWarning = this.#rejectedClicks.formatWarning(
           this.#rejectedClickScope(currentFrame, coordSpace),
           this.#clock(),
@@ -5643,11 +5865,18 @@ export class LiveLoop {
         consecutivePlannedWaitReflects = 0;
       }
 
+      // Blocking the stale replay of a delivered menu click is expected.
+      // A burst with only blocked attempts must still consume the budget.
+      const menuReplayAfterAction =
+        burstHadGuiAttempt &&
+        (stepRes.rejectedClickBlocked?.reason === "menu_opened" ||
+          stepRes.rejectedClickBlocked?.reason === "menu_selection");
       const burstStalled =
         !realtimeStallExcluded &&
         !slowPlannedWaitWithProgress &&
         (effectiveBurstStallSignal !== undefined ||
-          stepRes.rejectedClickBlocked !== undefined ||
+          (stepRes.rejectedClickBlocked !== undefined &&
+            !menuReplayAfterAction) ||
           slowRes.decision.stuck === true ||
           slowRes.decision.progressMade === false ||
           noCommands ||
@@ -5835,6 +6064,7 @@ export class LiveLoop {
     readonly allowPointGrounding?: boolean;
     readonly allowStage2NoopVeto?: boolean;
     readonly allowRejectedClickRepeat?: boolean;
+    readonly recentMenuClick?: MenuClick | undefined;
     readonly dedupReplyText?: string;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
@@ -6050,15 +6280,7 @@ export class LiveLoop {
           readonly mismatchReason?: string;
         }
       | undefined;
-    let rejectedClickBlocked:
-      | {
-          readonly x: number;
-          readonly y: number;
-          readonly matchedX: number;
-          readonly matchedY: number;
-          readonly reason: RejectedClickReason;
-        }
-      | undefined;
+    let rejectedClickBlocked: FastStepOutcome["rejectedClickBlocked"];
     let sawEscalate = false;
     let escalateReason: string | undefined;
     let fatalErrorReason: string | undefined;
@@ -6337,19 +6559,27 @@ export class LiveLoop {
           }
           const clickAction = parsePointerClickAction(candidate);
           if (!clickAction) return false;
-          const matched = this.#rejectedClicks.findMatch(
-            {
-              ...clickAction,
-              ...this.#rejectedClickScope(
-                input.executionFrame,
-                this.#getCoordinateSpace(),
-              ),
-              ...(input.executionFrame?.width !== undefined
-                ? { frameWidth: input.executionFrame.width }
-                : {}),
-            },
-            this.#clock(),
-          );
+          const trigger = input.recentMenuClick;
+          const repeatedToggle =
+            trigger &&
+            sameClickAction(trigger, clickAction) &&
+            Math.hypot(clickAction.x - trigger.x, clickAction.y - trigger.y) <=
+              rejectedClickRadius(trigger.coordSpace, trigger.frameWidth);
+          const matched = repeatedToggle
+            ? trigger
+            : this.#rejectedClicks.findMatch(
+                {
+                  ...clickAction,
+                  ...this.#rejectedClickScope(
+                    input.executionFrame,
+                    this.#getCoordinateSpace(),
+                  ),
+                  ...(input.executionFrame?.width !== undefined
+                    ? { frameWidth: input.executionFrame.width }
+                    : {}),
+                },
+                this.#clock(),
+              );
           if (!matched) return false;
           rejectedClickBlocked = {
             x: clickAction.x,
@@ -6685,6 +6915,17 @@ export class LiveLoop {
           if (isGuiCmd) this.#observations?.finishAction?.(actionId, res);
         } finally {
           if (isGuiCmd) executingGuiAction = false;
+        }
+        if (
+          res.ok &&
+          !input.allowRejectedClickRepeat &&
+          (res.menuOpened ||
+            (input.recentMenuClick && parsePointerClickAction(effectiveCmd)))
+        ) {
+          // Queued actions were planned before the menu changed.
+          stoppedTranscript = [...attemptedLines, effectiveCmd.raw].join("\n");
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
         }
         if (isTerminalReply && res.ok) {
           terminalReplyVerb = effectiveCmd.verb as "answer" | "ask" | "refuse";
@@ -7544,7 +7785,7 @@ export class LiveLoop {
         ? "normalized integers 0..1000 relative to this crop (0 0 = top-left, 1000 1000 = bottom-right)"
         : `pixel coordinates 0..${String(roiW)}, 0..${String(roiH)} relative to this crop`;
 
-    const defaultRoiSystemPrompt = `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact center of the target UI control described by the user. Coordinates are ${coordSpec}. Output strictly ONE line:\n- \`${cmd.verb} X Y\` if the target control is visible in this crop;\n- \`not_in_crop\` if the target control is not visible or outside this crop area (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if the visible control clearly conflicts with a hard requirement (wrong text/date/number/filename/color, opposite icon/direction, disabled control, or already-satisfied toggle/limit).\nNever repeat the target description.`;
+    const defaultRoiSystemPrompt = `You are a precise GUI grounding model. Given a 1:1 zoomed screenshot crop, locate the exact center of the target UI control described by the user. For a nested menu or bookmark path, locate the visible parent that must be opened first. Hidden descendants need not be present in this crop. Coordinates are ${coordSpec}. Output strictly ONE line:\n- \`${cmd.verb} X Y\` if the target control is visible in this crop;\n- \`not_in_crop\` if the target control is not visible or outside this crop area (NEVER use \`mismatch\` for something missing from the crop);\n- \`mismatch "<brief factual conflict>"\` ONLY if the visible control clearly conflicts with a hard requirement (wrong text/date/number/filename/color, opposite icon/direction, disabled control, or already-satisfied toggle/limit).\nNever repeat the target description.`;
 
     const roiMessages: ChatMessage[] = [
       {
