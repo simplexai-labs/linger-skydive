@@ -1046,10 +1046,15 @@ loop without modifying model-side vision pre-encoding (`VisionQueue` /
     `uncertain`, `cancelled`, `missed_historical`, `unsupported`) with strict
     codec validation.
 - **`LocalVisualController.swift` & `ScreenCaptureManager.swift`**:
-  - Branch 320 × 180 grayscale frames after `CaptureRedaction.masking` +
-    privacy checks and before JPEG encoding into `LocalVisualRingBuffer`
-    (100-frame ring, max 2 pinned `F0` refs, sparse 3 × 3 global motion
-    consensus, cleared on every `clearFrameLocked()` boundary).
+  - Branch compact 320 × 180 BGRA + 8-bit grayscale frames after
+    `CaptureRedaction` masking + privacy checks and before JPEG encoding into
+    `LocalVisualRingBuffer` (100-frame ring, max 2 pinned `F0` refs, 2-level
+    coarse-to-fine 4 × 3 HUD-skipping sparse global motion up to ±28 grid
+    px/frame, cleared on every `clearFrameLocked()` boundary).
+  - Pre-warm 20 FPS local ring capture during active driving turns when
+    `visual_primitive_v1` is negotiated (`setDrivingTurnLocalBoost`), in
+    addition to per-primitive `setLocalControlBoost`, while keeping JPEG
+    publication gated to normal display rate.
 
 ### 22.2 P1 — Static Precision Grounding & Bounded Visually Verified Short Sequences
 
@@ -1077,27 +1082,43 @@ loop without modifying model-side vision pre-encoding (`VisionQueue` /
 ### 22.3 P2 — Native Dynamic Visual Tracker & Closed-Loop Primitives
 
 - **`LocalVisualTracker.swift` & `InputAndSafetyMonitor.swift`**:
-  - Define the pluggable `LocalTargetTracker` protocol and default
-    `TemplateLocalTargetTracker` (multi-scale template init on `F0` from point
-    or optional `bbox`, hybrid local-window NCC guided by global background
-    motion and bounded velocity, 3-state `tracking` / `uncertain` / `lost`).
-  - Replay `F0 → F_now` within a 30 ms hard budget before entering the live
-    8 ms control loop (`setLocalControlBoost(true)` for the primitive's
-    lifetime, guaranteed reset in `defer`). Strictly historical crossings prior
-    to `F_now` return `missed_historical` and never trigger retroactively.
-  - `hold_until` acquires a `ModifierTracker`-owned key hold and guarantees
-    paired key-up on condition satisfaction (with bounded `<= 80 ms` lead
-    compensation), target `lost`, timeout, focus loss, takeover, voice hold,
-    `frameGen` change, or cancellation.
-  - `trigger_once` holds zero input while tracking and fires one key press or
-    coordinate click only when `.tracking` satisfies `enter`, `cross_x`, or
-    `cross_y`; timeouts, `lost`, `uncertain`, `missed_historical`, and
-    unsupported peers never fire blindly.
-- **`live/{grammar,prompts,loop,companion-executor,host}.ts`**:
+  - Define the pluggable `LocalTargetTracker` protocol with three backends:
+    `TemplateLocalTargetTracker` (color/gray `F0` + anti-drift keyframe bank,
+    dual-hypothesis screen-velocity + global-motion search, `0.85×/1.15×`
+    multi-scale rescue), `VisionLocalTargetTracker` (Apple Vision
+    `VNTrackObjectRequest` `.fast` baseline), and default
+    `HybridLocalTargetTracker` (session-warmed Apple Vision `.fast` proposal
+    gated by color/gray `F0`+keyframe NCC verification, NCC fallback + Vision
+    re-seed, up to 2-frame `.uncertain` brief-occlusion coasting, fail-closed
+    `.lost` on the 3rd missed frame).
+  - Replay `F0 → F_now` within a 30 ms hard budget (for 1 or 2 targets) before
+    entering the live 8 ms control loop (`setLocalControlBoost(true)` for the
+    primitive's lifetime, guaranteed reset in `defer`). Strictly historical
+    crossings prior to `F_now` return `missed_historical` and never trigger
+    retroactively.
+  - Support both 1-target static-reference conditions (`enter`, `cross_x`,
+    `cross_y`) and 2-target relative separation conditions (`dist_lt`,
+    `gap_x_lt`, `gap_y_lt`, requiring closing motion and gated by
+    `max_targets >= 2`).
+  - `hold_until` acquires `ModifierTracker`-owned RAII holds for 1–2 safe
+    non-OS-modifier keys (e.g., `right` or `d+w`, rejecting `cmd/ctrl/alt/fn`)
+    and guarantees paired reverse-order key-up on condition satisfaction (with
+    bounded `<= 80 ms` lead compensation), target `lost`, timeout, focus loss,
+    takeover, voice hold, `frameGen` change, or cancellation.
+  - `trigger_once` supports optional `while_held` (1–2 continuous non-modifier
+    keys held only during tracking and released on every exit) and optional
+    `hold_ms` (`18..1000 ms` interruptible press duration), firing one key
+    press or coordinate click only when `.tracking` satisfies the condition;
+    timeouts, `lost`, `uncertain`, `missed_historical`, and unsupported peers
+    never fire blindly.
+- **`live/{grammar,prompts,loop,companion-executor,host,metrics}.ts`**:
   - Add single-primitive DSL verbs `hold_until` and `trigger_once` (`hold_until`
     registered in `LIVE_HELD_INPUT_VERBS`), gate their prompt documentation
     strictly behind negotiated `visual_primitive_v1` (preserving prompt prefix
-    cache when absent), project `norm1000`/pixel coordinates to global display
-    points, disable blind `stale_context` auto-retry on visual primitives, and
-    fail closed with `unsupported_visual_primitive` when the companion lacks
-    `visual_primitive_v1`.
+    cache when absent and gating 2-target relative syntax behind
+    `max_targets >= 2`), project `norm1000`/pixel coordinates and axis-scaled
+    relative thresholds to global display points, log
+    `skydive.live.visual_primitives_negotiated` and track
+    `visualPipeline.visualPrimitives` usage counters, disable blind
+    `stale_context` auto-retry on visual primitives, and fail closed with
+    `unsupported_visual_primitive` when the companion lacks required support.
