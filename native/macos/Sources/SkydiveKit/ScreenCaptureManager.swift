@@ -2176,7 +2176,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     func guardianPatches(_ points: [CGPoint], pid: pid_t, frameGen: UInt64) -> [GuardianPatch]? {
         guard !Thread.isMainThread, pid > 0, frameGen > 0, (1...2).contains(points.count),
               points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
-              let excludedOverlayRectsProvider, let masks = redaction(for: pid) else { return nil }
+              let excludedOverlayRectsProvider,
+              let masks = redaction(for: pid, waitUpTo: .now() + .milliseconds(150)) else { return nil }
         var deadline = DispatchTime.now() + .milliseconds(250)
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         let epoch = approvalEpoch
@@ -3285,6 +3286,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             cfg.width = sized.width
             cfg.height = sized.height
 
+            // Refresh an expired or invalidated AX privacy proof before sampling
+            // pixels so static-page ROI zooms do not drop and `masks.valid()`
+            // spans the full capture window without holding a pixel buffer.
+            guard let preCaptureMasks = self.redaction(for: front.pid, waitUpTo: .now() + .milliseconds(250)) else {
+                inFlightToken.complete()
+                return
+            }
             let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
             let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
             SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] buffer, _ in
@@ -3292,14 +3300,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 guard let self, let buffer, buffer.isValid,
                       let pixels = CMSampleBufferGetImageBuffer(buffer),
                       self.stateLock.withLock({ self.snapshotSource?.filter === filter && (frameSeq == 0 || self.frameSeq == frameSeq) }),
-                      self.captureAllowed(frontBundle: self.readFrontmostAndCursor().bundleID),
-                      let masks = self.redaction(for: self.readFrontmostAndCursor().pid),
                       let raw = self.frameImage(pixels),
-                      let image = CaptureRedaction.masking(raw, in: clamped, fields: masks.fields),
+                      let image = CaptureRedaction.masking(raw, in: clamped, fields: preCaptureMasks.fields),
                       let jpeg = Self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality),
                       jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
                 let frontAfter = self.readFrontmostAndCursor()
-                guard masks.valid(), self.captureAllowed(frontBundle: frontAfter.bundleID), PermissionsManager.cachedScreenCaptureAccess() else { return }
+                guard frontAfter.pid == front.pid,
+                      preCaptureMasks.valid(),
+                      self.captureAllowed(frontBundle: frontAfter.bundleID),
+                      PermissionsManager.cachedScreenCaptureAccess() else { return }
                 let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
                 _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
                     guard self.stateLock.withLock({
