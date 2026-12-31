@@ -646,6 +646,84 @@ describe("voice final intent routing", () => {
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     expect(submit).toHaveBeenCalledWith("写一份周报", "voice");
   });
+  it("guards uncalibrated low-confidence IGNORE and post-complete CLARIFY without breaking confident drops", async () => {
+    const classify = vi
+      .fn<VoiceIntentClassifier>()
+      .mockResolvedValueOnce({
+        ...score("IGNORE"),
+        calibrated: false,
+        confidence: 0.54,
+        margin: 0.3,
+      })
+      .mockResolvedValueOnce({
+        ...score("IGNORE"),
+        calibrated: false,
+        confidence: 0.96,
+        margin: 0.9,
+      })
+      .mockResolvedValueOnce({
+        ...score("SUPPLEMENT"),
+        calibrated: false,
+        confidence: 0.72,
+        margin: 0.44,
+        transition: "CLARIFY",
+      });
+    const { host, send, counters } = await fixture(classify);
+    await host.runTurn("开始玩");
+    const submit = vi.spyOn(host.loop, "submitTask");
+
+    // Low-confidence uncalibrated IGNORE on a real instruction must not drop silently.
+    send("你跳起来");
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("你跳起来", "voice"),
+    );
+    await vi.waitFor(() => expect(host.loop.hasActiveTask).toBe(false));
+
+    // High-confidence uncalibrated IGNORE still drops background chatter.
+    send("旁边人在聊别的事");
+    await vi.waitFor(() => expect(counters().drop).toBe(1));
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Post-completion uncalibrated SUPPLEMENT/CLARIFY on an actionable utterance runs.
+    send("去顶问号方块");
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("去顶问号方块", "voice"),
+    );
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+  it("promotes a mid-speech steer to a new task when the previous task finishes during classification", async () => {
+    let releaseTask!: () => void;
+    let releaseClassify!: (value: IntentScore) => void;
+    const pendingTask = new Promise<void>((r) => {
+      releaseTask = r;
+    });
+    const classify: VoiceIntentClassifier = () =>
+      new Promise<IntentScore>((r) => {
+        releaseClassify = r;
+      });
+    let started!: () => void;
+    const streaming = new Promise<void>((r) => {
+      started = r;
+    });
+    const { host, send } = await fixture(
+      classify,
+      false,
+      pendingTask,
+      false,
+      started,
+    );
+    const original = host.runTurn("先向右走");
+    await streaming;
+    const submit = vi.spyOn(host.loop, "submitTask");
+    send("然后跳起来顶方块");
+    await vi.waitFor(() => expect(releaseClassify).toBeDefined());
+    releaseTask();
+    await original;
+    releaseClassify(score("SUPPLEMENT"));
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("然后跳起来顶方块", "voice"),
+    );
+  });
 });
 
 describe("automatic voice routing", () => {

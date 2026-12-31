@@ -8877,6 +8877,7 @@ export class LiveSkydiveHost extends EventEmitter {
         ms: Math.round(performance.now() - start),
       });
       let transition = score.transition;
+      let transitionFailed = false;
       const active = this.#loop.hasActiveTask;
       if (
         !transition &&
@@ -8922,21 +8923,64 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#logger.warn("skydive.voice.transition_unavailable", {
               reason: controller.signal.aborted ? "timeout" : "unavailable",
             });
+            transitionFailed = true;
             transition = "CLARIFY";
           }
         } else if (score.choice === "NEW")
           transition = input.task_ended ? "CLARIFY" : "NOW";
       }
-      const decision = routeIntent(
-        score.choice,
-        this.#loop.hasActiveTask,
-        progress.status,
-        transition,
-      );
-      triage = {
-        decision,
-        reason: (classify ? "jev_" : "chat_") + score.choice,
-      };
+      const completedDuringOngoingIntent =
+        ctx.activeTaskRunning &&
+        !this.#loop.hasActiveTask &&
+        progress.status === "completed" &&
+        !transition &&
+        (score.choice === "SUPPLEMENT" || score.choice === "CORRECT") &&
+        followUpKind(text) !== "visible";
+      let decision: IntentRoute = completedDuringOngoingIntent
+        ? "new_task"
+        : routeIntent(
+            score.choice,
+            this.#loop.hasActiveTask,
+            progress.status,
+            transition,
+          );
+      let reason =
+        (classify ? "jev_" : "chat_") +
+        score.choice +
+        (completedDuringOngoingIntent ? "_after_complete" : "");
+      // Uncalibrated local JEV scores can have raw-logit bias toward IGNORE or
+      // SUPPLEMENT_CLARIFY on continuous speech. Guard low-confidence IGNORE and
+      // idle/post-completion CLARIFY with deterministic triage so real utterances
+      // are never silently dropped on the green listening dot.
+      const jevScore = classify
+        ? (score as Awaited<ReturnType<VoiceIntentClassifier>>)
+        : undefined;
+      if (jevScore && jevScore.calibrated === false && !transitionFailed) {
+        const weakUncalibratedIgnore =
+          jevScore.choice === "IGNORE" &&
+          (jevScore.confidence < 0.88 || jevScore.margin < 0.7);
+        const idleUncalibratedClarify =
+          decision === "clarify" &&
+          !this.#loop.hasActiveTask &&
+          progress.status !== "stopped" &&
+          jevScore.choice !== "IGNORE";
+        if (weakUncalibratedIgnore || idleUncalibratedClarify) {
+          const fallback = triageUtterance(text, ctx);
+          if (fallback.decision !== "drop") {
+            decision =
+              this.#loop.hasActiveTask && fallback.decision === "new_task"
+                ? "hard_steer"
+                : fallback.decision;
+            reason = weakUncalibratedIgnore
+              ? "jev_uncalibrated_ignore_fallback"
+              : "jev_uncalibrated_clarify_fallback";
+          } else if (idleUncalibratedClarify) {
+            decision = "drop";
+            reason = fallback.reason;
+          }
+        }
+      }
+      triage = { decision, reason };
     } catch {
       if (this.#intentRequest !== controller) return;
       this.#logger.warn("skydive.voice.intent_fallback", {
@@ -8956,13 +9000,25 @@ export class LiveSkydiveHost extends EventEmitter {
       clearTimeout(timeout);
       if (this.#intentRequest === controller) this.#intentRequest = undefined;
     }
+    const finishedWhileClassifying =
+      ctx.activeTaskRunning && !this.#loop.hasActiveTask;
+    if (
+      finishedWhileClassifying &&
+      progress.status === "completed" &&
+      (triage.decision === "soft_steer" || triage.decision === "hard_steer") &&
+      followUpKind(text) !== "visible"
+    ) {
+      triage = {
+        decision: "new_task",
+        reason: `${triage.reason}_after_complete`,
+      };
+    }
     if (
       this.#intentSuppressed() ||
       taskId !== progress.taskId ||
       epoch !== this.#liveSpeechEpoch ||
       ctx.mode !== this.#settings.mode ||
-      (ctx.activeTaskRunning &&
-        !this.#loop.hasActiveTask &&
+      (finishedWhileClassifying &&
         (progress.status === "stopped" ||
           ((triage.decision === "soft_steer" ||
             triage.decision === "hard_steer") &&
