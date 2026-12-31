@@ -140,9 +140,15 @@ import {
   type SessionTask,
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { interruptionNotice, VoiceProgress } from "./voice-progress.js";
+import { nativeLabels } from "./local-target.js";
+import {
+  followUpKind,
+  interruptionNotice,
+  VoiceProgress,
+} from "./voice-progress.js";
 import {
   activeFollowUpRouter,
+  explainVoiceTask,
   voiceIntentConnection,
 } from "./voice-intent-provider.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
@@ -783,6 +789,12 @@ export class LiveSkydiveHost extends EventEmitter {
   #followUp?: ReturnType<typeof activeFollowUpRouter>;
   #progress?: VoiceProgress;
   #intentRequest?: AbortController;
+  #answerRequest?: AbortController;
+  #partialApp?: {
+    command: LiveCommand;
+    controller: AbortController;
+    text: string;
+  };
   #queuedVoice?: {
     taskId: string;
     text: string;
@@ -1316,7 +1328,17 @@ export class LiveSkydiveHost extends EventEmitter {
       .filter((s) => s.length > 0)
       .join("\n\n");
 
+    const labels = nativeLabels();
     this.#loop = new LiveLoop({
+      readLabels: labels
+        ? (frame, query, signal) =>
+            this.#hasControlAccess() &&
+            !this.#composition.secureInput &&
+            !this.#executor.hasPendingConfirmation &&
+            !this.#executor.hasHeldInput
+              ? labels(frame, query, signal)
+              : Promise.resolve([])
+        : undefined,
       observations: this.#observations,
       onDemandAx: () => this.#usesOnDemandAx(),
       model: activeModel,
@@ -1562,6 +1584,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#memory?.recordConversation(user, reply);
       },
       onUtteranceStart: () => {
+        this.#cancelEarlyApp();
         this.#logger.info("skydive.voice.vad_start", {
           vadBackend: this.#voice.vadBackend,
         });
@@ -1583,6 +1606,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#holdForSpeech();
       },
       onNoSpeech: (reason) => {
+        this.#cancelEarlyApp();
         this.#logger.info("skydive.voice.no_speech", { reason });
         this.#resetPartialStopTracker();
         if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
@@ -4994,9 +5018,100 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#voice?.resetPartialStopState();
   }
 
+  #cancelEarlyApp(): void {
+    this.#partialApp?.controller.abort();
+    this.#partialApp = undefined;
+  }
+
+  #earlyAppAllowed(text: string): boolean {
+    return (
+      this.#settings.speculativeVoicePrefetch &&
+      this.#settings.mode === "drive" &&
+      !this.#intentRequest &&
+      !this.#intentSuppressed() &&
+      !this.#retiring &&
+      !this.#directActionAbort &&
+      !this.#executor.hasPendingConfirmation &&
+      !this.#executor.hasHeldInput &&
+      this.#loop.state === "idle" &&
+      this.#resolveEffectivePermissions().known &&
+      !this.#hasKnownPermissionBlockForMode("drive") &&
+      !(
+        this.#progressEcho &&
+        isRecentAgentSayEcho({
+          transcript: text,
+          nowMs: this.#clock(),
+          ...this.#progressEcho,
+        })
+      ) &&
+      !isRecentAgentSayEcho({
+        transcript: text,
+        nowMs: this.#clock(),
+        lastSayText: this.#lastAgentSayText,
+        lastSayAtMs: this.#lastAgentSayAtMs,
+      })
+    );
+  }
+
+  #considerEarlyApp(text: string): void {
+    const classify = this.#voiceIntent;
+    const progress = this.#progress;
+    const command = this.#triggerRouter.earlyApp(text);
+    if (!command || !classify || !progress || !this.#earlyAppAllowed(text)) {
+      this.#cancelEarlyApp();
+      return;
+    }
+    if (this.#partialApp?.command.raw === command.raw) {
+      this.#partialApp.text = text;
+      return;
+    }
+    this.#cancelEarlyApp();
+    const request = { command, controller: new AbortController(), text };
+    this.#partialApp = request;
+    // Let the target stabilize. An amendment, stop, final, context change
+    // or new utterance invalidates both this timer and any pending score.
+    const timer = setTimeout(() => {
+      const signal = AbortSignal.any([
+        request.controller.signal,
+        AbortSignal.timeout(INTENT_TIMEOUT_MS),
+      ]);
+      const input = progress.input(
+        request.text,
+        this.#clock(),
+        [],
+        this.#lastAgentSayText ?? "",
+        false,
+      );
+      void classify(input, signal)
+        .then(async (score) => {
+          if (
+            signal.aborted ||
+            this.#partialApp !== request ||
+            classify !== this.#voiceIntent ||
+            score.choice !== "NEW" ||
+            (score.transition && score.transition !== "NOW") ||
+            score.confidence < 0.85 ||
+            score.margin < 0.5 ||
+            !this.#earlyAppAllowed(request.text)
+          )
+            return;
+          await this.#triggerRouter.openEarlyApp(request.text, command);
+        })
+        .catch(() => {
+          /* The final still takes the normal classification path. */
+        });
+    }, 160);
+    request.controller.signal.addEventListener(
+      "abort",
+      () => clearTimeout(timer),
+      { once: true },
+    );
+  }
+
   #handleIncomingPartialTranscript(rawText: string): boolean {
     const trimmed = rawText.trim();
     if (!trimmed) return false;
+    if (isSpokenStop(trimmed, true)) this.#cancelEarlyApp();
     const activeBusy =
       this.isRunning ||
       this.#loop.hasActiveTask ||
@@ -5045,9 +5160,10 @@ export class LiveSkydiveHost extends EventEmitter {
     if (isSpokenStop(trimmed, false)) {
       return true;
     }
-    // In JEV mode a partial must not bypass the final decision, start
-    // speculative desktop actions or release a pending correction early.
-    if (this.#voiceIntent) return false;
+    if (this.#voiceIntent) {
+      this.#considerEarlyApp(trimmed);
+      return false;
+    }
     // While an active task is running, keep the onset speech hold engaged
     // until final triage either drops filler or supersedes the active run,
     // without injecting untriaged partial fragments into `#liveNotes`.
@@ -7906,6 +8022,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "input.audio.end": {
         if (!msg.data.commit) {
+          this.#cancelEarlyApp();
           this.#releaseSpeechHold();
           void this.#voice.handleAudioEnd(false);
           break;
@@ -8667,6 +8784,9 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #cancelIntent(clear = false): void {
+    this.#cancelEarlyApp();
+    this.#answerRequest?.abort();
+    this.#answerRequest = undefined;
     this.#intentRequest?.abort();
     this.#intentRequest = undefined;
     if (clear) {
@@ -8844,13 +8964,50 @@ export class LiveSkydiveHost extends EventEmitter {
       (ctx.activeTaskRunning &&
         !this.#loop.hasActiveTask &&
         (progress.status === "stopped" ||
-          triage.decision === "soft_steer" ||
-          triage.decision === "hard_steer"))
+          ((triage.decision === "soft_steer" ||
+            triage.decision === "hard_steer") &&
+            followUpKind(text) !== "visible")))
     ) {
       this.#releaseSpeechHold("discard");
       return;
     }
     this.#applyVoiceDecision(text, triage);
+  }
+
+  async #answerExplanation(text: string, fallback: string): Promise<void> {
+    const progress = this.#progress;
+    if (!progress) return;
+    const taskId = progress.taskId;
+    const controller = new AbortController();
+    this.#answerRequest = controller;
+    const signal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(3000),
+    ]);
+    let response: string | undefined;
+    try {
+      const input = progress.input(text, this.#clock(), [], "", false);
+      response = await explainVoiceTask(
+        this.#modelClient.resolvedConfig,
+        input,
+        signal,
+      );
+    } catch {
+      /* Keep the local, verified fallback. */
+    }
+    if (this.#answerRequest !== controller) return;
+    this.#answerRequest = undefined;
+    if (
+      taskId !== this.#progress?.taskId ||
+      this.#intentSuppressed() ||
+      this.#executor.hasPendingConfirmation
+    )
+      return;
+    this.#dispatchSay(
+      response ?? "暂时没拿到具体的策略说明。" + fallback,
+      true,
+      true,
+    );
   }
 
   #applyVoiceDecision(
@@ -8861,6 +9018,32 @@ export class LiveSkydiveHost extends EventEmitter {
     },
   ): void {
     const now = this.#clock();
+    const followUp =
+      !this.#executor.hasPendingConfirmation && this.#progress
+        ? followUpKind(trimmed)
+        : undefined;
+    const challenge =
+      followUp === "visible" &&
+      ["progress_query", "soft_steer", "hard_steer", "clarify"].includes(
+        triage.decision,
+      );
+    if (challenge) {
+      triage = {
+        decision: this.#loop.hasActiveTask ? "hard_steer" : "progress_query",
+        reason: "visible_target_question",
+      };
+    } else if (
+      followUp === "target" &&
+      triage.decision === "soft_steer" &&
+      this.#loop.hasActiveTask
+    ) {
+      triage = { decision: "hard_steer", reason: "updated_click_target" };
+    } else if (
+      followUp === "explain" &&
+      (triage.decision === "soft_steer" || triage.decision === "clarify")
+    ) {
+      triage = { decision: "progress_query", reason: "explanation_requested" };
+    }
     this.#metrics.recordVoiceTriage(triage.decision);
     this.#logger.info("skydive.voice.triage", {
       decision: triage.decision,
@@ -8885,6 +9068,17 @@ export class LiveSkydiveHost extends EventEmitter {
         };
       }
       this.#releaseSpeechHold("allow");
+      if (
+        triage.decision === "clarify" &&
+        /[?？]|[吗呢么][。！]?$/u.test(trimmed) &&
+        !this.#intentSuppressed()
+      ) {
+        this.#dispatchSay(
+          "我没听清你在问哪一步。能再说一下要确认的内容吗？",
+          true,
+          true,
+        );
+      }
       return;
     }
 
@@ -8933,7 +9127,29 @@ export class LiveSkydiveHost extends EventEmitter {
           (!pending && this.#loop.hasActiveTask
             ? this.#progress?.activity(now)
             : undefined);
-        if (answer) this.#dispatchSay(answer, true, true);
+        const fallback = pending
+          ? "正在等你确认，确认前不会继续操作。"
+          : this.#progress?.status === "stopped"
+            ? "上一轮已经停止。"
+            : this.#progress?.status === "completed"
+              ? "上一轮已结束，但我无法确认操作是否生效。"
+              : this.#progress?.status === "blocked"
+                ? "上一步遇到了问题，我无法确认操作是否生效。"
+                : "我还没有能确认的操作结果。";
+        if (challenge && !answer) {
+          this.#dispatchSay(
+            "还没有核实页面上的目标。请再说一次要找的名字。",
+            true,
+            true,
+          );
+        } else if (
+          followUp === "explain" &&
+          !pending &&
+          this.#progress?.taskId &&
+          this.#progress.status !== "stopped"
+        ) {
+          void this.#answerExplanation(trimmed, answer ?? fallback);
+        } else this.#dispatchSay(answer ?? fallback, true, true);
       }
       return;
     }
@@ -8969,6 +9185,22 @@ export class LiveSkydiveHost extends EventEmitter {
       if (steered) this.#progress?.update(trimmed, true);
       this.#releaseSpeechHold("discard");
       if (steered) {
+        if (challenge) {
+          this.#loop.pushLive({
+            speech:
+              "Recheck the current screen before acting. Answer whether the original target is visible. Do not repeat the search or type again. Ask if the name differs or is ambiguous.",
+            wakeWait: true,
+          });
+          this.#dispatchSay("我会先重新核对当前页面，不重复输入。", true, true);
+        }
+        return;
+      }
+      if (challenge) {
+        this.#dispatchSay(
+          "上一轮已停止，我还不能确认页面上是否有这个目标。",
+          true,
+          true,
+        );
         return;
       }
     }

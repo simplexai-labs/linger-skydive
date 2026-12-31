@@ -360,6 +360,184 @@ function countMessageImages(msg: ChatMessage | undefined): number {
   return msg.content.filter((p) => p.type === "image_url").length;
 }
 
+describe("Voice targets and action feedback", () => {
+  it.each([
+    [
+      "你现在看到页面上的working啊，然后点击它。",
+      "working",
+      830,
+      160,
+      840,
+      185,
+      840,
+      185,
+    ],
+    [
+      "说是点击working文件夹下面的LEV eight。",
+      "lev8",
+      72,
+      589,
+      71,
+      616,
+      71,
+      616,
+    ],
+    [
+      "打开收藏夹里面的更多，然后找到working这个文件夹。",
+      "working",
+      85,
+      500,
+      71,
+      585,
+      71,
+      585,
+    ],
+    [
+      "点击呃SHUA呃那个文件夹右边的那个更多的那个按钮去点击一下。",
+      "shua",
+      908,
+      124,
+      864,
+      139,
+      908,
+      139,
+    ],
+  ] as const)(
+    "aligns a proposed click with the nearby named row for %s",
+    async (goal, label, x, y, cx, cy, ex, ey) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const frame = {
+        ...makeFrame(1, clock.now, { width: 1248, height: 812 }),
+        frontmostApp: "Google Chrome",
+      };
+      let observed = "";
+      const loop = new LiveLoop({
+        model,
+        executor,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        frames: Object.assign(new FakeFrameSource(clock, frame), {
+          capture: async () => frame,
+        }),
+        getCoordinateSpace: () => "norm1000",
+        readLabels: async (_, q) => {
+          observed = q.label;
+          return [{ x: cx / 1000, y: cy / 1000 }];
+        },
+      });
+      model.enqueueFast(
+        ["click " + String(x) + " " + String(y) + "\n"],
+        ['done "opened"\n'],
+      );
+      try {
+        await loop.submitTask(goal);
+        expect(observed).toBe(label);
+        expect(executor.calls[0]?.command.args).toMatchObject({ x: ex, y: ey });
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each([false, true])(
+    "asks before opening a differently written contact (page challenged %s)",
+    async (challenge) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const frame = { ...makeFrame(1, clock.now), frontmostApp: "飞书" };
+      const loop = new LiveLoop({
+        model,
+        executor,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        frames: Object.assign(new FakeFrameSource(clock, frame), {
+          capture: async () => frame,
+        }),
+        readLabels: async () => [{ x: 0.205, y: 0.413, alternative: "陈冬冬" }],
+      });
+      if (challenge)
+        loop.on((event) => {
+          if (event.type === "task.started")
+            expect(loop.amendActiveTask("现在页面上不已经有了吗？")).toBe(true);
+        });
+      model.enqueueFast(['type "陈东东"\n']);
+      try {
+        const result = await loop.submitTask("点开我和陈东东的聊天。", "voice");
+        expect(executor.calls.map((c) => c.command.verb)).toEqual(["ask"]);
+        expect(executor.calls[0]?.command.raw).toContain("陈冬冬");
+        expect(result.status).toBe("paused");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("allows the same region on a new task after rejecting a prior action cycle", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(
+      ["click 908 124\n"],
+      ["click 908 124\n"],
+      ["click 919 124\n"],
+      ['done "opened"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: false,
+        stuck: true,
+        next_plan: "",
+      }),
+      elapsedMs: 2,
+    });
+    try {
+      expect((await loop.submitTask("打开书签菜单")).status).toBe("stuck");
+      await loop.submitTask("点击文件夹右边的更多按钮");
+      expect(
+        executor.calls
+          .filter((c) => c.command.verb === "click")
+          .map((c) => c.command.args.x),
+      ).toEqual([908, 908, 919]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("distinguishes a rejected keyboard action from an arbitrary stale_context exception", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    executor.onExecute = () => ({ ok: false, error: "stale_context" });
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(['type "Alice"\n'], ['type "Alice"\n']);
+    try {
+      expect(await loop.submitTask("搜索联系人")).toMatchObject({
+        status: "failed",
+        reason: "stale_context",
+        hadGuiAttempt: true,
+      });
+    } finally {
+      await loop.close();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

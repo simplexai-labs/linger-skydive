@@ -101,6 +101,27 @@ describe("read-only task progress", () => {
     expect(p.answer(6, true)).toBeUndefined();
     expect(p.answer(31000, false)).toBeUndefined();
   });
+  it("explains a rejected input without treating a model error as a receipt", () => {
+    for (const hadGuiAttempt of [true, false]) {
+      const { p } = setup();
+      p.observe(
+        {
+          type: "task.completed",
+          kind: "task",
+          taskId: "test-click",
+          status: "failed",
+          reason: "stale_context",
+          steps: 2,
+          totalMs: 4,
+          cacheHitRatio: 0,
+          hadGuiAttempt,
+        },
+        4,
+      );
+      if (hadGuiAttempt) expect(p.answer(5, false)).toMatch(/拒绝.*已停止/);
+      else expect(p.answer(5, false)).toBeUndefined();
+    }
+  });
   it("reports only the named click, never completion of the goal", () => {
     const { p, command, result, finish } = setup();
     p.observeReceipt(command, "ok", "Play");

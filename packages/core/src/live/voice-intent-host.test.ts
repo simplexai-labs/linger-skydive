@@ -106,6 +106,141 @@ async function fixture(
 }
 
 describe("voice final intent routing", () => {
+  it("only prepares a named browser for an explicit in-browser search", async () => {
+    const { host } = await fixture(async () => score("NEW"));
+    expect(
+      host.triggerRouter.earlyApp("你可以呃在我的浏览器里面去搜索NBA")?.args
+        .app,
+    ).toBe("Google Chrome");
+    for (const text of [
+      "帮我搜一下天气",
+      "不要打开浏览器",
+      "在浏览器里搜索然后发送",
+      "open_app Chrome",
+      "复制打开浏览器",
+      "打开浏览器还是计算器",
+      "打开github",
+    ]) {
+      expect(host.triggerRouter.earlyApp(text)).toBeUndefined();
+    }
+  });
+  it("opens a stable requested app once before the final, only after JEV approval", async () => {
+    let resolve!: (s: IntentScore) => void;
+    const classify = vi.fn<VoiceIntentClassifier>(
+      () =>
+        new Promise<IntentScore>((r) => {
+          resolve = r;
+        }),
+    );
+    const { client, host } = await fixture(classify);
+    const sent: string[] = [];
+    client.on("message", (m: HostToCompanionMessage) => {
+      if (m.type !== "computer.commands") return;
+      sent.push(JSON.stringify(m.data));
+      client.sendEnvelope("computer.command.results", {
+        cmd_id: m.data.cmd_id,
+        ok: true,
+        status: "executed",
+        lease_epoch: m.data.lease_epoch,
+      });
+    });
+    const partial = (text: string) =>
+      client.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: text,
+      });
+    client.sendEnvelope("voice.speech_onset", { seq: 1 });
+    partial("呃，你现在可以帮我打开我的那个呃浏览器");
+    partial("呃，你现在可以帮我打开我的那个呃浏览器，然后去搜索一下");
+    await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
+    expect(sent).toEqual([]);
+    resolve(score("NEW"));
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toContain('"verb":"open"');
+    expect(sent[0]).toContain("Chrome");
+    partial("帮我打开浏览器然后搜索一下天气");
+    expect(sent).toHaveLength(1);
+    expect(host.loop.hasActiveTask).toBe(false);
+    classify.mockResolvedValue(score("NEW"));
+    const finish = vi.fn();
+    host.once("turnCompleted", finish);
+    client.sendEnvelope("input.text", { source: "voice", text: "打开浏览器" });
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+    expect(sent).toHaveLength(1);
+  });
+  it.each(["weak", "revoked", "cancelled"] as const)(
+    "holds back partial opens on %s",
+    async (reason) => {
+      let finish!: (answer: IntentScore) => void;
+      const classify = vi.fn<VoiceIntentClassifier>(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const { client } = await fixture(classify);
+      const commands: string[] = [];
+      client.on("message", (m: HostToCompanionMessage) => {
+        if (m.type === "computer.commands") commands.push(m.type);
+      });
+      client.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: "打开浏览器",
+      });
+      await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
+      if (reason === "revoked")
+        client.sendEnvelope("permissions.status", {
+          screen_recording: "denied",
+          accessibility: "granted",
+          microphone: "granted",
+          relaunch_required: false,
+        });
+      if (reason === "cancelled")
+        client.sendEnvelope("input.audio.end", {
+          sample_rate: 16000,
+          commit: false,
+        });
+      finish({ ...score("NEW"), confidence: reason === "weak" ? 0.56 : 0.97 });
+      await new Promise((r) => setImmediate(r));
+      expect(commands).toEqual([]);
+    },
+  );
+  it("never dispatches a late partial after a correction, stop or final", async () => {
+    let resolve!: (s: IntentScore) => void;
+    const classifier = vi
+      .fn<VoiceIntentClassifier>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<IntentScore>((r) => {
+            resolve = r;
+          }),
+      )
+      .mockResolvedValue(score("IGNORE"));
+    const { client, send } = await fixture(classifier);
+    const commands: string[] = [];
+    client.on("message", (m: HostToCompanionMessage) => {
+      if (m.type === "computer.commands") commands.push(m.type);
+    });
+    const partial = (partial_text: string) =>
+      client.sendEnvelope("voice.partial_transcript", { seq: 1, partial_text });
+    partial("不要打开浏览器");
+    partial("输入打开浏览器");
+    partial("点击发送");
+    partial("打开浏览器");
+    await vi.waitFor(() => expect(classifier).toHaveBeenCalledOnce());
+    partial("打开浏览器，不对，别打开");
+    resolve(score("NEW"));
+    await new Promise((r) => setImmediate(r));
+    partial("打开计算器");
+    send("不用了");
+    await new Promise((r) => setTimeout(r, 210));
+    expect(commands).toEqual([]);
+    expect(classifier.mock.calls.map(([i]) => i.utterance)).toEqual([
+      "打开浏览器",
+      "不用了",
+    ]);
+  });
+
   it("honours model corrections and supplements independently of the keyword rules", async () => {
     const classify = vi
       .fn<VoiceIntentClassifier>()
@@ -172,15 +307,15 @@ describe("voice final intent routing", () => {
     expect(amend).not.toHaveBeenCalled();
     expect(note).not.toHaveBeenCalled();
   });
-  it("keeps an ASK with no evidence silent even when speech is enabled", async () => {
+  it("acknowledges missing evidence on ASK without inventing a result", async () => {
     const { send, says, synthesized, counters } = await fixture(
       async () => score("ASK"),
       true,
     );
     send("现在呢？");
     await vi.waitFor(() => expect(counters().progress_query).toBe(1));
-    expect(says).toHaveLength(0);
-    expect(synthesized).toHaveLength(0);
+    expect(says.map((s) => s.text)).toEqual(["我还没有能确认的操作结果。"]);
+    expect(synthesized).toEqual([says[0]?.text]);
   });
   it("does not announce completion or restart a task when ASK has no receipt", async () => {
     const classify = vi
@@ -196,7 +331,10 @@ describe("voice final intent routing", () => {
       goal: "查找日历",
       status: "completed",
     });
-    expect(says.map((x) => x.text)).toEqual(["结束"]);
+    expect(says.map((x) => x.text)).toEqual([
+      "结束",
+      "上一轮已结束，但我无法确认操作是否生效。",
+    ]);
     expect(submit).not.toHaveBeenCalled();
   });
   it("honours spoken replies and filters its own echo before classification", async () => {
@@ -789,6 +927,85 @@ describe("feedback during a pending foreground request", () => {
       },
     };
   }
+
+  it("treats a visible target challenge as a correction and replies immediately", async () => {
+    const f = await blocked(async () => score("SUPPLEMENT"));
+    try {
+      f.send("现在页面上不已经有了吗？");
+      await vi.waitFor(() => expect(f.says[0]?.text).toContain("重新核对"));
+      expect(f.host.loop.activeGoalAmendments).toEqual([
+        "现在页面上不已经有了吗？",
+      ]);
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.counters().hard_steer).toBe(1);
+    } finally {
+      await f.finish();
+    }
+  });
+  it("retains a newly specified click destination instead of consuming it as a single hint", async () => {
+    const f = await blocked(async () => score("SUPPLEMENT"));
+    try {
+      f.send("说是点击working文件夹下面的LEV eight。");
+      await vi.waitFor(() =>
+        expect(f.host.loop.activeGoalAmendments).toEqual([
+          "说是点击working文件夹下面的LEV eight。",
+        ]),
+      );
+      expect(f.submit).toHaveBeenCalledOnce();
+    } finally {
+      await f.finish();
+    }
+  });
+  it("answers strategy questions through text only, without steering or dispatching a command", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [
+          { message: { content: "我会先核对报告里的数据，再整理结论。" } },
+        ],
+      }),
+    );
+    const f = await blocked(async () => score("ASK"), fetchFn);
+    try {
+      f.send("你现在的策略是什么呀？");
+      await vi.waitFor(() => expect(f.says[0]?.text).toContain("核对报告"));
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.host.loop.activeGoalAmendments).toEqual([]);
+      const raw = fetchFn.mock.calls[0]?.[1]?.body;
+      if (typeof raw !== "string") throw Error("expected JSON request");
+      const body = JSON.parse(raw);
+      expect(body.tools).toBeUndefined();
+      expect(body.messages[1].content).toContain("整理报告");
+      expect(JSON.stringify(body)).not.toContain("image_url");
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it("discards a stale explanation when a newer question arrives", async () => {
+    let finish!: (res: Response) => void;
+    const fetchFn = vi.fn<typeof fetch>(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const f = await blocked(async () => score("ASK"), fetchFn);
+    try {
+      f.send("你现在玩游戏的策略是什么呀？");
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledOnce());
+      f.send("现在进度如何？");
+      await vi.waitFor(() => expect(f.says).toHaveLength(1));
+      expect(fetchFn.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      finish(
+        Response.json({ choices: [{ message: { content: "过期回答" } }] }),
+      );
+      await new Promise((r) => setImmediate(r));
+      expect(f.says).toHaveLength(1);
+      expect(f.says[0]?.text).not.toContain("过期");
+    } finally {
+      await f.finish();
+    }
+  });
 
   it("answers a progress query before the first receipt without restarting or claiming success", async () => {
     const f = await blocked(async () => score("ASK"));

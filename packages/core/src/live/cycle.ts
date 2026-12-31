@@ -249,6 +249,12 @@ export class RejectedClickMemory {
     this.#entries = [];
   }
 
+  // Loops belong to one task. User corrections and rejected target checks
+  // retain their original lifetime across turns.
+  clearActionCycles(): void {
+    this.#entries = this.#entries.filter((e) => e.reason !== "action_cycle");
+  }
+
   #prune(now: number): void {
     if (this.#entries.length === 0) return;
     this.#entries = this.#entries.filter(

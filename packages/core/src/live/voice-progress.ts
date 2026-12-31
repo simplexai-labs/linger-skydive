@@ -7,6 +7,41 @@ import type {
 
 const RECENT_TASK_MS = 30_000;
 
+// Only interpret standalone follow-ups. Quoted questions and dictated text
+// must not be promoted to instructions or invalidate a pending confirmation.
+export function followUpKind(text: string) {
+  if (
+    text.length > 96 ||
+    /[“”"'‘’「」]|搜索|发送|输入|写下|复制|粘贴|翻译|告诉他|查一下|\b(?:type|search|send|write)\b/iu.test(
+      text,
+    )
+  )
+    return;
+  if (
+    /^(?:你再?看|现在|这个?|那个?|当前|在|就|明明|不是|[，,\s])*(?:页面|屏幕|界面|列表|这里|这儿|上面|眼前)/u.test(
+      text,
+    ) &&
+    /(?:有|看得?见|看到|显示)(?:了|的|着)?(?:吗|嘛|么|吧|呢|呀|啊|[?？])[?？。!！]*$/u.test(
+      text,
+    ) &&
+    !/打开|点|可不可以|能不能|如果|然后|再去|选择/u.test(text)
+  )
+    return "visible";
+  if (
+    /策略|思路|打算怎么|准备怎么|为什么|为啥|怎么想|\b(?:strategy|why|what.s your plan)\b/iu.test(
+      text,
+    )
+  )
+    return "explain";
+  if (
+    /^(?:说是|我是说|我说的是|应该|请|帮我|然后|你|要|[，,\s])*(?:点击|点开|打开|选择).+$/u.test(
+      text,
+    ) &&
+    !/[?？]|吗|为什么|怎么/.test(text)
+  )
+    return "target";
+}
+
 // Report only what the foreground host could verify. Never surface raw
 // tool errors, command arguments, or a planner's proposed success message.
 export function interruptionNotice(
@@ -49,9 +84,13 @@ export function interruptionNotice(
     case "stale_context":
     case "stale_display_frame":
     case "no_frame_mapping":
-      // An arbitrary provider error may also contain "stale_context".
-      // Only a host pause establishes a missing post-action observation.
-      if (event.status !== "paused") return;
+      // A provider exception with the same string isn't an input receipt.
+      if (event.status === "failed") {
+        if (!event.hadGuiAttempt) return;
+        return zh
+          ? "操作时窗口或焦点状态已变化，系统拒绝了这次操作，任务已停止。"
+          : "I stopped because the app rejected the action after its screen or focus context changed.";
+      }
       return zh
         ? "没能获取当前窗口的最新画面，已暂停，以免误操作。"
         : "I paused because I couldn't get a current view of the window.";
@@ -212,7 +251,10 @@ export class VoiceProgress {
           break;
         }
         t.ended = now;
-        t.notice = interruptionNotice(event, t.goal);
+        t.notice =
+          event.reason === "confirm_contact_name"
+            ? "刚才页面上有同音但写法不同的联系人，还需要你确认姓名。"
+            : interruptionNotice(event, t.goal);
         t.pending = undefined;
         t.plan = "";
         t.status =

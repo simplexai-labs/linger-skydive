@@ -8,7 +8,11 @@ import {
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
-import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
+import {
+  matchInstantPartialPrep,
+  matchStandaloneInstantCommand,
+  quoteLiveArg,
+} from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -635,6 +639,61 @@ export class LiveTriggerRouter {
     }
 
     return { action: "ignored" };
+  }
+
+  // Only a closed, literal app request can run ahead of the final JEV
+  // decision. Never route a partial through the general GUI/model fallback.
+  earlyApp(text: string) {
+    if (
+      isDestructiveOrIrreversibleUtterance(text) ||
+      /[“”"'‘’「」?？\r\n]|不要|不用|别|改成|不对|不是|等一下|算了|撤销|取消|先不|停止|停下|或者|\b(?:not|never|actually|instead|cancel|stop|unless|or)\b/iu.test(
+        text,
+      )
+    )
+      return;
+    const clause = stripVoiceFillers(text)
+      .replace(/^(?:你(?:现在)?(?:可以|能不能|能)?|现在|可以|能不能)/u, "")
+      // An explicit "search in my browser" can prepare that application.
+      // Never infer an app from an unqualified search or query fragment.
+      .replace(
+        /^(?:呃|嗯|帮我|请|现在)*在(?:我的)?(?:那个)?(浏览器|Chrome|Safari)(?:里|里面|中)?(?:去|帮我)?(?:搜一下|搜索|搜一搜|查一下)/iu,
+        "打开$1然后",
+      )
+      .replace(/打开(?:一下)?(?:我的)?(?:那个)?(?:呃|嗯)?/u, "打开")
+      .split(
+        /[,，。]|然后|接着|再帮我|并且|并搜|搜索|查一下|算一下|\s+(?:and|then)\b/iu,
+        1,
+      )[0]
+      ?.trim();
+    if (!clause || /^open_/i.test(clause)) return;
+    const cmd = matchStandaloneInstantCommand(clause, this.#platform);
+    if (
+      cmd?.verb !== "open_app" ||
+      typeof cmd.args.app !== "string" ||
+      isProtectedInstantAppTarget(cmd.args.app)
+    )
+      return;
+    return cmd;
+  }
+
+  async openEarlyApp(text: string, expected: LiveCommand): Promise<void> {
+    const cmd = this.earlyApp(text);
+    if (
+      !cmd ||
+      cmd.raw !== expected.raw ||
+      !this.#instantExecutor ||
+      this.#loop?.state !== "idle" ||
+      this.#instantExecutedKeys.size ||
+      this.#inFlightInstantPromise
+    )
+      return;
+    this.#instantExecutedKeys.add(cmd.raw);
+    this.#logger?.info("skydive.live.speculative", {
+      result: "instant",
+      verb: cmd.verb,
+      source: "jev",
+    });
+    await this.#runInstantTracked(cmd, text);
   }
 
   async onPartialTranscript(text: string): Promise<LivePartialRouteOutcome> {
