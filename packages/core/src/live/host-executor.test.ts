@@ -310,7 +310,9 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
   ) {
     const sent: ComputerCommandsData[] = [];
     const requests: ConfirmRequestData[] = [];
+    const warn = vi.fn();
     const executor = new CompanionExecutor({
+      logger: { info: vi.fn(), warn, error: vi.fn() },
       supportsCompanionConfirm: () => options.beforeApproval !== undefined,
       onBeforePhysicalInput: options.beforeInput,
       transport: {
@@ -340,7 +342,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
                   status: "skipped",
                   code: "stale_context",
                   error: "stale_context",
-                  observed: { skipped_before_down: "image_superseded" },
+                  observed: {
+                    skipped_before_down: "image_superseded",
+                    pixel_check: "changed",
+                    via: "sensitive detail",
+                  },
                 });
               });
               return true;
@@ -387,7 +393,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       expect(res.ok).toBe(true);
       return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
     };
-    return { executor, frame, send, run, sent, requests };
+    return { executor, frame, send, run, sent, requests, warn };
   }
 
   it("keeps a Mac coordinate click on the planning frame when the background updates", async () => {
@@ -410,7 +416,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
   });
 
   it("does not replay rejected coordinates against a newer image", async () => {
-    const { executor, frame, sent } = controlHarness(
+    const { executor, frame, sent, warn } = controlHarness(
       "macos",
       "norm1000",
       makeFrameMeta(1),
@@ -424,6 +430,13 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     );
     expect(result).toMatchObject({ ok: false, error: "stale_context" });
     expect(sent).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith("skydive.live.click_rejected", {
+      plannedSeq: 1,
+      sentSeq: 1,
+      latestSeq: 2,
+      cause: "image_superseded",
+      pixelCheck: "changed",
+    });
   });
 
   const windowsMenu = {

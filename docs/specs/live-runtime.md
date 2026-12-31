@@ -542,8 +542,9 @@ For every ingested frame compute ratio vs previous ingested frame.
 - When the model plans a coordinate click, preserve the pinned observation's
   `frame_seq` through dispatch and confirmation. The companion uses it to
   compare the target with live pixels. Background captures can advance while
-  the model is deciding. An explicit preflight refresh clears the pin. Bound
-  controls and approvals keep their own frame references.
+  the model is deciding. A preflight capture updates the
+  live pixels while leaving the original reference in place. Bound controls
+  and approvals keep their own frame references.
 - Retry a recoverable `stale_context` once with fresh metadata. If the companion
   reports `skipped_before_down=image_superseded` or `user_input_superseded_frame`,
   return the refusal to the loop without replaying the old coordinates.

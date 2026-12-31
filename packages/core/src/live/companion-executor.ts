@@ -1686,12 +1686,9 @@ export class CompanionExecutor implements LiveExecutor {
     // Retain the original basis only for a possible safety veto. Never map
     // the old table onto a fresh (even pixel-identical) companion sequence.
     if (this.#onDemandAx()) this.invalidateAx();
-    if (
-      typeof meta.request_id === "string" &&
-      meta.request_id.startsWith("preflight-")
-    ) {
-      this.#pinnedPlanningFrameSeq = undefined;
-    }
+    // A preflight capture supplies live pixels to compare against the plan.
+    // It never sends a new thinking label, so Swift still holds the original
+    // reference even when the capture gets a new sequence for identical pixels.
     this.#latestMeta = meta;
     if (
       this.#latestAx &&
@@ -3559,6 +3556,41 @@ export class CompanionExecutor implements LiveExecutor {
         this.#settleSessionInput(sessionId, releaseInput, cmdId);
       }
       const code = receipt.code ?? receipt.error;
+
+      if (
+        !receipt.ok &&
+        code === "stale_context" &&
+        (cmd.verb === "click" || cmd.verb === "double_click")
+      ) {
+        // Retain only known native reason codes. Observations can also contain
+        // private window titles, input text or other application data.
+        const via = receipt.observed?.via;
+        const pixelCheck = receipt.observed?.pixel_check;
+        this.#logger.warn("skydive.live.click_rejected", {
+          plannedSeq: frame?.companionSeq,
+          sentSeq: frameSeq,
+          latestSeq: this.#latestMeta?.seq,
+          cause:
+            receipt.observed?.skipped_before_down === "image_superseded"
+              ? "image_superseded"
+              : via === "speech_hold" ||
+                  via === "speech_onset_stale" ||
+                  via === "external_input_stale"
+                ? via
+                : "stale_context",
+          pixelCheck:
+            pixelCheck &&
+            [
+              "changed",
+              "context",
+              "permission",
+              "timeout",
+              "unavailable",
+            ].includes(pixelCheck)
+              ? pixelCheck
+              : undefined,
+        });
+      }
 
       if (
         !binding &&

@@ -78,7 +78,7 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
     await checkRoiClick(0);
   });
 
-  it("preflights an older screen after ROI inspection and clicks against the refreshed full frame", async () => {
+  it("checks an older screen after ROI inspection without replacing the native click reference", async () => {
     await checkRoiClick(180);
   });
 
@@ -195,7 +195,13 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
     };
 
     let preflightSeq: number | undefined;
+    let plannedSeq: number | undefined;
     companion.on("message", (msg: HostToCompanionMessage) => {
+      if (
+        msg.type === "computer.label.updated" &&
+        msg.data.state === "thinking"
+      )
+        plannedSeq = msg.data.frame_seq;
       if (msg.type === "computer.inspect.request") {
         inspectRequests.push(msg.data as unknown as Record<string, unknown>);
         if (msg.data.tier === "standard") {
@@ -277,11 +283,11 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
         expect(inspectRequests[1]?.request_id).toMatch(/^preflight-/);
         expect(preflightSeq).toBe(3);
       }
-      // The intervening crop (seq 2) must never become the click target.
+      // Swift compares live pixels with the frame retained by the thinking
+      // label. Neither a crop nor a preflight snapshot updates that label.
       expect(dispatchedCommands).toHaveLength(1);
-      expect(dispatchedCommands[0]?.frame_seq).toBe(
-        preflightSeq ?? fullScreenSeq,
-      );
+      expect(plannedSeq).toBe(fullScreenSeq);
+      expect(dispatchedCommands[0]?.frame_seq).toBe(plannedSeq);
     } finally {
       await host.stop();
     }
