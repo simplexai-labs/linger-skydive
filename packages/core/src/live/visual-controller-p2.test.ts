@@ -585,4 +585,56 @@ describe("P2 CompanionExecutor visual primitive dispatch and fail-closed fallbac
     expect(noSeqRes.ok).toBe(false);
     expect(sent.filter((m) => m.type === "computer.commands")).toHaveLength(0);
   });
+
+  it("preserves observed planning frame_seq on coordinate clicks even after newer live frames arrive during TTFT", async () => {
+    const sent: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson: (type, data) => {
+          sent.push({ type, data: data as Record<string, unknown> });
+          if (type === "computer.commands") {
+            const payload = data as { cmd_id: string; frame_seq: number };
+            queueMicrotask(() => {
+              executor.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: payload.frame_seq === 12,
+                ...(payload.frame_seq === 12
+                  ? {}
+                  : {
+                      status: "skipped" as const,
+                      code: "stale_context" as const,
+                      error: "stale_context",
+                      observed: { skipped_before_down: "image_superseded" },
+                    }),
+              });
+            });
+          }
+          return true;
+        },
+      },
+      targetOs: "macos",
+      getCoordinateSpace: () => "norm1000",
+      getVisualPrimitives: () => DEFAULT_VISUAL_PRIMITIVE_PROFILE,
+    });
+
+    executor.onFrameMeta(makeMeta(12));
+    const plannedFrame = makeFrame(12);
+    executor.freezeActionBasis(plannedFrame);
+    // Simulate animated background advancing live frame seq while the model is thinking.
+    executor.onFrameMeta(makeMeta(18));
+    executor.onFrameMeta(makeMeta(19));
+
+    const clickCmd = parseLiveCommand("click 500 790")!;
+    const res = await executor.execute(
+      clickCmd,
+      plannedFrame,
+      new AbortController().signal,
+    );
+
+    expect(res.ok).toBe(true);
+    const wireBatch = sent.find((m) => m.type === "computer.commands")
+      ?.data as { frame_seq: number };
+    expect(wireBatch.frame_seq).toBe(12);
+  });
 });
