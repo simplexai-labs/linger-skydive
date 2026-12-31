@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { resolveLiveParams } from "./params.js";
-import { ContextOverflowError } from "./model-client.js";
+import { ContextOverflowError, LiveModelClient } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
@@ -468,6 +468,211 @@ describe("Slow plan handoff", () => {
         );
         expect(plans).toEqual(executed ? [initial, adopted] : [adopted]);
         expect(JSON.stringify(recall)).not.toContain(rejected);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
+describe("Qwen4 single-click grounding", () => {
+  it.each(["history", "custom", "system", "displays", "missing", "truncated"])(
+    "preserves context and recovers safely for %s",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const frame: LiveFrame = {
+        ...makeFrame(1, clock.now),
+        sourceWidth: 3840,
+        sourceHeight: 2160,
+        activeDisplayId: 1,
+        displays: (scenario === "displays" ? [1, 2] : [1]).map(
+          (display_id) => ({
+            display_id,
+            rect: [0, 0, 3840, 2160],
+            scale: 1,
+            is_active: display_id === 1,
+          }),
+        ),
+      };
+      const frames = new FakeFrameSource(clock, frame);
+      frames.capture = async () => frame;
+      const requests: {
+        messages: ChatMessage[];
+        response_format?: { type: string };
+      }[] = [];
+      const model = new LiveModelClient({
+        model: "qwen4-local",
+        baseUrl: "https://example.com/v1",
+        apiKey: "test",
+        fetchFn: async (_url, init) => {
+          if (typeof init?.body !== "string") throw new Error("Missing body");
+          const body = JSON.parse(init.body);
+          requests.push(body);
+          const content = body.response_format
+            ? '{"x":-1,"y":-1}'
+            : 'ask "Which target?"';
+          const event = JSON.stringify({
+            choices: [
+              {
+                delta: { content },
+                finish_reason: scenario === "truncated" ? "length" : "stop",
+              },
+            ],
+            usage: {
+              prompt_tokens: 1200,
+              completion_tokens: 10,
+              total_tokens: 1210,
+            },
+          });
+          return new Response("data: " + event + "\n\ndata: [DONE]\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const slow = vi
+        .spyOn(model, "completeSlow")
+        .mockImplementation(async () => ({
+          content: JSON.stringify({
+            goal_met: false,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "Target not visible.",
+          }),
+          elapsedMs: 1,
+          priority: "foreground",
+          sessionId: "test",
+        }));
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: 3, reflectMode: "smart" },
+        getCoordinateSpace: () => "norm1000",
+        ...(scenario === "custom"
+          ? { customInstructions: "Keep this instruction" }
+          : {}),
+        ...(scenario === "system"
+          ? { systemPrompt: "Keep this instruction" }
+          : {}),
+      });
+      if (scenario === "history") {
+        loop.ledger.appendUser("Find Save");
+        loop.ledger.appendAssistant("answer Save");
+      }
+      const calibrate = vi.spyOn(loop.ledger, "recordPromptCalibration");
+      const events: string[] = [];
+      loop.onDiagnostic((name) => events.push(name));
+      try {
+        await loop.submitTask(
+          scenario === "history" ? "Click it" : "Click Save",
+        );
+        const first = requests[0]!;
+        if (scenario === "truncated" || scenario === "missing") {
+          expect(first.response_format?.type).toBe("json_schema");
+          expect(executor.calls.some((c) => c.command.verb === "click")).toBe(
+            false,
+          );
+          if (scenario === "truncated") {
+            expect(loop.ledger.lastUsage?.promptTokens).toBe(1200);
+            expect(calibrate).not.toHaveBeenCalled();
+          } else {
+            expect(slow).toHaveBeenCalled();
+            expect(events).toContain("roi.rescue");
+          }
+        } else {
+          expect(first.response_format).toBeUndefined();
+          const text = first.messages.map(extractMessageText).join("\n");
+          expect(text).toContain(
+            scenario === "history"
+              ? "Find Save"
+              : scenario === "displays"
+                ? "Display #2"
+                : "Keep this instruction",
+          );
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    { sourceWidth: 2199, cropX: 600, expected: 400 },
+    { sourceWidth: 2200, cropX: 600, expected: 427 },
+    { sourceWidth: 3840, cropX: 600, expected: 427 },
+    { sourceWidth: 3840, cropX: -2, expected: null },
+  ])(
+    "checks source edge $sourceWidth and maps or vetoes crop $cropX",
+    async ({ sourceWidth, cropX, expected }) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const frame = {
+        ...makeFrame(1, clock.now),
+        sourceWidth,
+        sourceHeight: 1440,
+      };
+      const frames = new FakeFrameSource(clock, frame);
+      frames.capture = async () => frame;
+      const requests: unknown[] = [];
+      const rects: unknown[] = [];
+      const model = new LiveModelClient({
+        model: "qwen4-35b-a3b",
+        baseUrl: "https://example.com/v1",
+        apiKey: "test",
+        fetchFn: async (_url, init) => {
+          if (typeof init?.body !== "string") throw new Error("Missing body");
+          const body = JSON.parse(init.body);
+          const schema = body.response_format?.type === "json_schema";
+          if (schema) requests.push(body);
+          const content = schema
+            ? JSON.stringify(
+                requests.length === 1
+                  ? { x: 400, y: 500 }
+                  : { x: cropX, y: cropX === -2 ? -2 : 500 },
+              )
+            : 'done "finished"';
+          const event = JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          });
+          return new Response("data: " + event + "\n\ndata: [DONE]\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: 1, reflectMode: "smart" },
+        getCoordinateSpace: () => "norm1000",
+        inspectRoi: async ({ rect }) => {
+          rects.push(rect);
+          return {
+            jpeg: frame.jpeg,
+            width: Math.round(sourceWidth * 0.26),
+            height: 374,
+            actualRect: [271, 370, 260, 260],
+            source: "companion_inspect",
+          };
+        },
+      });
+      try {
+        await loop.submitTask("Click the Save button.");
+        const zoom = sourceWidth >= 2200;
+        expect(requests).toHaveLength(zoom ? 2 : 1);
+        expect(rects).toEqual(zoom ? [[270, 370, 260, 260]] : []);
+        expect(
+          executor.calls.map((c) => [
+            c.command.verb,
+            c.command.args.x,
+            c.command.args.y,
+          ]),
+        ).toEqual(expected === null ? [] : [["click", expected, 500]]);
       } finally {
         await loop.close();
       }

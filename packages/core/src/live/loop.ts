@@ -64,6 +64,7 @@ import {
   isAbsentClaimText,
   isRoiPointClick,
   isSingleTargetClickGoal,
+  isDirectLeftClick,
   isSingleTargetReviewGoal,
   isSingleTargetSlowGroundingPlan,
   localRoiRect,
@@ -378,6 +379,7 @@ interface FastStepOutcome {
   readonly deferredCount: number;
   readonly waitCount: number;
   readonly noopCount: number;
+  readonly pointMissing?: boolean;
   readonly parseErrorCount: number;
   readonly parseErrorSamples?: readonly string[];
   readonly sawDone: boolean;
@@ -981,6 +983,9 @@ export class LiveLoop {
           this.#cancelPreencode();
         }
         return ext.streamFast(messages, signal, {
+          ...(options?.pointGrounding
+            ? { pointGrounding: options.pointGrounding }
+            : {}),
           priority: options?.priority ?? this.#priority,
           sessionId: options?.sessionId ?? this.#sessionId,
           ...(options?.maxTokens !== undefined
@@ -3483,6 +3488,19 @@ export class LiveLoop {
         taskStartedAt,
         userText,
         attachFrames: pendingFrames,
+        // A standalone point prompt cannot carry history, instructions or display switching.
+        allowPointGrounding:
+          appendOptions.tag === "first_task" &&
+          !this.#customInstructions &&
+          !this.#hasExplicitSystemPrompt &&
+          !executionFrame?.displays?.some(
+            (display) => display.display_id !== executionFrame.activeDisplayId,
+          ) &&
+          !drainedNotes.length &&
+          !activePlan &&
+          !prevStale &&
+          !executorIsMouseHeld &&
+          permitted(),
         appendOptions,
         executionFrame,
         lastBoundary,
@@ -4790,7 +4808,8 @@ export class LiveLoop {
         downscaledRatioForCurrent > DEFAULT_ROI_MIN_DOWNSCALE_RATIO &&
         this.#getMode() === "drive" &&
         isSingleTargetClickGoal(effectiveGoal, { allowDrag: true }) &&
-        isAbsentClaimText(fastReplyAndDoneText);
+        (stepRes.pointMissing === true ||
+          isAbsentClaimText(fastReplyAndDoneText));
       const prematureProgressDone =
         !cleanTerminalReply &&
         stepRes.sawDone &&
@@ -5813,6 +5832,7 @@ export class LiveLoop {
     readonly hasPriorTaskActions?: boolean;
     readonly hasActivePlan?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
+    readonly allowPointGrounding?: boolean;
     readonly allowStage2NoopVeto?: boolean;
     readonly allowRejectedClickRepeat?: boolean;
     readonly dedupReplyText?: string;
@@ -5824,6 +5844,28 @@ export class LiveLoop {
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
+    let usedPointPrompt = false;
+    const pointGrounding =
+      input.allowPointGrounding &&
+      handle.kind === "task" &&
+      !input.skipAuto4KRoiZoom &&
+      this.#getMode() === "drive" &&
+      this.#getCoordinateSpace() === "norm1000" &&
+      input.attachFrames.length === 1 &&
+      input.executionFrame &&
+      safeFrames[0] === input.executionFrame &&
+      !this.#liveFrames.length &&
+      input.targetGoal &&
+      isDirectLeftClick(input.targetGoal)
+        ? {
+            goal: input.targetGoal,
+            width: input.executionFrame.width,
+            height: input.executionFrame.height,
+            onPromptSelected: (structured: boolean) => {
+              usedPointPrompt = structured;
+            },
+          }
+        : undefined;
     const images = safeFrames.map((frame) =>
       frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
     );
@@ -6359,6 +6401,7 @@ export class LiveLoop {
           : roiZoomUsedInStep
             ? "already_used"
             : conditionalRoiSkipReason({
+                pointCrop: usedPointPrompt,
                 command: cmd,
                 frame: input.executionFrame,
                 hasHighConfidenceAxHit: axHit,
@@ -6400,13 +6443,16 @@ export class LiveLoop {
               input.executionFrame!,
               input.targetGoal,
               signal,
+              usedPointPrompt,
             );
             roiZoomMs += Math.max(0, this.#clock() - roiStart);
             effectiveCmd = roiRefinement.command;
             const vetoed =
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
-              input.allowStage2NoopVeto === true &&
+              (input.allowStage2NoopVeto === true ||
+                (usedPointPrompt &&
+                  roiRefinement.vetoedReason === "roi_mismatch")) &&
               !hasPriorGuiResult;
             this.#diagnostic?.("roi.choice", {
               step,
@@ -6861,6 +6907,7 @@ export class LiveLoop {
           requestMessages,
           stepStreamAc.signal,
           {
+            ...(pointGrounding ? { pointGrounding } : {}),
             priority: this.#priority,
             sessionId: this.#sessionId,
             onContextOverflow: (info) => {
@@ -7083,7 +7130,8 @@ export class LiveLoop {
     }
     if (!input.localCommand) {
       this.#ledger.recordUsage(usage);
-      if (!input.ephemeral && usage) {
+      // A single-image point request did not send the full ledger.
+      if (!input.ephemeral && !usedPointPrompt && usage) {
         this.#ledger.recordPromptCalibration(
           sentLedgerEstimate,
           sentLedgerEpoch,
@@ -7284,6 +7332,7 @@ export class LiveLoop {
       deferredCount,
       waitCount,
       noopCount,
+      ...(usedPointPrompt && noopCount > 0 ? { pointMissing: true } : {}),
       parseErrorCount,
       ...(parseErrorSamples.length > 0 ? { parseErrorSamples } : {}),
       sawDone,
@@ -7336,6 +7385,7 @@ export class LiveLoop {
     readonly coordSpace: ResolvedCoordinateSpace;
     readonly signal: AbortSignal;
     readonly maxDivergenceNorm?: number;
+    readonly pointCrop?: boolean;
     readonly rectOverride?: readonly [number, number, number, number];
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
@@ -7536,6 +7586,16 @@ export class LiveLoop {
         roiMessages,
         stage2Ac.signal,
         {
+          ...(input.pointCrop
+            ? {
+                pointGrounding: {
+                  goal: objective,
+                  width: roiW,
+                  height: roiH,
+                  crop: true,
+                },
+              }
+            : {}),
           priority: this.#priority,
           sessionId: this.#sessionId,
           maxTokens: 64,
@@ -8046,6 +8106,7 @@ export class LiveLoop {
     frame: LiveFrame,
     targetGoal: string | undefined,
     signal: AbortSignal,
+    pointCrop: boolean,
   ): Promise<{
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
@@ -8080,6 +8141,7 @@ export class LiveLoop {
 
     const coordSpace = this.#getCoordinateSpace();
     const profile = selectRoiZoomProfile(frame);
+    const maxHops = pointCrop ? 1 : profile.maxHops;
     const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
     const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
     const frameW = Math.max(1, frame.width > 0 ? frame.width : srcW);
@@ -8118,6 +8180,18 @@ export class LiveLoop {
     // Hop 1: initial native 1:1 crop (768px for >=2x downscale / >2560, 512px for 1080p downscale).
     hops += 1;
     const hop1 = await this.#runSingleRoiCropPass({
+      // A normalized 260 x 260 window preserves 26% of each source axis.
+      ...(pointCrop
+        ? {
+            pointCrop: true,
+            rectOverride: [
+              Math.max(0, Math.min(740, coarseX - 130)),
+              Math.max(0, Math.min(740, coarseY - 130)),
+              260,
+              260,
+            ] as const,
+          }
+        : {}),
       cmd,
       frame,
       centerX: coarseX,
@@ -8143,7 +8217,7 @@ export class LiveLoop {
       reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
       // Hop 1 returned not_in_crop/noop: zoom out once (up to 1024px) to re-acquire target.
-      if (!totalBudgetExceeded && hops < profile.maxHops) {
+      if (!totalBudgetExceeded && hops < maxHops) {
         const wideSize = Math.max(
           768,
           Math.min(
@@ -8184,11 +8258,7 @@ export class LiveLoop {
           const pwX = hopWide.consistency.x;
           const pwY = hopWide.consistency.y;
           c1 = hopWide.consistency.centerConsistencyNorm;
-          if (
-            !totalBudgetExceeded &&
-            hops < profile.maxHops &&
-            !signal.aborted
-          ) {
+          if (!totalBudgetExceeded && hops < maxHops && !signal.aborted) {
             hops += 1;
             const hopTight = await this.#runSingleRoiCropPass({
               cmd,
@@ -8266,11 +8336,7 @@ export class LiveLoop {
         finalY = p1Y;
         accepted = true;
         reason = "fast_agree";
-      } else if (
-        !totalBudgetExceeded &&
-        hops < profile.maxHops &&
-        !signal.aborted
-      ) {
+      } else if (!totalBudgetExceeded && hops < maxHops && !signal.aborted) {
         // Re-center / tighten onto p1 and verify second-hop zoom consistency c2.
         hops += 1;
         const hop2 = await this.#runSingleRoiCropPass({
