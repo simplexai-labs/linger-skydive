@@ -302,6 +302,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     meta: MediaFrameMetaData,
     options: {
       rejectElement?: boolean;
+      imageSuperseded?: boolean;
       safetyGate?: SafetyGate;
       beforeApproval?: () => void;
       beforeInput?: () => void;
@@ -330,6 +331,20 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
           if (type === "computer.commands") {
             const batch = data as unknown as ComputerCommandsData;
             sent.push(batch);
+            if (options.imageSuperseded) {
+              queueMicrotask(() => {
+                executor.onFrameMeta(makeFrameMeta(batch.frame_seq + 1));
+                executor.onCommandResult({
+                  cmd_id: batch.cmd_id,
+                  ok: false,
+                  status: "skipped",
+                  code: "stale_context",
+                  error: "stale_context",
+                  observed: { skipped_before_down: "image_superseded" },
+                });
+              });
+              return true;
+            }
             const stale = options.rejectElement && !!batch.cmds[0]?.element;
             queueMicrotask(() =>
               executor.onCommandResult({
@@ -372,8 +387,44 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       expect(res.ok).toBe(true);
       return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
     };
-    return { executor, send, run, sent, requests };
+    return { executor, frame, send, run, sent, requests };
   }
+
+  it("keeps a Mac coordinate click on the planning frame when the background updates", async () => {
+    const { executor, frame, sent } = controlHarness(
+      "macos",
+      "norm1000",
+      makeFrameMeta(1),
+    );
+    executor.freezeActionBasis(frame);
+    executor.onFrameMeta(makeFrameMeta(6));
+    executor.onFrameMeta(makeFrameMeta(7));
+    await executor.execute(
+      parseLiveCommand("click 497 789")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(sent).toMatchObject([
+      { frame_seq: 1, input_capture_monotonic_ms: frame.captureMonotonicMs },
+    ]);
+  });
+
+  it("does not replay rejected coordinates against a newer image", async () => {
+    const { executor, frame, sent } = controlHarness(
+      "macos",
+      "norm1000",
+      makeFrameMeta(1),
+      { imageSuperseded: true },
+    );
+    executor.freezeActionBasis(frame);
+    const result = await executor.execute(
+      parseLiveCommand("click 497 789")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(result).toMatchObject({ ok: false, error: "stale_context" });
+    expect(sent).toHaveLength(1);
+  });
 
   const windowsMenu = {
     n: 1,
