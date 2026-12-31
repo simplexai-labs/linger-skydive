@@ -31,6 +31,8 @@ import {
 import { ObservationStore } from "./observation-store.js";
 import {
   extractStaticSequenceClickPoint,
+  isCompatibleStaticGroundingFrame,
+  isValidStaticPostStepFrame,
   MAX_STATIC_SEQUENCE_STEPS,
   requiredStaticSequencePacingMs,
   StaticVisualSequenceState,
@@ -140,7 +142,6 @@ import {
   type SessionTask,
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { nativeLabels } from "./local-target.js";
 import {
   followUpKind,
   interruptionNotice,
@@ -1328,17 +1329,7 @@ export class LiveSkydiveHost extends EventEmitter {
       .filter((s) => s.length > 0)
       .join("\n\n");
 
-    const labels = nativeLabels();
     this.#loop = new LiveLoop({
-      readLabels: labels
-        ? (frame, query, signal) =>
-            this.#hasControlAccess() &&
-            !this.#composition.secureInput &&
-            !this.#executor.hasPendingConfirmation &&
-            !this.#executor.hasHeldInput
-              ? labels(frame, query, signal)
-              : Promise.resolve([])
-        : undefined,
       observations: this.#observations,
       onDemandAx: () => this.#usesOnDemandAx(),
       model: activeModel,
@@ -5089,6 +5080,7 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#partialApp !== request ||
             classify !== this.#voiceIntent ||
             score.choice !== "NEW" ||
+            score.calibrated !== true ||
             (score.transition && score.transition !== "NOW") ||
             score.confidence < 0.85 ||
             score.margin < 0.5 ||
@@ -5592,9 +5584,17 @@ export class LiveSkydiveHost extends EventEmitter {
             ) {
               preemptReason = "context_changed";
             } else {
+              const acceptPostStepFrame = (candidate: LiveFrame): boolean =>
+                isValidStaticPostStepFrame(
+                  candidate,
+                  seq.baselineFrame,
+                  seq.lastStepFrame,
+                  seq.lastActionBoundary,
+                  seq.lastClickCompletedAtMs,
+                );
               const latestNow = this.#frameStore.latest();
               let afterStepFrame: LiveFrame | undefined =
-                latestNow && latestNow.seq > seq.lastStepFrame.seq
+                latestNow && acceptPostStepFrame(latestNow)
                   ? latestNow
                   : undefined;
               if (!afterStepFrame) {
@@ -5603,11 +5603,17 @@ export class LiveSkydiveHost extends EventEmitter {
                   Math.max(80, this.#params.postActionFreshTimeoutMs),
                 );
                 const freshRes = await this.#frameStore.waitFresh(
-                  seq.lastStepFrame.captureMonotonicMs ?? seq.lastStepFrame.ts,
+                  seq.lastClickCompletedAtMs,
                   budgetMs,
                   signal,
+                  acceptPostStepFrame,
                 );
-                afterStepFrame = freshRes.fresh ? freshRes.frame : undefined;
+                afterStepFrame =
+                  freshRes.fresh &&
+                  freshRes.frame &&
+                  acceptPostStepFrame(freshRes.frame)
+                    ? freshRes.frame
+                    : undefined;
               }
               const check = verifyStaticSequenceTransition({
                 baselineFrame: seq.baselineFrame,
@@ -5857,32 +5863,33 @@ export class LiveSkydiveHost extends EventEmitter {
             if (clickPt && !hasAx) {
               let groundedPt: readonly [number, number] = clickPt;
               const liveNow = this.#frameStore.latest();
-              if (
-                liveNow &&
-                liveNow.seq !== activeChunkFrame.seq &&
-                liveNow.width === activeChunkFrame.width &&
-                liveNow.height === activeChunkFrame.height
-              ) {
-                const freshness = verifyStaticTargetFreshness(
-                  activeChunkFrame.jpeg,
-                  liveNow.jpeg,
-                  groundedPt,
-                  {
-                    excludeMarker: liveNow.pointerMarker,
-                    f0ExcludeMarker: activeChunkFrame.pointerMarker,
-                  },
-                );
-                if (
-                  freshness.status === "changed" ||
-                  freshness.status === "ambiguous"
-                ) {
-                  preemptReason = "stale_visual_target";
-                } else if (freshness.status === "shifted") {
-                  groundedPt = freshness.adjustedPoint;
+              let compatibleLiveNow: LiveFrame | undefined;
+              if (liveNow) {
+                if (!isCompatibleStaticGroundingFrame(activeChunkFrame, liveNow)) {
+                  preemptReason = "context_changed";
+                } else if (liveNow.seq !== activeChunkFrame.seq) {
+                  compatibleLiveNow = liveNow;
+                  const freshness = verifyStaticTargetFreshness(
+                    activeChunkFrame.jpeg,
+                    liveNow.jpeg,
+                    groundedPt,
+                    {
+                      excludeMarker: liveNow.pointerMarker,
+                      f0ExcludeMarker: activeChunkFrame.pointerMarker,
+                    },
+                  );
+                  if (
+                    freshness.status === "changed" ||
+                    freshness.status === "ambiguous"
+                  ) {
+                    preemptReason = "stale_visual_target";
+                  } else if (freshness.status === "shifted") {
+                    groundedPt = freshness.adjustedPoint;
+                  }
                 }
               }
               if (preemptReason === undefined) {
-                const refFrame = liveNow ?? activeChunkFrame;
+                const refFrame = compatibleLiveNow ?? activeChunkFrame;
                 const refined = refineStaticClickPoint(
                   refFrame.jpeg,
                   groundedPt,
@@ -6035,6 +6042,10 @@ export class LiveSkydiveHost extends EventEmitter {
                   execVisualSeqClickPt,
                   stepFrame,
                   this.#clock(),
+                  {
+                    completedMonotonicMs: actionResult.completedMonotonicMs,
+                    settledFrameSeq: actionResult.settledFrameSeq,
+                  },
                 );
               } else if (!actionResult.ok && this.#fastStepVisualSequence) {
                 this.#fastStepVisualSequence.armed = false;
@@ -7099,9 +7110,13 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#pendingCollector = undefined;
           }
           if (event.kind === "task" && this.#server.isClientConnected) {
+            const pinnedSeq = this.#frameStore.latest()?.companionSeq;
             this.#server.sendJson("computer.label.updated", {
               state: "thinking",
               label: "Thinking...",
+              ...(pinnedSeq !== undefined && pinnedSeq > 0
+                ? { frame_seq: pinnedSeq }
+                : {}),
             });
           }
           break;

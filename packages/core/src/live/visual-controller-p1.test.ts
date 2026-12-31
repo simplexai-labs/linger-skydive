@@ -4,6 +4,9 @@ import type { MediaFrameMetaData } from "../protocol/types.js";
 import { drawPointerCrosshair } from "./frames.js";
 import { ObservationStore } from "./observation-store.js";
 import {
+  extractStaticSequenceClickPoint,
+  isCompatibleStaticGroundingFrame,
+  isValidStaticPostStepFrame,
   measureTiledEffectDiff,
   requiredStaticSequencePacingMs,
   STATIC_SEQUENCE_DISTINCT_PACING_MS,
@@ -390,5 +393,105 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
     if (!check.ok) {
       expect(check.code).toBe("stale_context");
     }
+  });
+
+  it("extractStaticSequenceClickPoint only accepts left clicks and rejects right/middle clicks", () => {
+    const f = makeFrame(1, makeKeypadScene({ digitsShown: 0 }));
+    expect(
+      extractStaticSequenceClickPoint(
+        { kind: "gui", verb: "click", args: { x: 70, y: 107 }, raw: "click 70 107" },
+        f,
+      ),
+    ).toEqual([70, 107]);
+    expect(
+      extractStaticSequenceClickPoint(
+        {
+          kind: "gui",
+          verb: "click",
+          args: { x: 70, y: 107, button: "left" },
+          raw: "click 70 107 left",
+        },
+        f,
+      ),
+    ).toEqual([70, 107]);
+    expect(
+      extractStaticSequenceClickPoint(
+        {
+          kind: "gui",
+          verb: "click",
+          args: { x: 70, y: 107, button: "right" },
+          raw: "click 70 107 right",
+        },
+        f,
+      ),
+    ).toBeUndefined();
+    expect(
+      extractStaticSequenceClickPoint(
+        {
+          kind: "gui",
+          verb: "click",
+          args: { x: 70, y: 107, button: "middle" },
+          raw: "click 70 107 middle",
+        },
+        f,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("gates static grounding and post-step verification on scope compatibility and monotonic action completion", () => {
+    const jpeg = makeKeypadScene({ digitsShown: 0 });
+    const f0: LiveFrame = {
+      ...makeFrame(1, jpeg),
+      companionSeq: 10,
+      frameGen: 2,
+      activeDisplayId: 1,
+      captureMonotonicMs: 1000,
+    };
+
+    expect(isCompatibleStaticGroundingFrame(f0, { ...f0, seq: 2 })).toBe(true);
+    expect(
+      isCompatibleStaticGroundingFrame(f0, { ...f0, seq: 2, secureInput: true }),
+    ).toBe(false);
+    expect(
+      isCompatibleStaticGroundingFrame(f0, { ...f0, seq: 2, frameGen: 3 }),
+    ).toBe(false);
+    expect(
+      isCompatibleStaticGroundingFrame(f0, { ...f0, seq: 2, activeDisplayId: 2 }),
+    ).toBe(false);
+    expect(
+      isCompatibleStaticGroundingFrame(f0, { ...f0, seq: 2, width: f0.width + 1 }),
+    ).toBe(false);
+
+    // Pre-action frame with higher seq but captureMonotonicMs < completedMonotonicMs MUST be rejected.
+    const inFlightFrame: LiveFrame = {
+      ...f0,
+      seq: 2,
+      companionSeq: 11,
+      captureMonotonicMs: 1040,
+      ts: 2040,
+    };
+    const afterFrame: LiveFrame = {
+      ...f0,
+      seq: 3,
+      companionSeq: 12,
+      captureMonotonicMs: 1085,
+      ts: 2085,
+    };
+    const boundary = { completedMonotonicMs: 1060, settledFrameSeq: 12 };
+    expect(
+      isValidStaticPostStepFrame(inFlightFrame, f0, f0, boundary, 2060),
+    ).toBe(false);
+    expect(
+      isValidStaticPostStepFrame(
+        { ...afterFrame, frameGen: 3 },
+        f0,
+        f0,
+        boundary,
+        2060,
+      ),
+    ).toBe(false);
+    expect(
+      isValidStaticPostStepFrame(afterFrame, f0, f0, boundary, 2060),
+    ).toBe(true);
   });
 });

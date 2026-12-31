@@ -12,6 +12,7 @@ import { VoiceProgress } from "./voice-progress.js";
 
 const score = (choice: VoiceIntent): IntentScore => ({
   choice,
+  calibrated: true,
   confidence: 0.96,
   margin: 0.95,
   reusedTokens: 100,
@@ -168,7 +169,7 @@ describe("voice final intent routing", () => {
     await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
     expect(sent).toHaveLength(1);
   });
-  it.each(["weak", "revoked", "cancelled"] as const)(
+  it.each(["weak", "uncalibrated", "revoked", "cancelled"] as const)(
     "holds back partial opens on %s",
     async (reason) => {
       let finish!: (answer: IntentScore) => void;
@@ -200,7 +201,11 @@ describe("voice final intent routing", () => {
           sample_rate: 16000,
           commit: false,
         });
-      finish({ ...score("NEW"), confidence: reason === "weak" ? 0.56 : 0.97 });
+      finish({
+        ...score("NEW"),
+        calibrated: reason === "uncalibrated" ? false : true,
+        confidence: reason === "weak" ? 0.56 : 0.97,
+      });
       await new Promise((r) => setImmediate(r));
       expect(commands).toEqual([]);
     },

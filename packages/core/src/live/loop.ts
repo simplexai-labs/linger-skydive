@@ -8,15 +8,6 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
-import {
-  type LabelReader,
-  type TargetEvidence,
-  namedTarget,
-  alignLabel,
-  contactClarification,
-  sameLabelFrame,
-} from "./local-target.js";
-import { followUpKind } from "./voice-progress.js";
 import type { ObservationStore } from "./observation-store.js";
 import {
   capturedAfterAction,
@@ -210,7 +201,6 @@ type LoopObservations = ObservationStore & {
 };
 
 export interface LiveLoopOptions {
-  readonly readLabels?: LabelReader;
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
@@ -901,7 +891,6 @@ export class LiveLoop {
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
     | undefined;
   readonly #inspectRoi: LiveRoiInspector | undefined;
-  readonly #readLabels?: LabelReader;
   readonly #customHasHighConfidenceAxHit:
     | ((
         cmd: LiveCommand,
@@ -957,7 +946,6 @@ export class LiveLoop {
     this.#onDemandAx = options.onDemandAx ?? (() => false);
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#inspectRoi = options.inspectRoi;
-    this.#readLabels = options.readLabels;
     this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#isServerIdle = options.isServerIdle;
@@ -3196,7 +3184,6 @@ export class LiveLoop {
     let nextTurnWarnings: string[] = [];
 
     let taskHadAnyGuiAction = false;
-    let alignedGoal: string | undefined;
     let taskHadAnyOverlayAction = false;
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
@@ -3409,45 +3396,6 @@ export class LiveLoop {
         ) {
           recentMenuClick = undefined;
         }
-      }
-      // Run local OCR alongside visual inference for browser labels. For a
-      // contact, resolve a potential name ambiguity before any typing.
-      // A question about the current page refers to the previous target.
-      // It is not a new label to search or type.
-      let labelGoal = goal;
-      if (this.#readLabels) {
-        for (const item of this.#goalAmendments) {
-          if (followUpKind(item.text) !== "visible") labelGoal = item.text;
-        }
-      }
-      const query =
-        this.#readLabels &&
-        alignedGoal !== labelGoal &&
-        namedTarget(labelGoal, currentFrame?.frontmostApp);
-      let labels: Promise<TargetEvidence | undefined> | undefined;
-      if (
-        query &&
-        currentFrame &&
-        this.#getMode() === "drive" &&
-        !repeatRequested &&
-        !executorIsMouseHeld &&
-        !this.#softPaused &&
-        !currentFrame.displays?.some(
-          (d) => d.display_id !== currentFrame?.activeDisplayId,
-        ) &&
-        sameLabelFrame(currentFrame, this.#frames.latest())
-      ) {
-        const frame = currentFrame;
-        labels = this.#readLabels(frame, query, signal)
-          .then((hits) =>
-            hits.length &&
-            sameLabelFrame(frame, this.#frames.latest()) &&
-            !this.#hasPendingLiveSpeech &&
-            !this.#softPaused
-              ? { query, hits }
-              : undefined,
-          )
-          .catch(() => undefined);
       }
       const stepNotes = recentMenuClick
         ? [...drainedNotes, menuClickNote(recentMenuClick)]
@@ -3663,21 +3611,7 @@ export class LiveLoop {
         }
       }
       const proposal = scroll ?? control;
-      const contact =
-        source === "voice" && query && query.contact && labels
-          ? await labels
-          : undefined;
-      if (signal.aborted || handle.interruptStatus) break;
-      const clarify =
-        !proposal &&
-        contact &&
-        executionFrame &&
-        sameLabelFrame(executionFrame, this.#frames.latest()) &&
-        !this.#softPaused &&
-        !this.#hasPendingLiveSpeech
-          ? contactClarification(contact)
-          : undefined;
-      const localCommand = proposal?.command ?? clarify;
+      const localCommand = proposal?.command;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
       skipNext4KRoiZoom = false;
       this.#diagnostic?.("fast.input", {
@@ -3732,10 +3666,6 @@ export class LiveLoop {
         ephemeral: false,
         speculative: false,
         targetGoal: effectiveGoal,
-        labels,
-        onLabelAligned: () => {
-          alignedGoal = labelGoal;
-        },
         hasPriorTaskActions: taskHadAnyGuiAction && !allowRecoveryRoi,
         hasActivePlan: activePlan !== undefined && !singleTargetActivePlan,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
@@ -3752,13 +3682,6 @@ export class LiveLoop {
         onFirstAction,
       });
 
-      if (clarify && stepRes.terminalReplyVerb === "ask" && !signal.aborted) {
-        return {
-          steps: reportedSteps(),
-          status: "paused",
-          reason: "confirm_contact_name",
-        };
-      }
       // These shortcuts are first-step proposals only. A local refusal has
       // no OS receipt. Never infer this from a wire error or retry the action.
       if (proposal && stepRes.results[0]?.notDispatched) {
@@ -6314,8 +6237,6 @@ export class LiveLoop {
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly targetGoal?: string;
-    readonly labels?: Promise<TargetEvidence | undefined>;
-    readonly onLabelAligned?: () => void;
     readonly hasPriorTaskActions?: boolean;
     readonly hasActivePlan?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
@@ -6898,55 +6819,18 @@ export class LiveLoop {
           queue.some(
             (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
           );
-        const evidence =
-          input.labels &&
-          effectiveCmd.verb === "click" &&
-          !hasMotionContext &&
-          !input.localCommand &&
-          !input.speculative
-            ? await input.labels
-            : undefined;
-        if (signal.aborted || stopStepCommands) break;
-        const aligned =
-          evidence &&
-          input.executionFrame &&
-          !this.#hasPendingLiveSpeech &&
-          !this.#softPaused &&
-          sameLabelFrame(input.executionFrame, this.#frames.latest()) &&
-          !this.#executor.isMouseHeld &&
-          !this.#hasHighConfidenceAxHit(
-            effectiveCmd,
-            input.executionFrame,
-            input.targetGoal,
-          )
-            ? alignLabel(
-                effectiveCmd,
-                input.executionFrame,
-                this.#getCoordinateSpace() === "norm1000",
-                evidence,
-              )
-            : undefined;
-        if (aligned) {
-          effectiveCmd = aligned;
-          this.#logger?.info("skydive.live.label_aligned", {
-            taskId: handle.taskId,
-            step,
-          });
-        }
         if (blockRejectedClickIfMatched(effectiveCmd)) break;
         const axHit = this.#hasHighConfidenceAxHit(
           effectiveCmd,
           input.executionFrame,
           input.targetGoal,
         );
-        const skipReason = aligned
-          ? "local_label"
-          : input.skipAuto4KRoiZoom
-            ? "automatic_disabled"
-            : roiZoomUsedInStep
-              ? "already_used"
-              : conditionalRoiSkipReason({
-                  pointCrop: usedPointPrompt,
+        const skipReason = input.skipAuto4KRoiZoom
+          ? "automatic_disabled"
+          : roiZoomUsedInStep
+            ? "already_used"
+            : conditionalRoiSkipReason({
+                pointCrop: usedPointPrompt,
                   command: cmd,
                   frame: input.executionFrame,
                   hasHighConfidenceAxHit: axHit,
@@ -7162,8 +7046,6 @@ export class LiveLoop {
             this.#hasPendingLiveSpeech ||
             (this.#goalAmendments.length && cmd.verb !== "ask") ||
             !input.executionFrame ||
-            (cmd.verb === "ask" &&
-              !sameLabelFrame(input.executionFrame, this.#frames.latest())) ||
             (cmd.exactControl &&
               this.#clock() - input.executionFrame.ts >=
                 this.#params.finalVoiceFrameReuseMs))
@@ -7297,7 +7179,6 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (res.ok && aligned) input.onLabelAligned?.();
         if (res.ok) {
           const succeededClick = parsePointerClickAction(effectiveCmd);
           const isFocusClick =

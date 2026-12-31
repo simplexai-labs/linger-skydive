@@ -12,6 +12,7 @@
  * (or `stale_context`) with the exact dispatched command list.
  */
 import { decodeJpegToRgba, type RoiRect } from "./frames.js";
+import { capturedAfterAction, type ActionBoundary } from "./observation-time.js";
 import { verifyStaticTargetFreshness } from "./visual-grounding.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
 
@@ -200,6 +201,9 @@ export function extractStaticSequenceClickPoint(
   coordinateSpace: "pixels" | "norm1000" = "pixels",
 ): readonly [number, number] | undefined {
   if (cmd.kind !== "gui" || cmd.verb !== "click") return undefined;
+  if (cmd.args.button !== undefined && cmd.args.button !== "left") {
+    return undefined;
+  }
   const rawX = cmd.args.x;
   const rawY = cmd.args.y;
   if (
@@ -377,6 +381,47 @@ export interface StaticSequenceAbortReport {
 }
 
 /**
+ * Verifies a live candidate frame shares the exact privacy, generation, display,
+ * and pixel coordinate space of `reference` before comparing or refining clicks on it.
+ */
+export function isCompatibleStaticGroundingFrame(
+  reference: Pick<
+    LiveFrame,
+    "width" | "height" | "frameGen" | "activeDisplayId"
+  >,
+  candidate: LiveFrame | undefined,
+): candidate is LiveFrame {
+  if (!candidate || candidate.secureInput) return false;
+  return (
+    candidate.frameGen === reference.frameGen &&
+    candidate.activeDisplayId === reference.activeDisplayId &&
+    candidate.width === reference.width &&
+    candidate.height === reference.height
+  );
+}
+
+/**
+ * Accepts a post-step frame only when it matches the baseline scope/dimensions AND
+ * was captured strictly after the prior action's monotonic completion boundary.
+ */
+export function isValidStaticPostStepFrame(
+  candidate: LiveFrame | undefined,
+  baselineFrame: LiveFrame,
+  prevStepFrame: LiveFrame,
+  boundary: ActionBoundary,
+  completedAtMs: number,
+): candidate is LiveFrame {
+  if (!isCompatibleStaticGroundingFrame(baselineFrame, candidate)) {
+    return false;
+  }
+  const after = capturedAfterAction(candidate, boundary);
+  if (after === true) return true;
+  if (after === false) return false;
+  // Legacy peers without native monotonic timing or settledFrameSeq fall back to host ts/seq.
+  return candidate.seq > prevStepFrame.seq && candidate.ts >= completedAtMs;
+}
+
+/**
  * Per-step bounded 2-5 step state tracker used by `LiveSkydiveHost` when AX
  * coalesced clicks are unavailable (e.g., default macOS `ax_on_demand_v1`).
  */
@@ -386,6 +431,7 @@ export class StaticVisualSequenceState {
   lastStepFrame: LiveFrame;
   lastClickPoint: readonly [number, number] | undefined;
   lastClickCompletedAtMs = 0;
+  lastActionBoundary: ActionBoundary = {};
   armed = false;
 
   constructor(baselineFrame: LiveFrame) {
@@ -398,11 +444,13 @@ export class StaticVisualSequenceState {
     point: readonly [number, number],
     stepFrame: LiveFrame,
     completedAtMs: number,
+    actionBoundary: ActionBoundary = {},
   ): void {
     this.dispatchedCommands.push(cmd.raw);
     this.lastClickPoint = point;
     this.lastStepFrame = stepFrame;
     this.lastClickCompletedAtMs = completedAtMs;
+    this.lastActionBoundary = actionBoundary;
     this.armed = this.dispatchedCommands.length < MAX_STATIC_SEQUENCE_STEPS;
   }
 

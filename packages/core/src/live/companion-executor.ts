@@ -2492,13 +2492,22 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   // A second scan can replace a table on the very same capture. Freeze
-  // the observation used for this step before any tokens are dispatched.
+  // the observation used for this step before any tokens are dispatched,
+  // and pin `frame_seq` on the native visual buffer so F0 survives tail latency.
   freezeActionBasis(frame: LiveFrame): void {
     const ax = this.#latestAx;
     this.#actionBasis =
       ax?.scan && ax.frame_seq === frame.companionSeq
         ? { frame, ax }
         : undefined;
+    if (this.#transport.isClientConnected && frame.companionSeq > 0) {
+      this.#onStatusLabel?.(
+        "thinking",
+        "Thinking...",
+        frame.companionSeq,
+        this.#actionBasis?.ax.table_id,
+      );
+    }
   }
 
   invalidateAx(): void {
