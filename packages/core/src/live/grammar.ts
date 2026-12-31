@@ -1995,6 +1995,24 @@ function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
   }
 }
 
+// Parse only action options. Typed text, comments and labels cannot opt in.
+function parseControlHint(
+  verb: LiveGrammarVerb,
+  options: readonly Token[],
+): LiveCommand["control"] {
+  if (verb !== "click" && verb !== "press" && verb !== "hold_key") return;
+  const hints = options.filter((t) => t.key === "control");
+  if (!hints.length) return;
+  const value = hints[0]!.text;
+  if (
+    hints.length === 1 &&
+    (value === "motion" ||
+      (verb === "click" && (value === "button" || value === "point")))
+  )
+    return value;
+  throw new ArgError("invalid_control");
+}
+
 /**
  * Parses one already-split line. Stateless (fences / think blocks are tracked
  * by `LiveLineParser`).
@@ -2041,10 +2059,12 @@ export function parseLiveLine(rawLine: string): LiveLineOutcome {
   try {
     const parsed = parseVerbArgs(verb, rest, positional, options);
     const effectiveVerb = parsed.verb ?? verb;
+    const control = parseControlHint(verb, options);
     return {
       type: "command",
       command: {
         verb: effectiveVerb,
+        ...(control ? { control } : {}),
         kind: parsed.kind,
         args: parsed.args,
         raw: line,

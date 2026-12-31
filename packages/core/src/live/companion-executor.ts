@@ -64,7 +64,9 @@ import {
   selectedControl,
   controlEvidence,
   isControlText,
+  trustedControlWindow,
 } from "./exact-control.js";
+import type { ActionBoundary } from "./observation-time.js";
 import { movementPair, parseLiveCommand } from "./grammar.js";
 import {
   explicitScrollDirection,
@@ -1371,16 +1373,22 @@ export class CompanionExecutor implements LiveExecutor {
   // Only a whole-utterance local shortcut needs structural discovery before
   // planning. A miss, lost frame or unsupported peer leaves Fast untouched.
   prepareLocalTable(goal: string, frame: LiveFrame, signal: AbortSignal) {
-    if (
-      !this.#onDemandAx() ||
-      (!explicitScrollDirection(goal) &&
-        !exactControlLabel(goal, this.#latestMeta?.frontmost_app))
-    )
-      return;
-    return this.#requestTable(frame, signal);
+    if (!this.#onDemandAx()) return;
+    if (explicitScrollDirection(goal))
+      return this.#requestTable(frame, signal, "axScrollRequests");
+    if (exactControlLabel(goal, this.#latestMeta?.frontmost_app))
+      return this.#requestTable(frame, signal, "axControlRequests");
   }
 
-  #requestTable(frame: LiveFrame, signal: AbortSignal) {
+  #requestTable(
+    frame: LiveFrame,
+    signal: AbortSignal,
+    reason:
+      | "axScrollRequests"
+      | "axControlRequests"
+      | "axPostActionRequests"
+      | "axDirectionRequests",
+  ) {
     const meta = this.#latestMeta;
     if (
       !this.#onDemandAx() ||
@@ -1388,7 +1396,9 @@ export class CompanionExecutor implements LiveExecutor {
       this.#getMode() !== "drive" ||
       signal.aborted ||
       this.hasPendingConfirmation ||
-      this.hasHeldInput ||
+      (reason === "axDirectionRequests"
+        ? this.hasActiveHeldInput
+        : this.hasHeldInput) ||
       !this.#transport.isClientConnected ||
       this.#isSecureInputActive(frame) ||
       this.#isScreenCaptureAvailable?.() === false ||
@@ -1400,15 +1410,62 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.frame_seq === meta.seq
     )
       return;
-    return this.#demand.request(meta, signal, this.#randomId, (id) => {
-      const sent = this.#transport.sendJson("computer.inspect.request", {
-        request_id: id,
-        tier: "standard",
-        ax_frame_seq: meta.seq,
-      });
-      if (sent) this.#onAxObservation?.("axTableRequests");
-      return sent;
-    });
+    return this.#demand.request(
+      meta,
+      signal,
+      this.#randomId,
+      (id) => {
+        const sent = this.#transport.sendJson("computer.inspect.request", {
+          request_id: id,
+          tier: "standard",
+          ax_frame_seq: meta.seq,
+        });
+        if (sent) {
+          this.#onAxObservation?.("axTableRequests");
+          this.#onAxObservation?.(reason);
+        }
+        return sent;
+      },
+      () => this.#onAxObservation?.("axRequestTimeouts"),
+    );
+  }
+
+  readonly #movementGuards = new WeakMap<LiveCommand, () => boolean>();
+  readonly #directionCommands = new WeakSet<LiveCommand>();
+
+  trackDirectionRelease(cmd: LiveCommand): void {
+    this.#directionCommands.add(cmd);
+  }
+
+  // One on-demand scan, bound only to the second timed key. A newer capture
+  // retires this table even if it shows the same pixels.
+  async bindSecondDirection(
+    cmd: LiveCommand,
+    frame: LiveFrame,
+    signal: AbortSignal,
+    permitted: () => boolean,
+  ): Promise<boolean> {
+    if (!permitted()) return false;
+    await this.#requestTable(frame, signal, "axDirectionRequests");
+    const meta = this.#latestMeta;
+    const ax = this.#latestAx;
+    if (!meta || !ax || !permitted()) return false;
+    this.#useAx(ax);
+    if (
+      !trustedControlWindow(frame, meta, ax) ||
+      ax.elements.some((el) => el.is_focused_editable)
+    )
+      return false;
+    const current = () =>
+      !signal.aborted &&
+      permitted() &&
+      meta === this.#latestMeta &&
+      ax === this.#latestAx &&
+      !this.hasActiveHeldInput &&
+      !this.#isSecureInputActive(frame);
+    if (!current()) return false;
+    this.#movementGuards.set(cmd, current);
+    return true;
   }
 
   isLocalCommand(command: LiveCommand): boolean {
@@ -1477,7 +1534,9 @@ export class CompanionExecutor implements LiveExecutor {
       command: plan.command,
       contextCurrent,
       requestEvidence: (after: LiveFrame, signal: AbortSignal) =>
-        permitted() ? this.#requestTable(after, signal) : undefined,
+        permitted()
+          ? this.#requestTable(after, signal, "axPostActionRequests")
+          : undefined,
       verified: (after: LiveFrame) => {
         // A luma shift cannot extend a pre-action window binding. In demand
         // mode the only valid post-action geometry is the requested table.
@@ -1859,7 +1918,11 @@ export class CompanionExecutor implements LiveExecutor {
         if (this.#onDemandAx()) {
           const after = latest();
           if (after && evidence(after) === "waiting") {
-            const wait = this.#requestTable(after, signal);
+            const wait = this.#requestTable(
+              after,
+              signal,
+              "axPostActionRequests",
+            );
             if (wait) await wait;
           }
           return;
@@ -4215,6 +4278,8 @@ export class CompanionExecutor implements LiveExecutor {
     const downItems: readonly ComputerCommandItem[] = approvedGrant
       ? [approvedGrant.command]
       : [{ line: `hold ${key}`, verb: "hold", args: [key] }];
+    const movementCurrent = this.#movementGuards.get(cmd);
+    this.#movementGuards.delete(cmd);
     const downRes = await this.#sendSingleStepWithRetries(
       downItems,
       frame,
@@ -4224,6 +4289,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#receiptTimeoutMs,
       approvedGrant,
       key,
+      movementCurrent,
     );
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
       if (
@@ -4244,6 +4310,7 @@ export class CompanionExecutor implements LiveExecutor {
     let releaseRes: {
       readonly sent: boolean;
       readonly ok: boolean;
+      readonly boundary?: ActionBoundary;
       readonly error?: string;
     } = { sent: false, ok: false, error: "not_released" };
 
@@ -4288,7 +4355,12 @@ export class CompanionExecutor implements LiveExecutor {
         releaseRes.error ?? "release_failed",
       );
     }
-    return this.#finishResult(cmd, startedAt, true);
+    const result = this.#finishResult(cmd, startedAt, true);
+    // Keep the native release boundary for the two timed moves only.
+    // A pre-release capture may arrive after its host-side receipt.
+    return this.#directionCommands.delete(cmd) || movementCurrent
+      ? { ...result, ...releaseRes.boundary }
+      : result;
   }
 
   async #sendSingleStepWithRetries(
@@ -4300,8 +4372,9 @@ export class CompanionExecutor implements LiveExecutor {
     receiptTimeoutMs: number,
     approvedGrant?: ApprovedGuardianGrant,
     heldKey?: string,
-    pairCurrent?: () => boolean,
+    inputCurrent?: () => boolean,
   ): Promise<{
+    readonly boundary?: ActionBoundary;
     readonly sent: boolean;
     readonly ok: boolean;
     readonly error?: string;
@@ -4317,10 +4390,10 @@ export class CompanionExecutor implements LiveExecutor {
       if (!this.#transport.isClientConnected) {
         return { sent: false, ok: false, error: "companion_disconnected" };
       }
-      if (pairCurrent && !pairCurrent()) {
+      if (inputCurrent && !inputCurrent()) {
         return { sent: false, ok: false, error: "stale_context" };
       }
-      if (needsLease && !pairCurrent && !this.#ensureTaskLease()) {
+      if (needsLease && !inputCurrent && !this.#ensureTaskLease()) {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
 
@@ -4328,7 +4401,7 @@ export class CompanionExecutor implements LiveExecutor {
       const sessionId = this.#getSessionId();
       const leaseEpoch = this.#taskLease?.epoch;
 
-      const pairRelease = pairCurrent && heldKey === undefined;
+      const pairRelease = inputCurrent && heldKey === undefined;
       if (
         !pairRelease &&
         needsLease &&
@@ -4359,7 +4432,7 @@ export class CompanionExecutor implements LiveExecutor {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
 
-      if (pairCurrent && !pairCurrent()) {
+      if (inputCurrent && !inputCurrent()) {
         return { sent: false, ok: false, error: "stale_context" };
       }
       const frameSeq =
@@ -4441,7 +4514,7 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
-        !pairCurrent &&
+        !inputCurrent &&
         !receipt.ok &&
         needsLease &&
         !retriedLease &&
@@ -4457,7 +4530,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
-        !pairCurrent &&
+        !inputCurrent &&
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
@@ -4487,7 +4560,12 @@ export class CompanionExecutor implements LiveExecutor {
         sent: true,
         ok: receipt.ok,
         ...(receipt.ok
-          ? {}
+          ? {
+              boundary: {
+                completedMonotonicMs: receipt.completed_monotonic_ms,
+                settledFrameSeq: receipt.post_state?.settled_frame_seq,
+              },
+            }
           : { error: receipt.error ?? receipt.code ?? "execution_failed" }),
       };
     }

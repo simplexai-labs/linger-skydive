@@ -1121,10 +1121,9 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
   it.each([
     {
       goal: "Use WASD to dodge obstacles",
-      actions: ["press s", "hold_key s 500"],
+      actions: ["press s control=motion", "hold_key s 500"],
       reviewAt: 3,
       warnedAt: [],
-      hint: "A tap may barely move",
     },
     {
       goal: "Scroll down a document",
@@ -1171,10 +1170,9 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     },
     {
       goal: "用 WASD 走位",
-      actions: Array<string>(3).fill("press s"),
+      actions: Array<string>(3).fill("press s control=motion"),
       reviewAt: 3,
       warnedAt: [3],
-      hint: "A tap may barely move",
     },
     {
       goal: "Use WASD",
@@ -1250,7 +1248,9 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
           .filter(Boolean);
         expect(warned, goal).toEqual(warnedAt);
         if (hint) expect(prompts[1]).toContain(hint);
-        if (warnedAt.length || hint) expect(images[1]).toBe(1);
+        expect(prompts.join(" ")).not.toContain("hold_key KEY 500");
+        if (warnedAt.length || actions[0]?.includes("control=motion"))
+          expect(images[1]).toBe(1);
         else expect(images[1]).toBeGreaterThan(1);
       } finally {
         await loop.close();

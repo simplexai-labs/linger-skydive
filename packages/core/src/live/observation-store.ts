@@ -221,6 +221,30 @@ export class ObservationStore {
     return undefined;
   }
 
+  // Sample from admitted captures even when the global change is too
+  // small to push a live frame. Never cross a reset or a display switch.
+  motionThrough(frame: LiveFrame): LiveFrame[] {
+    const samples: LiveFrame[] = [];
+    const at = (f: LiveFrame) => f.captureMonotonicMs ?? f.ts;
+    for (let i = this.#frames.indexOf(frame); i >= 0; i--) {
+      const candidate = this.#frames[i]!;
+      const newer = samples[0];
+      // Arrival jitter can bunch several captures into the same host tick.
+      // Never subtract a companion timestamp from a host timestamp.
+      if (
+        candidate.secureInput ||
+        (frame.captureMonotonicMs === undefined) !==
+          (candidate.captureMonotonicMs === undefined) ||
+        frame.ts - candidate.ts > MAX_AGE_MS ||
+        at(frame) - at(candidate) > MAX_AGE_MS
+      )
+        break;
+      if (!newer || at(newer) - at(candidate) >= 120)
+        samples.unshift(candidate);
+    }
+    return samples;
+  }
+
   /** Only advance a normal, full-sized observation inside the current scope. */
   select(frame: LiveFrame): LiveFrame {
     return this.contains(frame)

@@ -1,5 +1,7 @@
 import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
 
+export const DEMAND_AX_TIMEOUT_MS = 80;
+
 /** A single structural lookup may be in flight for the current frame.
  * Arm it before sending, since an in-memory peer can reply synchronously. */
 export class DemandAxCoordinator {
@@ -30,6 +32,7 @@ export class DemandAxCoordinator {
     signal: AbortSignal,
     randomId: () => string,
     send: (id: string) => boolean,
+    onTimeout?: () => void,
   ): Promise<void> | undefined {
     if (this.#pending || signal.aborted) return;
     const id = randomId();
@@ -40,7 +43,10 @@ export class DemandAxCoordinator {
         if (this.#pending?.finish === finish) this.#pending = undefined;
         resolve();
       };
-      const timer = setTimeout(finish, 80);
+      const timer = setTimeout(() => {
+        finish();
+        onTimeout?.();
+      }, DEMAND_AX_TIMEOUT_MS);
       timer.unref?.();
       signal.addEventListener("abort", finish, { once: true });
       this.#pending = { id, frame, finish };

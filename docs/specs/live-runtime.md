@@ -887,6 +887,13 @@ Swift companion changes.
     `press KEY MS`), clamping `MS` to `50..10_000 ms`.
   - Support `key_down KEY` (alias `hold KEY`) and `key_up KEY` (alias
     `release KEY`).
+  - Optional `control=motion` on `press`, `click` or `hold_key` requests
+    dynamic feedback. For a guarded turn the agent supplies both timed
+    holds and marks the first one. A click can instead specify
+    `control=button` for a measured grid or `control=point` for an exact
+    position. These hints stay on the host and never become input arguments.
+    See [observation streams](observation-streams.md) for eligibility and
+    the post-release focus check.
   - Track `hold_key`, `key_down`, and `hold` in `LIVE_HELD_INPUT_VERBS`
     (`liveHeldInputDelta` `+1` for `key_down`/`hold`, `-1` for
     `key_up`/`release`) so `finally` unconditionally sends `release all` on
