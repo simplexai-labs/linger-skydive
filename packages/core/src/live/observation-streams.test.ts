@@ -327,6 +327,215 @@ describe("admitted observations", () => {
       }
     },
   );
+  it.each(["probe recovers", "probe missing", "probe other app", "probe secure"])(
+    "probes once via captureAfterAction on uncertain typing when waitFresh times out (%s)",
+    async (scenario) => {
+      const clock = () => 1100;
+      const observations = new ObservationStore(clock);
+      let current = frame(1);
+      observations.record(current, meta(1));
+      const sent: string[] = [];
+      const reviews: string[] = [];
+      let probes = 0;
+      const loop = new LiveLoop({
+        clock,
+        observations,
+        params: { postActionFreshTimeoutMs: 5 },
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => ({ fresh: false }),
+          captureAfterAction: async (opts) => {
+            expect(opts.timeoutMs).toBeGreaterThanOrEqual(500);
+            probes++;
+            if (scenario === "probe missing") return undefined;
+            const next: LiveFrame = {
+              ...frame(2),
+              captureMonotonicMs: 120,
+              secureInput: scenario === "probe secure",
+            };
+            current = next;
+            observations.record(next, {
+              ...meta(2),
+              capture_pid: scenario === "probe other app" ? 22 : 21,
+              secure_input: scenario === "probe secure",
+            });
+            return opts.accept(next) ? next : undefined;
+          },
+        },
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => {
+            sent.push(command.verb);
+            return {
+              command,
+              ok: false,
+              error: "effect_unknown",
+              startedAt: 1100,
+              finishedAt: 1100,
+              completedMonotonicMs: 110,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            yield 'type "draft"\npress Enter\n';
+          },
+          async completeSlow(messages) {
+            reviews.push(JSON.stringify(messages));
+            return {
+              content:
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              elapsedMs: 1,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const turn = await loop.submitTask("fill and continue");
+        expect(sent).toEqual(["type"]);
+        expect(probes).toBe(1);
+        if (scenario === "probe recovers") {
+          expect(reviews).toHaveLength(1);
+          expect(reviews[0]).toContain("Do not retype");
+          expect(turn.status).toBe("completed");
+        } else {
+          expect(reviews).toHaveLength(0);
+          expect(turn.status).toBe("failed");
+          expect(turn.reason).toBe("type_effect_unknown");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each(["waitFresh other app", "pre-action legacy timestamp"])(
+    "rejects out-of-scope or pre-action frames on uncertain typing without probing (%s)",
+    async (scenario) => {
+      let now = 1100;
+      const clock = () => now;
+      const frames = new LiveFrameStore({ clock });
+      const observations = new ObservationStore(clock);
+      const ingest = (
+        data: MediaFrameMetaData,
+        byte: number,
+        ts = now,
+      ) => {
+        now = ts;
+        const { frame: f } = frames.ingestCompanionFrame(
+          data,
+          Uint8Array.of(255, 216, byte, 255, 217),
+        );
+        observations.record(f, data);
+        return f;
+      };
+      ingest({ ...meta(1), capture_monotonic_ms: 100 }, 1, 1100);
+      let probes = 0;
+      const reviews: string[] = [];
+      const loop = new LiveLoop({
+        clock,
+        observations,
+        params: { postActionFreshTimeoutMs: 10 },
+        frames: {
+          latest: () => frames.latest(),
+          capture: async () => frames.latest(),
+          waitFresh: (afterTs, timeoutMs, signal, accept) =>
+            frames.waitFresh(afterTs, timeoutMs, signal, accept),
+          captureAfterAction: async () => {
+            probes++;
+            return undefined;
+          },
+        },
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => {
+            if (scenario === "waitFresh other app") {
+              ingest(
+                { ...meta(2), capture_monotonic_ms: 120, capture_pid: 22 },
+                2,
+                1100,
+              );
+              return {
+                command,
+                ok: false,
+                error: "effect_unknown",
+                startedAt: 1100,
+                finishedAt: 1100,
+                completedMonotonicMs: 110,
+              };
+            }
+            // Legacy/non-monotonic peer: frame arrived at ts=1050 before finishedAt=1100
+            ingest({ ...meta(2) }, 2, 1050);
+            now = 1100;
+            return {
+              command,
+              ok: false,
+              error: "effect_unknown",
+              startedAt: 1080,
+              finishedAt: 1100,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            yield 'type "draft"\n';
+          },
+          async completeSlow(messages) {
+            reviews.push(JSON.stringify(messages));
+            return {
+              content:
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              elapsedMs: 1,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const turn = await loop.submitTask("fill and continue");
+        expect(reviews).toHaveLength(0);
+        expect(turn.status).toBe("failed");
+        expect(turn.reason).toBe("type_effect_unknown");
+        if (scenario === "waitFresh other app") expect(probes).toBe(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("allows captureForPreflight to wait past 200 ms before disabling preflight probes", async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const store = new LiveFrameStore({
+      clock: () => 1000,
+      requestPreflightCapture: () => {
+        timer = setTimeout(() => {
+          store.ingestCompanionFrame(
+            { ...meta(2), capture_monotonic_ms: 2 },
+            Uint8Array.of(255, 216, 2, 255, 217),
+          );
+        }, 230);
+      },
+    });
+    store.ingestCompanionFrame(
+      { ...meta(1), capture_monotonic_ms: 1 },
+      Uint8Array.of(255, 216, 1, 255, 217),
+    );
+    try {
+      const fresh = await store.captureForPreflight({
+        signal: new AbortController().signal,
+        timeoutMs: 350,
+      });
+      expect(fresh?.companionSeq).toBe(2);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  });
   it.each([
     ["distinct click", "click 430 97", "completed"],
     ["address bar hotkey", "hotkey cmd+l", "completed"],

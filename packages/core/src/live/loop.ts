@@ -4113,31 +4113,71 @@ export class LiveLoop {
         if (uncertainType) {
           // Typing may be visible despite failed native readback. A staler
           // frame cannot establish what was inserted or justify another try.
-          const fresh = await this.#frames.waitFresh(
+          const isValidUncertainFresh = (
+            frame: LiveFrame | undefined,
+          ): frame is LiveFrame => {
+            if (
+              !frame ||
+              frame.secureInput ||
+              !(
+                capturedAfterAction(frame, lastGui) ??
+                frame.ts >= lastGui.finishedAt
+              ) ||
+              (this.#observations !== undefined &&
+                executionScope !== undefined &&
+                this.#observations.scopeOf(frame) !== executionScope)
+            ) {
+              return false;
+            }
+            // Identical pixels keep their image sequence. Only a new capture
+            // of the same target can reuse those pixels for review.
+            const recaptured =
+              executionFrame !== undefined &&
+              frame.seq === executionFrame.seq &&
+              frame.companionSeq > executionFrame.companionSeq &&
+              frame.frameGen === executionFrame.frameGen &&
+              frame.activeDisplayId === executionFrame.activeDisplayId &&
+              (!this.#observations ||
+                (this.#observations.contains(executionFrame) &&
+                  this.#observations.contains(frame)));
+            return frame.seq > preStepLatestSeq || recaptured;
+          };
+          const acceptUncertainWait = (frame: LiveFrame): boolean =>
+            frame.secureInput === true ||
+            (this.#observations !== undefined &&
+              executionScope !== undefined &&
+              this.#observations.scopeOf(frame) !== executionScope) ||
+            isValidUncertainFresh(frame);
+          let fresh = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
             signal,
+            acceptUncertainWait,
           );
           if (signal.aborted) break;
-          // Identical pixels keep their image sequence. Only a new capture
-          // of the same target can reuse those pixels for review.
-          const recaptured =
-            executionFrame &&
-            fresh.frame &&
-            fresh.frame.seq === executionFrame.seq &&
-            fresh.frame.companionSeq > executionFrame.companionSeq &&
-            fresh.frame.frameGen === executionFrame.frameGen &&
-            fresh.frame.activeDisplayId === executionFrame.activeDisplayId &&
-            (!this.#observations ||
-              (this.#observations.contains(executionFrame) &&
-                this.#observations.contains(fresh.frame)));
+          const latestObs = this.#observations?.latest();
           if (
-            !fresh.fresh ||
-            !fresh.frame ||
-            fresh.frame.secureInput ||
-            capturedAfterAction(fresh.frame, lastGui) === false ||
-            (fresh.frame.seq <= preStepLatestSeq && !recaptured)
+            !fresh.fresh &&
+            !latestObs?.secureInput &&
+            (!this.#observations ||
+              executionScope === undefined ||
+              (latestObs !== undefined &&
+                this.#observations.scopeOf(latestObs) === executionScope)) &&
+            this.#frames.captureAfterAction
           ) {
+            // Give a slow static-page AX refresh one bounded capture probe
+            // without ever replaying the uncertain text input.
+            const probed = await this.#frames
+              .captureAfterAction({
+                signal,
+                timeoutMs: 750,
+                accept: acceptUncertainWait,
+              })
+              .catch(() => undefined);
+            if (signal.aborted) break;
+            if (probed) fresh = { frame: probed, fresh: true };
+          }
+          if (!fresh.fresh || !isValidUncertainFresh(fresh.frame)) {
             flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
             return {
               steps: reportedSteps(),
@@ -7056,7 +7096,7 @@ export class LiveLoop {
             try {
               const refreshed = await this.#frames.captureForPreflight({
                 signal,
-                timeoutMs: 120,
+                timeoutMs: 350,
               });
               if (refreshed && refreshed.seq > input.executionFrame.seq) {
                 latestLive = refreshed;
