@@ -46,19 +46,33 @@ export function exactControlLabel(
     );
   if (!match) return;
   let name = match[1]!.replace(/[。.!！]$/u, "").trim();
+  const active = normalize(app ?? "");
   const location =
     /^(?:(?:这个|当前|这里的)?(?:页面|网页|窗口|界面)|([a-z][a-z0-9 ._-]{0,30})?浏览器)(?:上面|里面|上|里|中)的\s*/u.exec(
       name,
     );
-  if (request.startsWith("打开") && !location) return;
+  let matchedLocation = false;
   if (location) {
     const scope = location[1]?.trim();
-    if (scope) {
-      const active = normalize(app ?? "");
-      if (active !== scope && !active.endsWith(" " + scope)) return;
-    }
+    if (scope && active !== scope && !active.endsWith(" " + scope)) return;
     name = name.slice(location[0].length);
+    matchedLocation = true;
+  } else if (active) {
+    // Also strip a leading location naming the currently frontmost app itself
+    // (e.g. "日历上的年" when frontmost_app === "日历"), without hardcoding apps.
+    const bare = name.replace(/^(?:这个|当前|我的)\s*/u, "");
+    if (bare.startsWith(active)) {
+      const rest = bare.slice(active.length);
+      const appLoc = /^\s*(?:应用|软件|窗口)?(?:上面|里面|上|里|中)的\s*/u.exec(
+        rest,
+      );
+      if (appLoc) {
+        name = rest.slice(appLoc[0].length);
+        matchedLocation = true;
+      }
+    }
   }
+  if (request.startsWith("打开") && !matchedLocation) return;
   name = name.replace(/^(?:呃|嗯)\s*,?\s*/u, "").trim();
   if (request.startsWith("切")) name = name.replace(/^(?:那个|这个)\s*/u, "");
   if (!/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,47}$/u.test(name) || unsafeLabel(name))
@@ -288,8 +302,21 @@ export function exactControl(
   const rect = meta.active_display_rect;
   const literal = uniqueControl(name, win, rect, ax);
   if (literal) return usableControl(literal, win, ax);
+  if (ax.elements.some((el) => label(el) === name)) return;
+  if (name.length > 1 && /[呢呀啊吧]$/u.test(name)) {
+    const stripped = name.slice(0, -1).trimEnd();
+    if (stripped && !unsafeLabel(stripped)) {
+      const particleTarget = uniqueControl(stripped, win, rect, ax);
+      if (
+        particleTarget?.role === "AXRadioButton" ||
+        particleTarget?.role === "AXTab"
+      ) {
+        return usableControl(particleTarget, win, ax);
+      }
+    }
+  }
   const view = qualifiedView(name, normalize(meta.frontmost_app ?? ""));
-  if (!view || ax.elements.some((el) => label(el) === name)) return;
+  if (!view) return;
   const target = uniqueControl(view, win, rect, ax);
   if (target?.role !== "AXRadioButton" && target?.role !== "AXTab") return;
   return usableControl(target, win, ax);
