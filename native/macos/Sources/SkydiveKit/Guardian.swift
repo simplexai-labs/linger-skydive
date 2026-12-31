@@ -24,9 +24,21 @@ final class NativeGuardian: @unchecked Sendable {
         }
     }
 
+    private static func keyInputRaw(_ command: ComputerCommand) -> String? {
+        switch command.verb.lowercased() {
+        case "press", "hold":
+            return command.args.first?.stringValue
+        case "hold_until", "trigger_once":
+            guard let raw = command.visualPrimitive?.key?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return nil }
+            return raw
+        default:
+            return nil
+        }
+    }
+
     static func isDeleteKey(_ command: ComputerCommand) -> Bool {
-        guard ["press", "hold"].contains(command.verb.lowercased()),
-              let combo = command.args.first?.stringValue else { return false }
+        guard let combo = keyInputRaw(command) else { return false }
         return combo.split(separator: "+").contains {
             ["backspace", "delete", "forwarddelete", "del"].contains(
                 $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,9 +56,9 @@ final class NativeGuardian: @unchecked Sendable {
     // An edit shortcut changes the focused editor without going through type.
     // Keep navigation and send/delete approvals on their existing paths.
     static func requiresMailEditor(_ command: ComputerCommand, held: [String]) -> Bool {
-        guard let raw = command.args.first?.stringValue else { return false }
         let verb = command.verb.lowercased()
         if verb == "menu" {
+            guard let raw = command.args.first?.stringValue else { return false }
             let edits = ["paste", "cut", "\u{7c98}\u{8d34}", "\u{9ecf}\u{8d34}", "\u{8cbc}\u{4e0a}",
                          "\u{7c98}\u{8cbc}", "\u{9ecf}\u{8cbc}", "\u{526a}\u{5207}", "\u{526a}\u{4e0b}"]
             return raw.split(separator: ">").contains { segment in
@@ -54,7 +66,9 @@ final class NativeGuardian: @unchecked Sendable {
                 return edits.contains { title.hasPrefix($0) }
             }
         }
-        guard verb == "hold" || (verb == "press" && command.element == nil) else { return false }
+        guard ["hold", "hold_until", "trigger_once"].contains(verb) ||
+            (verb == "press" && command.element == nil),
+              let raw = keyInputRaw(command) else { return false }
         let parts = raw.lowercased().split(separator: "+").map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -558,8 +572,8 @@ final class NativeGuardian: @unchecked Sendable {
 
     // Use the same key resolver as the actual event sender, including aliases.
     static func activationKey(_ command: ComputerCommand) -> CGKeyCode? {
-        guard ["press", "hold"].contains(command.verb.lowercased()), command.element == nil,
-              let key = command.args.first?.stringValue, !key.contains("+"),
+        guard command.element == nil,
+              let key = keyInputRaw(command), !key.contains("+"),
               let stroke = KeyboardLayout.shared.resolveStroke(key.trimmingCharacters(in: .whitespaces).lowercased()),
               [kVK_Space, kVK_Return, kVK_ANSI_KeypadEnter].contains(Int(stroke.code)) else { return nil }
         return stroke.code
@@ -607,8 +621,8 @@ final class NativeGuardian: @unchecked Sendable {
     static func requiresApproval(_ command: ComputerCommand, bundle: String?, held: [String]) -> Bool {
         let arg = command.args.last?.stringValue ?? ""
         switch command.verb.lowercased() {
-        case "press", "hold":
-            let combo = command.args.first?.stringValue ?? ""
+        case "press", "hold", "hold_until", "trigger_once":
+            let combo = keyInputRaw(command) ?? ""
             let parts = held + combo.lowercased().split(separator: "+").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)
             }

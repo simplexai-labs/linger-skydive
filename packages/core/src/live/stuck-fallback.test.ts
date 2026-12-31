@@ -1426,6 +1426,27 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
       await rejectedHost.stop();
     }
 
+    // Acknowledging a request must not suppress the final stall notice.
+    const local = await makeHostWithMode({
+      mode: "drive",
+      bridgeReady: false,
+      fastAction: 'say "正在搜索。"\nclick 80 45',
+    });
+    try {
+      const send = vi.spyOn(local.transport, "sendJson");
+      const res = await local.runTurn("请搜索 NBA 最新新闻");
+      expect(res.status).toBe("stuck");
+      const bubbles = send.mock.calls.filter(([type]) => type === "say");
+      expect(bubbles[0]?.[1]).toMatchObject({ text: "正在搜索。" });
+      expect(bubbles.at(-1)?.[1]).toMatchObject({
+        text: expect.stringMatching(/重复操作.*已停止/),
+        speak: false,
+      });
+      expect(res.doneSummary).toBeUndefined();
+    } finally {
+      await local.stop();
+    }
+
     // 6. Disconnected bridge does not attempt delegation
     delegatedEvents.length = 0;
     const stalledAction = 'click 80 45\ndone "Exported."';
@@ -1442,7 +1463,11 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
         });
       }
       try {
+        const send = vi.spyOn(disconnectedHost.transport, "sendJson");
         const res = await disconnectedHost.runTurn("Export the note");
+        if (stopAtExit) {
+          expect(send.mock.calls.some(([type]) => type === "say")).toBe(false);
+        }
         expect(res.ok).toBe(false);
         expect(res.status).toBe(stopAtExit ? "cancelled" : "stuck");
         expect(res.records.some((r) => r.command.text === "Exported.")).toBe(

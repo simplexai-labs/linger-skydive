@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { TokenBudgetGuard } from "../models/provider-matrix.js";
+import { DEFAULT_VISUAL_PRIMITIVE_PROFILE } from "../protocol/contracts.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { resolveLiveParams } from "./params.js";
 import { ContextOverflowError, LiveModelClient } from "./model-client.js";
-import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
+import {
+  buildLiveSystemPrompt,
+  STALE_FRAME_WARNING,
+  VISUAL_TARGET_RULE,
+} from "./prompts.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -360,11 +365,205 @@ function countMessageImages(msg: ChatMessage | undefined): number {
   return msg.content.filter((p) => p.type === "image_url").length;
 }
 
+describe("Voice targets and action feedback", () => {
+  it("allows the same region on a new task after rejecting a prior action cycle", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(
+      ["click 908 124\n"],
+      ["click 908 124\n"],
+      ["click 919 124\n"],
+      ['done "opened"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: false,
+        stuck: true,
+        next_plan: "",
+      }),
+      elapsedMs: 2,
+    });
+    try {
+      expect((await loop.submitTask("打开书签菜单")).status).toBe("stuck");
+      await loop.submitTask("点击文件夹右边的更多按钮");
+      expect(
+        executor.calls
+          .filter((c) => c.command.verb === "click")
+          .map((c) => c.command.args.x),
+      ).toEqual([908, 908, 919]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("distinguishes a rejected keyboard action from an arbitrary stale_context exception", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    executor.onExecute = () => ({ ok: false, error: "stale_context" });
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(['type "Alice"\n'], ['type "Alice"\n']);
+    try {
+      expect(await loop.submitTask("搜索联系人")).toMatchObject({
+        status: "failed",
+        reason: "stale_context",
+        hadGuiAttempt: true,
+      });
+    } finally {
+      await loop.close();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 describe("Slow plan handoff", () => {
+  it.each([
+    ["a", "Move with WASD", true],
+    ["j", "Scroll a document to the marked row", true],
+    ["j", "Scroll a document to the marked row", false],
+  ] as const)(
+    "guides both gears after holding %s for %s (tracking %s)",
+    async (key, goal, enabled) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        params: { fastBurstMaxSteps: 2 },
+        ...(enabled
+          ? { visualPrimitives: DEFAULT_VISUAL_PRIMITIVE_PROFILE }
+          : {}),
+      });
+      model.enqueueFast([`hold_key ${key} 300\n`], [`hold_key ${key} 400\n`]);
+      try {
+        await loop.submitTask(goal);
+        for (const turn of [model.fastRequests[1], model.slowRequests[0]]) {
+          expect(turn).toBeDefined();
+          const text = extractMessageText(turn?.at(-1));
+          expect(text.includes("hold_until")).toBe(enabled);
+          expect(text.includes(VISUAL_TARGET_RULE)).toBe(enabled);
+          expect(text).not.toMatch(/\b(player|camera|item)\b/i);
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("tries the keyboard plan after a repeated tab click even when the planner marks the old approach stuck", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(
+      ['say "正在搜索。"\nopen_app "Google Chrome"\n'],
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["hotkey cmd+l\n"],
+      ['type "NBA 最新新闻"\n'],
+      ["press Enter\n"],
+      ['done "已搜索"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        stuck: true,
+        progress_made: false,
+        next_plan:
+          "Use hotkey cmd+l to focus the address bar, type the query and press Enter.",
+        user_reply: "已经搜索完毕。",
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      const result = await loop.submitTask("打开浏览器搜索 NBA 最新新闻");
+      expect(result.status).toBe("completed");
+      expect(
+        executor.calls
+          .filter((c) => c.command.kind === "gui")
+          .map((c) => c.command.verb),
+      ).toEqual(["open_app", "click", "click", "hotkey", "type", "press"]);
+      const handoff = extractMessageText(model.fastRequests[3]?.at(-1));
+      expect(handoff).toContain("hotkey cmd+l");
+      expect(handoff).toContain("different route");
+      expect(handoff).toContain("previously rejected");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("blocks a third click and reports the original action cycle when the recovery also stalls", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    const stuck = {
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        stuck: true,
+        progress_made: false,
+        next_plan: "Use the keyboard instead.",
+      }),
+      elapsedMs: 1,
+    };
+    model.enqueueFast(
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["press Enter\n"],
+    );
+    model.enqueueSlow(stuck, stuck);
+    try {
+      const result = await loop.submitTask("在浏览器里搜索新闻");
+      expect(model.fastRequests).toHaveLength(3);
+      expect(executor.calls.map((c) => c.command.verb)).toEqual([
+        "click",
+        "click",
+      ]);
+      expect(result).toMatchObject({
+        status: "stuck",
+        stuckSignal: "action_cycle",
+      });
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each(["capped", "rescued", "mixed", "paused", "accepted", "fallback"])(
     "records the adopted decision in both histories (%s)",
     async (scenario) => {
@@ -3468,4 +3667,57 @@ describe("Guide refusal boundary", () => {
       }
     },
   );
+  it("continues when Slow contradicts goal_met=true with keep_running=true and an actionable next_plan, and warns on long blind holds", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    let seq = 1;
+    const loop = new LiveLoop({
+      frames,
+      executor,
+      model,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      params: { fastBurstMaxSteps: 1, postActionSettleMs: 0 },
+      diffRatio: () => 0.15,
+    });
+    executor.onExecute = () => {
+      clock.advance(150);
+      seq += 1;
+      frames.setLatest(makeFrame(seq, clock.now));
+      return {};
+    };
+    model.enqueueFast(
+      ["hold_key ArrowRight 1500\n"],
+      ["hold_key ArrowRight+ArrowUp 350\n"],
+      ['done "cleared obstacle"\n'],
+    );
+    model.enqueueSlow(
+      {
+        content:
+          '{"goal_met":true,"keep_running":true,"next_plan":"hold_key ArrowRight+ArrowUp 350","user_reply":""}',
+        elapsedMs: 10,
+      },
+      {
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+        elapsedMs: 10,
+      },
+    );
+    try {
+      const turn = await loop.submitTask("开始玩");
+      expect(turn.status).toBe("completed");
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "hold_key ArrowRight 1500",
+        "hold_key ArrowRight+ArrowUp 350",
+      ]);
+      const secondFastPrompt = model.fastRequests[1]
+        ?.map(extractMessageText)
+        .join("\n");
+      expect(secondFastPrompt).toContain("Avoid long blind holds (>600ms)");
+    } finally {
+      await loop.close();
+    }
+  });
 });

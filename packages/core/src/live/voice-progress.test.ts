@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { VoiceProgress } from "./voice-progress.js";
+import { followUpKind, VoiceProgress } from "./voice-progress.js";
 import type { LiveActionResult, LiveTaskStatus } from "./types.js";
 
 function setup() {
@@ -80,6 +80,48 @@ describe("read-only task progress", () => {
     expect(p.answer(7, true)).toBeUndefined();
     expect(p.answer(31000, false)).toBeUndefined();
   });
+  it("explains a recent stall without guessing an unnamed target or reviving a stopped task", () => {
+    const { p, result } = setup();
+    result({ landing: [1, 2] });
+    p.observe(
+      {
+        type: "task.completed",
+        taskId: "test-click",
+        kind: "task",
+        status: "stuck",
+        stuckSignal: "action_cycle",
+        reason: "stuck:action_cycle",
+        steps: 3,
+        totalMs: 4,
+        cacheHitRatio: 0,
+      },
+      4,
+    );
+    expect(p.answer(5, false)).toMatch(/重复操作.*已停止/);
+    expect(p.answer(6, true)).toBeUndefined();
+    expect(p.answer(31000, false)).toBeUndefined();
+  });
+  it("explains a rejected input without treating a model error as a receipt", () => {
+    for (const hadGuiAttempt of [true, false]) {
+      const { p } = setup();
+      p.observe(
+        {
+          type: "task.completed",
+          kind: "task",
+          taskId: "test-click",
+          status: "failed",
+          reason: "stale_context",
+          steps: 2,
+          totalMs: 4,
+          cacheHitRatio: 0,
+          hadGuiAttempt,
+        },
+        4,
+      );
+      if (hadGuiAttempt) expect(p.answer(5, false)).toMatch(/拒绝.*已停止/);
+      else expect(p.answer(5, false)).toBeUndefined();
+    }
+  });
   it("reports only the named click, never completion of the goal", () => {
     const { p, command, result, finish } = setup();
     p.observeReceipt(command, "ok", "Play");
@@ -153,5 +195,10 @@ describe("read-only task progress", () => {
       status: "running",
       last_result: "",
     });
+  });
+
+  it("classifies explicit click targets containing strategy words as target rather than explain", () => {
+    expect(followUpKind("点击策略设置")).toBe("target");
+    expect(followUpKind("你现在的策略是什么？")).toBe("explain");
   });
 });

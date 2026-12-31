@@ -11,6 +11,7 @@
 import type { ObservationStore } from "./observation-store.js";
 import {
   capturedAfterAction,
+  computeActionTiming,
   hostMonotonicClock,
   type ActionBoundary,
 } from "./observation-time.js";
@@ -21,7 +22,11 @@ import {
   TokenBudgetGuard,
   type TokenBudgetGuardOptions,
 } from "../models/provider-matrix.js";
-import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
+import type {
+  SkydiveMode,
+  VisionShmDescriptor,
+  VisualPrimitiveCapabilityProfile,
+} from "../protocol/types.js";
 import {
   ContextOverflowError,
   type LiveModelCallMetrics,
@@ -97,6 +102,7 @@ import {
 } from "./params.js";
 import {
   MODE_FAST,
+  VISUAL_TARGET_RULE,
   afterSlowTurn,
   buildLiveSystemPrompt,
   fastContinuationTurn,
@@ -227,6 +233,8 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
+  /** Negotiated native visual primitive profile (`visual_primitive_v1`), if supported. */
+  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
     cmd: LiveCommand,
@@ -307,6 +315,17 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<unknown>;
 }
 
+interface TypingTargetContext {
+  readonly app?: string;
+  readonly clickPoint?: {
+    readonly app?: string;
+    readonly x: number;
+    readonly y: number;
+    readonly coordSpace: "norm1000" | "pixels";
+    readonly frameWidth?: number;
+  };
+}
+
 interface ActiveRunHandle {
   readonly taskId: string;
   readonly kind: LiveTaskKind;
@@ -314,8 +333,11 @@ interface ActiveRunHandle {
   // One per Slow request, scoped to the speech it has already seen.
   reflection?: AbortController;
   pendingIntent?: Promise<void>;
-  // Only retained during this run. An unknown effect is not a failed write.
+  // Only retained while input focus stays on the same field. An unknown effect
+  // blocks blind retyping into that field, not pivoting to a different target.
   uncertainText?: Set<string>;
+  uncertainTypingTarget?: TypingTargetContext;
+  lastClickTarget?: TypingTargetContext["clickPoint"];
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -467,10 +489,14 @@ interface FastStepOutcome {
   readonly lastPointerLanding?: readonly [number, number];
   readonly lastDragStart?: readonly [number, number];
   readonly ttftMs?: number;
+  readonly firstCmdMs?: number;
   readonly modelDecodeMs?: number;
   readonly roiZoomUsed?: boolean;
   readonly roiZoomMs?: number;
   readonly actionExecMs?: number;
+  readonly modelFrameAgeMs?: number;
+  readonly executionFrameAgeMs?: number;
+  readonly localVisionProcessMs?: number;
 }
 
 interface RecentInstantEntry {
@@ -523,6 +549,25 @@ function isUncertainTyping(result: LiveActionResult): boolean {
       result.error === "receipt_timeout" ||
       result.error === "command_result_timeout")
   );
+}
+
+function isFocusSwitchingHotkey(cmd: LiveCommand): boolean {
+  if (cmd.verb !== "hotkey" || typeof cmd.args.keys !== "string") return false;
+  const parts = cmd.args.keys
+    .toLowerCase()
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length !== 2) return false;
+  const mod = parts[0];
+  const key = parts[1];
+  const hasPrimaryMod =
+    mod === "cmd" ||
+    mod === "command" ||
+    mod === "meta" ||
+    mod === "ctrl" ||
+    mod === "control";
+  return hasPrimaryMod && ["l", "t", "k", "n", "f"].includes(key ?? "");
 }
 
 function isStaleContextError(error: string | undefined): boolean {
@@ -833,6 +878,7 @@ export class LiveLoop {
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
+  #visualPrimitives: VisualPrimitiveCapabilityProfile | undefined;
   readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
@@ -934,6 +980,7 @@ export class LiveLoop {
       ? normalizeLiveTargetOs(options.os)
       : defaultTargetOs();
     this.#customInstructions = options.customInstructions;
+    this.#visualPrimitives = options.visualPrimitives;
     this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
 
     const systemPrompt =
@@ -943,6 +990,9 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
+          : {}),
+        ...(this.#visualPrimitives !== undefined
+          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       });
 
@@ -1211,6 +1261,19 @@ export class LiveLoop {
     return this.syncTargetPrompt();
   }
 
+  /** Updates negotiated visual primitive capabilities, syncing Message 0 only if changed. */
+  setVisualPrimitives(
+    profile: VisualPrimitiveCapabilityProfile | undefined,
+  ): boolean {
+    const prevJson = this.#visualPrimitives
+      ? JSON.stringify(this.#visualPrimitives)
+      : "";
+    const nextJson = profile ? JSON.stringify(profile) : "";
+    if (prevJson === nextJson) return false;
+    this.#visualPrimitives = profile;
+    return this.syncTargetPrompt();
+  }
+
   /**
    * Synchronizes Message 0 with the active target OS,
    * preserving `prefixEpoch` when unchanged.
@@ -1226,6 +1289,9 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
+          : {}),
+        ...(this.#visualPrimitives !== undefined
+          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       }),
     );
@@ -3008,6 +3074,7 @@ export class LiveLoop {
       maxTurns ?? maxSteps,
     );
     const maxBurst = this.#params.fastBurstMaxSteps;
+    this.#rejectedClicks.clearActionCycles();
     const explicitRepeat = isExplicitRepeatRequest(goal);
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
     const nearClickWindow = new NearPointClickWindow();
@@ -3034,6 +3101,7 @@ export class LiveLoop {
     let consecutiveStaticNoProgressGuiSteps = 0;
     let consecutiveStaleContextSteps = 0;
     let consecutiveSuppressedCycles = 0;
+    let consecutiveSlowCompleteOverrides = 0;
     let realtimePrematureDoneNudges = 0;
     // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
     let consecutiveStalledBursts = 0;
@@ -3395,7 +3463,13 @@ export class LiveLoop {
             : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
-          liveNotes: turn1Notes,
+          liveNotes:
+            consecutiveStalledBursts > 0 && maxStalledBursts > 0
+              ? [
+                  ...turn1Notes,
+                  "The previous approach stalled. Use a different route on the latest screen, such as a keyboard shortcut instead of a failed click. Never repeat the failed action or resubmit text. If no safe alternative exists, explain the obstacle and stop.",
+                ]
+              : turn1Notes,
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
             : {}),
@@ -3664,6 +3738,9 @@ export class LiveLoop {
         stepTimingFlushed = true;
         this.#metrics?.recordFastStepTiming?.({
           ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+          ...(stepRes.firstCmdMs !== undefined
+            ? { firstCmdMs: stepRes.firstCmdMs }
+            : {}),
           firstStep: turnIndex === 1,
           ...(stepVisionPreencoded !== undefined
             ? { visionJoined: stepVisionPreencoded }
@@ -3679,6 +3756,15 @@ export class LiveLoop {
             : {}),
           ...(stepRes.actionExecMs !== undefined
             ? { actionExecMs: stepRes.actionExecMs }
+            : {}),
+          ...(stepRes.modelFrameAgeMs !== undefined
+            ? { modelFrameAgeMs: stepRes.modelFrameAgeMs }
+            : {}),
+          ...(stepRes.executionFrameAgeMs !== undefined
+            ? { executionFrameAgeMs: stepRes.executionFrameAgeMs }
+            : {}),
+          ...(stepRes.localVisionProcessMs !== undefined
+            ? { localVisionProcessMs: stepRes.localVisionProcessMs }
             : {}),
           ...(settleWaitMs !== undefined ? { settleWaitMs } : {}),
         });
@@ -3744,7 +3830,9 @@ export class LiveLoop {
         isLiveGuiCommand(r.command),
       );
       const uncertainType = guiResults.some(isUncertainTyping);
-      const succeededGuiResults = guiResults.filter((r) => r.ok);
+      const succeededGuiResults = guiResults.filter(
+        (r) => r.ok && !r.preempted && !r.notDispatched,
+      );
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
         stepRes.results.some((r) => !r.ok) ||
@@ -3825,6 +3913,7 @@ export class LiveLoop {
                 : {}),
               status: "failed",
               reason: staleReason,
+              hadGuiAttempt: true,
             };
           }
           currentFrame = recovered;
@@ -3842,6 +3931,7 @@ export class LiveLoop {
                 : {}),
               status: "failed",
               reason: staleReason,
+              hadGuiAttempt: true,
             };
           }
           flushFastStepTiming();
@@ -3861,6 +3951,7 @@ export class LiveLoop {
               : {}),
             status: "failed",
             reason: staleReason,
+            hadGuiAttempt: true,
           };
         }
       } else if (succeededGuiResults.length > 0) {
@@ -4088,7 +4179,7 @@ export class LiveLoop {
             postFrame = freshRes.frame;
             currentFrame = freshRes.frame;
             this.#history.recordFrame(freshRes.frame, "post_action");
-            consecutiveStaleContextSteps = 0;
+            // A new screenshot isn't proof that a rejected command worked.
           }
         } else {
           // Key delivery can settle before the tiles finish sliding. Give
@@ -4147,10 +4238,24 @@ export class LiveLoop {
               lastGui.command.verb === "press") &&
             (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
               GAME_SELECTION_GOAL_RE.test(effectiveGoal));
+          // Text entry can leave the last streamed frame just before the
+          // key receipt. Refresh the view once, never replay the input.
           const latestObs = this.#observations?.latest();
+          const keyboardEdit =
+            latestObs !== undefined &&
+            latestObs !== executionFrame &&
+            (capturedAfterAction(latestObs, lastGui) === false ||
+              latestObs.ts < lastGui.startedAt) &&
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !repeatRequested &&
+            (lastGui.command.verb === "type" ||
+              lastGui.command.verb === "hotkey" ||
+              (lastGui.command.verb === "press" &&
+                /^(?:enter|return)$/i.test(String(lastGui.command.args.key))));
           if (
             !postFrame &&
-            (movement || gameSelection) &&
+            (movement || gameSelection || keyboardEdit) &&
             executionScope !== undefined &&
             latestObs &&
             this.#observations?.scopeOf(latestObs) === executionScope &&
@@ -4764,9 +4869,14 @@ export class LiveLoop {
         (hasActiveMotionAtLatest || screenMovedDuringAction);
       // A run and jump can return to the starting view on respawn. Keep
       // evidence of movement throughout the burst, including the run-up.
+      const movingDirectionalHold =
+        movement !== undefined &&
+        lastGui?.command.verb === "hold_key" &&
+        screenMovedDuringAction;
       const activeVisualMotion =
         hasActiveMotionAtLatest ||
         (timedGameMove && screenMovedDuringAction) ||
+        movingDirectionalHold ||
         heldWithActiveChange;
       const realtimeStreamActive = activeVisualMotion || liveAudioStreamActive;
       const repeatedDirection = direction !== undefined && cyclePeriod === 1;
@@ -4788,13 +4898,40 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
+      const heldKey =
+        guiResults.length === 1 &&
+        lastGui?.ok &&
+        lastGui.command.verb === "hold_key" &&
+        !repeatRequested;
+      const heldKeyMs = heldKey ? Number(lastGui.command.args.ms) : NaN;
       if (
+        heldKey &&
+        movement !== undefined &&
+        Number.isFinite(heldKeyMs) &&
+        heldKeyMs > 600
+      ) {
+        const visualHint =
+          (this.#visualPrimitives?.operations.length ?? 0) > 0
+            ? ", or hold_until/trigger_once"
+            : "";
+        const msg = `Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving${visualHint}.`;
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      }
+      if (
+        (heldKey || (direction && activeVisualMotion)) &&
+        this.#visualPrimitives?.operations.includes("hold_until")
+      ) {
+        const msg = `If movement should stop at a visible position, use hold_until. ${VISUAL_TARGET_RULE}`;
+        nextTurnWarnings.push(msg);
+        slowWarnings.push(msg);
+      } else if (
         direction &&
         lastGui?.command.verb === "press" &&
         hasActiveMotionAtLatest
       ) {
         const msg =
-          "A tap may barely move the character. For continuous movement use hold_key KEY 500 (adjust duration to distance). Pick a clear path on the latest frame and handle any visible menu first.";
+          "A tap may barely move the target. For continuous movement use a short hold_key and check the latest frame.";
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
@@ -4809,7 +4946,7 @@ export class LiveLoop {
         allowRecoveryRoi = true;
         const msg =
           directionWarning ??
-          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
+          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}). If there was no progress, plan a different safe route (e.g. focus the browser address bar by shortcut instead of clicking). Never resubmit an uncertain action. If a new route is viable, set keep_running=true and stuck=false. Otherwise explain the obstacle and stop.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -4938,7 +5075,9 @@ export class LiveLoop {
         if (
           movement &&
           lastGui?.command.verb !== "key_down" &&
-          GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) &&
+          (activeVisualMotion ||
+            screenMovedDuringAction ||
+            GAME_MOVEMENT_GOAL_RE.test(effectiveGoal)) &&
           !this.#isRemote() &&
           this.#params.fastImageStripThreshold > 0
         )
@@ -5546,7 +5685,8 @@ export class LiveLoop {
           ? "post_roi_miss"
           : repeatedNoEffectDrag
             ? "no_effect_drag"
-            : effectiveCyclePeriod > 0
+            : effectiveCyclePeriod > 0 ||
+                stepRes.rejectedClickBlocked?.reason === "action_cycle"
               ? "action_cycle"
               : staticNoProgressReached
                 ? "static_no_progress"
@@ -5635,6 +5775,7 @@ export class LiveLoop {
       // forward progress, not a stall.
       const verifiedCycleProgress =
         burstStallSignal === "action_cycle" &&
+        stepRes.rejectedClickBlocked === undefined &&
         (hostVisualProgressed ||
           (burstAnchorDiff !== undefined &&
             burstAnchorDiff >= 0.001 &&
@@ -5713,9 +5854,25 @@ export class LiveLoop {
           reason: "repeated_roi",
         };
       }
-      if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
+      const cleanedSlowNextPlan = slowRes.decision.nextActionPlan.trim();
+      const slowHasActionableNextPlan =
+        slowRes.decision.shouldContinue &&
+        cleanedSlowNextPlan.length > 0 &&
+        !/^(?:done|noop|say|answer|ask|refuse)\b/i.test(cleanedSlowNextPlan);
+      const overrideContradictoryComplete =
+        slowRes.decision.taskCompleted &&
+        slowHasActionableNextPlan &&
+        consecutiveSlowCompleteOverrides < 2;
+      if (overrideContradictoryComplete) {
+        consecutiveSlowCompleteOverrides += 1;
+      } else {
+        consecutiveSlowCompleteOverrides = 0;
+      }
+      const slowTaskCompleted =
+        slowRes.decision.taskCompleted && !overrideContradictoryComplete;
+      if (slowTaskCompleted || !slowRes.decision.shouldContinue) {
         if (
-          !slowRes.decision.taskCompleted &&
+          !slowTaskCompleted &&
           slowRes.decision.stuck === true &&
           !realtimeStallExcluded &&
           hasHostStallEvidence &&
@@ -5869,7 +6026,7 @@ export class LiveLoop {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: slowRes.decision.taskCompleted ? "completed" : "paused",
+          status: slowTaskCompleted ? "completed" : "paused",
         };
       }
 
@@ -5926,11 +6083,19 @@ export class LiveLoop {
         lastStuckSignal = undefined;
       }
 
+      // A continuing planner can mark the previous approach stuck and still
+      // supply a way out. Give that plan the remaining stall budget. Explicit
+      // stops and requests for clarification have already returned above.
+      const nextPlan = sanitizeSlowPlanForFastGear(
+        slowRes.decision.nextActionPlan,
+      );
       if (
         maxStalledBursts > 0 &&
         !realtimeStallExcluded &&
         (consecutiveStalledBursts >= maxStalledBursts ||
-          (slowRes.decision.stuck === true && hasHostStallEvidence))
+          (slowRes.decision.stuck === true &&
+            hasHostStallEvidence &&
+            !nextPlan))
       ) {
         const finalSignal: LiveStuckSignal =
           effectiveBurstStallSignal ??
@@ -5949,7 +6114,15 @@ export class LiveLoop {
         };
       }
 
-      activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
+      if (burstStalled && hasHostStallEvidence && maxStalledBursts > 0) {
+        this.#logger?.info("skydive.live.stall_recovery", {
+          taskId: handle.taskId,
+          step: turnIndex,
+          signal: lastStuckSignal,
+          stalledBursts: consecutiveStalledBursts,
+        });
+      }
+      activePlan = nextPlan;
       recalledSummary = slowRes.recalledSummary;
       // Keep Stage-2 Zoom Consistency snapping enabled after SlowGear `roi_zoom`:
       // SlowGear maps coordinates back to full-screen via LLM mental arithmetic
@@ -6121,8 +6294,10 @@ export class LiveLoop {
       frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
     );
 
-    if (input.executionFrame)
+    if (input.executionFrame) {
+      this.#observations?.pinReference(input.executionFrame);
       this.#executor.freezeActionBasis?.(input.executionFrame);
+    }
     const useHints =
       this.#params.fastAxHints === "auto"
         ? !this.#onDemandAx()
@@ -6324,6 +6499,8 @@ export class LiveLoop {
       "mouse_down",
       "mouse_up",
       "hold_key",
+      "hold_until",
+      "trigger_once",
       "key_down",
       "key_up",
     ]);
@@ -6355,9 +6532,14 @@ export class LiveLoop {
       }
     };
 
+    let firstGuiCmdAtMs: number | undefined;
+    let observedBeforeFirstGui: LiveFrame | undefined;
     const enqueue = (cmds: readonly LiveCommand[]): void => {
       drainParserErrors();
       if (cmds.length === 0) return;
+      if (firstGuiCmdAtMs === undefined && cmds.some(isLiveGuiCommand)) {
+        firstGuiCmdAtMs = this.#clock();
+      }
       this.#diagnostic?.("fast.parsed", {
         step,
         commands: cmds.map((c) => c.raw),
@@ -6555,6 +6737,22 @@ export class LiveLoop {
         }
 
         if (
+          handle.lastClickTarget?.app !== undefined &&
+          input.executionFrame?.frontmostApp !== undefined &&
+          input.executionFrame.frontmostApp !== handle.lastClickTarget.app
+        ) {
+          handle.lastClickTarget = undefined;
+        }
+        if (
+          handle.uncertainText &&
+          handle.uncertainTypingTarget?.app !== undefined &&
+          input.executionFrame?.frontmostApp !== undefined &&
+          input.executionFrame.frontmostApp !== handle.uncertainTypingTarget.app
+        ) {
+          handle.uncertainText = undefined;
+          handle.uncertainTypingTarget = undefined;
+        }
+        if (
           cmd.verb === "type" &&
           typeof cmd.args.text === "string" &&
           handle.uncertainText?.has(cmd.args.text)
@@ -6629,7 +6827,6 @@ export class LiveLoop {
           scheduleTerminalStreamAbort?.();
           return true;
         };
-        if (blockRejectedClickIfMatched(effectiveCmd)) break;
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
         const hasMotionContext =
@@ -6644,6 +6841,7 @@ export class LiveLoop {
           queue.some(
             (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
           );
+        if (blockRejectedClickIfMatched(effectiveCmd)) break;
         const axHit = this.#hasHighConfidenceAxHit(
           effectiveCmd,
           input.executionFrame,
@@ -6655,19 +6853,19 @@ export class LiveLoop {
             ? "already_used"
             : conditionalRoiSkipReason({
                 pointCrop: usedPointPrompt,
-                command: cmd,
-                frame: input.executionFrame,
-                hasHighConfidenceAxHit: axHit,
-                isMotionTurn: hasMotionContext,
-                isTaskKind: handle.kind === "task",
-                isSpeculative: input.speculative,
-                hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
-                hasPriorTaskActions: input.hasPriorTaskActions === true,
-                hasActivePlan: input.hasActivePlan === true,
-                ...(input.targetGoal !== undefined
-                  ? { targetGoal: input.targetGoal }
-                  : {}),
-              });
+                  command: cmd,
+                  frame: input.executionFrame,
+                  hasHighConfidenceAxHit: axHit,
+                  isMotionTurn: hasMotionContext,
+                  isTaskKind: handle.kind === "task",
+                  isSpeculative: input.speculative,
+                  hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+                  hasPriorTaskActions: input.hasPriorTaskActions === true,
+                  hasActivePlan: input.hasActivePlan === true,
+                  ...(input.targetGoal !== undefined
+                    ? { targetGoal: input.targetGoal }
+                    : {}),
+                });
         this.#diagnostic?.("roi.gate", {
           step,
           candidate: cmd.raw,
@@ -6868,7 +7066,7 @@ export class LiveLoop {
           (signal.aborted ||
             this.#softPaused ||
             this.#hasPendingLiveSpeech ||
-            this.#goalAmendments.length ||
+            (this.#goalAmendments.length && cmd.verb !== "ask") ||
             !input.executionFrame ||
             (cmd.exactControl &&
               this.#clock() - input.executionFrame.ts >=
@@ -6889,6 +7087,10 @@ export class LiveLoop {
         const isGuiCmd = isLiveGuiCommand(effectiveCmd);
         if (isGuiCmd) {
           executingGuiAction = true;
+          if (observedBeforeFirstGui === undefined) {
+            observedBeforeFirstGui =
+              this.#observations?.latest() ?? this.#frames.latest();
+          }
           if (
             streamFinished &&
             queue.length === 0 &&
@@ -6999,10 +7201,54 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (res.ok && targetPoint && isLiveGuiCommand(effectiveCmd)) {
+        const executedOk = res.ok && !res.preempted && !res.notDispatched;
+        if (executedOk) {
+          const succeededClick = parsePointerClickAction(effectiveCmd);
+          const isFocusClick =
+            succeededClick !== undefined &&
+            succeededClick.verb !== "right_click" &&
+            (succeededClick.button === undefined ||
+              succeededClick.button === "left");
+          if (isFocusClick) {
+            const clickCoordSpace = this.#getCoordinateSpace();
+            const clickFrameWidth = input.executionFrame?.width;
+            const prevClick = handle.uncertainTypingTarget?.clickPoint;
+            const switchedTargetByClick =
+              prevClick === undefined ||
+              prevClick.coordSpace !== clickCoordSpace ||
+              Math.hypot(
+                succeededClick.x - prevClick.x,
+                succeededClick.y - prevClick.y,
+              ) > rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth);
+            if (handle.uncertainText && switchedTargetByClick) {
+              handle.uncertainText = undefined;
+              handle.uncertainTypingTarget = undefined;
+            }
+            handle.lastClickTarget = {
+              ...(input.executionFrame?.frontmostApp !== undefined
+                ? { app: input.executionFrame.frontmostApp }
+                : {}),
+              x: succeededClick.x,
+              y: succeededClick.y,
+              coordSpace: clickCoordSpace,
+              ...(clickFrameWidth !== undefined
+                ? { frameWidth: clickFrameWidth }
+                : {}),
+            };
+          } else if (
+            effectiveCmd.verb === "open_app" ||
+            effectiveCmd.verb === "open_url" ||
+            isFocusSwitchingHotkey(effectiveCmd)
+          ) {
+            handle.uncertainText = undefined;
+            handle.uncertainTypingTarget = undefined;
+            handle.lastClickTarget = undefined;
+          }
+        }
+        if (executedOk && targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
         }
-        if (res.ok && effectiveCmd.verb === "drag") {
+        if (executedOk && effectiveCmd.verb === "drag") {
           const rawX1 = Number(effectiveCmd.args.x1);
           const rawY1 = Number(effectiveCmd.args.y1);
           if (Number.isFinite(rawX1) && Number.isFinite(rawY1)) {
@@ -7017,15 +7263,19 @@ export class LiveLoop {
                   ]
                 : [Math.round(rawX1), Math.round(rawY1)];
           }
-        } else if (isLiveGuiCommand(effectiveCmd)) {
+        } else if (executedOk && isLiveGuiCommand(effectiveCmd)) {
           lastDragStart = undefined;
         }
 
         attemptedLines.push(effectiveCmd.raw);
         executedInfos.push({
           raw: effectiveCmd.raw,
-          ok: res.ok,
-          ...(res.error !== undefined ? { error: res.error } : {}),
+          ok: executedOk,
+          ...(res.preempted || res.notDispatched
+            ? { skipped: res.error ?? "preempted" }
+            : res.error !== undefined
+              ? { error: res.error }
+              : {}),
           at: res.finishedAt,
         });
         results.push(res);
@@ -7050,6 +7300,14 @@ export class LiveLoop {
           if (isUncertainTyping(res)) {
             if (typeof effectiveCmd.args.text === "string") {
               (handle.uncertainText ??= new Set()).add(effectiveCmd.args.text);
+              handle.uncertainTypingTarget = {
+                ...(input.executionFrame?.frontmostApp !== undefined
+                  ? { app: input.executionFrame.frontmostApp }
+                  : {}),
+                ...(handle.lastClickTarget !== undefined
+                  ? { clickPoint: handle.lastClickTarget }
+                  : {}),
+              };
             }
             // Do not drain queued commands such as Enter on an unverified field.
             stopStepCommands = true;
@@ -7428,6 +7686,15 @@ export class LiveLoop {
             0,
           )
         : undefined;
+    const firstCmdMs =
+      !input.localCommand && firstGuiCmdAtMs !== undefined
+        ? Math.max(0, Math.round(firstGuiCmdAtMs - stepCallStartedAt))
+        : undefined;
+    const actionTiming = computeActionTiming({
+      modelFrame: input.executionFrame,
+      observedFrame: observedBeforeFirstGui,
+      result: executedGui[0],
+    });
 
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
@@ -7437,7 +7704,9 @@ export class LiveLoop {
       output: rawChunks.join(""),
       local: !!input.localCommand,
       ttftMs,
+      firstCmdMs,
       modelDecodeMs,
+      ...actionTiming,
       finishReason: normalizedCallMetrics?.finishReason,
       inputTokens: usage?.promptTokens,
       outputTokens: usage?.completionTokens,
@@ -7520,11 +7789,21 @@ export class LiveLoop {
         ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
         ...(lastDragStart !== undefined ? { lastDragStart } : {}),
         ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(firstCmdMs !== undefined ? { firstCmdMs } : {}),
         ...(streamFinished && !abortedMidStream && modelDecodeMs !== undefined
           ? { modelDecodeMs }
           : {}),
         ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
         ...(actionExecMs !== undefined ? { actionExecMs } : {}),
+        ...(actionTiming.modelFrameAgeMs !== undefined
+          ? { modelFrameAgeMs: actionTiming.modelFrameAgeMs }
+          : {}),
+        ...(actionTiming.executionFrameAgeMs !== undefined
+          ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
+          : {}),
+        ...(actionTiming.localVisionProcessMs !== undefined
+          ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
+          : {}),
       };
     }
 
@@ -7612,9 +7891,19 @@ export class LiveLoop {
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
       ...(lastDragStart !== undefined ? { lastDragStart } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(firstCmdMs !== undefined ? { firstCmdMs } : {}),
       ...(modelDecodeMs !== undefined ? { modelDecodeMs } : {}),
       ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
       ...(actionExecMs !== undefined ? { actionExecMs } : {}),
+      ...(actionTiming.modelFrameAgeMs !== undefined
+        ? { modelFrameAgeMs: actionTiming.modelFrameAgeMs }
+        : {}),
+      ...(actionTiming.executionFrameAgeMs !== undefined
+        ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
+        : {}),
+      ...(actionTiming.localVisionProcessMs !== undefined
+        ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
+        : {}),
     };
   }
 

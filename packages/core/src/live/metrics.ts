@@ -13,6 +13,7 @@ import type {
   LiveMetricsSink,
   ObservationEvent,
   Usage,
+  VisualPipelineRateKind,
 } from "./types.js";
 
 export const LIVE_COUNTER_NAMES: readonly LiveCounterName[] = Object.freeze([
@@ -77,10 +78,23 @@ export interface FastStepStageBreakdown {
   readonly captureResize?: LatencySummaryStats;
   readonly visionJoin?: LatencySummaryStats;
   readonly modelTtft?: LatencySummaryStats;
+  readonly firstCmd?: LatencySummaryStats;
   readonly modelDecode?: LatencySummaryStats;
   readonly roiZoom?: LatencySummaryStats;
   readonly actionExec?: LatencySummaryStats;
   readonly settleWait?: LatencySummaryStats;
+  readonly modelFrameAge?: LatencySummaryStats;
+  readonly executionFrameAge?: LatencySummaryStats;
+  readonly localVisionProcess?: LatencySummaryStats;
+}
+
+export interface VisualPipelineMetricsSnapshot {
+  readonly jpegPublishedFrames: number;
+  readonly modelVisionOfferedFrames: number;
+  readonly jpegPublishFps?: number;
+  readonly modelVisionOfferFps?: number;
+  readonly nativeCaptureFps?: number;
+  readonly localControlFps?: number;
 }
 
 export interface FastTtftTelemetrySnapshot {
@@ -123,6 +137,7 @@ export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly ledgerTokensEstimate: number;
   readonly lastTtftMs?: number;
   readonly fastTtft?: FastTtftTelemetrySnapshot;
+  readonly visualPipeline?: VisualPipelineMetricsSnapshot;
   readonly lastTaskTotalMs?: number;
   /** cached_tokens / prompt_tokens summed over the whole session (0 when unknown). */
   readonly cacheHitRatio: number;
@@ -217,10 +232,20 @@ export class LiveMetrics implements LiveMetricsSink {
   #fastTtftColdMs: number[] = [];
   #stageCaptureResizeMs: number[] = [];
   #stageVisionJoinMs: number[] = [];
+  #stageFirstCmdMs: number[] = [];
   #stageModelDecodeMs: number[] = [];
   #stageRoiZoomMs: number[] = [];
   #stageActionExecMs: number[] = [];
   #stageSettleWaitMs: number[] = [];
+  #stageModelFrameAgeMs: number[] = [];
+  #stageExecutionFrameAgeMs: number[] = [];
+  #stageLocalVisionProcessMs: number[] = [];
+  #jpegPublishedFrames = 0;
+  #modelVisionOfferedFrames = 0;
+  #jpegPublishTimestamps: number[] = [];
+  #modelVisionOfferTimestamps: number[] = [];
+  #reportedNativeCaptureFps: number | undefined;
+  #reportedLocalControlFps: number | undefined;
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -307,10 +332,95 @@ export class LiveMetrics implements LiveMetricsSink {
       }
     }
     this.#pushBoundedLatency(this.#stageVisionJoinMs, sample.visionJoinMs);
+    this.#pushBoundedLatency(this.#stageFirstCmdMs, sample.firstCmdMs);
     this.#pushBoundedLatency(this.#stageModelDecodeMs, sample.modelDecodeMs);
     this.#pushBoundedLatency(this.#stageRoiZoomMs, sample.roiZoomMs);
     this.#pushBoundedLatency(this.#stageActionExecMs, sample.actionExecMs);
     this.#pushBoundedLatency(this.#stageSettleWaitMs, sample.settleWaitMs);
+    this.#pushBoundedLatency(
+      this.#stageModelFrameAgeMs,
+      sample.modelFrameAgeMs,
+    );
+    this.#pushBoundedLatency(
+      this.#stageExecutionFrameAgeMs,
+      sample.executionFrameAgeMs,
+    );
+    this.#pushBoundedLatency(
+      this.#stageLocalVisionProcessMs,
+      sample.localVisionProcessMs,
+    );
+  }
+
+  recordVisualPipelineFrame(
+    kind: VisualPipelineRateKind,
+    reportedFps?: number,
+    nowMs = performance.now(),
+  ): void {
+    const cleanFps =
+      typeof reportedFps === "number" &&
+      Number.isFinite(reportedFps) &&
+      reportedFps >= 0
+        ? Number(reportedFps.toFixed(1))
+        : undefined;
+    if (kind === "nativeCapture") {
+      if (cleanFps !== undefined) this.#reportedNativeCaptureFps = cleanFps;
+      return;
+    }
+    if (kind === "localControl") {
+      if (cleanFps !== undefined) this.#reportedLocalControlFps = cleanFps;
+      return;
+    }
+    const pushStamp = (list: number[]): void => {
+      list.push(nowMs);
+      const cutoff = nowMs - 2_000;
+      while (list.length > 0 && list[0]! < cutoff) {
+        list.shift();
+      }
+      if (list.length > 128) {
+        list.splice(0, list.length - 128);
+      }
+    };
+    if (kind === "jpegPublish") {
+      this.#jpegPublishedFrames += 1;
+      pushStamp(this.#jpegPublishTimestamps);
+    } else if (kind === "modelVisionOffer") {
+      this.#modelVisionOfferedFrames += 1;
+      pushStamp(this.#modelVisionOfferTimestamps);
+    }
+  }
+
+  #computeRollingFps(timestamps: readonly number[]): number | undefined {
+    if (timestamps.length < 2) return undefined;
+    const spanMs = timestamps[timestamps.length - 1]! - timestamps[0]!;
+    if (!Number.isFinite(spanMs) || spanMs <= 0) return undefined;
+    return Number((((timestamps.length - 1) * 1000) / spanMs).toFixed(1));
+  }
+
+  #buildVisualPipelineSnapshot(): VisualPipelineMetricsSnapshot | undefined {
+    const jpegPublishFps = this.#computeRollingFps(this.#jpegPublishTimestamps);
+    const modelVisionOfferFps = this.#computeRollingFps(
+      this.#modelVisionOfferTimestamps,
+    );
+    if (
+      this.#jpegPublishedFrames === 0 &&
+      this.#modelVisionOfferedFrames === 0 &&
+      this.#reportedNativeCaptureFps === undefined &&
+      this.#reportedLocalControlFps === undefined
+    ) {
+      return undefined;
+    }
+    return {
+      jpegPublishedFrames: this.#jpegPublishedFrames,
+      modelVisionOfferedFrames: this.#modelVisionOfferedFrames,
+      ...(jpegPublishFps !== undefined ? { jpegPublishFps } : {}),
+      ...(modelVisionOfferFps !== undefined ? { modelVisionOfferFps } : {}),
+      ...(this.#reportedNativeCaptureFps !== undefined
+        ? { nativeCaptureFps: this.#reportedNativeCaptureFps }
+        : {}),
+      ...(this.#reportedLocalControlFps !== undefined
+        ? { localControlFps: this.#reportedLocalControlFps }
+        : {}),
+    };
   }
 
   recordCaptureResize(ms: number): void {
@@ -325,18 +435,30 @@ export class LiveMetrics implements LiveMetricsSink {
     const cold = summarizeLatencySamples(this.#fastTtftColdMs);
     const captureResize = summarizeLatencySamples(this.#stageCaptureResizeMs);
     const visionJoin = summarizeLatencySamples(this.#stageVisionJoinMs);
+    const firstCmd = summarizeLatencySamples(this.#stageFirstCmdMs);
     const modelDecode = summarizeLatencySamples(this.#stageModelDecodeMs);
     const roiZoom = summarizeLatencySamples(this.#stageRoiZoomMs);
     const actionExec = summarizeLatencySamples(this.#stageActionExecMs);
     const settleWait = summarizeLatencySamples(this.#stageSettleWaitMs);
+    const modelFrameAge = summarizeLatencySamples(this.#stageModelFrameAgeMs);
+    const executionFrameAge = summarizeLatencySamples(
+      this.#stageExecutionFrameAgeMs,
+    );
+    const localVisionProcess = summarizeLatencySamples(
+      this.#stageLocalVisionProcessMs,
+    );
     const stages: FastStepStageBreakdown = {
       ...(captureResize ? { captureResize } : {}),
       ...(visionJoin ? { visionJoin } : {}),
       ...(all ? { modelTtft: all } : {}),
+      ...(firstCmd ? { firstCmd } : {}),
       ...(modelDecode ? { modelDecode } : {}),
       ...(roiZoom ? { roiZoom } : {}),
       ...(actionExec ? { actionExec } : {}),
       ...(settleWait ? { settleWait } : {}),
+      ...(modelFrameAge ? { modelFrameAge } : {}),
+      ...(executionFrameAge ? { executionFrameAge } : {}),
+      ...(localVisionProcess ? { localVisionProcess } : {}),
     };
     const hasStages = Object.keys(stages).length > 0;
     if (!all && !firstStep && !continuation && !visionJoined && !cold && !hasStages) {
@@ -505,10 +627,20 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#fastTtftColdMs = [];
     this.#stageCaptureResizeMs = [];
     this.#stageVisionJoinMs = [];
+    this.#stageFirstCmdMs = [];
     this.#stageModelDecodeMs = [];
     this.#stageRoiZoomMs = [];
     this.#stageActionExecMs = [];
     this.#stageSettleWaitMs = [];
+    this.#stageModelFrameAgeMs = [];
+    this.#stageExecutionFrameAgeMs = [];
+    this.#stageLocalVisionProcessMs = [];
+    this.#jpegPublishedFrames = 0;
+    this.#modelVisionOfferedFrames = 0;
+    this.#jpegPublishTimestamps = [];
+    this.#modelVisionOfferTimestamps = [];
+    this.#reportedNativeCaptureFps = undefined;
+    this.#reportedLocalControlFps = undefined;
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {
@@ -557,6 +689,7 @@ export class LiveMetrics implements LiveMetricsSink {
         : Math.max(0, Math.floor(ledger?.evictions ?? 0));
 
     const fastTtft = this.#buildFastTtftSnapshot();
+    const visualPipeline = this.#buildVisualPipelineSnapshot();
 
     return {
       ...this.#counters,
@@ -569,6 +702,7 @@ export class LiveMetrics implements LiveMetricsSink {
         ? { lastTtftMs: this.#lastTtftMs }
         : {}),
       ...(fastTtft !== undefined ? { fastTtft } : {}),
+      ...(visualPipeline !== undefined ? { visualPipeline } : {}),
       ...(this.#lastTaskTotalMs !== undefined
         ? { lastTaskTotalMs: this.#lastTaskTotalMs }
         : {}),

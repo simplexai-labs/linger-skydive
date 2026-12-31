@@ -2786,6 +2786,15 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return nil
     }
 
+    static func shouldUseProcessUnicodeForForegroundWebEditor(
+        webEditor: Bool,
+        foregroundBundle: String?,
+        text: String
+    ) -> Bool {
+        guard webEditor, foregroundBundle != nil, !text.isEmpty else { return false }
+        return !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" })
+    }
+
     static func needsValueReadback(role: String, webEditor: Bool) -> Bool {
         role == "AXTextField" || role == "AXSearchField" || (webEditor && textRoles.contains(role))
     }
@@ -2831,6 +2840,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             text: text,
             allowRichTextEmptyPlaceholder: allowRichTextNormalization
         ) else { return KeyboardTarget(current: current, verify: nil, requiresReadback: true) }
+        let useProcessUnicode = Self.shouldUseProcessUnicodeForForegroundWebEditor(
+            webEditor: webEditor,
+            foregroundBundle: foregroundBundle,
+            text: text
+        )
         return KeyboardTarget(current: current, verify: {
             Self.awaitValue(
                 expected,
@@ -2838,7 +2852,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 read: read,
                 allowRichTextNormalization: allowRichTextNormalization
             )
-        }, requiresReadback: true)
+        }, requiresReadback: true, useProcessUnicode: useProcessUnicode)
     }
 
     // Feishu exposes the placeholder as a read-only child, not AXPlaceholderValue.
@@ -2931,6 +2945,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     static func awaitValue(
         _ expected: String,
         canAct: () -> Bool,
+        stillFocused: (() -> Bool)? = nil,
         read: () -> String?,
         allowRichTextNormalization: Bool = false
     ) -> Bool {
@@ -2939,9 +2954,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             : [0, 12_000, 24_000, 48_000]
         for delay in delays {
             if delay > 0 { usleep(useconds_t(delay)) }
-            guard canAct() else { return false }
+            guard canAct(), stillFocused?() ?? true else { return false }
             let observed = read()
-            guard canAct() else { return false }
+            guard canAct(), stillFocused?() ?? true else { return false }
             if matchesReadbackValue(
                 observed: observed,
                 expected: expected,
@@ -3010,7 +3025,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         if focus == .cannotComplete { return .failure(.effectUnknown) }
         guard canAct() else { return .failure(.cancelled) }
         guard stillTargeted() else { return .failure(.staleTarget("focus_changed")) }
-        return insertTextIntoAXElement(stored.element, role: stored.role, text: text) { canAct() && stillTargeted() }
+        return insertTextIntoAXElement(
+            stored.element,
+            role: stored.role,
+            text: text,
+            canAct: canAct,
+            stillFocused: { stillTargeted() }
+        )
     }
 
     public func performFocus(
@@ -3159,10 +3180,14 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         guard let focus else { return .failed(.staleTarget("missing_focus")) }
         if focus.target.secure { return .secureElement }
         guard !text.isEmpty, Self.textRoles.contains(focus.target.role) else { return .unsupported }
-        let result = insertTextIntoAXElement(focus.target.element, role: focus.target.role, text: text,
-                                             emptyEditorOnly: emptyEditorOnly) {
-            canAct() && focus.current()
-        }
+        let result = insertTextIntoAXElement(
+            focus.target.element,
+            role: focus.target.role,
+            text: text,
+            emptyEditorOnly: emptyEditorOnly,
+            canAct: canAct,
+            stillFocused: focus.current
+        )
         switch result {
         case .success: return .handled("ax-insert")
         case .failure(.actionUnsupported): return .unsupported
@@ -3284,13 +3309,21 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return AXValueGetValue(axVal, .cfRange, &range) ? range : nil
     }
 
+    // Keep out-of-line and forward `canAct`/`stillFocused` separately so Swift 6.4+
+    // Release `ClosureSpecialization` never specializes nested closures capturing `@noescape canAct`.
+    @inline(never)
     private func insertTextIntoAXElement(
-        _ element: AXUIElement, role: String, text: String, emptyEditorOnly: Bool = false, canAct: () -> Bool
+        _ element: AXUIElement,
+        role: String,
+        text: String,
+        emptyEditorOnly: Bool = false,
+        canAct: () -> Bool,
+        stillFocused: (() -> Bool)? = nil
     ) -> Result<Void, AXExecutionError> {
         Self.insertText(
             text, singleLine: role == "AXTextField" || role == "AXSearchField",
             webEditor: Self.textRoles.contains(role) && isInWebArea(element),
-            emptyEditorOnly: emptyEditorOnly, canAct: canAct,
+            emptyEditorOnly: emptyEditorOnly, canAct: canAct, stillFocused: stillFocused,
             isSettable: { isAttributeSettable(element, $0 as CFString) },
             value: { copyStringAttribute(element, kAXValueAttribute as CFString) },
             selection: { copySelectedTextRange(element) },
@@ -3300,17 +3333,20 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
     static func insertText(
         _ text: String, singleLine: Bool = false, webEditor: Bool = false, emptyEditorOnly: Bool = false,
-        canAct: () -> Bool, isSettable: (String) -> Bool,
+        canAct: () -> Bool, stillFocused: (() -> Bool)? = nil, isSettable: (String) -> Bool,
         value: () -> String?, selection: () -> CFRange?, write: (String, String) -> AXError
     ) -> Result<Void, AXExecutionError> {
-        guard canAct() else { return .failure(.cancelled) }
+        guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         if emptyEditorOnly {
             // A stale or inaccessible field must not become AXValue replacement.
-            guard !webEditor, isSettable(kAXSelectedTextAttribute), value() == "", canAct()
+            guard !webEditor, isSettable(kAXSelectedTextAttribute), value() == "",
+                  canAct(), stillFocused?() ?? true
             else { return .failure(.staleTarget("field_changed")) }
             switch write(kAXSelectedTextAttribute, text) {
             case .success:
-                return awaitValue(text, canAct: canAct, read: value) ? .success(()) : .failure(.effectUnknown)
+                return awaitValue(text, canAct: canAct, stillFocused: stillFocused, read: value)
+                    ? .success(())
+                    : .failure(.effectUnknown)
             case .cannotComplete: return .failure(.effectUnknown)
             default: return .failure(.actionUnsupported("AXType"))
             }
@@ -3319,7 +3355,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         // the page. Use the verified value path for an empty web editor.
         let verifyValue = singleLine || webEditor
         if !verifyValue && isSettable(kAXSelectedTextAttribute) {
-            guard canAct() else { return .failure(.cancelled) }
+            guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
             let result = write(kAXSelectedTextAttribute, text)
             if result == .success { return .success(()) }
             if result == .cannotComplete { return .failure(.effectUnknown) }
@@ -3327,11 +3363,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
         // AXValue replaces the entire field. Never rebuild it from a display
         // preview, a failed read or a range outside the complete UTF-16 value.
-        guard canAct() else { return .failure(.cancelled) }
+        guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         guard isSettable(kAXValueAttribute), let before = value() else {
             return .failure(.actionUnsupported("AXType"))
         }
-        guard canAct() else { return .failure(.cancelled) }
+        guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         // Preserve an existing rich-text draft. The caller may use bound
         // keyboard delivery here because no write has been attempted.
         if webEditor && !singleLine && !before.isEmpty { return .failure(.actionUnsupported("AXType")) }
@@ -3348,9 +3384,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if singleLine && !before.isEmpty { return .failure(.actionUnsupported("AXType")) }
             next = before + text
         }
-        guard canAct() else { return .failure(.cancelled) }
+        guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         if verifyValue, value() != before { return .failure(.staleTarget("field_changed")) }
-        guard canAct() else { return .failure(.cancelled) }
+        guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         switch write(kAXValueAttribute, next) {
         case .success:
             guard verifyValue else { return .success(()) }
@@ -3358,9 +3394,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             // release a dependent submit action or trigger a second write.
             for delay in [0, 12_000, 24_000, 48_000] {
                 if delay > 0 { usleep(useconds_t(delay)) }
-                guard canAct() else { return .failure(.effectUnknown) }
+                guard canAct(), stillFocused?() ?? true else { return .failure(.effectUnknown) }
                 let observed = value()
-                guard canAct() else { return .failure(.effectUnknown) }
+                guard canAct(), stillFocused?() ?? true else { return .failure(.effectUnknown) }
                 if observed == next { return .success(()) }
                 if observed != nil && observed != before { break }
             }

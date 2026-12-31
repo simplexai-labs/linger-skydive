@@ -142,10 +142,16 @@ describe("admitted observations", () => {
     ["board tap", "用方向键玩合并游戏", "press left", 1, "completed"],
     ["sliding tiles", "Play a puzzle", "press ArrowDown", 0, "completed"],
     ["board click", "Play a board game", "click 500 468", 1, "completed"],
+    ["address bar", "搜索今天的新闻", "hotkey cmd+l", 1, "completed"],
+    ["search text", "搜索今天的新闻", 'type "NBA 新闻"', 1, "completed"],
+    ["submit", "搜索今天的新闻", "press Enter", 1, "completed"],
+    ["app changed", "搜索今天的新闻", "hotkey cmd+l", 1, "paused"],
+    ["secure", "搜索今天的新闻", 'type "NBA 新闻"', 1, "paused"],
+    ["old", "搜索今天的新闻", "press Enter", 1, "paused"],
     ["ordinary click", "Select the item", "click 500 468", 0, "paused"],
     ["ordinary tap", "Move the cursor", "press left", 0, "paused"],
   ] as const)(
-    "limits the post-action probe to gameplay and never replays input (%s)",
+    "limits the post-action probe to gameplay and keyboard edits without replaying input (%s, %s)",
     async (scenario, goal, action, expectedProbes, status) => {
       const clock = () => 1100;
       const observations = new ObservationStore(clock);
@@ -315,6 +321,110 @@ describe("admitted observations", () => {
           expect(reviews[0]).toContain("data:image/jpeg;base64,");
         }
         expect(turn.reason).toBe("type_effect_unknown");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each([
+    ["distinct click", "click 430 97", "completed"],
+    ["address bar hotkey", "hotkey cmd+l", "completed"],
+    ["same click", "click 470 453", "failed"],
+  ] as const)(
+    "scopes uncertain typing guard to the active input target (%s)",
+    async (_label, pivotLine, expectedStatus) => {
+      let now = 1000;
+      const clock = () => now;
+      const frames = new LiveFrameStore({ clock });
+      const observations = new ObservationStore(clock);
+      let seq = 1;
+      const ingest = (extra?: Partial<MediaFrameMetaData>) => {
+        const data = {
+          ...meta(seq),
+          capture_monotonic_ms: seq * 100,
+          ...extra,
+        };
+        seq += 1;
+        const { frame } = frames.ingestCompanionFrame(
+          data,
+          Uint8Array.of(255, 216, seq & 0xff, 255, 217),
+        );
+        observations.record(frame, data);
+        return frame;
+      };
+      ingest();
+      const executed: string[] = [];
+      let typeCalls = 0;
+      let fastTurn = 0;
+      const loop = new LiveLoop({
+        clock,
+        frames,
+        observations,
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => {
+            executed.push(command.raw);
+            now += 100;
+            const startedAt = now;
+            const completedMonotonicMs = seq * 100 - 10;
+            if (command.verb === "type") {
+              typeCalls += 1;
+              if (typeCalls === 1) {
+                ingest();
+                return {
+                  command,
+                  ok: false,
+                  error: "effect_unknown",
+                  startedAt,
+                  finishedAt: now,
+                  completedMonotonicMs,
+                };
+              }
+            }
+            ingest();
+            return {
+              command,
+              ok: true,
+              startedAt,
+              finishedAt: now,
+              completedMonotonicMs,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            fastTurn += 1;
+            if (fastTurn === 1) yield "click 470 453\n";
+            else if (fastTurn === 2) yield 'type "黄文勋"\n';
+            else if (fastTurn === 3) yield `${pivotLine}\n`;
+            else if (fastTurn === 4) yield 'type "黄文勋"\n';
+            else yield 'done "typed"\n';
+          },
+          async completeSlow() {
+            return {
+              content:
+                typeCalls >= 2
+                  ? '{"task_completed":true,"should_continue":false,"next_action_plan":""}'
+                  : '{"task_completed":false,"should_continue":true,"next_action_plan":"switch input field"}',
+              elapsedMs: 1,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const turn = await loop.submitTask("search name");
+        expect(turn.status).toBe(expectedStatus);
+        if (expectedStatus === "completed") {
+          expect(typeCalls).toBe(2);
+          expect(executed).toContain(pivotLine);
+        } else {
+          expect(typeCalls).toBe(1);
+          expect(turn.reason).toBe("type_effect_unknown");
+        }
       } finally {
         await loop.close();
       }

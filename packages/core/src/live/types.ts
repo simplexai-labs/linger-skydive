@@ -10,6 +10,7 @@ import type {
   DisplayInfo,
   OtherDisplayWindowInfo,
   VisionShmDescriptor,
+  VisualPrimitiveOutcome,
 } from "../protocol/types.js";
 import type { SafetyVerdict } from "../safety/safety-gate.js";
 
@@ -140,8 +141,18 @@ export interface LiveActionResult {
   error?: string;
   startedAt: number;
   finishedAt: number;
+  /** Companion monotonic clock when command arrived (`receipt.received_monotonic_ms`). */
+  receivedMonotonicMs?: number;
+  /** Companion monotonic clock when OS input began (`receipt.started_monotonic_ms`). */
+  startedMonotonicMs?: number;
   /** Companion monotonic clock when OS input completed (`receipt.completed_monotonic_ms`). */
   completedMonotonicMs?: number;
+  /** Companion monotonic clock of the visual frame used for dispatch (`receipt.observed_monotonic_ms`). */
+  observedMonotonicMs?: number;
+  /** Local vision processing latency (ms) reported by companion (`receipt.local_vision_process_ms`). */
+  localVisionProcessMs?: number;
+  /** Native visual closed-loop outcome reported by companion (`visual_primitive_v1`). */
+  visualOutcome?: VisualPrimitiveOutcome;
   /** Companion frame seq settled by native `ActionSettler` (`receipt.post_state?.settled_frame_seq`). */
   settledFrameSeq?: number;
   /** Native menu-open notification for a successful pointer action. */
@@ -423,6 +434,7 @@ export type ObservationEvent =
 
 export interface FastStepTimingSample {
   readonly ttftMs?: number;
+  readonly firstCmdMs?: number;
   readonly firstStep?: boolean;
   readonly visionJoined?: boolean;
   readonly visionJoinMs?: number;
@@ -430,7 +442,16 @@ export interface FastStepTimingSample {
   readonly roiZoomMs?: number;
   readonly actionExecMs?: number;
   readonly settleWaitMs?: number;
+  readonly modelFrameAgeMs?: number;
+  readonly executionFrameAgeMs?: number;
+  readonly localVisionProcessMs?: number;
 }
+
+export type VisualPipelineRateKind =
+  | "nativeCapture"
+  | "localControl"
+  | "jpegPublish"
+  | "modelVisionOffer";
 
 export interface LiveMetricsSink {
   recordObservation?(event: ObservationEvent): void;
@@ -438,6 +459,10 @@ export interface LiveMetricsSink {
   recordUsage?(usage: Usage): void;
   recordTtft?(ms: number): void;
   recordFastStepTiming?(sample: FastStepTimingSample): void;
+  recordVisualPipelineFrame?(
+    kind: VisualPipelineRateKind,
+    reportedFps?: number,
+  ): void;
   recordCaptureResize?(ms: number): void;
   recordTaskTotal?(ms: number): void;
 }
