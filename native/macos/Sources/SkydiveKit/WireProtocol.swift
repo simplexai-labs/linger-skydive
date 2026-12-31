@@ -501,6 +501,145 @@ public struct CommandTargetPoint: Codable, Equatable, Sendable {
     public let space: String?
 }
 
+public struct VisualPrimitiveCapabilityProfile: Codable, Equatable, Sendable {
+    public let version: Int
+    public let operations: [String]
+    public let conditions: [String]
+    public let anchor: [String]
+    public let maxTargets: Int
+
+    enum CodingKeys: String, CodingKey {
+        case version, operations, conditions, anchor
+        case maxTargets = "max_targets"
+    }
+
+    public init(
+        version: Int = 1,
+        operations: [String] = ["hold_until", "trigger_once"],
+        conditions: [String] = ["enter", "cross_x", "cross_y"],
+        anchor: [String] = ["point", "bbox"],
+        maxTargets: Int = 2
+    ) {
+        self.version = version
+        self.operations = operations
+        self.conditions = conditions
+        self.anchor = anchor
+        self.maxTargets = maxTargets
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "version": .int(Int64(version)),
+            "operations": .array(operations.map { .string($0) }),
+            "conditions": .array(conditions.map { .string($0) }),
+            "anchor": .array(anchor.map { .string($0) }),
+            "max_targets": .int(Int64(maxTargets)),
+        ])
+    }
+}
+
+public struct VisualPrimitiveAnchor: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let bbox: [Double]?
+
+    public init(x: Double, y: Double, bbox: [Double]? = nil) {
+        self.x = x
+        self.y = y
+        self.bbox = bbox
+    }
+}
+
+public struct VisualPrimitiveSpec: Codable, Equatable, Sendable {
+    public let operation: String
+    public let condition: String
+    public let anchor: VisualPrimitiveAnchor
+    public let region: [Double]?
+    public let threshold: Double?
+    public let direction: String?
+    public let referenceFrameSeq: UInt64
+    public let timeoutMs: Double
+    public let key: String?
+    public let clickPoint: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case operation, condition, anchor, region, threshold, direction, key
+        case referenceFrameSeq = "reference_frame_seq"
+        case timeoutMs = "timeout_ms"
+        case clickPoint = "click_point"
+    }
+
+    public init(
+        operation: String,
+        condition: String,
+        anchor: VisualPrimitiveAnchor,
+        region: [Double]? = nil,
+        threshold: Double? = nil,
+        direction: String? = nil,
+        referenceFrameSeq: UInt64,
+        timeoutMs: Double,
+        key: String? = nil,
+        clickPoint: [Double]? = nil
+    ) {
+        self.operation = operation
+        self.condition = condition
+        self.anchor = anchor
+        self.region = region
+        self.threshold = threshold
+        self.direction = direction
+        self.referenceFrameSeq = referenceFrameSeq
+        self.timeoutMs = timeoutMs
+        self.key = key
+        self.clickPoint = clickPoint
+    }
+}
+
+public struct VisualPrimitiveOutcome: Codable, Equatable, Sendable {
+    public let status: String
+    public let trackerState: String?
+    public let framesProcessed: Int?
+    public let backtrackMs: Double?
+    public let leadCompensationMs: Double?
+    public let finalPoint: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case trackerState = "tracker_state"
+        case framesProcessed = "frames_processed"
+        case backtrackMs = "backtrack_ms"
+        case leadCompensationMs = "lead_compensation_ms"
+        case finalPoint = "final_point"
+    }
+
+    public init(
+        status: String,
+        trackerState: String? = nil,
+        framesProcessed: Int? = nil,
+        backtrackMs: Double? = nil,
+        leadCompensationMs: Double? = nil,
+        finalPoint: [Double]? = nil
+    ) {
+        self.status = status
+        self.trackerState = trackerState
+        self.framesProcessed = framesProcessed
+        self.backtrackMs = backtrackMs
+        self.leadCompensationMs = leadCompensationMs
+        self.finalPoint = finalPoint
+    }
+
+    public func toJSONObject() -> [String: JSONValue] {
+        var obj: [String: JSONValue] = ["status": .string(status)]
+        if let trackerState { obj["tracker_state"] = .string(trackerState) }
+        if let framesProcessed { obj["frames_processed"] = .int(Int64(framesProcessed)) }
+        if let backtrackMs { obj["backtrack_ms"] = .double(backtrackMs) }
+        if let leadCompensationMs { obj["lead_compensation_ms"] = .double(leadCompensationMs) }
+        if let finalPoint, finalPoint.count == 2 {
+            obj["final_point"] = .array([.double(finalPoint[0]), .double(finalPoint[1])])
+        }
+        return obj
+    }
+}
+
 public struct ComputerCommand: Codable, Equatable, Sendable {
     public let line: String
     public let verb: String
@@ -513,6 +652,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let waypoints: [CommandTargetPoint]?
     public let clickCount: Int?
     public let readLabelsAfter: Bool?
+    public let visualPrimitive: VisualPrimitiveSpec?
 
     enum CodingKeys: String, CodingKey {
         case line
@@ -525,6 +665,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case waypoints
         case clickCount = "click_count"
         case readLabelsAfter = "read_labels_after"
+        case visualPrimitive = "visual_primitive"
     }
 
     public init(
@@ -537,7 +678,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         endTarget: CommandTargetPoint? = nil,
         waypoints: [CommandTargetPoint]? = nil,
         clickCount: Int? = nil,
-        readLabelsAfter: Bool? = nil
+        readLabelsAfter: Bool? = nil,
+        visualPrimitive: VisualPrimitiveSpec? = nil
     ) {
         self.line = line
         self.verb = verb
@@ -549,6 +691,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.waypoints = waypoints
         self.clickCount = clickCount
         self.readLabelsAfter = readLabelsAfter
+        self.visualPrimitive = visualPrimitive
     }
 }
 

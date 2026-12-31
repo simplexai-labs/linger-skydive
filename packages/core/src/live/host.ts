@@ -6889,6 +6889,8 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         capabilities,
         auth.capabilities,
+        undefined,
+        auth.visual_primitives,
       );
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
@@ -6951,6 +6953,9 @@ export class LiveSkydiveHost extends EventEmitter {
           ]),
         ],
         negotiated_capabilities: this.#negotiatedCapabilities.negotiated,
+        ...(this.#negotiatedCapabilities.visualPrimitives
+          ? { visual_primitives: this.#negotiatedCapabilities.visualPrimitives }
+          : {}),
         protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
         frame_rate: this.#settings.displayFrameRate,
         shows_cursor: this.#settings.compositeVideoCursor,
@@ -7964,6 +7969,21 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
+    if (meta.native_capture_fps !== undefined) {
+      this.#metrics.recordVisualPipelineFrame(
+        "nativeCapture",
+        meta.native_capture_fps,
+      );
+    }
+    if (meta.local_control_fps !== undefined) {
+      this.#metrics.recordVisualPipelineFrame(
+        "localControl",
+        meta.local_control_fps,
+      );
+    }
+    if (!ingested.deduplicated) {
+      this.#metrics.recordVisualPipelineFrame("jpegPublish");
+    }
     if (
       !meta.secure_input &&
       !this.#privacyHoldActive &&
@@ -7988,7 +8008,10 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#loop.state === "speculative"
       ) {
         const reason = captureVisionReason(meta, ingested);
-        if (reason) this.#loop.offerVisionFrame(ingested.frame, reason);
+        if (reason) {
+          this.#loop.offerVisionFrame(ingested.frame, reason);
+          this.#metrics.recordVisualPipelineFrame("modelVisionOffer");
+        }
       } else if (
         this.#speechActiveStartedAtMs !== undefined &&
         this.#voice.isVadActive

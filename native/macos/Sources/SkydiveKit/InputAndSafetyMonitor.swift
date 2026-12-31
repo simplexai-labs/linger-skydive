@@ -1745,6 +1745,9 @@ public struct CommandExecutionOutcome: Sendable {
     public let code: CommandResultCode
     public let heldModifiers: [String]
     public let completedMonotonicMs: Double
+    public let observedMonotonicMs: Double?
+    public let localVisionProcessMs: Double?
+    public let visualOutcome: VisualPrimitiveOutcome?
     public let abortedAt: Int?
     public let postState: CommandPostState?
     public let lastPointerPoint: CGPoint?
@@ -1759,6 +1762,9 @@ public struct CommandExecutionOutcome: Sendable {
         code: CommandResultCode? = nil,
         heldModifiers: [String] = [],
         completedMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        observedMonotonicMs: Double? = nil,
+        localVisionProcessMs: Double? = nil,
+        visualOutcome: VisualPrimitiveOutcome? = nil,
         abortedAt: Int? = nil,
         postState: CommandPostState? = nil,
         lastPointerPoint: CGPoint? = nil
@@ -1772,6 +1778,9 @@ public struct CommandExecutionOutcome: Sendable {
         self.code = code ?? Self.inferCode(ok: ok, error: error, nackReason: nackReason)
         self.heldModifiers = heldModifiers
         self.completedMonotonicMs = completedMonotonicMs
+        self.observedMonotonicMs = observedMonotonicMs
+        self.localVisionProcessMs = localVisionProcessMs
+        self.visualOutcome = visualOutcome
         self.abortedAt = abortedAt
         self.postState = postState
         self.lastPointerPoint = lastPointerPoint

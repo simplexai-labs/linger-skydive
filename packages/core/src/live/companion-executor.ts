@@ -50,6 +50,7 @@ import {
   type SkydiveLogger,
   type SkydiveMode,
   type SkydiveTileBudgetTier,
+  type VisualPrimitiveOutcome,
 } from "../protocol/types.js";
 import {
   SafetyGate,
@@ -3665,6 +3666,13 @@ export class CompanionExecutor implements LiveExecutor {
         safetyVerdict,
         receipt.completed_monotonic_ms,
         receipt.post_state?.settled_frame_seq,
+        {
+          receivedMonotonicMs: receipt.received_monotonic_ms,
+          startedMonotonicMs: receipt.started_monotonic_ms,
+          observedMonotonicMs: receipt.observed_monotonic_ms,
+          localVisionProcessMs: receipt.local_vision_process_ms,
+          visualOutcome: receipt.visual_outcome,
+        },
       );
       if (
         receipt.ok &&
@@ -6690,6 +6698,13 @@ export class CompanionExecutor implements LiveExecutor {
     verdict?: SafetyVerdict,
     completedMonotonicMs?: number,
     settledFrameSeq?: number,
+    nativeTiming?: {
+      readonly receivedMonotonicMs?: number;
+      readonly startedMonotonicMs?: number;
+      readonly observedMonotonicMs?: number;
+      readonly localVisionProcessMs?: number;
+      readonly visualOutcome?: VisualPrimitiveOutcome;
+    },
   ): LiveActionResult {
     const finishedAt = Math.max(startedAt, this.#clock());
     this.#metrics?.recordCommandDispatched(ok);
@@ -6699,7 +6714,22 @@ export class CompanionExecutor implements LiveExecutor {
       ...(error !== undefined ? { error } : {}),
       startedAt,
       finishedAt,
+      ...(nativeTiming?.receivedMonotonicMs !== undefined
+        ? { receivedMonotonicMs: nativeTiming.receivedMonotonicMs }
+        : {}),
+      ...(nativeTiming?.startedMonotonicMs !== undefined
+        ? { startedMonotonicMs: nativeTiming.startedMonotonicMs }
+        : {}),
       ...(completedMonotonicMs !== undefined ? { completedMonotonicMs } : {}),
+      ...(nativeTiming?.observedMonotonicMs !== undefined
+        ? { observedMonotonicMs: nativeTiming.observedMonotonicMs }
+        : {}),
+      ...(nativeTiming?.localVisionProcessMs !== undefined
+        ? { localVisionProcessMs: nativeTiming.localVisionProcessMs }
+        : {}),
+      ...(nativeTiming?.visualOutcome !== undefined
+        ? { visualOutcome: nativeTiming.visualOutcome }
+        : {}),
       ...(settledFrameSeq !== undefined ? { settledFrameSeq } : {}),
       ...(landing !== undefined ? { landing } : {}),
       ...(verdict !== undefined ? { verdict } : {}),

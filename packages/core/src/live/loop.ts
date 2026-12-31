@@ -11,6 +11,7 @@
 import type { ObservationStore } from "./observation-store.js";
 import {
   capturedAfterAction,
+  computeActionTiming,
   hostMonotonicClock,
   type ActionBoundary,
 } from "./observation-time.js";
@@ -467,10 +468,14 @@ interface FastStepOutcome {
   readonly lastPointerLanding?: readonly [number, number];
   readonly lastDragStart?: readonly [number, number];
   readonly ttftMs?: number;
+  readonly firstCmdMs?: number;
   readonly modelDecodeMs?: number;
   readonly roiZoomUsed?: boolean;
   readonly roiZoomMs?: number;
   readonly actionExecMs?: number;
+  readonly modelFrameAgeMs?: number;
+  readonly executionFrameAgeMs?: number;
+  readonly localVisionProcessMs?: number;
 }
 
 interface RecentInstantEntry {
@@ -3664,6 +3669,9 @@ export class LiveLoop {
         stepTimingFlushed = true;
         this.#metrics?.recordFastStepTiming?.({
           ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+          ...(stepRes.firstCmdMs !== undefined
+            ? { firstCmdMs: stepRes.firstCmdMs }
+            : {}),
           firstStep: turnIndex === 1,
           ...(stepVisionPreencoded !== undefined
             ? { visionJoined: stepVisionPreencoded }
@@ -3679,6 +3687,15 @@ export class LiveLoop {
             : {}),
           ...(stepRes.actionExecMs !== undefined
             ? { actionExecMs: stepRes.actionExecMs }
+            : {}),
+          ...(stepRes.modelFrameAgeMs !== undefined
+            ? { modelFrameAgeMs: stepRes.modelFrameAgeMs }
+            : {}),
+          ...(stepRes.executionFrameAgeMs !== undefined
+            ? { executionFrameAgeMs: stepRes.executionFrameAgeMs }
+            : {}),
+          ...(stepRes.localVisionProcessMs !== undefined
+            ? { localVisionProcessMs: stepRes.localVisionProcessMs }
             : {}),
           ...(settleWaitMs !== undefined ? { settleWaitMs } : {}),
         });
@@ -6355,9 +6372,14 @@ export class LiveLoop {
       }
     };
 
+    let firstGuiCmdAtMs: number | undefined;
+    let observedBeforeFirstGui: LiveFrame | undefined;
     const enqueue = (cmds: readonly LiveCommand[]): void => {
       drainParserErrors();
       if (cmds.length === 0) return;
+      if (firstGuiCmdAtMs === undefined && cmds.some(isLiveGuiCommand)) {
+        firstGuiCmdAtMs = this.#clock();
+      }
       this.#diagnostic?.("fast.parsed", {
         step,
         commands: cmds.map((c) => c.raw),
@@ -6889,6 +6911,10 @@ export class LiveLoop {
         const isGuiCmd = isLiveGuiCommand(effectiveCmd);
         if (isGuiCmd) {
           executingGuiAction = true;
+          if (observedBeforeFirstGui === undefined) {
+            observedBeforeFirstGui =
+              this.#observations?.latest() ?? this.#frames.latest();
+          }
           if (
             streamFinished &&
             queue.length === 0 &&
@@ -7428,6 +7454,15 @@ export class LiveLoop {
             0,
           )
         : undefined;
+    const firstCmdMs =
+      !input.localCommand && firstGuiCmdAtMs !== undefined
+        ? Math.max(0, Math.round(firstGuiCmdAtMs - stepCallStartedAt))
+        : undefined;
+    const actionTiming = computeActionTiming({
+      modelFrame: input.executionFrame,
+      observedFrame: observedBeforeFirstGui,
+      result: executedGui[0],
+    });
 
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
@@ -7437,7 +7472,9 @@ export class LiveLoop {
       output: rawChunks.join(""),
       local: !!input.localCommand,
       ttftMs,
+      firstCmdMs,
       modelDecodeMs,
+      ...actionTiming,
       finishReason: normalizedCallMetrics?.finishReason,
       inputTokens: usage?.promptTokens,
       outputTokens: usage?.completionTokens,
@@ -7520,11 +7557,21 @@ export class LiveLoop {
         ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
         ...(lastDragStart !== undefined ? { lastDragStart } : {}),
         ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(firstCmdMs !== undefined ? { firstCmdMs } : {}),
         ...(streamFinished && !abortedMidStream && modelDecodeMs !== undefined
           ? { modelDecodeMs }
           : {}),
         ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
         ...(actionExecMs !== undefined ? { actionExecMs } : {}),
+        ...(actionTiming.modelFrameAgeMs !== undefined
+          ? { modelFrameAgeMs: actionTiming.modelFrameAgeMs }
+          : {}),
+        ...(actionTiming.executionFrameAgeMs !== undefined
+          ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
+          : {}),
+        ...(actionTiming.localVisionProcessMs !== undefined
+          ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
+          : {}),
       };
     }
 
@@ -7612,9 +7659,19 @@ export class LiveLoop {
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
       ...(lastDragStart !== undefined ? { lastDragStart } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(firstCmdMs !== undefined ? { firstCmdMs } : {}),
       ...(modelDecodeMs !== undefined ? { modelDecodeMs } : {}),
       ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
       ...(actionExecMs !== undefined ? { actionExecMs } : {}),
+      ...(actionTiming.modelFrameAgeMs !== undefined
+        ? { modelFrameAgeMs: actionTiming.modelFrameAgeMs }
+        : {}),
+      ...(actionTiming.executionFrameAgeMs !== undefined
+        ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
+        : {}),
+      ...(actionTiming.localVisionProcessMs !== undefined
+        ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
+        : {}),
     };
   }
 

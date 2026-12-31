@@ -1366,6 +1366,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var idleMotionMask = IdlePersistentMotionMask()
     private var lastEvaluatedStandardGrid: [UInt8]?
     private var targetFPS: Int32 = 4
+    private var localControlBoostActive: Bool = false
+    private var lastJpegPublishMonoMs: Double = 0
+    private static let localControlBoostFPS: Double = 20.0
+    public let localVisualBuffer = LocalVisualRingBuffer()
     private let useDisplayFrameRate: Bool
     private var systemAudioPolicy: SystemAudioCaptureConfiguration
     private var cursorPreference = true
@@ -1851,6 +1855,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     func retainPlanningFrame(_ seq: UInt64?, prepareLabelsIn area: CGRect? = nil) {
+        localVisualBuffer.pinReference(publishedSeq: seq)
         var refreshOwner: pid_t?
         let ticket = stateLock.withLock { () -> UUID? in
             clicks.retain(seq, surface: area)
@@ -2310,6 +2315,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         bumpStreamEpochLocked()
         pendingWakeProbe = nil
         clicks.clear()
+        localVisualBuffer.clear()
+        lastJpegPublishMonoMs = 0
         latestCGImage = nil
         latestStandard = nil
         postActionFrames.clearVerification()
@@ -2469,6 +2476,22 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if changed, let currentStream, currentDisplay != 0 {
             Task { [weak self] in
                 await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: clamped)
+            }
+        }
+    }
+
+    /// Toggles adaptive high-rate (20 FPS) local control sampling while keeping
+    /// JPEG publication throttled to `targetFPS`.
+    public func setLocalControlBoost(_ active: Bool) {
+        let (changed, currentStream, currentDisplay, fps) = stateLock.withLock {
+            () -> (Bool, SCStream?, CGDirectDisplayID, Int32) in
+            let didChange = localControlBoostActive != active
+            localControlBoostActive = active
+            return (didChange, stream, activeDisplayID, targetFPS)
+        }
+        if changed, let currentStream, currentDisplay != 0 {
+            Task { [weak self] in
+                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
             }
         }
     }
@@ -4079,7 +4102,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursorOverride ?? stateLock.withLock { showsCursor }
         cfg.queueDepth = Self.streamQueueDepth
-        cfg.minimumFrameInterval = Self.minimumFrameInterval(fps: fps, useDisplayFrameRate: useDisplayFrameRate)
+        let baseInterval = Self.minimumFrameInterval(fps: fps, useDisplayFrameRate: useDisplayFrameRate)
+        let boostActive = stateLock.withLock { localControlBoostActive }
+        if boostActive && !useDisplayFrameRate {
+            let boostInterval = CMTime(seconds: 1.0 / Self.localControlBoostFPS, preferredTimescale: 1_000_000)
+            cfg.minimumFrameInterval = CMTimeCompare(boostInterval, baseInterval) < 0 ? boostInterval : baseInterval
+        } else {
+            cfg.minimumFrameInterval = baseInterval
+        }
         let audioPolicy = includeSystemAudio ? stateLock.withLock { systemAudioPolicy } : .disabled
         Self.applySystemAudioCapturePolicy(to: cfg, policy: audioPolicy)
 
@@ -4478,6 +4508,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
         guard acceptsCapture(captureMonoMs) else { return }
         if request != nil && !checkBackgroundWindow() { return }
+        localVisualBuffer.recordNativeSample(monotonicMs: captureMonoMs)
 
         let (currentDisplayID, displays, cropRect, epoch, capturedExclusions) = stateLock.withLock {
             (activeDisplayID, cachedDisplays, activeCaptureRect, streamEpoch, snapshotSource?.exclusions)
@@ -4508,6 +4539,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         let excludedOverlayRects = excludedOverlayRectsProvider?() ?? []
         var normalizedExcluded: [CGRect] = []
+        let (boostActive, jpegMinIntervalMs, lastJpegMs) = stateLock.withLock {
+            (localControlBoostActive, 1000.0 / Double(max(1, targetFPS)), lastJpegPublishMonoMs)
+        }
         if tier == .standard {
             normalizedExcluded = {
                 guard displayRect.width > 0, displayRect.height > 0, !excludedOverlayRects.isEmpty else {
@@ -4524,19 +4558,22 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     )
                 }
             }()
+            let jpegCadenceThrottled = boostActive &&
+                decision == .changedOnly &&
+                compareLabels == nil &&
+                lastJpegMs > 0 &&
+                (captureMonoMs - lastJpegMs) < (jpegMinIntervalMs * 0.85)
             let previousGridBeforeEval = stateLock.withLock { lastEvaluatedStandardGrid }
-            let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded,
-                                             allowKeepalive: false)
+            let diff = jpegCadenceThrottled
+                ? FrameDiffResult(changed: false, meanDelta: 0, diffBox: nil)
+                : diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded,
+                                        allowKeepalive: false)
             if diff.changed || decision == .send {
                 stateLock.withLock { lastEvaluatedStandardGrid = lumaGrid }
             }
-            if !diff.changed && decision != .send && compareLabels == nil {
-                // A repeated sequence has no distinct JPEG to settle against.
-                return
-            }
             let currentFrameGen = stateLock.withLock { frameFence.currentSnapshot().frameGen }
             let axConfirmed = isIdleAXConfirmedUnchanged?(frontInfo.pid) ?? false
-            let suppressedByIdleMask = stateLock.withLock {
+            let suppressedByIdleMask = jpegCadenceThrottled ? false : stateLock.withLock {
                 idleMotionMask.shouldSuppressIdleFrame(
                     enabled: enableIdlePersistentMotionFilter && compareLabels == nil,
                     previousGrid: previousGridBeforeEval,
@@ -4551,7 +4588,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     ignoreNormalizedRects: normalizedExcluded
                 )
             }
-            if suppressedByIdleMask {
+            let skipJpegPublish = jpegCadenceThrottled ||
+                (!diff.changed && decision != .send && compareLabels == nil) ||
+                suppressedByIdleMask
+            if skipJpegPublish {
+                // Decoupled local visual control branch: runs strictly AFTER privacy redaction
+                // and BEFORE JPEG encoding so 15-20 FPS tracking never increases JPEG traffic.
+                if boostActive {
+                    ingestLocalControlOnlyFrame(
+                        pixelBuffer: pixelBuffer,
+                        stream: stream,
+                        epoch: epoch,
+                        displayID: currentDisplayID,
+                        displayRect: displayRect,
+                        scale: scale,
+                        captureMonoMs: captureMonoMs,
+                        frontInfo: frontInfo
+                    )
+                }
                 return
             }
             diffBox = diff.diffBox
@@ -4679,6 +4733,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             frameSeq = nextMediaSeqLocked()
             var verification: ActionFrameBaseline?
             if tier == .standard {
+                lastJpegPublishMonoMs = captureMonoMs
                 latestStandard = ActionFrameBaseline(cmdID: "", seq: UInt64(frameSeq), snapshot: fenceSnap,
                                                      pid: latestTarget?.pid, grid: lumaGrid, epoch: streamEpoch)
                 verification = postActionFrames.takeVerification(seq: UInt64(frameSeq))
@@ -4689,6 +4744,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return (fenceSnap, frameSeq, clicks.replaced, peek, verification, latestStandard)
         }
         guard let (fenceSnap, seq, replaced, peek, verification, observed) = publication else { return }
+
+        if tier == .standard, let localGray = LocalVisualRingBuffer.downsampleGrayscale(from: encoded.image) {
+            localVisualBuffer.append(
+                gray: localGray,
+                displayID: currentDisplayID,
+                displayRect: displayRect,
+                scale: scale,
+                frameGen: fenceSnap.frameGen,
+                captureMonotonicMs: captureMonoMs,
+                publishedSeq: UInt64(seq)
+            )
+        }
+        let localRates = localVisualBuffer.rates()
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -4728,6 +4796,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
+        if let nativeFps = localRates.nativeCaptureFps {
+            meta["native_capture_fps"] = .double(nativeFps)
+        }
+        if let localFps = localRates.localControlFps {
+            meta["local_control_fps"] = .double(localFps)
+        }
         if displays.count > 1 {
             let otherWindows = visibleOtherDisplayWindows(excluding: currentDisplayID, displays: displays)
             if !otherWindows.isEmpty {
@@ -4796,6 +4870,44 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             onFrameReady?(jpegData, meta, seq)
             onLumaGridSampled?(lumaGrid, UInt64(seq), captureMonoMs)
         }
+    }
+
+    private func ingestLocalControlOnlyFrame(
+        pixelBuffer: CVPixelBuffer,
+        stream: SCStream,
+        epoch: UInt64,
+        displayID: CGDirectDisplayID,
+        displayRect: CGRect,
+        scale: Double,
+        captureMonoMs: Double,
+        frontInfo: (bundleID: String?, appName: String?, pid: pid_t?, cursor: CGPoint)
+    ) {
+        guard let masks = redaction(for: frontInfo.pid) else { return }
+        guard let original = frameImage(pixelBuffer),
+              let redacted = CaptureRedaction.masking(original, in: displayRect, fields: masks.fields) else {
+            return
+        }
+        guard masks.valid() else { return }
+        guard privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) == .allowed else {
+            _ = captureAllowed(frontBundle: frontInfo.bundleID)
+            return
+        }
+        guard let gray = LocalVisualRingBuffer.downsampleGrayscale(from: redacted) else { return }
+        let frameGen: UInt64? = stateLock.withLock {
+            guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
+                  composerGate.accepts(captureMonoMs), streamEpoch == epoch else { return nil }
+            return frameFence.currentSnapshot().frameGen
+        }
+        guard let frameGen else { return }
+        localVisualBuffer.append(
+            gray: gray,
+            displayID: displayID,
+            displayRect: displayRect,
+            scale: scale,
+            frameGen: frameGen,
+            captureMonotonicMs: captureMonoMs,
+            publishedSeq: nil
+        )
     }
 
     private func backgroundWindows(for target: BackgroundCaptureTarget) -> [CGRect] {
