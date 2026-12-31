@@ -3399,9 +3399,18 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return AXValueGetValue(axVal, .cfRange, &range) ? range : nil
     }
 
-    // Keep out-of-line and forward `canAct`/`stillFocused` separately so Swift 6.4+
-    // Release `ClosureSpecialization` never specializes nested closures capturing `@noescape canAct`.
-    @inline(never)
+    private struct TextInsertOps {
+        let canAct: () -> Bool
+        let stillFocused: (() -> Bool)?
+        let isSettable: (String) -> Bool
+        let value: () -> String?
+        let selection: () -> CFRange?
+        let write: (String, String) -> AXError
+    }
+
+    // Wrap callbacks in `TextInsertOps` and keep `insertTextImpl` out-of-line so
+    // Apple Swift 6.4+ Release `ClosureSpecialization` never specializes literal
+    // closures into `insertText` and crashes cloning `BorrowedFromInst`.
     private func insertTextIntoAXElement(
         _ element: AXUIElement,
         role: String,
@@ -3410,15 +3419,21 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         canAct: () -> Bool,
         stillFocused: (() -> Bool)? = nil
     ) -> Result<Void, AXExecutionError> {
-        Self.insertText(
-            text, singleLine: role == "AXTextField" || role == "AXSearchField",
-            webEditor: Self.textRoles.contains(role) && isInWebArea(element),
-            emptyEditorOnly: emptyEditorOnly, canAct: canAct, stillFocused: stillFocused,
-            isSettable: { isAttributeSettable(element, $0 as CFString) },
-            value: { copyStringAttribute(element, kAXValueAttribute as CFString) },
-            selection: { copySelectedTextRange(element) },
-            write: { AXUIElementSetAttributeValue(element, $0 as CFString, $1 as CFString) }
-        )
+        withoutActuallyEscaping(canAct) { canActEsc in
+            Self.insertTextImpl(
+                text, singleLine: role == "AXTextField" || role == "AXSearchField",
+                webEditor: Self.textRoles.contains(role) && isInWebArea(element),
+                emptyEditorOnly: emptyEditorOnly,
+                ops: TextInsertOps(
+                    canAct: canActEsc,
+                    stillFocused: stillFocused,
+                    isSettable: { [self] in isAttributeSettable(element, $0 as CFString) },
+                    value: { [self] in copyStringAttribute(element, kAXValueAttribute as CFString) },
+                    selection: { [self] in copySelectedTextRange(element) },
+                    write: { AXUIElementSetAttributeValue(element, $0 as CFString, $1 as CFString) }
+                )
+            )
+        }
     }
 
     static func insertText(
@@ -3426,6 +3441,38 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         canAct: () -> Bool, stillFocused: (() -> Bool)? = nil, isSettable: (String) -> Bool,
         value: () -> String?, selection: () -> CFRange?, write: (String, String) -> AXError
     ) -> Result<Void, AXExecutionError> {
+        withoutActuallyEscaping(canAct) { canActEsc in
+            withoutActuallyEscaping(isSettable) { isSettableEsc in
+                withoutActuallyEscaping(value) { valueEsc in
+                    withoutActuallyEscaping(selection) { selectionEsc in
+                        withoutActuallyEscaping(write) { writeEsc in
+                            insertTextImpl(
+                                text, singleLine: singleLine, webEditor: webEditor,
+                                emptyEditorOnly: emptyEditorOnly,
+                                ops: TextInsertOps(
+                                    canAct: canActEsc, stillFocused: stillFocused,
+                                    isSettable: isSettableEsc, value: valueEsc,
+                                    selection: selectionEsc, write: writeEsc
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(never)
+    private static func insertTextImpl(
+        _ text: String, singleLine: Bool, webEditor: Bool, emptyEditorOnly: Bool,
+        ops: TextInsertOps
+    ) -> Result<Void, AXExecutionError> {
+        let canAct = ops.canAct
+        let stillFocused = ops.stillFocused
+        let isSettable = ops.isSettable
+        let value = ops.value
+        let selection = ops.selection
+        let write = ops.write
         guard canAct(), stillFocused?() ?? true else { return .failure(.cancelled) }
         if emptyEditorOnly {
             // A stale or inaccessible field must not become AXValue replacement.
