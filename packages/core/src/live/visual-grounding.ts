@@ -1,0 +1,615 @@
+/**
+ * P1 static precision grounding: pre-execution F0->F_now patch freshness / small-shift
+ * tracking, safe interior click refinement, and gap ambiguity veto.
+ *
+ * Pure pixel-level geometry without any app-specific or label-specific hardcoding.
+ * Callers must preserve on-demand AX priority: invoke only when no reliable AX hit exists.
+ */
+import { decodeJpegToRgba, type DecodedRgbaImage } from "./frames.js";
+
+export type StaticFreshnessStatus =
+  | "matched"
+  | "shifted"
+  | "changed"
+  | "ambiguous"
+  | "unavailable";
+
+export interface StaticTargetFreshnessResult {
+  readonly status: StaticFreshnessStatus;
+  readonly dx: number;
+  readonly dy: number;
+  readonly adjustedPoint: readonly [number, number];
+  readonly ncc?: number;
+  readonly secondPeakNcc?: number;
+  readonly reason?: string;
+}
+
+export interface StaticTargetFreshnessOptions {
+  /** Patch half-size in pixels (default 12 => 25x25 patch). */
+  readonly patchRadius?: number;
+  /** Maximum local shift search radius in pixels (default 16). */
+  readonly maxShiftPx?: number;
+  /** Minimum NCC to consider a patch matched (default 0.80). */
+  readonly minMatchNcc?: number;
+  /** Minimum margin between best peak and competing distant peak (default 0.06). */
+  readonly minPeakMargin?: number;
+}
+
+export type StaticClickRefinementVerdict = "ok" | "refined" | "gap_ambiguous";
+
+export interface StaticClickRefinementResult {
+  readonly verdict: StaticClickRefinementVerdict;
+  readonly point: readonly [number, number];
+  readonly shiftPx: number;
+  readonly reason?: string;
+}
+
+export interface StaticClickRefinementOptions {
+  /** Local inspection half-window around candidate point (default 24 => 49x49). */
+  readonly windowRadius?: number;
+  /** Maximum safe interior nudge distance in pixels (default 8). */
+  readonly maxNudgePx?: number;
+  /** Minimum edge gradient strength (0..255) to recognize a sharp control border/gap (default 28). */
+  readonly edgeThreshold?: number;
+}
+
+function lumaAt(img: DecodedRgbaImage, x: number, y: number): number {
+  const cx = Math.max(0, Math.min(img.width - 1, x));
+  const cy = Math.max(0, Math.min(img.height - 1, y));
+  const idx = (cy * img.width + cx) * 4;
+  const r = img.data[idx]!;
+  const g = img.data[idx + 1]!;
+  const b = img.data[idx + 2]!;
+  return (77 * r + 150 * g + 29 * b) >> 8;
+}
+
+function extractPatchLuma(
+  img: DecodedRgbaImage,
+  cx: number,
+  cy: number,
+  radius: number,
+): Float32Array {
+  const size = radius * 2 + 1;
+  const out = new Float32Array(size * size);
+  let k = 0;
+  for (let dy = -radius; dy <= radius; dy++) {
+    const py = Math.max(0, Math.min(img.height - 1, cy + dy));
+    for (let dx = -radius; dx <= radius; dx++) {
+      const px = Math.max(0, Math.min(img.width - 1, cx + dx));
+      const idx = (py * img.width + px) * 4;
+      out[k++] =
+        (77 * img.data[idx]! +
+          150 * img.data[idx + 1]! +
+          29 * img.data[idx + 2]!) /
+        256;
+    }
+  }
+  return out;
+}
+
+function extractLumaWindow(
+  img: DecodedRgbaImage,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+): Float32Array {
+  const out = new Float32Array(w * h);
+  let k = 0;
+  for (let y = y0; y < y0 + h; y++) {
+    const py = Math.max(0, Math.min(img.height - 1, y));
+    const rowOff = py * img.width;
+    for (let x = x0; x < x0 + w; x++) {
+      const px = Math.max(0, Math.min(img.width - 1, x));
+      const idx = (rowOff + px) * 4;
+      out[k++] =
+        (77 * img.data[idx]! +
+          150 * img.data[idx + 1]! +
+          29 * img.data[idx + 2]!) /
+        256;
+    }
+  }
+  return out;
+}
+
+function computeNccFromWindow(
+  refZeroMean: Float32Array,
+  refNorm: number,
+  win: Float32Array,
+  winW: number,
+  topLeftX: number,
+  topLeftY: number,
+  patchSize: number,
+): number {
+  const count = patchSize * patchSize;
+  let sum = 0;
+  let sumSq = 0;
+  let dot = 0;
+  let k = 0;
+  for (let py = 0; py < patchSize; py++) {
+    let wIdx = (topLeftY + py) * winW + topLeftX;
+    for (let px = 0; px < patchSize; px++) {
+      const v = win[wIdx++]!;
+      sum += v;
+      sumSq += v * v;
+      dot += refZeroMean[k++]! * v;
+    }
+  }
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq - count * mean * mean);
+  const candNorm = Math.sqrt(variance);
+  if (candNorm < 1e-3 || refNorm < 1e-3) return 0;
+  return dot / (refNorm * candNorm);
+}
+
+/**
+ * Verifies that the visual patch around `point` on reference frame `F0` still matches
+ * live frame `F_now`, following bounded small shifts and rejecting altered or ambiguous regions.
+ */
+export function verifyStaticTargetFreshness(
+  f0Jpeg: Uint8Array,
+  fNowJpeg: Uint8Array,
+  point: readonly [number, number],
+  options: StaticTargetFreshnessOptions = {},
+): StaticTargetFreshnessResult {
+  const f0 = decodeJpegToRgba(f0Jpeg);
+  const fNow = decodeJpegToRgba(fNowJpeg);
+  if (!f0 || !fNow || f0.width !== fNow.width || f0.height !== fNow.height) {
+    return {
+      status: "unavailable",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [point[0], point[1]],
+      reason: "frame_unavailable_or_resized",
+    };
+  }
+  const cx = Math.round(point[0]);
+  const cy = Math.round(point[1]);
+  if (cx < 0 || cx >= f0.width || cy < 0 || cy >= f0.height) {
+    return {
+      status: "unavailable",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [point[0], point[1]],
+      reason: "point_out_of_bounds",
+    };
+  }
+
+  const radius = Math.max(4, Math.min(24, options.patchRadius ?? 12));
+  const maxShift = Math.max(2, Math.min(32, options.maxShiftPx ?? 16));
+  const minMatchNcc = options.minMatchNcc ?? 0.8;
+  const minPeakMargin = options.minPeakMargin ?? 0.06;
+
+  const refPatch = extractPatchLuma(f0, cx, cy, radius);
+  const count = refPatch.length;
+  let refMean = 0;
+  for (let i = 0; i < count; i++) refMean += refPatch[i]!;
+  refMean /= count;
+
+  const refZeroMean = new Float32Array(count);
+  let refSq = 0;
+  for (let i = 0; i < count; i++) {
+    const d = refPatch[i]! - refMean;
+    refZeroMean[i] = d;
+    refSq += d * d;
+  }
+  const refStd = Math.sqrt(refSq / count);
+
+  // Uniform interior patch (e.g. solid flat button fill): compare direct mean abs delta.
+  if (refStd < 4.0) {
+    const nowPatch = extractPatchLuma(fNow, cx, cy, radius);
+    let absSum = 0;
+    for (let i = 0; i < count; i++) {
+      absSum += Math.abs(refPatch[i]! - nowPatch[i]!);
+    }
+    const mad = absSum / count;
+    if (mad <= 10.0) {
+      return {
+        status: "matched",
+        dx: 0,
+        dy: 0,
+        adjustedPoint: [point[0], point[1]],
+        ncc: 1,
+      };
+    }
+    return {
+      status: "changed",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [point[0], point[1]],
+      ncc: 0,
+      reason: "uniform_patch_changed",
+    };
+  }
+
+  const refNorm = Math.sqrt(refSq);
+  const patchSize = radius * 2 + 1;
+  const winRadius = maxShift + radius;
+  const winSize = winRadius * 2 + 1;
+  const searchWin = extractLumaWindow(
+    fNow,
+    cx - winRadius,
+    cy - winRadius,
+    winSize,
+    winSize,
+  );
+  const zeroNcc = computeNccFromWindow(
+    refZeroMean,
+    refNorm,
+    searchWin,
+    winSize,
+    maxShift,
+    maxShift,
+    patchSize,
+  );
+
+  // Fast path: unchanged at exact coordinates.
+  if (zeroNcc >= 0.94) {
+    return {
+      status: "matched",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(zeroNcc.toFixed(4)),
+    };
+  }
+
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestNcc = zeroNcc;
+  const gridDim = maxShift * 2 + 1;
+  const scores = new Float32Array(gridDim * gridDim).fill(-2);
+
+  for (let dy = -maxShift; dy <= maxShift; dy++) {
+    const ny = cy + dy;
+    if (ny < radius || ny >= fNow.height - radius) continue;
+    const rowOff = (dy + maxShift) * gridDim;
+    for (let dx = -maxShift; dx <= maxShift; dx++) {
+      const nx = cx + dx;
+      if (nx < radius || nx >= fNow.width - radius) continue;
+      const ncc = computeNccFromWindow(
+        refZeroMean,
+        refNorm,
+        searchWin,
+        winSize,
+        dx + maxShift,
+        dy + maxShift,
+        patchSize,
+      );
+      scores[rowOff + (dx + maxShift)] = ncc;
+      if (ncc > bestNcc) {
+        bestNcc = ncc;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  // Competing distant peak check: avoid snapping to an identical neighboring button.
+  let secondPeakNcc = -1;
+  for (let dy = -maxShift; dy <= maxShift; dy++) {
+    const rowOff = (dy + maxShift) * gridDim;
+    for (let dx = -maxShift; dx <= maxShift; dx++) {
+      const ncc = scores[rowOff + (dx + maxShift)]!;
+      if (ncc > secondPeakNcc && Math.hypot(dx - bestDx, dy - bestDy) >= 5) {
+        secondPeakNcc = ncc;
+      }
+    }
+  }
+
+  if (bestNcc < minMatchNcc) {
+    return {
+      status: "changed",
+      dx: bestDx,
+      dy: bestDy,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(bestNcc.toFixed(4)),
+      reason: "patch_ncc_below_threshold",
+    };
+  }
+
+  const shiftDist = Math.hypot(bestDx, bestDy);
+  if (shiftDist <= 2) {
+    return {
+      status: "matched",
+      dx: 0,
+      dy: 0,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(bestNcc.toFixed(4)),
+      ...(secondPeakNcc > -1 ? { secondPeakNcc: Number(secondPeakNcc.toFixed(4)) } : {}),
+    };
+  }
+
+  if (secondPeakNcc >= bestNcc - minPeakMargin && zeroNcc < minMatchNcc) {
+    return {
+      status: "ambiguous",
+      dx: bestDx,
+      dy: bestDy,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(bestNcc.toFixed(4)),
+      secondPeakNcc: Number(secondPeakNcc.toFixed(4)),
+      reason: "competing_match_peaks",
+    };
+  }
+
+  return {
+    status: "shifted",
+    dx: bestDx,
+    dy: bestDy,
+    adjustedPoint: [
+      Math.max(0, Math.min(fNow.width - 1, point[0] + bestDx)),
+      Math.max(0, Math.min(fNow.height - 1, point[1] + bestDy)),
+    ],
+    ncc: Number(bestNcc.toFixed(4)),
+    ...(secondPeakNcc > -1 ? { secondPeakNcc: Number(secondPeakNcc.toFixed(4)) } : {}),
+  };
+}
+
+interface AxisProfileAnalysis {
+  /** Distance from center (0) to nearest sharp boundary on negative side, or undefined. */
+  readonly negEdgeDist?: number;
+  /** Distance from center (0) to nearest sharp boundary on positive side, or undefined. */
+  readonly posEdgeDist?: number;
+  /** True when center lies inside a sharp gap/seam separating two interior regions. */
+  readonly onSymmetricGap: boolean;
+  /** True when negative side [+1..+12] away from center is flat. */
+  readonly negSideFlat: boolean;
+  /** True when positive side [+1..+12] away from center is flat. */
+  readonly posSideFlat: boolean;
+}
+
+function analyzeAxisProfile(
+  profile: readonly number[],
+  radius: number,
+  edgeThreshold: number,
+): AxisProfileAnalysis {
+  // Signed central difference along axis: (p[i+1] - p[i-1]) / 2.
+  const signedGrad = new Float32Array(profile.length);
+  const absGrad = new Float32Array(profile.length);
+  for (let i = 1; i < profile.length - 1; i++) {
+    const g = (profile[i + 1]! - profile[i - 1]!) * 0.5;
+    signedGrad[i] = g;
+    absGrad[i] = Math.abs(g);
+  }
+
+  const isFlatBand = (startOffset: number, endOffset: number): boolean => {
+    const a = radius + startOffset;
+    const b = radius + endOffset;
+    if (a < 1 || b >= profile.length - 1 || b - a < 3) return false;
+    let maxG = 0;
+    for (let i = a; i <= b; i++) {
+      if (absGrad[i]! > maxG) maxG = absGrad[i]!;
+    }
+    return maxG < edgeThreshold * 0.45;
+  };
+
+  let onSymmetricGap = false;
+
+  // Pattern 1: Narrow trough/ridge gap around center (two opposite-signed sharp edges
+  // closely flanking center, e.g. button_A -> dark gap -> button_B).
+  let innerNegEdge: number | undefined;
+  let innerPosEdge: number | undefined;
+  for (let d = 1; d <= Math.min(6, radius - 4); d++) {
+    if (innerNegEdge === undefined && (absGrad[radius - d] ?? 0) >= edgeThreshold) {
+      innerNegEdge = d;
+    }
+    if (innerPosEdge === undefined && (absGrad[radius + d] ?? 0) >= edgeThreshold) {
+      innerPosEdge = d;
+    }
+  }
+  if (
+    innerNegEdge !== undefined &&
+    innerPosEdge !== undefined &&
+    Math.abs(innerNegEdge - innerPosEdge) <= 2 &&
+    innerNegEdge + innerPosEdge <= 10
+  ) {
+    const negSign = Math.sign(signedGrad[radius - innerNegEdge] ?? 0);
+    const posSign = Math.sign(signedGrad[radius + innerPosEdge] ?? 0);
+    if (negSign !== 0 && posSign !== 0 && negSign === -posSign) {
+      const outerLeftFlat = isFlatBand(-(innerNegEdge + 8), -(innerNegEdge + 2));
+      const outerRightFlat = isFlatBand(innerPosEdge + 2, innerPosEdge + 8);
+      if (outerLeftFlat && outerRightFlat) {
+        onSymmetricGap = true;
+      }
+    }
+  }
+
+  // Pattern 2: Candidate lies literally ON the seam pixel itself (offset 0 is peak gradient
+  // separating two distinct flat interiors). A point 2px inside a button has absGrad[radius] ~= 0
+  // and peak gradient at offset +/-2, so it is NOT flagged here.
+  if (!onSymmetricGap && (absGrad[radius] ?? 0) >= edgeThreshold) {
+    const cGrad = absGrad[radius]!;
+    const isPeakAtCenter =
+      cGrad >= (absGrad[radius - 1] ?? 0) &&
+      cGrad >= (absGrad[radius + 1] ?? 0) &&
+      cGrad >= (absGrad[radius - 2] ?? 0) &&
+      cGrad >= (absGrad[radius + 2] ?? 0);
+    if (isPeakAtCenter && isFlatBand(-10, -3) && isFlatBand(3, 10)) {
+      onSymmetricGap = true;
+    }
+  }
+
+  let negEdgeDist: number | undefined;
+  let posEdgeDist: number | undefined;
+  for (let d = 1; d <= radius - 2; d++) {
+    if (negEdgeDist === undefined && (absGrad[radius - d] ?? 0) >= edgeThreshold) {
+      negEdgeDist = d;
+    }
+    if (posEdgeDist === undefined && (absGrad[radius + d] ?? 0) >= edgeThreshold) {
+      posEdgeDist = d;
+    }
+  }
+
+  const negSideFlat = isFlatBand(-12, -2);
+  const posSideFlat = isFlatBand(2, 12);
+
+  return {
+    negEdgeDist,
+    posEdgeDist,
+    onSymmetricGap,
+    negSideFlat,
+    posSideFlat,
+  };
+}
+
+function sampleAxisStrip(
+  img: DecodedRgbaImage,
+  cx: number,
+  cy: number,
+  axis: "x" | "y",
+  radius: number,
+  orthoOffset: number,
+  halfThickness: number,
+): number[] {
+  const len = radius * 2 + 1;
+  const out = new Array<number>(len).fill(0);
+  const thickness = halfThickness * 2 + 1;
+  for (let i = -radius; i <= radius; i++) {
+    let sum = 0;
+    for (let s = -halfThickness; s <= halfThickness; s++) {
+      if (axis === "x") {
+        sum += lumaAt(img, cx + i, cy + orthoOffset + s);
+      } else {
+        sum += lumaAt(img, cx + orthoOffset + s, cy + i);
+      }
+    }
+    out[i + radius] = sum / thickness;
+  }
+  return out;
+}
+
+/**
+ * Inspects local high-res image structure around `point` to veto ambiguous clicks
+ * on inter-control gaps and nudge near-border clicks into a safe control interior.
+ */
+export function refineStaticClickPoint(
+  jpeg: Uint8Array,
+  point: readonly [number, number],
+  options: StaticClickRefinementOptions = {},
+): StaticClickRefinementResult {
+  const img = decodeJpegToRgba(jpeg);
+  if (!img) {
+    return { verdict: "ok", point: [point[0], point[1]], shiftPx: 0 };
+  }
+  const cx = Math.round(point[0]);
+  const cy = Math.round(point[1]);
+  const requestedRadius = Math.max(24, Math.min(64, options.windowRadius ?? 48));
+  const maxNudge = Math.max(2, Math.min(12, options.maxNudgePx ?? 8));
+  const edgeThreshold = options.edgeThreshold ?? 28;
+
+  const availX = Math.min(cx, img.width - 1 - cx);
+  const availY = Math.min(cy, img.height - 1 - cy);
+  const radiusX = Math.min(requestedRadius, availX);
+  const radiusY = Math.min(requestedRadius, availY);
+  if (radiusX < 14 || radiusY < 14) {
+    return { verdict: "ok", point: [point[0], point[1]], shiftPx: 0 };
+  }
+
+  // Primary 5px-thick strip along X and Y through (cx, cy).
+  const horiz = sampleAxisStrip(img, cx, cy, "x", radiusX, 0, 2);
+  const vert = sampleAxisStrip(img, cx, cy, "y", radiusY, 0, 2);
+
+  const xAxis = analyzeAxisProfile(horiz, radiusX, edgeThreshold);
+  const yAxis = analyzeAxisProfile(vert, radiusY, edgeThreshold);
+
+  // Confirm gap persistence across perpendicular bands (+/- 7px) so short text glyphs
+  // inside a button never trigger false-positive gap vetoes.
+  const confirmAxisGap = (
+    axis: "x" | "y",
+    primary: AxisProfileAnalysis,
+    axisRadius: number,
+    orthoAvail: number,
+  ): boolean => {
+    if (!primary.onSymmetricGap) return false;
+    if (orthoAvail < 10) return true;
+    const upper = analyzeAxisProfile(
+      sampleAxisStrip(img, cx, cy, axis, axisRadius, -7, 1),
+      axisRadius,
+      edgeThreshold,
+    );
+    const lower = analyzeAxisProfile(
+      sampleAxisStrip(img, cx, cy, axis, axisRadius, 7, 1),
+      axisRadius,
+      edgeThreshold,
+    );
+    return upper.onSymmetricGap && lower.onSymmetricGap;
+  };
+
+  if (
+    confirmAxisGap("x", xAxis, radiusX, availY) ||
+    confirmAxisGap("y", yAxis, radiusY, availX)
+  ) {
+    return {
+      verdict: "gap_ambiguous",
+      point: [point[0], point[1]],
+      shiftPx: 0,
+      reason: "candidate_on_control_gap",
+    };
+  }
+
+  const isEnclosed = (axis: AxisProfileAnalysis, axisRadius: number): boolean => {
+    if (axis.negEdgeDist === undefined || axis.posEdgeDist === undefined) {
+      return false;
+    }
+    const span = axis.negEdgeDist + axis.posEdgeDist;
+    return span >= 12 && span <= axisRadius * 2 - 2;
+  };
+
+  const xEnclosed = isEnclosed(xAxis, radiusX);
+  const yEnclosed = isEnclosed(yAxis, radiusY);
+
+  // If point lies comfortably inside an enclosed control (or along one axis of a wide
+  // control whose orthogonal axis is enclosed) and sits within 1..4px of one border,
+  // gently nudge inward toward safe interior without crossing any boundary.
+  const computeNudge = (
+    axis: AxisProfileAnalysis,
+    axisRadius: number,
+    orthoEnclosed: boolean,
+  ): number => {
+    if (axis.negEdgeDist !== undefined && axis.posEdgeDist !== undefined) {
+      const span = axis.negEdgeDist + axis.posEdgeDist;
+      if (span < 12 || span > axisRadius * 2 - 2) return 0;
+      const minEdge = Math.min(axis.negEdgeDist, axis.posEdgeDist);
+      if (minEdge > 4) return 0;
+      const centerOffset = Math.round((axis.posEdgeDist - axis.negEdgeDist) / 2);
+      if (Math.abs(centerOffset) < 2) return 0;
+      const maxSafe = Math.max(axis.negEdgeDist, axis.posEdgeDist) - 2;
+      const clamped = Math.max(-maxNudge, Math.min(maxNudge, centerOffset));
+      return Math.abs(clamped) < maxSafe ? clamped : 0;
+    }
+    if (!orthoEnclosed) return 0;
+    if (
+      axis.negEdgeDist !== undefined &&
+      axis.negEdgeDist <= 4 &&
+      axis.posEdgeDist === undefined &&
+      axis.posSideFlat
+    ) {
+      return Math.min(maxNudge, 8 - axis.negEdgeDist);
+    }
+    if (
+      axis.posEdgeDist !== undefined &&
+      axis.posEdgeDist <= 4 &&
+      axis.negEdgeDist === undefined &&
+      axis.negSideFlat
+    ) {
+      return -Math.min(maxNudge, 8 - axis.posEdgeDist);
+    }
+    return 0;
+  };
+
+  const nudgeX = computeNudge(xAxis, radiusX, yEnclosed);
+  const nudgeY = computeNudge(yAxis, radiusY, xEnclosed);
+
+  if (nudgeX !== 0 || nudgeY !== 0) {
+    const nextX = Math.max(0, Math.min(img.width - 1, point[0] + nudgeX));
+    const nextY = Math.max(0, Math.min(img.height - 1, point[1] + nudgeY));
+    return {
+      verdict: "refined",
+      point: [nextX, nextY],
+      shiftPx: Number(Math.hypot(nudgeX, nudgeY).toFixed(1)),
+      reason: "nudged_into_control_interior",
+    };
+  }
+
+  return { verdict: "ok", point: [point[0], point[1]], shiftPx: 0 };
+}

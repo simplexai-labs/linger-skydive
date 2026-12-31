@@ -6138,8 +6138,10 @@ export class LiveLoop {
       frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
     );
 
-    if (input.executionFrame)
+    if (input.executionFrame) {
+      this.#observations?.pinReference(input.executionFrame);
       this.#executor.freezeActionBasis?.(input.executionFrame);
+    }
     const useHints =
       this.#params.fastAxHints === "auto"
         ? !this.#onDemandAx()

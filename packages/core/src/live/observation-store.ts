@@ -15,7 +15,9 @@ const MAX_AGE_MS = 1500;
 
 /** Only references to admitted live frames, never a second JPEG/AX transport. */
 export class ObservationStore {
+  static readonly #MAX_PINNED_REFERENCES = 2;
   #frames: LiveFrame[] = [];
+  #pinnedRefs: LiveFrame[] = [];
   #latestAt = 0;
   #reviewSeq?: number;
   #bytes = 0;
@@ -45,6 +47,7 @@ export class ObservationStore {
     this.#scopeRevision++;
     this.#reviewSeq = undefined;
     this.#frames = [];
+    this.#pinnedRefs = [];
     this.#scope = "";
     this.#bytes = this.#generation = this.#scanId = 0;
     this.#ax = undefined;
@@ -102,7 +105,30 @@ export class ObservationStore {
   }
 
   contains(frame: LiveFrame): boolean {
-    return this.#frames.includes(frame);
+    return this.#frames.includes(frame) || this.#pinnedRefs.includes(frame);
+  }
+
+  /** Pin a planning reference frame (`F0`) so it survives ring eviction during model tail latency. */
+  pinReference(frame: LiveFrame | undefined): void {
+    if (!frame || frame.secureInput || !this.contains(frame)) return;
+    const existingIdx = this.#pinnedRefs.findIndex(
+      (f) => f.companionSeq === frame.companionSeq && f.frameGen === frame.frameGen,
+    );
+    if (existingIdx !== -1) {
+      this.#pinnedRefs.splice(existingIdx, 1);
+    }
+    this.#pinnedRefs.push(frame);
+    while (this.#pinnedRefs.length > ObservationStore.#MAX_PINNED_REFERENCES) {
+      this.#pinnedRefs.shift();
+    }
+  }
+
+  pinnedReference(companionSeq?: number): LiveFrame | undefined {
+    if (companionSeq === undefined) return this.#pinnedRefs.at(-1);
+    return (
+      this.#pinnedRefs.find((f) => f.companionSeq === companionSeq) ??
+      this.#frames.find((f) => f.companionSeq === companionSeq)
+    );
   }
 
   hasCapture(

@@ -235,7 +235,7 @@ export async function shutdownFramesWorkerPool(): Promise<void> {
   workerEntryDisabled = false;
 }
 
-interface DecodedRgbaImage {
+export interface DecodedRgbaImage {
   readonly width: number;
   readonly height: number;
   readonly data: Uint8Array;
@@ -391,6 +391,13 @@ function decodeJpegSafe(
   } catch {
     return undefined;
   }
+}
+
+export function decodeJpegToRgba(
+  jpeg: Uint8Array,
+  allowCache = true,
+): DecodedRgbaImage | undefined {
+  return decodeJpegSafe(jpeg, allowCache);
 }
 
 function encodeRgbaToJpeg(

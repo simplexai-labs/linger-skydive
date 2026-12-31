@@ -30,6 +30,17 @@ import {
 } from "../host-bridge/hybrid-protocol.js";
 import { ObservationStore } from "./observation-store.js";
 import {
+  extractStaticSequenceClickPoint,
+  MAX_STATIC_SEQUENCE_STEPS,
+  requiredStaticSequencePacingMs,
+  StaticVisualSequenceState,
+  verifyStaticSequenceTransition,
+} from "./static-sequence.js";
+import {
+  refineStaticClickPoint,
+  verifyStaticTargetFreshness,
+} from "./visual-grounding.js";
+import {
   PREFLIGHT_CAPTURE_PREFIX,
   captureVisionReason,
   type VisionCandidate,
@@ -805,6 +816,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepKeyChunkArmed = false;
   #fastStepNonAxDragArmed = false;
   #fastStepNonAxDragStarts: Array<readonly [number, number]> = [];
+  #fastStepVisualSequence: StaticVisualSequenceState | undefined;
   #fastStepBaselineContext: ChunkBaselineContext | undefined;
   #fastStepPrevFrameSeq = -1;
   #fastStepPrevFrameTs = -1;
@@ -4106,6 +4118,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepKeyChunkArmed = false;
     this.#fastStepNonAxDragArmed = false;
     this.#fastStepNonAxDragStarts = [];
+    this.#fastStepVisualSequence = undefined;
     this.#fastStepBaselineContext = undefined;
     this.#fastStepPrevFrameSeq = this.#fastStepBaselineFrame?.seq ?? -1;
     this.#fastStepPrevFrameTs =
@@ -4212,6 +4225,36 @@ export class LiveSkydiveHost extends EventEmitter {
     );
   }
 
+  #isCleanVisualStaticSequenceContext(frame: LiveFrame | undefined): boolean {
+    return (
+      frame !== undefined &&
+      this.#usesOnDemandAx() &&
+      this.#fastStepCoalesceBaseline === undefined &&
+      this.#isContextSafeForChunk(frame)
+    );
+  }
+
+  #withAdjustedClickPoint(
+    cmd: LiveCommand,
+    pixelPoint: readonly [number, number],
+    frame: Pick<LiveFrame, "width" | "height">,
+  ): LiveCommand {
+    const space = this.#resolveEffectiveCoordinateSpace();
+    const x =
+      space === "norm1000" && frame.width > 0
+        ? Math.round((pixelPoint[0] / frame.width) * 1000)
+        : Math.round(pixelPoint[0]);
+    const y =
+      space === "norm1000" && frame.height > 0
+        ? Math.round((pixelPoint[1] / frame.height) * 1000)
+        : Math.round(pixelPoint[1]);
+    if (cmd.args.x === x && cmd.args.y === y) return cmd;
+    return {
+      ...cmd,
+      args: { ...cmd.args, x, y },
+    };
+  }
+
   async *#guardedStreamFast(
     baseModel: LiveModel,
     messages: ChatMessage[],
@@ -4272,6 +4315,11 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#fastStepBaselineFrame,
     );
     const streamNonAxDragStarts: Array<readonly [number, number]> = [];
+    const maxVisualSeqClicks = Math.max(maxActions, MAX_STATIC_SEQUENCE_STEPS);
+    let streamedVisualSeqClicks = 0;
+    let streamVisualSeqEligible = this.#isCleanVisualStaticSequenceContext(
+      this.#fastStepBaselineFrame,
+    );
     let streamedWait = 0;
     let streamedMove = 0;
     let streamedCanvas = 0;
@@ -4319,6 +4367,7 @@ export class LiveSkydiveHost extends EventEmitter {
           let allowAsFormStep = false;
           let allowAsKeyChunk = false;
           let allowAsNonAxDrag = false;
+          let allowAsVisualSeq = false;
           let candidateNonAxDragStart: readonly [number, number] | undefined;
           if (
             !isOverlay &&
@@ -4435,6 +4484,27 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (!isOverlay && !isWait && !isMove) {
             streamNonAxDragEligible = false;
           }
+          if (
+            !allowAsCoalescedClick &&
+            !allowAsFormStep &&
+            !allowAsKeyChunk &&
+            !allowAsNonAxDrag &&
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamVisualSeqEligible &&
+            extractStaticSequenceClickPoint(
+              cmd,
+              this.#fastStepBaselineFrame,
+              this.#resolveEffectiveCoordinateSpace(),
+            ) !== undefined
+          ) {
+            allowAsVisualSeq = true;
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamVisualSeqEligible = false;
+          }
           const effectiveGuiCap =
             allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
               ? maxCoalescedClicks
@@ -4444,7 +4514,10 @@ export class LiveSkydiveHost extends EventEmitter {
                   ? maxKeyChunkActions
                   : allowAsNonAxDrag && streamedGui === streamedNonAxDrags
                     ? maxNonAxDrags
-                    : maxActions;
+                    : allowAsVisualSeq &&
+                        streamedGui === streamedVisualSeqClicks
+                      ? maxVisualSeqClicks
+                      : maxActions;
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
             : isWait
@@ -4491,6 +4564,9 @@ export class LiveSkydiveHost extends EventEmitter {
             if (allowAsNonAxDrag && candidateNonAxDragStart) {
               streamedNonAxDrags += 1;
               streamNonAxDragStarts.push(candidateNonAxDragStart);
+            }
+            if (allowAsVisualSeq) {
+              streamedVisualSeqClicks += 1;
             }
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
@@ -5150,6 +5226,7 @@ export class LiveSkydiveHost extends EventEmitter {
             CONTROL_KEY_CHUNK_MAX_ACTIONS,
           );
           const maxNonAxDragCap = Math.max(maxCap, NON_AX_BURST_MAX_DRAGS);
+          const maxVisualSeqCap = Math.max(maxCap, MAX_STATIC_SEQUENCE_STEPS);
           const maxMoveCap = Math.max(maxCap, 2);
           const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
@@ -5158,6 +5235,8 @@ export class LiveSkydiveHost extends EventEmitter {
           let nextFormStage: CoalescedFormStage | undefined;
           let allowExecKeyChunk = false;
           let execNonAxDragStart: readonly [number, number] | undefined;
+          let execVisualSeqClickPt: readonly [number, number] | undefined;
+          let effectiveCmd: LiveCommand = cmd;
           const activeChunkFrame = frame ?? this.#fastStepBaselineFrame;
           const contextChanged =
             this.#fastStepActionCount > 0 && this.#hasChunkContextChanged();
@@ -5170,6 +5249,9 @@ export class LiveSkydiveHost extends EventEmitter {
           const allowNonAxVisualExec =
             !contextChanged &&
             this.#isCleanNonAxDragChunkContext(activeChunkFrame);
+          const allowVisualSeqExec =
+            !contextChanged &&
+            this.#isCleanVisualStaticSequenceContext(activeChunkFrame);
           if (
             !isOverlay &&
             !isMove &&
@@ -5266,6 +5348,33 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (this.#fastStepActionCount > 0) {
             this.#fastStepNonAxDragArmed = false;
           }
+          if (
+            allowVisualSeqExec &&
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            coalescedTarget === undefined &&
+            formTarget === undefined &&
+            nextFormStage === undefined &&
+            !allowExecKeyChunk &&
+            execNonAxDragStart === undefined &&
+            (this.#fastStepActionCount === 0 ||
+              this.#fastStepVisualSequence?.armed === true)
+          ) {
+            const clickPt = extractStaticSequenceClickPoint(
+              cmd,
+              activeChunkFrame,
+              this.#resolveEffectiveCoordinateSpace(),
+            );
+            if (clickPt) {
+              execVisualSeqClickPt = clickPt;
+            } else if (this.#fastStepVisualSequence) {
+              this.#fastStepVisualSequence.armed = false;
+            }
+          } else if (this.#fastStepVisualSequence) {
+            this.#fastStepVisualSequence.armed = false;
+          }
           const effectiveActionCap =
             coalescedTarget !== undefined &&
             (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
@@ -5281,7 +5390,11 @@ export class LiveSkydiveHost extends EventEmitter {
                       (this.#fastStepActionCount === 0 ||
                         this.#fastStepNonAxDragArmed)
                     ? maxNonAxDragCap
-                    : maxCap;
+                    : execVisualSeqClickPt !== undefined &&
+                        (this.#fastStepActionCount === 0 ||
+                          this.#fastStepVisualSequence?.armed === true)
+                      ? maxVisualSeqCap
+                      : maxCap;
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
             preemptReason = "step_preempted";
@@ -5314,9 +5427,130 @@ export class LiveSkydiveHost extends EventEmitter {
             (this.#fastStepCoalesceArmed ||
               this.#fastStepFormArmed ||
               this.#fastStepKeyChunkArmed ||
-              this.#fastStepNonAxDragArmed)
+              this.#fastStepNonAxDragArmed ||
+              this.#fastStepVisualSequence?.armed === true)
           ) {
             preemptReason = "prior_action_failed";
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            this.#fastStepVisualSequence?.armed === true &&
+            execVisualSeqClickPt !== undefined &&
+            activeChunkFrame !== undefined
+          ) {
+            const seq = this.#fastStepVisualSequence;
+            if (seq.lastClickPoint) {
+              const minSpacing = requiredStaticSequencePacingMs(
+                seq.lastClickPoint,
+                execVisualSeqClickPt,
+              );
+              const elapsed = Math.max(
+                0,
+                this.#clock() - seq.lastClickCompletedAtMs,
+              );
+              const remain = minSpacing - elapsed;
+              if (remain > 0 && !signal.aborted) {
+                await new Promise<void>((resolve) => {
+                  const onAbort = (): void => {
+                    clearTimeout(timer);
+                    resolve();
+                  };
+                  const timer = setTimeout(() => {
+                    signal.removeEventListener("abort", onAbort);
+                    resolve();
+                  }, remain);
+                  timer.unref?.();
+                  signal.addEventListener("abort", onAbort, { once: true });
+                });
+              }
+            }
+            if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
+              preemptReason = "live_speech_interrupt";
+            } else if (
+              signal.aborted ||
+              this.#hasChunkContextChanged() ||
+              !this.#isCleanVisualStaticSequenceContext(
+                this.#frameStore.latest(),
+              )
+            ) {
+              preemptReason = "context_changed";
+            } else {
+              const latestNow = this.#frameStore.latest();
+              let afterStepFrame: LiveFrame | undefined =
+                latestNow && latestNow.seq > seq.lastStepFrame.seq
+                  ? latestNow
+                  : undefined;
+              if (!afterStepFrame) {
+                const budgetMs = Math.min(
+                  250,
+                  Math.max(80, this.#params.postActionFreshTimeoutMs),
+                );
+                const freshRes = await this.#frameStore.waitFresh(
+                  seq.lastStepFrame.captureMonotonicMs ?? seq.lastStepFrame.ts,
+                  budgetMs,
+                  signal,
+                );
+                afterStepFrame = freshRes.fresh ? freshRes.frame : undefined;
+              }
+              const check = verifyStaticSequenceTransition({
+                baselineFrame: seq.baselineFrame,
+                prevStepFrame: seq.lastStepFrame,
+                afterStepFrame,
+                prevClickPoint: seq.lastClickPoint ?? execVisualSeqClickPt,
+                nextClickPoint: execVisualSeqClickPt,
+                receiptOk: this.#fastStepLastActionOk,
+              });
+              if (!check.ok) {
+                const abortReport = seq.buildAbortReport(
+                  check.code,
+                  check.reason,
+                );
+                this.#logger.warn("skydive.live.static_sequence_aborted", {
+                  code: abortReport.code,
+                  reason: abortReport.reason,
+                  dispatchedCount: abortReport.dispatchedCount,
+                  dispatchedCommands: abortReport.dispatchedCommands,
+                  failedAtIndex: abortReport.failedAtIndex,
+                  droppedCommand: cmd.raw,
+                });
+                preemptReason = abortReport.code;
+              } else {
+                let finalPt = check.adjustedNextPoint;
+                const hasAx =
+                  typeof ext.hasHighConfidenceAxHit === "function" &&
+                  ext.hasHighConfidenceAxHit(cmd, afterStepFrame);
+                if (!hasAx && afterStepFrame) {
+                  const refined = refineStaticClickPoint(
+                    afterStepFrame.jpeg,
+                    finalPt,
+                  );
+                  if (refined.verdict === "gap_ambiguous") {
+                    const abortReport = seq.buildAbortReport(
+                      "stale_context",
+                      refined.reason ?? "candidate_on_control_gap",
+                    );
+                    this.#logger.warn("skydive.live.static_sequence_aborted", {
+                      code: abortReport.code,
+                      reason: abortReport.reason,
+                      dispatchedCount: abortReport.dispatchedCount,
+                      dispatchedCommands: abortReport.dispatchedCommands,
+                      failedAtIndex: abortReport.failedAtIndex,
+                      droppedCommand: cmd.raw,
+                    });
+                    preemptReason = "gap_ambiguous";
+                  } else if (refined.verdict === "refined") {
+                    finalPt = refined.point;
+                  }
+                }
+                if (preemptReason === undefined) {
+                  execVisualSeqClickPt = finalPt;
+                  effectiveCmd = this.#withAdjustedClickPoint(
+                    cmd,
+                    finalPt,
+                    afterStepFrame ?? activeChunkFrame,
+                  );
+                }
+              }
+            }
           } else if (
             this.#fastStepActionCount > 0 &&
             this.#fastStepCoalesceArmed &&
@@ -5482,6 +5716,70 @@ export class LiveSkydiveHost extends EventEmitter {
             }
           }
 
+          // P1 static precision grounding for visual clicks without reliable AX hit:
+          // verify F0 -> F_now patch freshness and veto ambiguous control-gap clicks.
+          if (
+            preemptReason === undefined &&
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepActionCount === 0 &&
+            cmd.verb === "click" &&
+            activeChunkFrame !== undefined
+          ) {
+            const clickPt = extractStaticSequenceClickPoint(
+              effectiveCmd,
+              activeChunkFrame,
+              this.#resolveEffectiveCoordinateSpace(),
+            );
+            const hasAx =
+              typeof ext.hasHighConfidenceAxHit === "function" &&
+              ext.hasHighConfidenceAxHit(effectiveCmd, activeChunkFrame);
+            if (clickPt && !hasAx) {
+              let groundedPt: readonly [number, number] = clickPt;
+              const liveNow = this.#frameStore.latest();
+              if (
+                liveNow &&
+                liveNow.seq !== activeChunkFrame.seq &&
+                liveNow.width === activeChunkFrame.width &&
+                liveNow.height === activeChunkFrame.height
+              ) {
+                const freshness = verifyStaticTargetFreshness(
+                  activeChunkFrame.jpeg,
+                  liveNow.jpeg,
+                  groundedPt,
+                );
+                if (
+                  freshness.status === "changed" ||
+                  freshness.status === "ambiguous"
+                ) {
+                  preemptReason = "stale_visual_target";
+                } else if (freshness.status === "shifted") {
+                  groundedPt = freshness.adjustedPoint;
+                }
+              }
+              if (preemptReason === undefined) {
+                const refJpeg = (liveNow ?? activeChunkFrame).jpeg;
+                const refined = refineStaticClickPoint(refJpeg, groundedPt);
+                if (refined.verdict === "gap_ambiguous") {
+                  preemptReason = "gap_ambiguous";
+                } else if (refined.verdict === "refined") {
+                  groundedPt = refined.point;
+                }
+              }
+              if (preemptReason === undefined) {
+                if (execVisualSeqClickPt !== undefined) {
+                  execVisualSeqClickPt = groundedPt;
+                }
+                effectiveCmd = this.#withAdjustedClickPoint(
+                  effectiveCmd,
+                  groundedPt,
+                  activeChunkFrame,
+                );
+              }
+            }
+          }
+
           if (preemptReason !== undefined) {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
@@ -5558,6 +5856,23 @@ export class LiveSkydiveHost extends EventEmitter {
             } else {
               this.#fastStepNonAxDragArmed = false;
             }
+            if (
+              this.#fastStepActionCount === 0 &&
+              execVisualSeqClickPt !== undefined &&
+              activeChunkFrame !== undefined &&
+              coalescedTarget === undefined &&
+              formTarget === undefined &&
+              !allowExecKeyChunk &&
+              execNonAxDragStart === undefined
+            ) {
+              this.#fastStepVisualSequence = new StaticVisualSequenceState(
+                activeChunkFrame,
+              );
+            } else if (execVisualSeqClickPt === undefined) {
+              if (this.#fastStepVisualSequence) {
+                this.#fastStepVisualSequence.armed = false;
+              }
+            }
             this.#fastStepPrevClickAx = this.#executor.latestAxElements;
             this.#fastStepPrevClickMetaSeq =
               this.#executor.latestFrameMeta?.seq ?? -1;
@@ -5569,11 +5884,34 @@ export class LiveSkydiveHost extends EventEmitter {
             }
             this.#fastStepActionCount += 1;
           }
+          const seqPreExecFrame =
+            this.#frameStore.latest() ?? activeChunkFrame;
           this.#fastStepInFlightActions += 1;
           try {
-            const actionResult = await baseExecutor.execute(cmd, frame, signal);
+            const actionResult = await baseExecutor.execute(
+              effectiveCmd,
+              frame,
+              signal,
+            );
             if (!isOverlay && !isMove && !isCanvas) {
               this.#fastStepLastActionOk = actionResult.ok;
+              if (
+                actionResult.ok &&
+                this.#fastStepVisualSequence &&
+                execVisualSeqClickPt !== undefined
+              ) {
+                const stepFrame =
+                  seqPreExecFrame ??
+                  this.#fastStepVisualSequence.lastStepFrame;
+                this.#fastStepVisualSequence.recordDispatched(
+                  effectiveCmd,
+                  execVisualSeqClickPt,
+                  stepFrame,
+                  this.#clock(),
+                );
+              } else if (!actionResult.ok && this.#fastStepVisualSequence) {
+                this.#fastStepVisualSequence.armed = false;
+              }
             }
             return actionResult;
           } finally {
