@@ -1636,6 +1636,7 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "hold_key": {
+      if (options.length > 0) throw new ArgError("unexpected_options");
       if (positionalRaw.length < 2) throw new ArgError("missing_ms");
       const firstLower = positionalRaw[0]!.text.trim().toLowerCase();
       if (firstLower === "mouse") {
@@ -1653,6 +1654,63 @@ function parseVerbArgs(
     }
     case "hold_until":
     case "trigger_once": {
+      const allowedOptions =
+        verb === "hold_until"
+          ? new Set([
+              "key",
+              "target",
+              "bbox",
+              "ref_target",
+              "target2",
+              "ref_bbox",
+              "bbox2",
+              "enter",
+              "cross_x",
+              "cross_y",
+              "dist_lt",
+              "gap_x_lt",
+              "gap_y_lt",
+              "dir",
+              "direction",
+              "timeout",
+              "timeout_ms",
+            ])
+          : new Set([
+              "key",
+              "click",
+              "target",
+              "bbox",
+              "ref_target",
+              "target2",
+              "ref_bbox",
+              "bbox2",
+              "enter",
+              "cross_x",
+              "cross_y",
+              "dist_lt",
+              "gap_x_lt",
+              "gap_y_lt",
+              "dir",
+              "direction",
+              "timeout",
+              "timeout_ms",
+              "hold_ms",
+              "while_held",
+            ]);
+      for (const optKey of optMap.keys()) {
+        if (!allowedOptions.has(optKey)) {
+          throw new ArgError("unknown_option");
+        }
+      }
+      if (
+        (optMap.has("ref_target") && optMap.has("target2")) ||
+        (optMap.has("ref_bbox") && optMap.has("bbox2")) ||
+        (optMap.has("dir") && optMap.has("direction")) ||
+        (optMap.has("timeout") && optMap.has("timeout_ms"))
+      ) {
+        throw new ArgError("conflicting_option_alias");
+      }
+
       const parseTuple = (
         raw: string | undefined,
         expectedLen: number,
@@ -1742,6 +1800,15 @@ function parseVerbArgs(
         if (refTargetRaw === undefined) {
           throw new ArgError("missing_ref_target");
         }
+        if (
+          args.targetX === args.refTargetX &&
+          args.targetY === args.refTargetY
+        ) {
+          throw new ArgError("identical_relative_targets");
+        }
+        if (optMap.has("dir") || optMap.has("direction")) {
+          throw new ArgError("unexpected_direction");
+        }
         const rawDist = distLtRaw ?? gapXLtRaw ?? gapYLtRaw!;
         const thresh = parseNumberToken(rawDist);
         if (thresh === undefined || !Number.isFinite(thresh) || thresh <= 0) {
@@ -1759,6 +1826,9 @@ function parseVerbArgs(
           throw new ArgError("unexpected_ref_target");
         }
         if (enterRaw !== undefined) {
+          if (optMap.has("dir") || optMap.has("direction")) {
+            throw new ArgError("unexpected_direction");
+          }
           const region = parseTuple(enterRaw, 4, "invalid_region");
           if (region[2]! <= 0 || region[3]! <= 0) {
             throw new ArgError("invalid_region");

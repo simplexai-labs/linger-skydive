@@ -5136,13 +5136,40 @@ export class CompanionExecutor implements LiveExecutor {
         ) {
           return undefined;
         }
+        const { activeRect, frameW, frameH } =
+          this.#resolveFrameMosaicGeometry(frame);
+        const isNorm = this.#getCoordinateSpace() === "norm1000";
+        const maxX = isNorm ? 1000 : Math.max(1, frameW);
+        const maxY = isNorm ? 1000 : Math.max(1, frameH);
+        const inRange = (x: number, y: number): boolean =>
+          Number.isFinite(x) &&
+          Number.isFinite(y) &&
+          x >= 0 &&
+          x <= maxX &&
+          y >= 0 &&
+          y <= maxY;
+        if (!inRange(targetX, targetY)) return undefined;
+
         const projectBbox = (
           raw: unknown,
         ): readonly [number, number, number, number] | undefined => {
           if (!Array.isArray(raw) || raw.length !== 4) return undefined;
           const [bx, by, bw, bh] = raw as readonly number[];
+          if (
+            !inRange(bx!, by!) ||
+            !Number.isFinite(bw) ||
+            !Number.isFinite(bh) ||
+            bw! <= 0 ||
+            bh! <= 0
+          ) {
+            return undefined;
+          }
           const b0 = this.#projectPoint(bx!, by!, frame);
-          const b1 = this.#projectPoint(bx! + bw!, by! + bh!, frame);
+          const b1 = this.#projectPoint(
+            Math.min(maxX, bx! + bw!),
+            Math.min(maxY, by! + bh!),
+            frame,
+          );
           return [
             b0.gx,
             b0.gy,
@@ -5166,8 +5193,13 @@ export class CompanionExecutor implements LiveExecutor {
             return undefined;
           }
           const [rx, ry, rw, rh] = cmd.args.region;
+          if (!inRange(rx!, ry!) || rw! <= 0 || rh! <= 0) return undefined;
           const r0 = this.#projectPoint(rx!, ry!, frame);
-          const r1 = this.#projectPoint(rx! + rw!, ry! + rh!, frame);
+          const r1 = this.#projectPoint(
+            Math.min(maxX, rx! + rw!),
+            Math.min(maxY, ry! + rh!),
+            frame,
+          );
           region = [
             r0.gx,
             r0.gy,
@@ -5176,7 +5208,13 @@ export class CompanionExecutor implements LiveExecutor {
           ];
         } else if (cond === "cross_x" || cond === "cross_y") {
           const rawThresh = Number(cmd.args.threshold ?? NaN);
-          if (!Number.isFinite(rawThresh)) return undefined;
+          if (
+            !Number.isFinite(rawThresh) ||
+            rawThresh < 0 ||
+            rawThresh > (cond === "cross_x" ? maxX : maxY)
+          ) {
+            return undefined;
+          }
           threshold =
             cond === "cross_x"
               ? this.#projectPoint(rawThresh, targetY, frame).gx
@@ -5190,8 +5228,7 @@ export class CompanionExecutor implements LiveExecutor {
           const refY = Number(cmd.args.refTargetY ?? NaN);
           const rawThresh = Number(cmd.args.threshold ?? NaN);
           if (
-            !Number.isFinite(refX) ||
-            !Number.isFinite(refY) ||
+            !inRange(refX, refY) ||
             !Number.isFinite(rawThresh) ||
             rawThresh <= 0
           ) {
@@ -5204,11 +5241,8 @@ export class CompanionExecutor implements LiveExecutor {
             y: refPt.gy,
             ...(refBbox ? { bbox: refBbox } : {}),
           };
-          const { activeRect, frameW, frameH } =
-            this.#resolveFrameMosaicGeometry(frame);
-          const isNorm = this.#getCoordinateSpace() === "norm1000";
-          const scaleX = activeRect[2] / (isNorm ? 1000 : Math.max(1, frameW));
-          const scaleY = activeRect[3] / (isNorm ? 1000 : Math.max(1, frameH));
+          const scaleX = activeRect[2] / maxX;
+          const scaleY = activeRect[3] / maxY;
           if (cond === "gap_x_lt") {
             threshold = Math.max(1, round2(rawThresh * scaleX));
           } else if (cond === "gap_y_lt") {
@@ -5252,6 +5286,7 @@ export class CompanionExecutor implements LiveExecutor {
           typeof cmd.args.clickX === "number" &&
           typeof cmd.args.clickY === "number"
         ) {
+          if (!inRange(cmd.args.clickX, cmd.args.clickY)) return undefined;
           const cp = this.#projectPointerPoint(
             cmd.args.clickX,
             cmd.args.clickY,
@@ -5263,7 +5298,10 @@ export class CompanionExecutor implements LiveExecutor {
         }
         if (key === undefined && clickPoint === undefined) return undefined;
 
-        const refSeq = frame?.companionSeq ?? this.#latestMeta?.seq ?? 0;
+        const refSeq = frame?.companionSeq ?? this.#latestMeta?.seq;
+        if (typeof refSeq !== "number" || !Number.isFinite(refSeq) || refSeq <= 0) {
+          return undefined;
+        }
         const spec: ComputerCommandVisualPrimitive = {
           operation: cmd.verb,
           condition: cond,
@@ -5276,7 +5314,7 @@ export class CompanionExecutor implements LiveExecutor {
           ...(region ? { region } : {}),
           ...(threshold !== undefined ? { threshold } : {}),
           ...(direction ? { direction } : {}),
-          reference_frame_seq: Math.max(0, Math.round(refSeq)),
+          reference_frame_seq: Math.round(refSeq),
           timeout_ms: Math.round(timeoutMs),
           ...(key ? { key } : {}),
           ...(clickPoint ? { click_point: clickPoint } : {}),
@@ -6998,11 +7036,37 @@ export class CompanionExecutor implements LiveExecutor {
     const finishedAt = Math.max(startedAt, this.#clock());
     this.#metrics?.recordCommandDispatched(ok);
     if (command.verb === "hold_until" || command.verb === "trigger_once") {
-      this.#metrics?.recordVisualPrimitiveOutcome?.(
-        command.verb,
-        nativeTiming?.visualOutcome?.status ?? error,
+      const outcome = nativeTiming?.visualOutcome;
+      const preTransportRefusal =
+        !ok &&
+        outcome === undefined &&
+        (error === "unsupported_visual_primitive" ||
+          error === "visual_primitive_requires_drive" ||
+          error === "stale_control_target" ||
+          (typeof error === "string" &&
+            error.startsWith("unsupported_gui_verb:")));
+      if (!preTransportRefusal) {
+        this.#metrics?.recordVisualPrimitiveOutcome?.(
+          command.verb,
+          outcome?.status ?? error,
+          ok,
+        );
+      }
+      this.#logger.info("skydive.live.visual_primitive_result", {
+        operation: command.verb,
+        condition:
+          typeof command.args.condition === "string"
+            ? command.args.condition
+            : undefined,
+        dispatched: !preTransportRefusal,
         ok,
-      );
+        status: outcome?.status ?? error ?? "unknown",
+        trackerBackend: outcome?.tracker_backend,
+        backtrackMs: outcome?.backtrack_ms,
+        framesProcessed: outcome?.frames_processed,
+        leadCompensationMs: outcome?.lead_compensation_ms,
+        error,
+      });
     }
     return {
       command,

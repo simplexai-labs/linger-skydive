@@ -194,7 +194,8 @@ export const VISUAL_TARGET_RULE =
 function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
   const reflex: string[] = [];
   const arbiter: string[] = [];
-  if (!profile) return { reflex, arbiter };
+  const opsLabel = "";
+  if (!profile) return { reflex, arbiter, opsLabel };
 
   const { anchor, conditions, operations, max_targets } = profile;
   // Show one complete command shape per action. Keep alternatives out of the template.
@@ -217,17 +218,18 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
     conditions.includes(name),
   );
   if (!primary || !operations.length || !anchor.length)
-    return { reflex, arbiter };
+    return { reflex, arbiter, opsLabel };
 
+  const activeOpsLabel = operations.join(" / ");
   const box = anchor.includes("point") ? "" : " bbox=X,Y,W,H";
   const action = {
     hold_until:
-      "Hold immediately to move something (single key or K1+K2 pair), then release at the destination",
+      "Visible destination (start moving now, release on arrival; single key or K1+K2 pair)",
     trigger_once:
-      "Watch for a visual event and act once (add hold_ms=180..300 when duration matters, or while_held=KEY to keep moving while watching)",
+      "Future visual event (act once when condition occurs; add while_held=KEY to keep moving while watching, hold_ms=180..300 when duration matters)",
   };
   reflex.push(
-    "- For visual timing, prefer native visual closed-loop commands over repeated blind timed holds whenever a visible stop line, zone, or approaching object defines when to act. Use the key from the user or the visible controls.",
+    `- Choose input by its stopping or firing condition (${activeOpsLabel}): prefer a single visual command with exactly ONE condition whenever an observable geometric event determines when to release or trigger. Prefer one tracked target against a fixed line/region when valid.`,
   );
   for (const op of operations) {
     reflex.push(
@@ -244,9 +246,9 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
     hints.push(`Use ${choices.join(" or ")}.`);
   }
   if (relativeFormats.length) {
-    const relChoices = relativeFormats.map(([, syntax]) => syntax).join(" / ");
+    const relChoices = relativeFormats.map(([, syntax]) => syntax).join(" OR ");
     hints.push(
-      `When two moving objects close in on each other (even while the view scrolls), add ref_target=X2,Y2 with ${relChoices}.`,
+      `Only when both relevant references move independently, add ref_target=X2,Y2 with ONE of ${relChoices} (never combine two conditions in one command).`,
     );
   }
   if (triggers)
@@ -255,17 +257,15 @@ function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
   reflex.push(`- ${VISUAL_TARGET_RULE}`);
 
   const choices = [
-    holds && "hold_until to move until arrival",
+    holds && "hold_until (release on visible arrival)",
     triggers &&
-      "trigger_once (with while_held=KEY and hold_ms=MS when acting while moving)",
+      "trigger_once (act once on a future visual event, with while_held=KEY and hold_ms=MS when acting while moving)",
   ].filter(Boolean);
   const plan = [
-    `- For any visible motion destination or approaching hazard/target, start \`next_plan\` with one complete executable visual command rather than repeated timed \`hold_key\` bursts. Prefer ${choices.join(" and ")}${relativeFormats.length ? " (use ref_target=X2,Y2 with gap_x_lt=D or dist_lt=D when two visible objects move toward each other)" : ""}.`,
+    `- For dynamic moving control, describe the objective, visible object roles, intended visual event (${choices.join(" or ")}), and known controls in \`next_plan\` — leave current coordinates and executable visual commands to Reflex on the newest frame. Reserve timed \`hold_key\` for explicit durations or when no reliable visual cue exists.`,
   ];
-  if (holds)
-    plan.push("Use a timed hold only when no reliable visual cue exists.");
   arbiter.push(plan.join(" "));
-  return { reflex, arbiter };
+  return { reflex, arbiter, opsLabel: activeOpsLabel };
 }
 
 export function buildLiveSystemPrompt(options: {
@@ -323,7 +323,9 @@ export function buildLiveSystemPrompt(options: {
     scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
-    "- For diagonal or combined movement+action use hold_key KEY+KEY MS (e.g. one horizontal and one vertical/jump key) with no other key held. In active real-time moving scenes, avoid blind holds > 500 ms: use short reactive holds (180..450 ms) to observe oncoming hazards, use brief hold_key KEY 180..300 instead of a tiny press tap when jump/action height depends on hold duration, and never emit done after a single move during continuous play/control.",
+    visual.opsLabel
+      ? `- Use hold_key KEY MS (or hold_key KEY+KEY MS, 180..450 ms, never > 500 ms) ONLY for explicit user-requested durations or when no reliable visible stopping/firing cue exists; never emit done after a single move during continuous control.`
+      : "- For diagonal or combined movement+action use hold_key KEY+KEY MS (e.g. one horizontal and one vertical/jump key) with no other key held. In active real-time moving scenes, avoid blind holds > 500 ms: use short reactive holds (180..450 ms) to observe oncoming hazards, use brief hold_key KEY 180..300 instead of a tiny press tap when jump/action height depends on hold duration, and never emit done after a single move during continuous play/control.",
     ...visual.reflex,
     canvasShapeDsl,
     hudInkDsl,
@@ -349,7 +351,11 @@ export function buildLiveSystemPrompt(options: {
     'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
     `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, \`run_shell <command>\`, or \`run_code <js>\` (isolated deterministic JS sandbox with \`math\`, \`json\`, \`csv\`, \`dom\`, \`text\` helpers returning structured JSON).${shellNote}`,
-    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Never set \`goal_met=true\` while \`next_plan\` still prescribes an action or an ongoing interactive control/play goal continues; in live moving scenes prefer short reactive holds (200..450 ms), combined \`hold_key K1+K2 MS\`${visual.arbiter.length > 0 ? ", or visual primitives" : ""} instead of multi-second blind holds. Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
+    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote} for static UI targets; pivot approach if Reflex oscillated). Never set \`goal_met=true\` while \`next_plan\` still prescribes an action or an ongoing interactive control/play goal continues; ${
+      visual.opsLabel
+        ? `for dynamic moving scenes describe intent, visible object roles, intended event, and controls rather than prescribing repeated timed \`hold_key\` bursts or stale dynamic coordinates.`
+        : "in live moving scenes prefer short reactive holds (200..450 ms) or combined `hold_key K1+K2 MS` instead of multi-second blind holds."
+    } Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
     ...visual.arbiter,
     "",
     "## Ambient Screen-Change Watch",
@@ -638,6 +644,7 @@ export function afterSlowTurn(input: {
   readonly motionSummary?: string;
   readonly onsetAnchorNote?: string;
   readonly liveNotes?: readonly string[];
+  readonly warnings?: readonly string[];
   readonly recalled?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly surfaceMode?: SkydiveMode;
@@ -674,6 +681,7 @@ export function afterSlowTurn(input: {
       `Pointer button is currently HELD DOWN${at} — emit move X Y to keep tracking/dragging while held, or mouse_up X Y to release.`,
     );
   }
+  for (const w of input.warnings ?? []) lines.push(`Warning: ${w}`);
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   lines.push(`Follow Arbiter next_plan: ${input.plan}`);
   if (input.recalled) {
@@ -823,8 +831,8 @@ export function slowReflectTurn(
   }
   lines.push(
     isNorm
-      ? "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact normalized 0..1000 coordinates)."
-      : "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact pixel coordinates).",
+      ? "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact normalized 0..1000 coordinates for static UI targets; for dynamic motion describe intent, object roles, event, and controls so Reflex grounds the latest frame)."
+      : "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact pixel coordinates for static UI targets; for dynamic motion describe intent, object roles, event, and controls so Reflex grounds the latest frame).",
     SLOW_TOOLS_DESCRIPTION,
     ARBITER_JSON_CONTRACT,
   );
