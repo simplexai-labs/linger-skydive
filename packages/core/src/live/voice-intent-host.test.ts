@@ -32,6 +32,8 @@ async function fixture(
   fail = false,
   onStream?: () => void,
   modelConfigResolver?: LiveSkydiveHostOptions["modelConfigResolver"],
+  mode: "guide" | "drive" | "dry-run" = "drive",
+  screen: "granted" | "denied" = "granted",
 ) {
   const synthesized: string[] = [];
   const pair = createInMemoryCompanionTransportPair();
@@ -39,7 +41,7 @@ async function fixture(
     transport: pair.hostTransport,
     voiceIntent,
     modelConfigResolver,
-    settings: { mode: "drive", voiceMode: "local-live", spokenRepliesEnabled },
+    settings: { mode, voiceMode: "local-live", spokenRepliesEnabled },
     ttsAdapter: {
       id: "fixture",
       async *synthesizeStream(text) {
@@ -91,7 +93,7 @@ async function fixture(
     capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
   });
   client.sendEnvelope("permissions.status", {
-    screen_recording: "granted",
+    screen_recording: screen,
     accessibility: "granted",
     microphone: "granted",
     relaunch_required: false,
@@ -502,7 +504,10 @@ describe("automatic voice routing", () => {
     };
     return {
       config,
-      start: () =>
+      start: (
+        screen: "granted" | "denied" = "granted",
+        mode: "drive" | "dry-run" = "drive",
+      ) =>
         fixture(
           enabled ? undefined : false,
           false,
@@ -510,9 +515,59 @@ describe("automatic voice routing", () => {
           false,
           undefined,
           () => config,
+          mode,
+          screen,
         ),
     };
   }
+  it("shows permission guidance for spoken actions without screen access or JEV", async () => {
+    const fetchFn = vi.fn<typeof fetch>(
+      async () => new Response(null, { status: 404 }),
+    );
+    const { host, send, says, client } = await setup(fetchFn).start("denied");
+    const blocked = vi.fn();
+    host.on("permissionBlocked", blocked);
+    const submit = vi.spyOn(host.loop, "submitTask");
+    const messages: string[] = [];
+    client.on("message", (msg: HostToCompanionMessage) =>
+      messages.push(msg.type),
+    );
+    send("Open Calculator");
+    await vi.waitFor(() =>
+      expect(blocked).toHaveBeenCalledWith(
+        expect.objectContaining({
+          missing: ["screen_recording"],
+          source: "voice",
+        }),
+      ),
+    );
+    expect(messages).toContain("user.caption");
+    expect(says).toContainEqual({
+      text: expect.stringContaining("Screen Recording"),
+      speak: false,
+    });
+    expect(submit).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["drive", "What is a rainbow?"],
+    ["dry-run", "Open Calculator"],
+  ] as const)(
+    "allows a screenless %s voice turn with local chat fallback",
+    async (mode, text) => {
+      const fetchFn = vi.fn<typeof fetch>(
+        async () => new Response(null, { status: 404 }),
+      );
+      const { host } = await setup(fetchFn).start("denied", mode);
+      const submit = vi.spyOn(host.loop, "submitTask");
+      const turn = await host.runTurn(text, { fromSpeech: true });
+      expect(turn.cancelledReason).not.toBe("voice_cancelled");
+      expect(submit).toHaveBeenCalledOnce();
+      expect(fetchFn).toHaveBeenCalledOnce();
+    },
+  );
+
   it("probes without a transcript and routes a final with one joint request", async () => {
     const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
       const body = requestBody(init);
@@ -544,7 +599,7 @@ describe("automatic voice routing", () => {
     expect(fetchFn).toHaveBeenCalledTimes(6);
   });
   it.each(["missing", "uncalibrated", "network", "disabled"])(
-    "keeps main triage without sending user text when discovery is %s",
+    "keeps unbound turns local when discovery is %s",
     async (kind) => {
       const fetchFn = vi.fn<typeof fetch>(async () => {
         if (kind === "network") throw new Error("offline");
@@ -622,4 +677,205 @@ describe("automatic voice routing", () => {
     );
     expect(fetchFn).toHaveBeenCalledOnce();
   });
+});
+
+describe("feedback during a pending foreground request", () => {
+  async function blocked(
+    classify?: VoiceIntentClassifier,
+    fetchFn?: typeof fetch,
+    mode: "guide" | "drive" = "drive",
+  ) {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = vi.fn();
+    const env = await fixture(
+      classify,
+      true,
+      pending,
+      false,
+      started,
+      fetchFn
+        ? () => ({
+            provider: "openai-compatible",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            model: "fixture",
+            apiKey: "fixture",
+            supportsVision: true,
+            fetchFn,
+          })
+        : undefined,
+      mode,
+    );
+    const submit = vi.spyOn(env.host.loop, "submitTask");
+    const original = env.host.runTurn("整理报告");
+    await vi.waitFor(() => expect(started).toHaveBeenCalled());
+    return {
+      ...env,
+      submit,
+      finish: async () => {
+        release();
+        await original;
+      },
+    };
+  }
+
+  it("answers a progress query before the first receipt without restarting or claiming success", async () => {
+    const f = await blocked(async () => score("ASK"));
+    try {
+      f.send("进展如何？");
+      await vi.waitFor(() => expect(f.counters().progress_query).toBe(1));
+      expect(f.says).toHaveLength(1);
+      expect(f.says[0]?.text).not.toMatch(/完成|成功|报告/);
+      expect(f.synthesized).toHaveLength(1);
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.host.loop.hasActiveTask).toBe(true);
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it("stays quiet during slow inference until the agent actually speaks", async () => {
+    const f = await blocked(async () => score("ASK"));
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      expect(f.says).toHaveLength(0);
+      expect(f.synthesized).toHaveLength(0);
+      expect(f.host.loop.hasActiveTask).toBe(true);
+    } finally {
+      await f.finish();
+    }
+    expect(f.says.map((x) => x.text)).toEqual(["结束"]);
+  });
+
+  it.each([
+    ["ASK", "progress_query", "drive"],
+    ["ASK", "progress_query", "guide"],
+    ["SUPPLEMENT", "soft_steer", "drive"],
+    ["CORRECT", "hard_steer", "drive"],
+    ["ASK\nclick 1 1", "hard_steer", "drive"],
+  ] as const)(
+    "preserves the same task on %s (%s in %s) without JEV",
+    async (choice, decision, mode) => {
+      const fetchFn = vi.fn<typeof fetch>(async (url) =>
+        typeof url === "string" && url.endsWith("/classifier")
+          ? new Response(null, { status: 503 })
+          : Response.json({ choices: [{ message: { content: choice } }] }),
+      );
+      const f = await blocked(undefined, fetchFn, mode);
+      try {
+        f.send("这句话由模型决定用途");
+        await vi.waitFor(() =>
+          expect(Object.values(f.counters()).some((n) => n > 0)).toBe(true),
+        );
+        expect(f.counters()[decision]).toBe(1);
+        expect(f.submit).toHaveBeenCalledOnce();
+        expect(f.host.loop.hasActiveTask).toBe(true);
+        expect(f.host.loop.activeGoalAmendments).toHaveLength(
+          decision === "hard_steer" ? 1 : 0,
+        );
+        expect(f.says).toHaveLength(choice === "ASK" ? 1 : 0);
+      } finally {
+        await f.finish();
+      }
+    },
+  );
+
+  it("routes an active follow-up through chat if a 200 probe is uncalibrated", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (url) =>
+      typeof url === "string" && url.endsWith("/classifier")
+        ? Response.json({
+            answers: {
+              intent: {
+                choice: "NEW_NOW",
+                calibrated: false,
+                confidence: 1,
+                margin: 1,
+              },
+            },
+            usage: { completion_tokens: 0 },
+          })
+        : Response.json({ choices: [{ message: { content: "ASK" } }] }),
+    );
+    const f = await blocked(undefined, fetchFn);
+    try {
+      f.send("有进展吗？");
+      await vi.waitFor(() => expect(f.counters().progress_query).toBe(1));
+      expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([
+        "http://127.0.0.1:8080/v1/classifier",
+        "http://127.0.0.1:8080/v1/chat/completions",
+      ]);
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.says).toHaveLength(1);
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it.each(["stop", "privacy", "screen revocation", "mic mute", "timeout"])(
+    "aborts a local follow-up on %s and rejects a late model answer",
+    async (reason) => {
+      let release!: (value: Response) => void;
+      const pending = new Promise<Response>((r) => {
+        release = r;
+      });
+      const fetchFn = vi.fn<typeof fetch>(async (url) =>
+        typeof url === "string" && url.endsWith("/classifier")
+          ? new Response(null, { status: 404 })
+          : pending,
+      );
+      const f = await blocked(undefined, fetchFn);
+      try {
+        f.send("最近的进展呢");
+        await vi.waitFor(() =>
+          expect(
+            fetchFn.mock.calls.some(
+              ([url]) =>
+                typeof url === "string" && url.endsWith("/chat/completions"),
+            ),
+          ).toBe(true),
+        );
+        const init = fetchFn.mock.calls.at(-1)?.[1];
+        expect(init?.redirect).toBe("error");
+        expect(init?.body).not.toContain("image_url");
+        if (reason === "stop") f.send("停");
+        if (reason === "screen revocation") {
+          f.client.sendEnvelope("permissions.status", {
+            screen_recording: "denied",
+            accessibility: "granted",
+            microphone: "granted",
+            relaunch_required: false,
+          });
+        }
+        if (reason === "mic mute") {
+          f.client.sendEnvelope("mic.state", { state: "muted" });
+          f.send("静音期间不得发送");
+        }
+        if (reason === "privacy") {
+          f.client.sendEnvelope("privacy.suppressed", { active: true });
+          f.send("隐私期间不得发送");
+        }
+        await vi.waitFor(() => expect(init?.signal?.aborted).toBe(true), {
+          timeout: 2250,
+        });
+        release(
+          Response.json({ choices: [{ message: { content: "NEW_NOW" } }] }),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(f.submit).toHaveBeenCalledOnce();
+        expect(f.counters().stop).toBe(reason === "stop" ? 1 : 0);
+        expect(f.counters().hard_steer).toBe(reason === "timeout" ? 1 : 0);
+        expect(
+          fetchFn.mock.calls.filter(
+            ([url]) =>
+              typeof url === "string" && url.endsWith("/chat/completions"),
+          ),
+        ).toHaveLength(1);
+        expect(f.counters().new_task).toBe(0);
+      } finally {
+        await f.finish();
+      }
+    },
+  );
 });

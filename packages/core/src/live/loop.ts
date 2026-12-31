@@ -106,6 +106,7 @@ import {
   normalizeLiveTargetOs,
   speculativeTurn,
   watchTurn,
+  withObservationHint,
   type ExecutedLineInfo,
   type FrameDims,
   type LiveTargetOs,
@@ -6135,7 +6136,9 @@ export class LiveLoop {
         : undefined;
     if (axHint) this.#metrics?.recordObservation?.("axHints");
     let modelInputId: number | undefined;
-    const userText = axHint ? input.userText + "\n" + axHint : input.userText;
+    const userText = axHint
+      ? withObservationHint(input.userText, axHint)
+      : input.userText;
 
     const commitUserTurn = () => {
       // Capture can be invalidated while a local command awaits its receipt.

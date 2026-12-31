@@ -11,7 +11,7 @@ import {
   readJpegDimensions,
 } from "./frames.js";
 import { LIVE_PARAMS, type LiveParams } from "./params.js";
-import { formatLocalClock } from "./prompts.js";
+import { formatLocalClock, REFLEX_OUTPUT_CONTRACT } from "./prompts.js";
 import type { VisionShmDescriptor } from "../protocol/types.js";
 import type {
   ChatContentPart,
@@ -189,6 +189,28 @@ const SLOW_VIEW_BOILERPLATE_PREFIXES = [
   "Emit at most ONE",
   "Output raw DSL lines only",
 ] as const;
+
+const ARCHIVED_IMAGE_LINE =
+  /^\[(?:wait screenshot|intermediate motion|screenshot) seq=\d+(?:,\d+)* archived\]$/;
+
+// Image pruning can append several markers after the reminder. Keep them
+// and any trailing AX hint, but leave quotes inside the task untouched.
+function stripHistoricalContract(text: string): string {
+  const footer = "\n" + REFLEX_OUTPUT_CONTRACT;
+  const index = text.lastIndexOf(footer);
+  if (index < 0) return text;
+  const tail = text.slice(index + footer.length);
+  if (!tail) return text.slice(0, index);
+  if (!tail.startsWith("\n")) return text;
+  for (const line of tail.slice(1).split("\n")) {
+    if (
+      !line.startsWith("[AX hints, verify visually] ") &&
+      !ARCHIVED_IMAGE_LINE.test(line)
+    )
+      return text;
+  }
+  return text.slice(0, index) + tail;
+}
 
 function compactHistoricalFastTurnTextForSlowView(text: string): string {
   const kept: string[] = [];
@@ -703,8 +725,9 @@ export class LiveLedger {
     return this.#compact(true, Math.max(0, extraTokens));
   }
 
-  /** After a task: compact once usage reaches the idle watermark or prune excess local images. */
+  /** Finish idle compaction and image pruning before warming the resulting prefix. */
   rolloverIfIdle({ pruneLocalImages = true } = {}): boolean {
+    let rewritten = false;
     if (
       this.projectedTokens() >=
       this.#params.rolloverIdleRatio * this.inputBudget
@@ -716,7 +739,7 @@ export class LiveLedger {
           }
         }
       }
-      return this.#compact(false, 0);
+      rewritten = this.#compact(false, 0);
     }
     if (
       pruneLocalImages &&
@@ -727,10 +750,10 @@ export class LiveLedger {
         this.pruneOldImages(
           this.#params.localImageStripThreshold,
           this.#params.localImageKeepTurns,
-        ) > 0
+        ) > 0 || rewritten
       );
     }
-    return false;
+    return rewritten;
   }
 
   /**
@@ -1439,6 +1462,21 @@ export class LiveLedger {
       pinned: false,
       tag: LEDGER_SUMMARY_ACK_TAG,
     };
+    // Only this suffix is already cold. Never edit cached turns on append.
+    // Keep the current prompt and the latest pair intact, including images,
+    // hints, and instructions. Strip only exact host-generated boilerplate.
+    for (let i = cursor; i < end; i += 1) {
+      const turn = this.#turns[i]!;
+      if (
+        turn.role === "user" &&
+        (turn.tag === "fast_continuation" || turn.tag === "after_slow")
+      ) {
+        const text = stripHistoricalContract(turn.text);
+        if (text === turn.text) continue;
+        turn.text = text;
+        turn.wire = undefined;
+      }
+    }
     this.#turns = [
       ...this.#turns.slice(0, pinnedEnd),
       summaryUser,

@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { loopbackFetch } from "../transport/loopback-http.js";
 import { detectJev } from "../voice/jev-intent.js";
 import { resolveLiveModelConfig } from "./model-client.js";
-import { voiceIntentConnection } from "./voice-intent-provider.js";
+import {
+  activeFollowUpRouter,
+  voiceIntentConnection,
+} from "./voice-intent-provider.js";
 
 function config(baseUrl: string) {
   return resolveLiveModelConfig({
@@ -11,6 +14,66 @@ function config(baseUrl: string) {
     model: "pool/selected-model",
   });
 }
+
+describe("local follow-up compatibility", () => {
+  const input = {
+    goal: "Inspect the report",
+    status: "running",
+    amendments: [],
+    current_action: "",
+    last_result: "",
+    last_user: "",
+    last_assistant: "",
+    utterance: "Any progress?",
+  } as const;
+  const local = config("http://localhost:8000/v1");
+  it.each([400, 422])(
+    "retries HTTP %i once and remembers compatibility only for this router",
+    async (status) => {
+      const fetchFn = vi
+        .fn<
+          typeof fetch
+        >(async () => Response.json({ choices: [{ message: { content: "ASK" } }] }))
+        .mockResolvedValueOnce(new Response(null, { status }));
+      const router = activeFollowUpRouter({ ...local, fetchFn })!;
+      const signal = new AbortController().signal;
+      await expect(router(input, signal)).resolves.toMatchObject({
+        choice: "ASK",
+      });
+      await router(input, signal);
+      await activeFollowUpRouter({ ...local, fetchFn })!(input, signal);
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+      const bodies = fetchFn.mock.calls.map(([url, init]) => {
+        expect(url).toBe("http://localhost:8000/v1/chat/completions");
+        expect(init?.signal).toBe(signal);
+        expect(init?.redirect).toBe("error");
+        if (typeof init?.body !== "string") throw Error("expected JSON");
+        return JSON.parse(init.body);
+      });
+      expect(bodies[0]).toEqual({
+        ...bodies[1],
+        chat_template_kwargs: { enable_thinking: false },
+      });
+      expect(bodies[1]).not.toHaveProperty("chat_template_kwargs");
+      expect(bodies[2]).toEqual(bodies[1]);
+      expect(bodies[3]).toEqual(bodies[0]);
+    },
+  );
+
+  it.each([401, 503, 400])(
+    "does not retry HTTP %i after cancellation or on unrelated errors",
+    async (status) => {
+      const controller = new AbortController();
+      const fetchFn = vi.fn<typeof fetch>(async () => {
+        if (status === 400) controller.abort();
+        return new Response(null, { status });
+      });
+      const router = activeFollowUpRouter({ ...local, fetchFn })!;
+      await expect(router(input, controller.signal)).rejects.toThrow();
+      expect(fetchFn).toHaveBeenCalledOnce();
+    },
+  );
+});
 
 describe("voice classifier discovery", () => {
   it.each([
@@ -46,6 +109,23 @@ describe("voice classifier discovery", () => {
     "file:///v1",
   ])("does not probe %s", (baseUrl) => {
     expect(voiceIntentConnection(config(baseUrl))).toBeUndefined();
+  });
+
+  it("keeps chat classification on the selected local chat transport", () => {
+    const local = config("http://localhost:8000/v1");
+    expect(activeFollowUpRouter(local)).toBeTypeOf("function");
+    expect(
+      activeFollowUpRouter(config("https://infer.polystrata.ai/v1")),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter(config("https://example.com/v1")),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter({ ...local, wireProtocol: "openai-responses" }),
+    ).toBeUndefined();
+    expect(
+      activeFollowUpRouter({ ...local, transport: "adapter" }),
+    ).toBeUndefined();
   });
 
   it("skips adapter and unrelated provider transports", () => {

@@ -2,7 +2,12 @@ import {
   isLoopbackHostname,
   loopbackFetch,
 } from "../transport/loopback-http.js";
-import type { JevConnection } from "../voice/jev-intent.js";
+import {
+  activeFollowUpMessages,
+  parseActiveFollowUp,
+  type IntentInput,
+  type JevConnection,
+} from "../voice/jev-intent.js";
 import {
   isLocalOrPrivateLanBaseUrl,
   type ResolvedLiveModelConfig,
@@ -63,5 +68,58 @@ export function voiceIntentConnection(
       (base.protocol === "http:" && isLoopbackHostname(base.hostname)
         ? loopbackFetch
         : fetch),
+  };
+}
+
+/** Use only the selected local chat endpoint. No images, tools, redirects,
+ * provider failover, or mutation of the action stream's session and metrics. */
+export function activeFollowUpRouter(cfg: ResolvedLiveModelConfig) {
+  if (
+    cfg.wireProtocol !== "openai-chat" ||
+    !isLocalOrPrivateLanBaseUrl(cfg.baseUrl)
+  )
+    return;
+  const connection = voiceIntentConnection(cfg);
+  if (!connection) return;
+  const url = cfg.baseUrl.endsWith(cfg.endpointPath)
+    ? cfg.baseUrl
+    : cfg.baseUrl + cfg.endpointPath;
+  let useTemplateKwargs = true;
+  return async (input: IntentInput, signal: AbortSignal) => {
+    const body = {
+      model: cfg.model,
+      messages: activeFollowUpMessages(input),
+      max_tokens: 12,
+      temperature: 0,
+      stream: false,
+    };
+    const post = (withTemplate: boolean) =>
+      connection.fetchFn(url, {
+        method: "POST",
+        redirect: "error",
+        signal,
+        headers: { ...connection.headers, "content-type": "application/json" },
+        body: JSON.stringify(
+          withTemplate
+            ? { ...body, chat_template_kwargs: { enable_thinking: false } }
+            : body,
+        ),
+      });
+    const withTemplate = useTemplateKwargs;
+    let response = await post(withTemplate);
+    if (withTemplate && (response.status === 400 || response.status === 422)) {
+      void response.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+      response = await post(false);
+      if (response.ok) useTemplateKwargs = false;
+    }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("follow_up_unavailable");
+    }
+    const data = (await response.json()) as {
+      choices?: { message?: { content?: unknown } }[];
+    };
+    return parseActiveFollowUp(data?.choices?.[0]?.message?.content);
   };
 }
