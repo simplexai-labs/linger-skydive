@@ -3427,7 +3427,13 @@ export class LiveLoop {
             : {}),
           ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(onsetAnchorNote !== undefined ? { onsetAnchorNote } : {}),
-          liveNotes: turn1Notes,
+          liveNotes:
+            consecutiveStalledBursts > 0 && maxStalledBursts > 0
+              ? [
+                  ...turn1Notes,
+                  "The previous approach stalled. Use a different route on the latest screen, such as a keyboard shortcut instead of a failed click. Never repeat the failed action or resubmit text. If no safe alternative exists, explain the obstacle and stop.",
+                ]
+              : turn1Notes,
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
             : {}),
@@ -4191,10 +4197,24 @@ export class LiveLoop {
               lastGui.command.verb === "press") &&
             (GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
               GAME_SELECTION_GOAL_RE.test(effectiveGoal));
+          // Text entry can leave the last streamed frame just before the
+          // key receipt. Refresh the view once, never replay the input.
           const latestObs = this.#observations?.latest();
+          const keyboardEdit =
+            latestObs !== undefined &&
+            latestObs !== executionFrame &&
+            (capturedAfterAction(latestObs, lastGui) === false ||
+              latestObs.ts < lastGui.startedAt) &&
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !repeatRequested &&
+            (lastGui.command.verb === "type" ||
+              lastGui.command.verb === "hotkey" ||
+              (lastGui.command.verb === "press" &&
+                /^(?:enter|return)$/i.test(String(lastGui.command.args.key))));
           if (
             !postFrame &&
-            (movement || gameSelection) &&
+            (movement || gameSelection || keyboardEdit) &&
             executionScope !== undefined &&
             latestObs &&
             this.#observations?.scopeOf(latestObs) === executionScope &&
@@ -4853,7 +4873,7 @@ export class LiveLoop {
         allowRecoveryRoi = true;
         const msg =
           directionWarning ??
-          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}) — if the prior tap/Enter made no visible progress, click Submit/next control or use a longer hold_key / different coordinate instead of repeating.`;
+          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}). If there was no progress, plan a different safe route (e.g. focus the browser address bar by shortcut instead of clicking). Never resubmit an uncertain action. If a new route is viable, set keep_running=true and stuck=false. Otherwise explain the obstacle and stop.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -5590,7 +5610,8 @@ export class LiveLoop {
           ? "post_roi_miss"
           : repeatedNoEffectDrag
             ? "no_effect_drag"
-            : effectiveCyclePeriod > 0
+            : effectiveCyclePeriod > 0 ||
+                stepRes.rejectedClickBlocked?.reason === "action_cycle"
               ? "action_cycle"
               : staticNoProgressReached
                 ? "static_no_progress"
@@ -5679,6 +5700,7 @@ export class LiveLoop {
       // forward progress, not a stall.
       const verifiedCycleProgress =
         burstStallSignal === "action_cycle" &&
+        stepRes.rejectedClickBlocked === undefined &&
         (hostVisualProgressed ||
           (burstAnchorDiff !== undefined &&
             burstAnchorDiff >= 0.001 &&
@@ -5970,11 +5992,19 @@ export class LiveLoop {
         lastStuckSignal = undefined;
       }
 
+      // A continuing planner can mark the previous approach stuck and still
+      // supply a way out. Give that plan the remaining stall budget. Explicit
+      // stops and requests for clarification have already returned above.
+      const nextPlan = sanitizeSlowPlanForFastGear(
+        slowRes.decision.nextActionPlan,
+      );
       if (
         maxStalledBursts > 0 &&
         !realtimeStallExcluded &&
         (consecutiveStalledBursts >= maxStalledBursts ||
-          (slowRes.decision.stuck === true && hasHostStallEvidence))
+          (slowRes.decision.stuck === true &&
+            hasHostStallEvidence &&
+            !nextPlan))
       ) {
         const finalSignal: LiveStuckSignal =
           effectiveBurstStallSignal ??
@@ -5993,7 +6023,15 @@ export class LiveLoop {
         };
       }
 
-      activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
+      if (burstStalled && hasHostStallEvidence && maxStalledBursts > 0) {
+        this.#logger?.info("skydive.live.stall_recovery", {
+          taskId: handle.taskId,
+          step: turnIndex,
+          signal: lastStuckSignal,
+          stalledBursts: consecutiveStalledBursts,
+        });
+      }
+      activePlan = nextPlan;
       recalledSummary = slowRes.recalledSummary;
       // Keep Stage-2 Zoom Consistency snapping enabled after SlowGear `roi_zoom`:
       // SlowGear maps coordinates back to full-screen via LLM mental arithmetic

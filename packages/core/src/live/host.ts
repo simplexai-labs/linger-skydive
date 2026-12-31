@@ -140,7 +140,7 @@ import {
   type SessionTask,
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { VoiceProgress } from "./voice-progress.js";
+import { interruptionNotice, VoiceProgress } from "./voice-progress.js";
 import {
   activeFollowUpRouter,
   voiceIntentConnection,
@@ -6825,6 +6825,23 @@ export class LiveSkydiveHost extends EventEmitter {
               : Boolean(this.#voice.ttsAdapter)),
           true,
         );
+      }
+
+      if (
+        !ok &&
+        !cancelledReason &&
+        !humanVerificationPaused &&
+        this.#stopEpoch === stopEpochAtStart &&
+        this.#turnEpoch === turnEpochAtStart &&
+        !this.#privacyHoldActive &&
+        !this.#screenSuspended &&
+        !this.#composition.secureInput &&
+        !this.#retiring &&
+        this.#server.isClientConnected
+      ) {
+        const notice = interruptionNotice(completedEvent, text);
+        if (notice)
+          this.#dispatchSay(notice, this.#activeTurnAllowSpokenReply, true);
       }
 
       if (memoryTurn && this.#memory) {

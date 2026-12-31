@@ -80,6 +80,27 @@ describe("read-only task progress", () => {
     expect(p.answer(7, true)).toBeUndefined();
     expect(p.answer(31000, false)).toBeUndefined();
   });
+  it("explains a recent stall without guessing an unnamed target or reviving a stopped task", () => {
+    const { p, result } = setup();
+    result({ landing: [1, 2] });
+    p.observe(
+      {
+        type: "task.completed",
+        taskId: "test-click",
+        kind: "task",
+        status: "stuck",
+        stuckSignal: "action_cycle",
+        reason: "stuck:action_cycle",
+        steps: 3,
+        totalMs: 4,
+        cacheHitRatio: 0,
+      },
+      4,
+    );
+    expect(p.answer(5, false)).toMatch(/重复操作.*已停止/);
+    expect(p.answer(6, true)).toBeUndefined();
+    expect(p.answer(31000, false)).toBeUndefined();
+  });
   it("reports only the named click, never completion of the goal", () => {
     const { p, command, result, finish } = setup();
     p.observeReceipt(command, "ok", "Play");

@@ -1,7 +1,80 @@
 import type { IntentInput } from "../voice/jev-intent.js";
-import type { LiveCommand, LiveLoopEvent } from "./types.js";
+import type {
+  LiveCommand,
+  LiveLoopEvent,
+  LiveTaskCompletedEvent,
+} from "./types.js";
 
 const RECENT_TASK_MS = 30_000;
+
+// Report only what the foreground host could verify. Never surface raw
+// tool errors, command arguments, or a planner's proposed success message.
+export function interruptionNotice(
+  event: LiveTaskCompletedEvent,
+  goal: string,
+): string | undefined {
+  if (event.kind !== "task") return;
+  const zh = /[\u4e00-\u9fff]/.test(goal);
+  if (event.status === "stuck") {
+    switch (event.stuckSignal) {
+      case "action_cycle":
+        return zh
+          ? "重复操作后仍未看到进展，已停止。"
+          : "I stopped because the same actions kept repeating without progress.";
+      case "no_effect_drag":
+        return zh
+          ? "拖动后没看到目标移动，已停止。"
+          : "I stopped because dragging did not visibly move the target.";
+      case "post_roi_miss":
+        return zh
+          ? "放大检查后仍无法确认操作生效，已停止。"
+          : "I stopped because I couldn't verify the action even after zooming in.";
+      case "static_no_progress":
+        return zh
+          ? "连续操作后画面没有明显变化，已停止。"
+          : "I stopped because the screen didn't change after several actions.";
+      default:
+        return zh
+          ? "无法确认上一步生效，也没找到可靠的下一步，已停止。"
+          : "I stopped because I couldn't verify progress or find a reliable next step.";
+    }
+  }
+  if (event.status === "max_steps")
+    return zh
+      ? "已达到操作步数上限，任务还没完成。"
+      : "I reached the step limit before finishing.";
+  if (event.status !== "paused" && event.status !== "failed") return;
+  switch (event.reason) {
+    case "observation_invalidated":
+    case "stale_context":
+    case "stale_display_frame":
+    case "no_frame_mapping":
+      // An arbitrary provider error may also contain "stale_context".
+      // Only a host pause establishes a missing post-action observation.
+      if (event.status !== "paused") return;
+      return zh
+        ? "没能获取当前窗口的最新画面，已暂停，以免误操作。"
+        : "I paused because I couldn't get a current view of the window.";
+    case "type_effect_unknown":
+      return zh
+        ? "无法确认文字是否已输入，为避免重复输入，已停止。"
+        : "I stopped to avoid typing twice because I couldn't verify the input.";
+    case "repeated_roi":
+      return zh
+        ? "反复放大检查后仍无法确定目标位置，已暂停。"
+        : "I paused because I couldn't locate the target after zooming in.";
+    case "scroll_unconfirmed":
+      return zh
+        ? "无法确认页面是否已滚动，已暂停。"
+        : "I paused because I couldn't confirm whether the page scrolled.";
+    case "budget_exceeded":
+      return zh
+        ? "已达到模型用量上限，任务还没完成。"
+        : "I reached the model usage limit before finishing.";
+    default:
+      return undefined;
+  }
+}
 
 interface Task {
   id: string;
@@ -19,6 +92,7 @@ interface Task {
     button?: string;
   };
   ended?: number;
+  notice?: string;
 }
 
 /** Ephemeral, foreground-only evidence. Never persist the mic, action args,
@@ -138,6 +212,7 @@ export class VoiceProgress {
           break;
         }
         t.ended = now;
+        t.notice = interruptionNotice(event, t.goal);
         t.pending = undefined;
         t.plan = "";
         t.status =
@@ -193,6 +268,7 @@ export class VoiceProgress {
   answer(now: number, pendingConfirm: boolean): string | undefined {
     const t = this.#recent(now);
     if (pendingConfirm || !t || t.pending || t.status === "stopped") return;
+    if (t.notice) return t.notice;
     const r = t.receipt;
     if (!r?.button || !r.verb.includes("click") || r.outcome === "unknown")
       return;

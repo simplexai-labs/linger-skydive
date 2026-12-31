@@ -365,6 +365,99 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("Slow plan handoff", () => {
+  it("tries the keyboard plan after a repeated tab click even when the planner marks the old approach stuck", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    model.enqueueFast(
+      ['say "正在搜索。"\nopen_app "Google Chrome"\n'],
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["hotkey cmd+l\n"],
+      ['type "NBA 最新新闻"\n'],
+      ["press Enter\n"],
+      ['done "已搜索"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        stuck: true,
+        progress_made: false,
+        next_plan:
+          "Use hotkey cmd+l to focus the address bar, type the query and press Enter.",
+        user_reply: "已经搜索完毕。",
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      const result = await loop.submitTask("打开浏览器搜索 NBA 最新新闻");
+      expect(result.status).toBe("completed");
+      expect(
+        executor.calls
+          .filter((c) => c.command.kind === "gui")
+          .map((c) => c.command.verb),
+      ).toEqual(["open_app", "click", "click", "hotkey", "type", "press"]);
+      const handoff = extractMessageText(model.fastRequests[3]?.at(-1));
+      expect(handoff).toContain("hotkey cmd+l");
+      expect(handoff).toContain("different route");
+      expect(handoff).toContain("previously rejected");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("blocks a third click and reports the original action cycle when the recovery also stalls", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+    });
+    const stuck = {
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        stuck: true,
+        progress_made: false,
+        next_plan: "Use the keyboard instead.",
+      }),
+      elapsedMs: 1,
+    };
+    model.enqueueFast(
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["click 417 43\n"],
+      ["press Enter\n"],
+    );
+    model.enqueueSlow(stuck, stuck);
+    try {
+      const result = await loop.submitTask("在浏览器里搜索新闻");
+      expect(model.fastRequests).toHaveLength(3);
+      expect(executor.calls.map((c) => c.command.verb)).toEqual([
+        "click",
+        "click",
+      ]);
+      expect(result).toMatchObject({
+        status: "stuck",
+        stuckSignal: "action_cycle",
+      });
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each(["capped", "rescued", "mixed", "paused", "accepted", "fallback"])(
     "records the adopted decision in both histories (%s)",
     async (scenario) => {

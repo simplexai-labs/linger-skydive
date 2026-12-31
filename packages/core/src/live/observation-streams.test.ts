@@ -142,10 +142,16 @@ describe("admitted observations", () => {
     ["board tap", "用方向键玩合并游戏", "press left", 1, "completed"],
     ["sliding tiles", "Play a puzzle", "press ArrowDown", 0, "completed"],
     ["board click", "Play a board game", "click 500 468", 1, "completed"],
+    ["address bar", "搜索今天的新闻", "hotkey cmd+l", 1, "completed"],
+    ["search text", "搜索今天的新闻", 'type "NBA 新闻"', 1, "completed"],
+    ["submit", "搜索今天的新闻", "press Enter", 1, "completed"],
+    ["app changed", "搜索今天的新闻", "hotkey cmd+l", 1, "paused"],
+    ["secure", "搜索今天的新闻", 'type "NBA 新闻"', 1, "paused"],
+    ["old", "搜索今天的新闻", "press Enter", 1, "paused"],
     ["ordinary click", "Select the item", "click 500 468", 0, "paused"],
     ["ordinary tap", "Move the cursor", "press left", 0, "paused"],
   ] as const)(
-    "limits the post-action probe to gameplay and never replays input (%s)",
+    "limits the post-action probe to gameplay and keyboard edits without replaying input (%s, %s)",
     async (scenario, goal, action, expectedProbes, status) => {
       const clock = () => 1100;
       const observations = new ObservationStore(clock);
