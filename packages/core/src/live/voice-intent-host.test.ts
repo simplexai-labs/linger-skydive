@@ -623,3 +623,85 @@ describe("automatic voice routing", () => {
     expect(fetchFn).toHaveBeenCalledOnce();
   });
 });
+
+describe("feedback during a pending foreground request", () => {
+  async function blocked(
+    classify?: VoiceIntentClassifier,
+    fetchFn?: typeof fetch,
+  ) {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = vi.fn();
+    const env = await fixture(
+      classify,
+      true,
+      pending,
+      false,
+      started,
+      fetchFn
+        ? () => ({
+            provider: "openai-compatible",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            model: "fixture",
+            apiKey: "fixture",
+            supportsVision: true,
+            fetchFn,
+          })
+        : undefined,
+    );
+    const submit = vi.spyOn(env.host.loop, "submitTask");
+    const original = env.host.runTurn("整理报告");
+    await vi.waitFor(() => expect(started).toHaveBeenCalled());
+    return {
+      ...env,
+      submit,
+      finish: async () => {
+        release();
+        await original;
+      },
+    };
+  }
+
+  it("answers a progress query before the first receipt without restarting or claiming success", async () => {
+    const f = await blocked(async () => score("ASK"));
+    try {
+      f.send("进展如何？");
+      await vi.waitFor(() => expect(f.counters().progress_query).toBe(1));
+      expect(f.says).toHaveLength(1);
+      expect(f.says[0]?.text).not.toMatch(/完成|成功|报告/);
+      expect(f.synthesized).toHaveLength(1);
+      expect(f.submit).toHaveBeenCalledOnce();
+      expect(f.host.loop.hasActiveTask).toBe(true);
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it("provides one quiet update before a slow response, without model narration", async () => {
+    const f = await blocked(async () => score("ASK"));
+    try {
+      await vi.waitFor(() => expect(f.says.length).toBeGreaterThan(0), {
+        timeout: 3000,
+      });
+      expect(f.says[0]).toMatchObject({ speak: false });
+      expect(f.synthesized).toHaveLength(0);
+      expect(f.host.loop.hasActiveTask).toBe(true);
+    } finally {
+      await f.finish();
+    }
+    expect(f.says.map((x) => x.text)).toEqual([expect.any(String), "结束"]);
+  });
+
+  it("cancels a pending update on stop", async () => {
+    const f = await blocked(async () => score("ASK"));
+    try {
+      f.host.stopSession("user_stop");
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      expect(f.says).toHaveLength(0);
+    } finally {
+      await f.finish();
+    }
+  });
+});

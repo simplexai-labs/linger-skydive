@@ -5,6 +5,7 @@ const RECENT_TASK_MS = 30_000;
 
 interface Task {
   id: string;
+  startedAt: number;
   goal: string;
   status: IntentInput["status"];
   lastUser: string;
@@ -71,6 +72,7 @@ export class VoiceProgress {
     if (event.type === "task.started" && event.kind === "task") {
       this.#task = {
         id: event.taskId,
+        startedAt: now,
         goal: event.text.slice(0, 240),
         lastUser: "",
         status: "running",
@@ -179,6 +181,15 @@ export class VoiceProgress {
   }
 
   // Task status guides routing. It is never evidence of a user-visible effect.
+  activity(now: number): string | undefined {
+    const t = this.#task;
+    if (!t || t.ended !== undefined) return;
+    if (t.pending) return "正在等待操作回执。";
+    if (t.receipt?.outcome === "failed") return "上一步未成功，正在处理。";
+    if (t.receipt?.outcome === "unknown") return "上一步的结果还没有确认。";
+    return processingStatus(now - t.startedAt);
+  }
+
   answer(now: number, pendingConfirm: boolean): string | undefined {
     const t = this.#recent(now);
     if (pendingConfirm || !t || t.pending || t.status === "stopped") return;
@@ -189,4 +200,10 @@ export class VoiceProgress {
       ? `已点击「${r.button}」。`
       : `已找到「${r.button}」，点击没有成功。`;
   }
+}
+
+/** A local liveness signal only. Never quote the goal, plan or command arguments. */
+export function processingStatus(elapsedMs: number): string {
+  const seconds = Math.floor(elapsedMs / 1000);
+  return seconds > 0 ? `仍在处理，已用时 ${seconds} 秒。` : "正在处理。";
 }
