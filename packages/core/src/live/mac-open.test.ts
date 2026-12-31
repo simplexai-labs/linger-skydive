@@ -1,4 +1,4 @@
-import * as jpeg from "jpeg-js";
+import * as jpeg from "./jpeg-codec.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ComputerCommandsData,

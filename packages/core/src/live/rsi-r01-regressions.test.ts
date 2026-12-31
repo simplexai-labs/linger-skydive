@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,7 +53,7 @@ function makeSolidJpegWithWhiteTextStripe(
       data[idx + 3] = 255;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data }, 85);
+  const encoded = jpegCodec.encode({ width, height, data }, 85);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

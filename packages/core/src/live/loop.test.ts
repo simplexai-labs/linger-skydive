@@ -799,19 +799,20 @@ describe("Qwen4 single-click grounding", () => {
   );
 
   it.each([
-    { sourceWidth: 2199, cropX: 600, expected: 400 },
-    { sourceWidth: 2200, cropX: 600, expected: 427 },
-    { sourceWidth: 3840, cropX: 600, expected: 427 },
-    { sourceWidth: 3840, cropX: -2, expected: null },
+    { sourceWidth: 1280, sourceHeight: 720, cropX: 510, expected: 400 },
+    { sourceWidth: 1799, sourceHeight: 1000, cropX: 510, expected: 400 },
+    { sourceWidth: 1920, sourceHeight: 1080, cropX: 510, expected: 406 },
+    { sourceWidth: 3840, sourceHeight: 2160, cropX: 510, expected: 406 },
+    { sourceWidth: 3840, sourceHeight: 2160, cropX: -2, expected: null },
   ])(
-    "checks source edge $sourceWidth and maps or vetoes crop $cropX",
-    async ({ sourceWidth, cropX, expected }) => {
+    "checks source edge $sourceWidth and fast-agrees or vetoes wide crop $cropX",
+    async ({ sourceWidth, sourceHeight, cropX, expected }) => {
       const clock = new FakeClock();
       const executor = new FakeExecutor(clock);
       const frame = {
         ...makeFrame(1, clock.now),
         sourceWidth,
-        sourceHeight: 1440,
+        sourceHeight,
       };
       const frames = new FakeFrameSource(clock, frame);
       frames.capture = async () => frame;
@@ -829,7 +830,7 @@ describe("Qwen4 single-click grounding", () => {
           const content = schema
             ? JSON.stringify(
                 requests.length === 1
-                  ? { x: 400, y: 500 }
+                  ? { where: "Save button", x: 400, y: 500 }
                   : { x: cropX, y: cropX === -2 ? -2 : 500 },
               )
             : 'done "finished"';
@@ -853,18 +854,18 @@ describe("Qwen4 single-click grounding", () => {
           rects.push(rect);
           return {
             jpeg: frame.jpeg,
-            width: Math.round(sourceWidth * 0.26),
-            height: 374,
-            actualRect: [271, 370, 260, 260],
+            width: Math.round((sourceWidth * rect[2]) / 1000),
+            height: Math.round((sourceHeight * rect[3]) / 1000),
+            actualRect: [151, 250, 500, 500],
             source: "companion_inspect",
           };
         },
       });
       try {
         await loop.submitTask("Click the Save button.");
-        const zoom = sourceWidth >= 2200;
+        const zoom = sourceWidth >= 1800;
         expect(requests).toHaveLength(zoom ? 2 : 1);
-        expect(rects).toEqual(zoom ? [[270, 370, 260, 260]] : []);
+        expect(rects).toEqual(zoom ? [[150, 250, 500, 500]] : []);
         expect(
           executor.calls.map((c) => [
             c.command.verb,
@@ -872,6 +873,220 @@ describe("Qwen4 single-click grounding", () => {
             c.command.args.y,
           ]),
         ).toEqual(expected === null ? [] : [["click", expected, 500]]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "triggers 2x downscaled wide point crop below 1800px source width",
+      frameWidth: 640,
+      frameHeight: 360,
+      sourceWidth: 1280,
+      sourceHeight: 720,
+      replies: [
+        { where: "Save button", x: 400, y: 500 },
+        { x: 510, y: 500 },
+      ],
+      expectedRects: [[150, 250, 500, 500]],
+      expectedClick: [405, 500],
+    },
+    {
+      name: "locks 4K coarse-to-fine pyramid (500 wide -> 260 tight) on large wide shift",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      replies: [
+        { where: "Link icon", x: 400, y: 500 },
+        { x: 700, y: 500 },
+        { x: 550, y: 500 },
+      ],
+      expectedRects: [
+        [150, 250, 500, 500],
+        [370, 370, 260, 260],
+      ],
+      expectedClick: [513, 500],
+    },
+    {
+      name: "always locks 5K screens with 260 tight crop even when wide agrees closely",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 5120,
+      sourceHeight: 2880,
+      replies: [
+        { where: "Save button", x: 400, y: 500 },
+        { x: 500, y: 500 },
+        { x: 525, y: 500 },
+      ],
+      expectedRects: [
+        [150, 250, 500, 500],
+        [270, 370, 260, 260],
+      ],
+      expectedClick: [406.5, 500],
+    },
+    {
+      name: "keeps wide anchor on 4K when tight crop diverges wildly (>25%)",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      replies: [
+        { where: "Export button", x: 400, y: 500 },
+        { x: 700, y: 500 },
+        { x: 950, y: 500 },
+      ],
+      expectedRects: [
+        [150, 250, 500, 500],
+        [370, 370, 260, 260],
+      ],
+      expectedClick: [500, 500],
+    },
+    {
+      name: "keeps coarse point on 1080p when tight crop disagrees with wide jump",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      replies: [
+        { where: "Paths tool", x: 400, y: 500 },
+        { x: 700, y: 500 },
+        { x: 950, y: 500 },
+      ],
+      expectedRects: [
+        [150, 250, 500, 500],
+        [370, 370, 260, 260],
+      ],
+      expectedClick: [400, 500],
+    },
+    {
+      name: "relocates via exclusion re-ask and tight verify when wide crop returns not_in_crop",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      replies: [
+        { where: "Left pane link", x: 250, y: 500 },
+        { x: -1, y: -1 },
+        { where: "Right preview link", x: 850, y: 200 },
+        { x: 500, y: 500 },
+      ],
+      expectedRects: [
+        [0, 250, 500, 500],
+        [720, 70, 260, 260],
+      ],
+      expectedClick: [850, 200],
+    },
+    {
+      name: "falls back to coarse when wide crop and exclusion re-ask both fail to locate target",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      replies: [
+        { where: "Initial guess", x: 400, y: 500 },
+        { x: -1, y: -1 },
+        { where: "Still inside blocked box", x: 410, y: 500 },
+      ],
+      expectedRects: [[150, 250, 500, 500]],
+      expectedClick: [400, 500],
+    },
+    {
+      name: "rejects re-ask wide crop point that drifts back inside the blocked region",
+      frameWidth: 1280,
+      frameHeight: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      replies: [
+        { where: "Initial guess", x: 400, y: 500 },
+        { x: -1, y: -1 },
+        { where: "Right candidate", x: 600, y: 500 },
+        { x: -1, y: -1 },
+        { x: 50, y: 500 },
+      ],
+      expectedRects: [
+        [150, 250, 500, 500],
+        [470, 370, 260, 260],
+        [350, 250, 500, 500],
+      ],
+      expectedClick: [400, 500],
+    },
+  ])(
+    "$name",
+    async ({
+      frameWidth,
+      frameHeight,
+      sourceWidth,
+      sourceHeight,
+      replies,
+      expectedRects,
+      expectedClick,
+    }) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const frame = {
+        ...makeFrame(1, clock.now, { width: frameWidth, height: frameHeight }),
+        sourceWidth,
+        sourceHeight,
+      };
+      const frames = new FakeFrameSource(clock, frame);
+      frames.capture = async () => frame;
+      const rects: unknown[] = [];
+      let replyIndex = 0;
+      const model = new LiveModelClient({
+        model: "qwen4-35b-a3b",
+        baseUrl: "https://example.com/v1",
+        apiKey: "test",
+        fetchFn: async (_url, init) => {
+          if (typeof init?.body !== "string") throw new Error("Missing body");
+          const body = JSON.parse(init.body);
+          const schema = body.response_format?.type === "json_schema";
+          const content = schema
+            ? JSON.stringify(replies[replyIndex++] ?? { x: -1, y: -1 })
+            : 'done "finished"';
+          const event = JSON.stringify({
+            choices: [{ delta: { content }, finish_reason: "stop" }],
+          });
+          return new Response("data: " + event + "\n\ndata: [DONE]\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: 2, reflectMode: "smart" },
+        getCoordinateSpace: () => "norm1000",
+        inspectRoi: async ({ rect }) => {
+          rects.push(rect);
+          return {
+            jpeg: frame.jpeg,
+            width: Math.round((sourceWidth * rect[2]) / 1000),
+            height: Math.round((sourceHeight * rect[3]) / 1000),
+            actualRect: rect,
+            source: "companion_inspect",
+          };
+        },
+      });
+      try {
+        await loop.submitTask("Click the Save button.");
+        expect(rects).toEqual(expectedRects);
+        expect(
+          executor.calls.map((c) => [
+            c.command.verb,
+            c.command.args.x,
+            c.command.args.y,
+          ]),
+        ).toEqual(
+          expectedClick === null
+            ? []
+            : [["click", expectedClick[0], expectedClick[1]]],
+        );
       } finally {
         await loop.close();
       }

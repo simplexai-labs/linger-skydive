@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { detectExplicitBackgroundDelegationIntent } from "../host-bridge/hybrid-protocol.js";
 import type { HostDelegateBackgroundTaskEvent } from "../host-bridge/host-ipc.js";
@@ -41,7 +41,7 @@ function makeSolidJpeg(
     rgba[i * 4 + 2] = b;
     rgba[i * 4 + 3] = 255;
   }
-  return new Uint8Array(jpegJs.encode({ width, height, data: rgba }, 70).data);
+  return new Uint8Array(jpegCodec.encode({ width, height, data: rgba }, 70).data);
 }
 
 function makeFrameMeta(

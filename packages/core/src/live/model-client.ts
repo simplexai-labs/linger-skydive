@@ -4460,7 +4460,11 @@ export class LiveModelClient implements LiveModel {
           omitResponseFormat,
           omitChatTemplateKwargs,
           forceUnitTemperature,
-          callState.point ? 64 : maxTokensOverride,
+          callState.point
+            ? callState.point.crop
+              ? 64
+              : 96
+            : maxTokensOverride,
           omitPreserveThinking,
           callState.point ? 0 : callState.temperatureOverride,
         );

@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { TokenBudgetGuard } from "../packages/core/src/models/provider-matrix.js";
 import {
@@ -24,16 +24,6 @@ import type {
 } from "../packages/core/src/live/types.js";
 import { createInMemoryCompanionTransportPair } from "../packages/core/src/transport/companion-transport.js";
 
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality?: number,
-  ) => { data: Buffer; width: number; height: number };
-};
-
 function makeRealJpeg(
   width: number,
   height: number,
@@ -50,7 +40,7 @@ function makeRealJpeg(
       data[idx + 3] = 255;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data }, quality);
+  const encoded = jpegCodec.encode({ width, height, data }, quality);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

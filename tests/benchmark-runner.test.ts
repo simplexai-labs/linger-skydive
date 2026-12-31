@@ -1,7 +1,7 @@
 import * as core from "../packages/core/dist/index.js";
 import { createTraceWriter } from "../benchmarks/shared/trace.mjs";
 import { EventEmitter } from "node:events";
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
@@ -478,12 +478,9 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
   it("traces the real grounding host over loopback without changing model calls, actions or grades", async () => {
     const dir = makeTempDir("trace-host-");
     const input = path.join(dir, "input.json");
-    const jpeg = createRequire(
-      new URL("../packages/core/package.json", import.meta.url),
-    )("jpeg-js");
     const width = 1280,
       height = 720;
-    const frame = jpeg
+    const frame = jpegCodec
       .encode({ width, height, data: Buffer.alloc(width * height * 4, 70) }, 60)
       .data.toString("base64");
     writeFileSync(

@@ -2495,9 +2495,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   });
 
   it("P0 overlay burst: allows >2 waits up to 48 in overlay-only turns, drops unterminated finish_reason=length tails, and skips speech_hold during overlay annotation", async () => {
-    const jpegJs = await import("jpeg-js");
+    const jpegCodec = await import("./jpeg-codec.js");
     const validJpeg = new Uint8Array(
-      jpegJs.encode(
+      jpegCodec.encode(
         { data: Buffer.alloc(16 * 16 * 4, 210), width: 16, height: 16 },
         70,
       ).data,
@@ -2801,10 +2801,10 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   );
 
   it("P2 K2: coalesces up to 6 AXButton clicks across AC->C / display digit updates / null titles, waits fail-closed for delayed post-click AX, aborts on modal popup / bounds >2pt / window_id / stale timeout / focus change, and falls back to 1 action without AX or window_id", async () => {
-    const jpegJs = await import("jpeg-js");
+    const jpegCodec = await import("./jpeg-codec.js");
     const makeJpeg = (fill: number): Uint8Array =>
       new Uint8Array(
-        jpegJs.encode(
+        jpegCodec.encode(
           { data: Buffer.alloc(16 * 16 * 4, fill), width: 16, height: 16 },
           70,
         ).data,

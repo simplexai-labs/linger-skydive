@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
@@ -16,7 +16,7 @@ const rect = [0, 0, 1000, 800] as const;
 const bundle = "com.google.Chrome";
 const images = [60, 180, 120].map(
   (color) =>
-    jpegJs.encode(
+    jpegCodec.encode(
       { width: 100, height: 80, data: Buffer.alloc(100 * 80 * 4, color) },
       70,
     ).data,

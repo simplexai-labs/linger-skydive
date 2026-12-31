@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { RejectedClickMemory } from "../packages/core/src/live/cycle.js";
 import { parseLiveCommand } from "../packages/core/src/live/grammar.js";
@@ -15,16 +15,6 @@ import type {
   LiveSlowCompletion,
 } from "../packages/core/src/live/types.js";
 
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
-
 function createTestJpeg(width: number, height: number, seed = 19): Uint8Array {
   const rgba = new Uint8Array(width * height * 4);
   for (let i = 0; i < width * height; i += 1) {
@@ -33,7 +23,7 @@ function createTestJpeg(width: number, height: number, seed = 19): Uint8Array {
     rgba[i * 4 + 2] = ((i >> 5) + seed * 7) & 0xff;
     rgba[i * 4 + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

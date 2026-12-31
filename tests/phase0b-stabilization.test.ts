@@ -1,20 +1,11 @@
 import { existsSync } from "node:fs";
 import http from "node:http";
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
 import {
   downscaleJpegWithDimensions,
   getFramesWorkerPoolStats,
@@ -65,7 +56,7 @@ function makeJpeg(
       data[idx + 3] = 255;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data }, 85);
+  const encoded = jpegCodec.encode({ width, height, data }, 85);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

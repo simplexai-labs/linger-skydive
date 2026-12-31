@@ -1,12 +1,9 @@
 // Isolated OSWorld desktop episode runner backed by LiveSkydiveHost + SafetyGate.
 // Supports `--smoke` for deterministic CI / pre-release verification without external VMs.
-import { createRequire } from "node:module";
+
 import { pathToFileURL } from "node:url";
 
-const coreRequire = createRequire(
-  new URL("../../packages/core/package.json", import.meta.url),
-);
-const jpeg = coreRequire("jpeg-js");
+import * as jpeg from "../../packages/core/dist/live/jpeg-codec.js";
 import {
   BINARY_KIND_JPEG,
   LineParser,

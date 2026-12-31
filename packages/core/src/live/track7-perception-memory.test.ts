@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { startHostIpcServer } from "../host-bridge/host-ipc.js";
 import {
@@ -33,7 +33,7 @@ function createTestJpeg(width: number, height: number, seed = 42): Uint8Array {
     rgba[i * 4 + 2] = ((i >> 6) + seed * 7) & 0xff;
     rgba[i * 4 + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

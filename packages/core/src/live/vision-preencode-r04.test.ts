@@ -1,6 +1,6 @@
 /**
  * Round 4 regression tests:
- * 1. Bounded decoded-RGBA LRU cache in `frames.ts` avoids redundant 4K `jpeg-js` decodes.
+ * 1. Bounded decoded-RGBA LRU cache in `frames.ts` avoids redundant 4K JPEG decodes.
  * 2. `LiveModelClient.preencodeFrame` awaits an in-flight `/health` capability probe on Turn 1
  *    and skips eager Base64 encoding on the zero-copy `vision_shm://` fast path (still falling
  *    back cleanly to inline Base64 on 400/403/404).
@@ -14,8 +14,8 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const decodeCalls = { count: 0 };
-vi.mock("jpeg-js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("jpeg-js")>();
+vi.mock("./jpeg-codec.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./jpeg-codec.js")>();
   return {
     ...actual,
     decode: (...args: Parameters<typeof actual.decode>) => {
@@ -25,7 +25,7 @@ vi.mock("jpeg-js", async (importOriginal) => {
   };
 });
 
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { cropJpegRegion } from "./frames.js";
 import { LiveLoop } from "./loop.js";
 import { LiveModelClient, shouldTriggerPreencode } from "./model-client.js";
@@ -39,7 +39,7 @@ function makeSolidJpeg(w: number, h: number, r: number, g: number, b: number): U
     data[i + 2] = b;
     data[i + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width: w, height: h, data }, 90);
+  const encoded = jpegCodec.encode({ width: w, height: h, data }, 90);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,
@@ -88,6 +88,25 @@ describe("Round 4: vision_shm + pipelined /v1/vision/preencode + RGBA decode cac
     expect(decodeCalls.count).toBe(3);
     cropJpegRegion(jpeg, [0, 0, 160, 120], "pixels");
     expect(decodeCalls.count).toBe(4);
+  });
+
+  it("resizes downscaled cropJpegRegion outputs directly without re-decoding or evicting source cache", () => {
+    decodeCalls.count = 0;
+    const jpeg = makeSolidJpeg(320, 240, 25, 140, 90);
+
+    const a = cropJpegRegion(jpeg, [0, 0, 200, 160], "pixels", {
+      maxEdge: 100,
+    });
+    const b = cropJpegRegion(jpeg, [120, 80, 200, 160], "pixels", {
+      maxEdge: 100,
+    });
+
+    expect(a?.width).toBe(100);
+    expect(a?.height).toBe(80);
+    expect(b?.width).toBe(100);
+    expect(b?.height).toBe(80);
+    // Both downscaled crops share the single cached source decode.
+    expect(decodeCalls.count).toBe(1);
   });
 
   it("awaits in-flight /health capability probe on Turn 1 preencodeFrame", async () => {

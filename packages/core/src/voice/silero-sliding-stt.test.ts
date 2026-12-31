@@ -8,7 +8,7 @@ import {
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "../live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { LiveSkydiveHost } from "../live/host.js";
 import {
@@ -105,7 +105,7 @@ function makeSolidJpeg(
     rgba[idx + 2] = rgb[2];
     rgba[idx + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

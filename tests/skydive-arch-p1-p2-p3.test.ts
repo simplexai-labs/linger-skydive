@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import {
   GUIDE_MODE_TURN_NOTICE,
@@ -21,20 +21,6 @@ import {
   type LiveSlowCompletion,
 } from "../packages/core/src/index.js";
 
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-  decode: (
-    data: Uint8Array,
-    opts?: { useTArray?: boolean },
-  ) => { width: number; height: number; data: Uint8Array };
-};
-
 function makeSolidJpeg(
   width = 128,
   height = 72,
@@ -47,7 +33,7 @@ function makeSolidJpeg(
     rgba[i * 4 + 2] = rgb[2];
     rgba[i * 4 + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 88);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 88);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

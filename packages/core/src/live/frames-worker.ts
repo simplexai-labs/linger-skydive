@@ -3,17 +3,24 @@
  * Lanczos-3 downscaling, JPEG re-encoding, and 64x36 luma-grid computation
  * off the Node.js event loop (M0B-1).
  *
- * Uses strictly erasable TypeScript syntax and zero relative runtime imports
+ * Uses erasable TypeScript and relative imports rewritten on build
  * so Node.js can execute it directly from `src/` (Vitest) as well as from
  * compiled `dist/`.
  */
 import { parentPort } from "node:worker_threads";
-import * as jpegJs from "jpeg-js";
+import { resizeRgbaLanczos3 } from "./resize.ts";
+import * as jpegCodec from "./jpeg-codec.ts";
+
+import type {
+  DownscaleWorkerItem,
+  DownscaleWorkerResult,
+  FramesWorkerRequest,
+  FramesWorkerResponse,
+} from "./frames-worker-protocol.js";
 
 const DIFF_GRID_COLS = 64;
 const DIFF_GRID_ROWS = 36;
 const DIFF_GRID_CELLS = DIFF_GRID_COLS * DIFF_GRID_ROWS;
-const LANCZOS_A = 3;
 
 interface DecodedRgbaImage {
   readonly width: number;
@@ -21,67 +28,12 @@ interface DecodedRgbaImage {
   readonly data: Uint8Array;
 }
 
-interface LanczosTapTable {
-  readonly maxTaps: number;
-  readonly starts: Int32Array;
-  readonly counts: Int32Array;
-  readonly weights: Float32Array;
-}
-
-export interface DownscaleWorkerItem {
-  readonly jpeg: Uint8Array;
-  readonly maxEdge: number;
-  readonly quality: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface DownscaleWorkerResult {
-  readonly jpeg: Uint8Array;
-  readonly width: number;
-  readonly height: number;
-}
-
-export type FramesWorkerRequest =
-  | {
-      readonly id: number;
-      readonly op: "downscaleBatch";
-      readonly items: readonly DownscaleWorkerItem[];
-    }
-  | {
-      readonly id: number;
-      readonly op: "lumaGridBatch";
-      readonly items: readonly Uint8Array[];
-    };
-
-export type FramesWorkerResponse =
-  | {
-      readonly id: number;
-      readonly op: "downscaleBatch";
-      readonly results: readonly DownscaleWorkerResult[];
-    }
-  | {
-      readonly id: number;
-      readonly op: "lumaGridBatch";
-      readonly results: readonly (Float32Array | undefined)[];
-    }
-  | {
-      readonly id: number;
-      readonly error: string;
-    };
-
 function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
   if (jpeg.byteLength < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
     return undefined;
   }
   try {
-    const decoded = jpegJs.decode(jpeg, {
-      useTArray: true,
-      formatAsRGBA: true,
-      tolerantDecoding: true,
-      maxResolutionInMP: 64,
-      maxMemoryUsageInMB: 512,
-    });
+    const decoded = jpegCodec.decode(jpeg);
     if (
       decoded.width <= 0 ||
       decoded.height <= 0 ||
@@ -103,175 +55,8 @@ function encodeRgbaToJpeg(
   image: DecodedRgbaImage,
   quality: number,
 ): Uint8Array {
-  const clampedQuality = Math.min(100, Math.max(1, Math.round(quality)));
-  const encoded = jpegJs.encode(
-    {
-      width: image.width,
-      height: image.height,
-      data: image.data,
-    },
-    clampedQuality,
-  );
-  const copy = new Uint8Array(encoded.data.byteLength);
-  copy.set(
-    new Uint8Array(
-      encoded.data.buffer,
-      encoded.data.byteOffset,
-      encoded.data.byteLength,
-    ),
-  );
-  return copy;
-}
-
-function lanczosKernel3(x: number): number {
-  const ax = Math.abs(x);
-  if (ax < 1e-7) return 1;
-  if (ax >= LANCZOS_A) return 0;
-  const pix = Math.PI * x;
-  const pixOverA = pix / LANCZOS_A;
-  return (Math.sin(pix) / pix) * (Math.sin(pixOverA) / pixOverA);
-}
-
-function buildLanczosTapTable(
-  srcSize: number,
-  dstSize: number,
-): LanczosTapTable {
-  const scale = srcSize / dstSize;
-  const filterScale = Math.max(1, scale);
-  const support = LANCZOS_A * filterScale;
-  const invFilterScale = 1 / filterScale;
-  const maxTaps = Math.max(2, Math.ceil(support * 2) + 2);
-  const starts = new Int32Array(dstSize);
-  const counts = new Int32Array(dstSize);
-  const weights = new Float32Array(dstSize * maxTaps);
-
-  for (let d = 0; d < dstSize; d += 1) {
-    const center = (d + 0.5) * scale;
-    const rawMin = Math.max(0, Math.floor(center - support + 0.5));
-    const rawMax = Math.min(
-      srcSize - 1,
-      Math.min(rawMin + maxTaps - 1, Math.floor(center + support - 0.5)),
-    );
-    const baseOffset = d * maxTaps;
-
-    if (rawMax < rawMin) {
-      const nearest = Math.max(0, Math.min(srcSize - 1, Math.floor(center)));
-      starts[d] = nearest;
-      counts[d] = 1;
-      weights[baseOffset] = 1;
-      continue;
-    }
-
-    const count = rawMax - rawMin + 1;
-    starts[d] = rawMin;
-    counts[d] = count;
-
-    let sum = 0;
-    for (let k = 0; k < count; k += 1) {
-      const sCenter = rawMin + k + 0.5;
-      const w = lanczosKernel3((sCenter - center) * invFilterScale);
-      weights[baseOffset + k] = w;
-      sum += w;
-    }
-
-    if (Math.abs(sum) > 1e-8) {
-      const invSum = 1 / sum;
-      for (let k = 0; k < count; k += 1) {
-        weights[baseOffset + k] = (weights[baseOffset + k] ?? 0) * invSum;
-      }
-    } else {
-      counts[d] = 1;
-      weights[baseOffset] = 1;
-    }
-  }
-
-  return { maxTaps, starts, counts, weights };
-}
-
-function clampByte(value: number): number {
-  const rounded = Math.round(value);
-  return rounded < 0 ? 0 : rounded > 255 ? 255 : rounded;
-}
-
-function resizeRgbaLanczos3(
-  src: DecodedRgbaImage,
-  dstW: number,
-  dstH: number,
-): DecodedRgbaImage {
-  if (src.width === dstW && src.height === dstH) {
-    return src;
-  }
-  const srcW = src.width;
-  const srcH = src.height;
-  const srcData = src.data;
-
-  const xTable = buildLanczosTapTable(srcW, dstW);
-  const yTable = buildLanczosTapTable(srcH, dstH);
-
-  const horiz = new Float32Array(dstW * srcH * 3);
-  const xStarts = xTable.starts;
-  const xCounts = xTable.counts;
-  const xWeights = xTable.weights;
-  const xMaxTaps = xTable.maxTaps;
-
-  for (let y = 0; y < srcH; y += 1) {
-    const srcRowOffset = y * srcW * 4;
-    const horizRowOffset = y * dstW * 3;
-    for (let dx = 0; dx < dstW; dx += 1) {
-      const startX = xStarts[dx] ?? 0;
-      const tapCount = xCounts[dx] ?? 0;
-      const wBase = dx * xMaxTaps;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = 0; k < tapCount; k += 1) {
-        const w = xWeights[wBase + k] ?? 0;
-        const sIdx = srcRowOffset + (startX + k) * 4;
-        r += (srcData[sIdx] ?? 0) * w;
-        g += (srcData[sIdx + 1] ?? 0) * w;
-        b += (srcData[sIdx + 2] ?? 0) * w;
-      }
-      const hIdx = horizRowOffset + dx * 3;
-      horiz[hIdx] = r;
-      horiz[hIdx + 1] = g;
-      horiz[hIdx + 2] = b;
-    }
-  }
-
-  const dstData = new Uint8Array(dstW * dstH * 4);
-  const yStarts = yTable.starts;
-  const yCounts = yTable.counts;
-  const yWeights = yTable.weights;
-  const yMaxTaps = yTable.maxTaps;
-  const horizStride = dstW * 3;
-
-  for (let dy = 0; dy < dstH; dy += 1) {
-    const startY = yStarts[dy] ?? 0;
-    const tapCount = yCounts[dy] ?? 0;
-    const wBase = dy * yMaxTaps;
-    const dstRowOffset = dy * dstW * 4;
-
-    for (let dx = 0; dx < dstW; dx += 1) {
-      const colOffset = dx * 3;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = 0; k < tapCount; k += 1) {
-        const w = yWeights[wBase + k] ?? 0;
-        const hIdx = (startY + k) * horizStride + colOffset;
-        r += (horiz[hIdx] ?? 0) * w;
-        g += (horiz[hIdx + 1] ?? 0) * w;
-        b += (horiz[hIdx + 2] ?? 0) * w;
-      }
-      const outIdx = dstRowOffset + dx * 4;
-      dstData[outIdx] = clampByte(r);
-      dstData[outIdx + 1] = clampByte(g);
-      dstData[outIdx + 2] = clampByte(b);
-      dstData[outIdx + 3] = 255;
-    }
-  }
-
-  return { width: dstW, height: dstH, data: dstData };
+  const { data } = jpegCodec.encode(image, quality);
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 }
 
 function sampleBilinearLuma(
