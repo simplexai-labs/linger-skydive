@@ -129,38 +129,54 @@ async function fixture(
 }
 
 describe("voice final intent routing", () => {
-  it("only prepares a named browser for an explicit in-browser search", async () => {
-    const { host } = await fixture(async () => score("NEW"));
-    expect(
-      host.triggerRouter.earlyApp("你可以呃在我的浏览器里面去搜索NBA")?.args
-        .app,
-    ).toBe("Google Chrome");
+  it("resolves a single named app without guessing intent from the phrasing", async () => {
+    const { host } = await fixture();
+    for (const text of [
+      "你可以呃在我的浏览器里面去搜索NBA",
+      "呃，你可以帮我呃打开我的浏览器",
+      "浏览器帮我调到前面来",
+      "不要打开浏览器",
+    ]) {
+      expect(host.triggerRouter.earlyAppCandidate(text)).toBe("Google Chrome");
+    }
+    expect(host.triggerRouter.earlyAppCandidate("Chromebook in Chrome")).toBe(
+      "Google Chrome",
+    );
     for (const text of [
       "帮我搜一下天气",
-      "不要打开浏览器",
       "在浏览器里搜索然后发送",
       "open_app Chrome",
-      "复制打开浏览器",
       "打开浏览器还是计算器",
-      "打开浏览器，还是计算器",
-      "打开浏览器，先等等",
-      "open Chrome, no wait",
-      "能不能打开浏览器",
+      "open Chrome or Calculator",
       "打开终端",
       "open Terminal",
       "打开github",
+      "open Gmail",
+      "knowledge",
     ]) {
-      expect(host.triggerRouter.earlyApp(text)).toBeUndefined();
+      expect(host.triggerRouter.earlyAppCandidate(text)).toBeUndefined();
     }
   });
-  it("opens a stable requested app once before the final, only after JEV approval", async () => {
-    let resolve!: (s: IntentScore) => void;
-    const classify = vi.fn<VoiceIntentClassifier>(
+
+  function pendingAppDecision() {
+    let resolve!: (open: boolean) => void;
+    const shouldOpenApp = vi.fn<
+      NonNullable<VoiceIntentClassifier["shouldOpenApp"]>
+    >(
       () =>
-        new Promise<IntentScore>((r) => {
+        new Promise<boolean>((r) => {
           resolve = r;
         }),
     );
+    const classify = Object.assign(
+      vi.fn<VoiceIntentClassifier>(async () => score("NEW")),
+      { shouldOpenApp },
+    );
+    return { classify, shouldOpenApp, approve: () => resolve(true) };
+  }
+
+  it("opens a stable requested app once before the final, only after JEV approval", async () => {
+    const { classify, shouldOpenApp, approve } = pendingAppDecision();
     const { client, host } = await fixture(classify);
     const sent: string[] = [];
     client.on("message", (m: HostToCompanionMessage) => {
@@ -179,44 +195,53 @@ describe("voice final intent routing", () => {
         partial_text: text,
       });
     client.sendEnvelope("voice.speech_onset", { seq: 1 });
-    partial("呃，你现在可以帮我打开我的那个呃浏览器");
-    partial("呃，你现在可以帮我打开我的那个呃浏览器，然后去搜索一下");
-    await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
+    const request = "呃，你现在可以帮我打开我的那个呃浏览器";
+    partial(request);
+    partial(request);
+    await vi.waitFor(() => expect(shouldOpenApp).toHaveBeenCalledOnce());
+    expect(shouldOpenApp.mock.calls[0]?.slice(0, 2)).toEqual([
+      request,
+      "Google Chrome",
+    ]);
     expect(sent).toEqual([]);
-    resolve(score("NEW"));
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toContain('"verb":"open"');
-    expect(sent[0]).toContain("Chrome");
-    partial("帮我打开浏览器然后搜索一下天气");
-    expect(sent).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      approve();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent[0]).toContain('"verb":"open"');
+      expect(sent[0]).toContain("Chrome");
+      partial(request + "然后搜索一下天气");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(shouldOpenApp).toHaveBeenCalledOnce();
+      expect(classify).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(host.loop.hasActiveTask).toBe(false);
-    classify.mockResolvedValue(score("NEW"));
     const finish = vi.fn();
     host.once("turnCompleted", finish);
     client.sendEnvelope("input.text", { source: "voice", text: "打开浏览器" });
     await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
     expect(sent).toHaveLength(1);
   });
-  it.each(["weak", "uncalibrated", "revoked", "cancelled"] as const)(
-    "holds back partial opens on %s",
+  it.each(["revoked", "cancelled", "revised", "stop", "final"] as const)(
+    "holds back partial opens on a late approval (%s)",
     async (reason) => {
-      let finish!: (answer: IntentScore) => void;
-      const classify = vi.fn<VoiceIntentClassifier>(
-        () =>
-          new Promise((resolve) => {
-            finish = resolve;
-          }),
-      );
-      const { client } = await fixture(classify);
+      const { classify, shouldOpenApp, approve } = pendingAppDecision();
+      classify.mockResolvedValue(score("IGNORE"));
+      const { client, send } = await fixture(classify);
       const commands: string[] = [];
       client.on("message", (m: HostToCompanionMessage) => {
         if (m.type === "computer.commands") commands.push(m.type);
       });
-      client.sendEnvelope("voice.partial_transcript", {
-        seq: 1,
-        partial_text: "打开浏览器",
-      });
-      await vi.waitFor(() => expect(classify).toHaveBeenCalledOnce());
+      const partial = (partial_text: string) =>
+        client.sendEnvelope("voice.partial_transcript", {
+          seq: 1,
+          partial_text,
+        });
+      partial("打开浏览器");
+      await vi.waitFor(() => expect(shouldOpenApp).toHaveBeenCalledOnce());
       if (reason === "revoked")
         client.sendEnvelope("permissions.status", {
           screen_recording: "denied",
@@ -229,49 +254,29 @@ describe("voice final intent routing", () => {
           sample_rate: 16000,
           commit: false,
         });
-      finish({
-        ...score("NEW"),
-        calibrated: reason === "uncalibrated" ? false : true,
-        confidence: reason === "weak" ? 0.56 : 0.97,
-      });
+      if (reason === "revised") partial("打开浏览器，呃，算了");
+      if (reason === "stop") partial("停止");
+      if (reason === "final") send("不用了");
+      approve();
       await new Promise((r) => setImmediate(r));
       expect(commands).toEqual([]);
     },
   );
-  it("never dispatches a late partial after a correction, stop or final", async () => {
-    let resolve!: (s: IntentScore) => void;
-    const classifier = vi
-      .fn<VoiceIntentClassifier>()
-      .mockImplementationOnce(
-        () =>
-          new Promise<IntentScore>((r) => {
-            resolve = r;
-          }),
-      )
-      .mockResolvedValue(score("IGNORE"));
-    const { client, send } = await fixture(classifier);
-    const commands: string[] = [];
-    client.on("message", (m: HostToCompanionMessage) => {
-      if (m.type === "computer.commands") commands.push(m.type);
-    });
-    const partial = (partial_text: string) =>
-      client.sendEnvelope("voice.partial_transcript", { seq: 1, partial_text });
-    partial("不要打开浏览器");
-    partial("输入打开浏览器");
-    partial("点击发送");
-    partial("打开浏览器");
-    await vi.waitFor(() => expect(classifier).toHaveBeenCalledOnce());
-    partial("打开浏览器，不对，别打开");
-    resolve(score("NEW"));
-    await new Promise((r) => setImmediate(r));
-    partial("打开计算器");
-    send("不用了");
-    await new Promise((r) => setTimeout(r, 210));
-    expect(commands).toEqual([]);
-    expect(classifier.mock.calls.map(([i]) => i.utterance)).toEqual([
-      "打开浏览器",
-      "不用了",
-    ]);
+
+  it("cannot use a generic task classifier for an early launch", async () => {
+    const classify = vi.fn<VoiceIntentClassifier>(async () => score("NEW"));
+    const { client } = await fixture(classify);
+    vi.useFakeTimers();
+    try {
+      client.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: "打开浏览器",
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(classify).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("honours model corrections and supplements independently of the keyword rules", async () => {
@@ -970,20 +975,76 @@ describe("automatic voice routing", () => {
     await vi.waitFor(() => expect(counters().stop).toBe(1));
     expect(fetchFn).toHaveBeenCalledTimes(6);
   });
-  it("uses raw loopback JEV by default without calling chat and honors strict mode", async () => {
-    const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
-      const body = requestBody(init);
-      if (body.options.kv_cache.prepare) return Response.json({});
-      const choice = body.state.utterance ? "ASK" : "IGNORE";
+  function mockJev(choice: string, confidence = 0.97, calibrated = false) {
+    return vi.fn<typeof fetch>(async (_url, init) => {
+      const { model, state, options } = requestBody(init);
+      if (options.kv_cache.prepare) return Response.json({});
+      if (calibrated) return result(state.utterance ? choice : "IGNORE");
       return Response.json({
-        model: body.model,
+        model,
         calibration: { calibrated: false, key: "uncalibrated" },
         answers: {
-          intent: { choice, calibrated: false, confidence: 0.8, margin: 0.7 },
+          intent: {
+            choice: state.utterance ? choice : "IGNORE",
+            calibrated: false,
+            confidence,
+            margin: 0.7,
+          },
         },
         usage: { completion_tokens: 0 },
       });
     });
+  }
+
+  const browser = "呃，你可以帮我呃打开我的浏览器，然后去呃帮我搜索";
+  it.each([
+    ["127.0.0.1", browser, "OPEN", 0.97, "raw", "Google Chrome"],
+    ["192.168.1.2", "把浏览器调到前台吧", "OPEN", 0.97, "raw", "Google Chrome"],
+    ["192.168.1.2", "帮我打开计算器", "OPEN", 0.97, "raw", null],
+    [
+      "127.0.0.1",
+      "把计算器调到前面来",
+      "OPEN",
+      0.94,
+      "calibrated",
+      "Calculator",
+    ],
+    ["127.0.0.1", browser, "OPEN", 0.6, "raw", null],
+    ["127.0.0.1", "打开浏览器", "WAIT", 0.99, "raw", null],
+    ["127.0.0.1", "你说打开浏览器", "MENTION", 0.99, "raw", null],
+    ["127.0.0.1", "打开浏览器，呃，算了", "CANCEL", 0.99, "raw", null],
+    ["127.0.0.1", "打开浏览器", "NEW_NOW", 0.99, "raw", null],
+  ] as const)(
+    "local JEV on %s for %s scores %s at %s (%s) and opens %s",
+    async (address, text, choice, confidence, calibration, expected) => {
+      const fetchFn = mockJev(choice, confidence, calibration === "calibrated");
+      const { config, start } = setup(fetchFn);
+      config.baseUrl = `http://${address}:8080/v1`;
+      const { client } = await start();
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));
+      const commands: string[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        if (msg.type === "computer.commands")
+          commands.push(...msg.data.cmds.map((cmd) => cmd.line));
+      });
+      client.sendEnvelope("voice.partial_transcript", {
+        seq: 1,
+        partial_text: text,
+      });
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(6));
+      const body = requestBody(fetchFn.mock.calls[5]![1]);
+      expect(body.state.utterance).toBe(text);
+      expect(body.state.app).toBeTruthy();
+      expect(body.questions.intent.criteria).toHaveProperty("OPEN");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(commands).toEqual(
+        expected ? [expect.stringContaining(expected)] : [],
+      );
+    },
+  );
+
+  it("uses raw loopback JEV by default without calling chat and honors strict mode", async () => {
+    const fetchFn = mockJev("ASK", 0.8);
     const { config, start } = setup(fetchFn);
     const { host, send, counters } = await start();
     await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));
