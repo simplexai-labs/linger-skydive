@@ -32,7 +32,8 @@ async function fixture(
   fail = false,
   onStream?: () => void,
   modelConfigResolver?: LiveSkydiveHostOptions["modelConfigResolver"],
-  mode: "guide" | "drive" = "drive",
+  mode: "guide" | "drive" | "dry-run" = "drive",
+  screen: "granted" | "denied" = "granted",
 ) {
   const synthesized: string[] = [];
   const pair = createInMemoryCompanionTransportPair();
@@ -92,7 +93,7 @@ async function fixture(
     capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
   });
   client.sendEnvelope("permissions.status", {
-    screen_recording: "granted",
+    screen_recording: screen,
     accessibility: "granted",
     microphone: "granted",
     relaunch_required: false,
@@ -503,7 +504,10 @@ describe("automatic voice routing", () => {
     };
     return {
       config,
-      start: () =>
+      start: (
+        screen: "granted" | "denied" = "granted",
+        mode: "drive" | "dry-run" = "drive",
+      ) =>
         fixture(
           enabled ? undefined : false,
           false,
@@ -511,9 +515,59 @@ describe("automatic voice routing", () => {
           false,
           undefined,
           () => config,
+          mode,
+          screen,
         ),
     };
   }
+  it("shows permission guidance for spoken actions without screen access or JEV", async () => {
+    const fetchFn = vi.fn<typeof fetch>(
+      async () => new Response(null, { status: 404 }),
+    );
+    const { host, send, says, client } = await setup(fetchFn).start("denied");
+    const blocked = vi.fn();
+    host.on("permissionBlocked", blocked);
+    const submit = vi.spyOn(host.loop, "submitTask");
+    const messages: string[] = [];
+    client.on("message", (msg: HostToCompanionMessage) =>
+      messages.push(msg.type),
+    );
+    send("Open Calculator");
+    await vi.waitFor(() =>
+      expect(blocked).toHaveBeenCalledWith(
+        expect.objectContaining({
+          missing: ["screen_recording"],
+          source: "voice",
+        }),
+      ),
+    );
+    expect(messages).toContain("user.caption");
+    expect(says).toContainEqual({
+      text: expect.stringContaining("Screen Recording"),
+      speak: false,
+    });
+    expect(submit).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["drive", "What is a rainbow?"],
+    ["dry-run", "Open Calculator"],
+  ] as const)(
+    "allows a screenless %s voice turn with local chat fallback",
+    async (mode, text) => {
+      const fetchFn = vi.fn<typeof fetch>(
+        async () => new Response(null, { status: 404 }),
+      );
+      const { host } = await setup(fetchFn).start("denied", mode);
+      const submit = vi.spyOn(host.loop, "submitTask");
+      const turn = await host.runTurn(text, { fromSpeech: true });
+      expect(turn.cancelledReason).not.toBe("voice_cancelled");
+      expect(submit).toHaveBeenCalledOnce();
+      expect(fetchFn).toHaveBeenCalledOnce();
+    },
+  );
+
   it("probes without a transcript and routes a final with one joint request", async () => {
     const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
       const body = requestBody(init);
@@ -759,7 +813,7 @@ describe("feedback during a pending foreground request", () => {
     }
   });
 
-  it.each(["stop", "privacy", "timeout"])(
+  it.each(["stop", "privacy", "screen revocation", "mic mute", "timeout"])(
     "aborts a local follow-up on %s and rejects a late model answer",
     async (reason) => {
       let release!: (value: Response) => void;
@@ -786,6 +840,18 @@ describe("feedback during a pending foreground request", () => {
         expect(init?.redirect).toBe("error");
         expect(init?.body).not.toContain("image_url");
         if (reason === "stop") f.send("停");
+        if (reason === "screen revocation") {
+          f.client.sendEnvelope("permissions.status", {
+            screen_recording: "denied",
+            accessibility: "granted",
+            microphone: "granted",
+            relaunch_required: false,
+          });
+        }
+        if (reason === "mic mute") {
+          f.client.sendEnvelope("mic.state", { state: "muted" });
+          f.send("静音期间不得发送");
+        }
         if (reason === "privacy") {
           f.client.sendEnvelope("privacy.suppressed", { active: true });
           f.send("隐私期间不得发送");

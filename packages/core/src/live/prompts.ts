@@ -332,6 +332,13 @@ function formatExecuted(line: ExecutedLineInfo): string {
 export const REFLEX_OUTPUT_CONTRACT =
   'Emit EXACTLY ONE mutating GUI command WITHOUT done and inspect its effect next, or a HUD batch ending with done, or close in ONE line without done via answer "…", ask "…" or refuse "…" (verified conflict, absent target or already satisfied; inspect blurry targets via coarse click). Output raw DSL lines only.';
 
+export function withObservationHint(text: string, hint: string): string {
+  const footer = "\n" + REFLEX_OUTPUT_CONTRACT;
+  return text.endsWith(footer)
+    ? text.slice(0, -footer.length) + "\n" + hint + footer
+    : text + "\n" + hint;
+}
+
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
   const seqs = frames

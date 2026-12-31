@@ -190,6 +190,28 @@ const SLOW_VIEW_BOILERPLATE_PREFIXES = [
   "Output raw DSL lines only",
 ] as const;
 
+const ARCHIVED_IMAGE_LINE =
+  /^\[(?:wait screenshot|intermediate motion|screenshot) seq=\d+(?:,\d+)* archived\]$/;
+
+// Image pruning can append several markers after the reminder. Keep them
+// and any trailing AX hint, but leave quotes inside the task untouched.
+function stripHistoricalContract(text: string): string {
+  const footer = "\n" + REFLEX_OUTPUT_CONTRACT;
+  const index = text.lastIndexOf(footer);
+  if (index < 0) return text;
+  const tail = text.slice(index + footer.length);
+  if (!tail) return text.slice(0, index);
+  if (!tail.startsWith("\n")) return text;
+  for (const line of tail.slice(1).split("\n")) {
+    if (
+      !line.startsWith("[AX hints, verify visually] ") &&
+      !ARCHIVED_IMAGE_LINE.test(line)
+    )
+      return text;
+  }
+  return text.slice(0, index) + tail;
+}
+
 function compactHistoricalFastTurnTextForSlowView(text: string): string {
   const kept: string[] = [];
   for (const line of text.split("\n")) {
@@ -1443,15 +1465,15 @@ export class LiveLedger {
     // Only this suffix is already cold. Never edit cached turns on append.
     // Keep the current prompt and the latest pair intact, including images,
     // hints, and instructions. Strip only exact host-generated boilerplate.
-    const footer = "\n" + REFLEX_OUTPUT_CONTRACT;
     for (let i = cursor; i < end; i += 1) {
       const turn = this.#turns[i]!;
       if (
         turn.role === "user" &&
-        (turn.tag === "fast_continuation" || turn.tag === "after_slow") &&
-        turn.text.endsWith(footer)
+        (turn.tag === "fast_continuation" || turn.tag === "after_slow")
       ) {
-        turn.text = turn.text.slice(0, -footer.length);
+        const text = stripHistoricalContract(turn.text);
+        if (text === turn.text) continue;
+        turn.text = text;
         turn.wire = undefined;
       }
     }

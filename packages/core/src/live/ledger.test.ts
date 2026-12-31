@@ -548,20 +548,48 @@ describe("prefix stability across replanning and rewrites", () => {
         frame: undefined,
         previous: [],
       });
-    for (let i = 1; i <= 180; i++) {
+    for (let i = 1; i <= 177; i++) {
       ledger.appendUser(turn(i), [], { tag: "fast_continuation" });
       ledger.appendAssistant("wait 120");
     }
+    const hint = "[AX hints, verify visually] dialog open";
+    const quoted = turn(178) + "\nA user-authored line";
+    ledger.appendUser(quoted, [], { tag: "fast_continuation" });
+    ledger.appendAssistant("wait 120");
+    ledger.appendUser(turn(179) + "\n" + hint, [makeImage(179)], {
+      tag: "after_slow",
+    });
+    ledger.appendAssistant("wait 120");
+    ledger.appendUser(
+      turn(180),
+      [makeImage(180), makeImage(181), makeImage(182)],
+      {
+        tag: "fast_continuation",
+      },
+    );
+    ledger.appendAssistant("click 20 30");
     const literal = turn(181);
-    ledger.appendUser(literal);
+    ledger.appendUser(literal, [makeImage(183)]);
     ledger.appendAssistant("wait 120");
     ledger.appendUser(turn(182), [], { tag: "fast_continuation" });
+    expect(ledger.pruneRedundantMotionAndWaitImages(1, 1)).toBe(3);
+    expect(ledger.pruneOldImages(1, 1)).toBe(1);
     const before = ledger.messages();
     expect(ledger.evictIfNeeded()).toBe(true);
     const history = ledger.turns.filter((t) => t.tag === "fast_continuation");
     expect(history.length).toBeGreaterThan(2);
     expect(history[0]?.text).toContain("Goal: Check receipts");
     expect(history[0]?.text).not.toContain("Output raw DSL");
+    expect(ledger.turns.at(-9)?.text).toBe(quoted);
+    expect(ledger.turns.at(-7)?.text).toContain(
+      hint + "\n[wait screenshot seq=179 archived]",
+    );
+    expect(ledger.turns.at(-5)?.text).toContain(
+      "[intermediate motion seq=180,181 archived]\n[screenshot seq=182 archived]",
+    );
+    expect(JSON.stringify(ledger.messages().slice(-7, -3))).not.toContain(
+      "Output raw DSL",
+    );
     expect(ledger.turns.at(-3)?.text).toBe(literal);
     expect(ledger.turns.at(-1)?.text).toBe(turn(182));
     expect(JSON.stringify(before)).toContain("Output raw DSL");

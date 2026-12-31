@@ -15,6 +15,66 @@ function config(baseUrl: string) {
   });
 }
 
+describe("local follow-up compatibility", () => {
+  const input = {
+    goal: "Inspect the report",
+    status: "running",
+    amendments: [],
+    current_action: "",
+    last_result: "",
+    last_user: "",
+    last_assistant: "",
+    utterance: "Any progress?",
+  } as const;
+  const local = config("http://localhost:8000/v1");
+  it.each([400, 422])(
+    "retries HTTP %i once and remembers compatibility only for this router",
+    async (status) => {
+      const fetchFn = vi
+        .fn<
+          typeof fetch
+        >(async () => Response.json({ choices: [{ message: { content: "ASK" } }] }))
+        .mockResolvedValueOnce(new Response(null, { status }));
+      const router = activeFollowUpRouter({ ...local, fetchFn })!;
+      const signal = new AbortController().signal;
+      await expect(router(input, signal)).resolves.toMatchObject({
+        choice: "ASK",
+      });
+      await router(input, signal);
+      await activeFollowUpRouter({ ...local, fetchFn })!(input, signal);
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+      const bodies = fetchFn.mock.calls.map(([url, init]) => {
+        expect(url).toBe("http://localhost:8000/v1/chat/completions");
+        expect(init?.signal).toBe(signal);
+        expect(init?.redirect).toBe("error");
+        if (typeof init?.body !== "string") throw Error("expected JSON");
+        return JSON.parse(init.body);
+      });
+      expect(bodies[0]).toEqual({
+        ...bodies[1],
+        chat_template_kwargs: { enable_thinking: false },
+      });
+      expect(bodies[1]).not.toHaveProperty("chat_template_kwargs");
+      expect(bodies[2]).toEqual(bodies[1]);
+      expect(bodies[3]).toEqual(bodies[0]);
+    },
+  );
+
+  it.each([401, 503, 400])(
+    "does not retry HTTP %i after cancellation or on unrelated errors",
+    async (status) => {
+      const controller = new AbortController();
+      const fetchFn = vi.fn<typeof fetch>(async () => {
+        if (status === 400) controller.abort();
+        return new Response(null, { status });
+      });
+      const router = activeFollowUpRouter({ ...local, fetchFn })!;
+      await expect(router(input, controller.signal)).rejects.toThrow();
+      expect(fetchFn).toHaveBeenCalledOnce();
+    },
+  );
+});
+
 describe("voice classifier discovery", () => {
   it.each([
     ["http://127.0.0.1:8000", "http://127.0.0.1:8000/v1/classifier"],

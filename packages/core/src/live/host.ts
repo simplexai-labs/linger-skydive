@@ -5937,7 +5937,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       const voiceStartSuppressed =
         this.#voiceIntent || this.#followUp
-          ? this.#intentSuppressed()
+          ? this.#intentSuppressed("entry")
           : this.#privacyHoldActive ||
             this.#composition.secureInput ||
             this.#retiring;
@@ -8182,7 +8182,10 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#speechActiveStartedAtMs = undefined;
     this.#resetPartialStopTracker();
     this.#cancelIntent();
-    if ((this.#voiceIntent || this.#followUp) && this.#intentSuppressed()) {
+    if (
+      (this.#voiceIntent || this.#followUp) &&
+      this.#intentSuppressed("entry")
+    ) {
       this.#releaseSpeechHold("discard");
       return;
     }
@@ -8226,6 +8229,7 @@ export class LiveSkydiveHost extends EventEmitter {
       // Preserve immediate stop, echo, confirmations and the zero-call idle path.
       if (
         !this.#followUp ||
+        this.#screenSuspended ||
         !this.#progress?.taskId ||
         !needsFollowUpDecision(ctx, local.reason)
       ) {
@@ -8236,11 +8240,13 @@ export class LiveSkydiveHost extends EventEmitter {
     void this.#classifyVoice(trimmed, ctx, this.#voiceIntent);
   }
 
-  #intentSuppressed(): boolean {
+  #intentSuppressed(stage: "entry" | "context" = "context"): boolean {
+    // Local triage can accept screenless speech. The task permission check
+    // explains missing access for actions. Keep all context reuse gated.
     return (
       this.#privacyHoldActive ||
       this.#composition.secureInput ||
-      this.#screenSuspended ||
+      (this.#screenSuspended && (stage === "context" || !!this.#voiceIntent)) ||
       this.#micSuppressed()
     );
   }

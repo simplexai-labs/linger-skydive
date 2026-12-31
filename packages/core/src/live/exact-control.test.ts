@@ -533,6 +533,12 @@ describe("macOS demand-driven AX", () => {
             "[AX hints, verify visually] editable focused",
           ),
         ).toBe(hint);
+        if (hint) {
+          const request = result.requests[0]!;
+          expect(
+            request.lastIndexOf("Output raw DSL lines only"),
+          ).toBeGreaterThan(request.lastIndexOf("[AX hints, verify visually]"));
+        }
       } finally {
         vi.unstubAllEnvs();
       }

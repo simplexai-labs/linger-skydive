@@ -347,7 +347,11 @@ Only verified receipts can support claims about an action's result.
 Calibrated JEV is preferred. If discovery fails, an active foreground task
 can route a final follow-up via the selected local or private LAN OpenAI Chat
 endpoint. Use a separate text-only label request with no tools, redirects or
-provider fallback. Keep stop, echo and confirmation handling local. An invalid
+provider fallback. On HTTP 400 or 422, retry once without chat template
+options within the same deadline. Remember a successful downgrade for this
+router only. If Screen Recording is unavailable, skip this fallback and use
+local triage so actions get permission guidance and text-only questions and
+dry runs remain available. Keep stop, echo and confirmation handling local. An invalid
 or timed-out follow-up decision invalidates queued inputs and asks the original
 task to reconsider the utterance. An idle host sends no such chat request.
 

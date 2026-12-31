@@ -84,21 +84,35 @@ export function activeFollowUpRouter(cfg: ResolvedLiveModelConfig) {
   const url = cfg.baseUrl.endsWith(cfg.endpointPath)
     ? cfg.baseUrl
     : cfg.baseUrl + cfg.endpointPath;
+  let useTemplateKwargs = true;
   return async (input: IntentInput, signal: AbortSignal) => {
-    const response = await connection.fetchFn(url, {
-      method: "POST",
-      redirect: "error",
-      signal,
-      headers: { ...connection.headers, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: cfg.model,
-        messages: activeFollowUpMessages(input),
-        max_tokens: 12,
-        temperature: 0,
-        stream: false,
-        chat_template_kwargs: { enable_thinking: false },
-      }),
-    });
+    const body = {
+      model: cfg.model,
+      messages: activeFollowUpMessages(input),
+      max_tokens: 12,
+      temperature: 0,
+      stream: false,
+    };
+    const post = (withTemplate: boolean) =>
+      connection.fetchFn(url, {
+        method: "POST",
+        redirect: "error",
+        signal,
+        headers: { ...connection.headers, "content-type": "application/json" },
+        body: JSON.stringify(
+          withTemplate
+            ? { ...body, chat_template_kwargs: { enable_thinking: false } }
+            : body,
+        ),
+      });
+    const withTemplate = useTemplateKwargs;
+    let response = await post(withTemplate);
+    if (withTemplate && (response.status === 400 || response.status === 422)) {
+      void response.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+      response = await post(false);
+      if (response.ok) useTemplateKwargs = false;
+    }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       throw new Error("follow_up_unavailable");
