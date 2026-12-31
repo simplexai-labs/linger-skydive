@@ -81,7 +81,6 @@ import {
   createNoopLogger,
   DEFAULT_ACTUATOR_LEASE_TTL_MS,
   DEFAULT_HOST_CAPABILITIES,
-  DEFAULT_VISUAL_PRIMITIVE_PROFILE,
   DesktopActuatorLeaseManager,
   isProtectedBundleId,
   negotiateSkydiveCapabilities,
@@ -1115,7 +1114,6 @@ export class LiveSkydiveHost extends EventEmitter {
       getSessionId: () => this.#sessionId,
       getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
-      getVisualPrimitives: () => this.#negotiatedCapabilities.visualPrimitives,
       onDemandAx: () => this.#usesOnDemandAx(),
       onAxObservation: (event) => this.#metrics.recordObservation(event),
       supportsCompanionConfirm: () =>
@@ -4980,8 +4978,6 @@ export class LiveSkydiveHost extends EventEmitter {
       case "hotkey":
       case "key_down":
       case "hold_key":
-      case "hold_until":
-      case "trigger_once":
       case "drag":
       case "mouse_down":
       case "stroke":
@@ -7426,22 +7422,9 @@ export class LiveSkydiveHost extends EventEmitter {
       ) {
         capabilities.push("ax_on_demand_v1");
       }
-      if (
-        this.#targetOs === "macos" &&
-        this.#companionCapabilities.has("visual_primitive_v1")
-      ) {
-        capabilities.push("visual_primitive_v1");
-      }
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         capabilities,
         auth.capabilities,
-        capabilities.includes("visual_primitive_v1")
-          ? DEFAULT_VISUAL_PRIMITIVE_PROFILE
-          : undefined,
-        auth.visual_primitives,
-      );
-      this.#loop.setVisualPrimitives(
-        this.#negotiatedCapabilities.visualPrimitives,
       );
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
@@ -7504,9 +7487,6 @@ export class LiveSkydiveHost extends EventEmitter {
           ]),
         ],
         negotiated_capabilities: this.#negotiatedCapabilities.negotiated,
-        ...(this.#negotiatedCapabilities.visualPrimitives
-          ? { visual_primitives: this.#negotiatedCapabilities.visualPrimitives }
-          : {}),
         protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
         frame_rate: this.#settings.displayFrameRate,
         shows_cursor: this.#settings.compositeVideoCursor,
@@ -7569,7 +7549,6 @@ export class LiveSkydiveHost extends EventEmitter {
         DEFAULT_HOST_CAPABILITIES,
         [],
       );
-      this.#loop.setVisualPrimitives(undefined);
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;
@@ -8530,18 +8509,6 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
-    if (meta.native_capture_fps !== undefined) {
-      this.#metrics.recordVisualPipelineFrame(
-        "nativeCapture",
-        meta.native_capture_fps,
-      );
-    }
-    if (meta.local_control_fps !== undefined) {
-      this.#metrics.recordVisualPipelineFrame(
-        "localControl",
-        meta.local_control_fps,
-      );
-    }
     if (!ingested.deduplicated) {
       this.#metrics.recordVisualPipelineFrame("jpegPublish");
     }

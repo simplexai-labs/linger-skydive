@@ -790,7 +790,6 @@ public final class ControlSocketClient: @unchecked Sendable {
                 "app_version": .string(appVersion),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
                 "capabilities": .array((SkydiveProtocolConstants.companionCapabilities + Self.defaultBrowser()).map { .string($0) }),
-                "visual_primitives": VisualPrimitiveCapabilityProfile(maxTargets: 1).toJSONValue(),
             ]
         )
     }

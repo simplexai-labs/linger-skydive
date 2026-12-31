@@ -251,7 +251,6 @@ export interface SessionCreatedData {
   readonly mode: SkydiveMode;
   readonly capabilities: readonly string[];
   readonly negotiated_capabilities?: readonly string[];
-  readonly visual_primitives?: VisualPrimitiveCapabilityProfile;
   readonly protected_bundle_ids: readonly string[];
   readonly protocol_version?: number;
   readonly protocol_minor?: number;
@@ -344,61 +343,6 @@ export function isClickPacingArgs(value: unknown): value is ClickPacingArgs {
   );
 }
 
-export type VisualPrimitiveOperation = "hold_until" | "trigger_once";
-export type VisualPrimitiveCondition = "enter" | "cross_x" | "cross_y";
-export type VisualPrimitiveAnchorKind = "point" | "bbox";
-
-export interface VisualPrimitiveCapabilityProfile {
-  readonly version: 1;
-  readonly operations: readonly VisualPrimitiveOperation[];
-  readonly conditions: readonly VisualPrimitiveCondition[];
-  readonly anchor: readonly VisualPrimitiveAnchorKind[];
-  readonly max_targets: number;
-}
-
-export interface VisualPrimitiveTargetAnchor {
-  readonly x: number;
-  readonly y: number;
-  readonly bbox?: readonly [number, number, number, number];
-}
-
-export interface ComputerCommandVisualPrimitive {
-  readonly operation: VisualPrimitiveOperation;
-  readonly condition: VisualPrimitiveCondition;
-  readonly anchor: VisualPrimitiveTargetAnchor;
-  /** Target region [x, y, w, h] for `enter`, or threshold value for `cross_x` / `cross_y` (frame pixel coords). */
-  readonly region?: readonly [number, number, number, number];
-  readonly threshold?: number;
-  /** Optional direction for `cross_x` / `cross_y`: `increasing` (>=) or `decreasing` (<=). */
-  readonly direction?: "increasing" | "decreasing";
-  /** Reference frame `companionSeq` (`F0`) where `anchor` was selected. */
-  readonly reference_frame_seq: number;
-  /** Maximum active tracking duration in milliseconds. */
-  readonly timeout_ms: number;
-  /** Action key (for `hold_until` / `trigger_once`) or click target (`trigger_once`). */
-  readonly key?: string;
-  readonly click_point?: readonly [number, number];
-}
-
-export type VisualPrimitiveOutcomeStatus =
-  | "triggered"
-  | "released"
-  | "timeout"
-  | "lost"
-  | "uncertain"
-  | "cancelled"
-  | "missed_historical"
-  | "unsupported";
-
-export interface VisualPrimitiveOutcome {
-  readonly status: VisualPrimitiveOutcomeStatus;
-  readonly tracker_state?: "tracking" | "uncertain" | "lost";
-  readonly frames_processed?: number;
-  readonly backtrack_ms?: number;
-  readonly lead_compensation_ms?: number;
-  readonly final_point?: readonly [number, number];
-}
-
 export interface ComputerCommandItem {
   readonly line: string;
   readonly verb: string;
@@ -413,8 +357,6 @@ export interface ComputerCommandItem {
   readonly click_count?: number;
   /** Request local labels on the next post-click image of this surface. */
   readonly read_labels_after?: boolean;
-  /** Native visual closed-loop primitive payload (`visual_primitive_v1`). */
-  readonly visual_primitive?: ComputerCommandVisualPrimitive;
 }
 
 export interface StreamingCommandUpdate {
@@ -626,7 +568,6 @@ export interface AuthData {
   readonly app_version: string;
   readonly pid: number;
   readonly capabilities?: readonly string[];
-  readonly visual_primitives?: VisualPrimitiveCapabilityProfile;
 }
 
 export interface InputTextData {
@@ -755,8 +696,6 @@ export interface MediaFrameMetaData {
   readonly secure_input?: boolean;
   readonly capture_monotonic_ms?: number;
   readonly capture_ntp_ms?: number;
-  readonly native_capture_fps?: number;
-  readonly local_control_fps?: number;
   readonly tile_budget_tier?: SkydiveTileBudgetTier;
   readonly tile_count?: number;
   readonly vision_shm?: VisionShmDescriptor;
@@ -912,8 +851,6 @@ export interface ComputerCommandResultsData {
   readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
   readonly observed_monotonic_ms?: number;
-  readonly local_vision_process_ms?: number;
-  readonly visual_outcome?: VisualPrimitiveOutcome;
 }
 
 export interface ComputerInputNackData {

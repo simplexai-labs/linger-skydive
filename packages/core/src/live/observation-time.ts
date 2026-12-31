@@ -30,8 +30,6 @@ export interface ActionTimingTelemetry {
   readonly executionFrameAgeMs?: number;
   /** `tEffectMs - tDispatchMs` (>= 0) when both are in the native monotonic clock. */
   readonly nativeExecMs?: number;
-  /** Native local vision processing time (ms) reported by companion, if any. */
-  readonly localVisionProcessMs?: number;
 }
 
 function finiteMs(value: number | undefined): number | undefined {
@@ -45,10 +43,7 @@ export function computeActionTiming(input: {
   readonly observedFrame?: Pick<LiveFrame, "captureMonotonicMs">;
   readonly result?: Pick<
     LiveActionResult,
-    | "startedMonotonicMs"
-    | "completedMonotonicMs"
-    | "observedMonotonicMs"
-    | "localVisionProcessMs"
+    "startedMonotonicMs" | "completedMonotonicMs" | "observedMonotonicMs"
   >;
 }): ActionTimingTelemetry {
   const tModelMs = finiteMs(input.modelFrame?.captureMonotonicMs);
@@ -58,7 +53,6 @@ export function computeActionTiming(input: {
     tModelMs;
   const tDispatchMs = finiteMs(input.result?.startedMonotonicMs);
   const tEffectMs = finiteMs(input.result?.completedMonotonicMs);
-  const localVisionProcessMs = finiteMs(input.result?.localVisionProcessMs);
 
   const modelFrameAgeMs =
     tDispatchMs !== undefined && tModelMs !== undefined
@@ -83,7 +77,6 @@ export function computeActionTiming(input: {
     ...(modelFrameAgeMs !== undefined ? { modelFrameAgeMs } : {}),
     ...(executionFrameAgeMs !== undefined ? { executionFrameAgeMs } : {}),
     ...(nativeExecMs !== undefined ? { nativeExecMs } : {}),
-    ...(localVisionProcessMs !== undefined ? { localVisionProcessMs } : {}),
   };
 }
 

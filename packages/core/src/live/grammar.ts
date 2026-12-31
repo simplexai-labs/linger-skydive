@@ -89,9 +89,6 @@ export const LIVE_WAIT_MIN_MS = 50;
 export const LIVE_WAIT_MAX_MS = 2500;
 export const LIVE_HOLD_KEY_MIN_MS = 50;
 export const LIVE_HOLD_KEY_MAX_MS = 10_000;
-export const LIVE_VISUAL_PRIMITIVE_MIN_TIMEOUT_MS = 100;
-export const LIVE_VISUAL_PRIMITIVE_MAX_TIMEOUT_MS = 10_000;
-export const LIVE_VISUAL_PRIMITIVE_DEFAULT_TIMEOUT_MS = 2_000;
 
 export const LIVE_GRAMMAR_VERBS = [
   "say",
@@ -114,8 +111,6 @@ export const LIVE_GRAMMAR_VERBS = [
   "press",
   "hotkey",
   "hold_key",
-  "hold_until",
-  "trigger_once",
   "key_down",
   "key_up",
   "wait",
@@ -143,7 +138,6 @@ export const LIVE_HELD_INPUT_VERBS: ReadonlySet<string> = new Set([
   "mouse_down",
   "mouse_up",
   "hold_key",
-  "hold_until",
   "key_down",
   "key_up",
   "hold",
@@ -1591,142 +1585,6 @@ function parseVerbArgs(
       args.key = key;
       args.requestedMs = Math.round(holdMs);
       args.ms = clampHoldKeyMs(holdMs);
-      return { kind: "gui", args };
-    }
-    case "hold_until":
-    case "trigger_once": {
-      const parseTuple = (
-        raw: string | undefined,
-        expectedLen: number,
-        errorCode: string,
-      ): number[] => {
-        if (!raw) throw new ArgError(errorCode);
-        const parts = raw
-          .split(",")
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0);
-        if (parts.length !== expectedLen) throw new ArgError(errorCode);
-        const nums: number[] = [];
-        for (const p of parts) {
-          const n = parseNumberToken(p);
-          if (n === undefined || !Number.isFinite(n)) {
-            throw new ArgError(errorCode);
-          }
-          nums.push(n);
-        }
-        return nums;
-      };
-
-      const targetTuple = parseTuple(
-        optMap.get("target")?.text,
-        2,
-        "invalid_target",
-      );
-      if (targetTuple[0]! < 0 || targetTuple[1]! < 0) {
-        throw new ArgError("invalid_target");
-      }
-      args.targetX = targetTuple[0]!;
-      args.targetY = targetTuple[1]!;
-
-      const bboxRaw = optMap.get("bbox")?.text;
-      if (bboxRaw !== undefined) {
-        const bbox = parseTuple(bboxRaw, 4, "invalid_bbox");
-        if (bbox[2]! <= 0 || bbox[3]! <= 0) {
-          throw new ArgError("invalid_bbox");
-        }
-        args.bbox = bbox;
-      }
-
-      const enterRaw = optMap.get("enter")?.text;
-      const crossXRaw = optMap.get("cross_x")?.text;
-      const crossYRaw = optMap.get("cross_y")?.text;
-      const condCount =
-        (enterRaw !== undefined ? 1 : 0) +
-        (crossXRaw !== undefined ? 1 : 0) +
-        (crossYRaw !== undefined ? 1 : 0);
-      if (condCount !== 1) throw new ArgError("invalid_condition");
-
-      if (enterRaw !== undefined) {
-        const region = parseTuple(enterRaw, 4, "invalid_region");
-        if (region[2]! <= 0 || region[3]! <= 0) {
-          throw new ArgError("invalid_region");
-        }
-        args.condition = "enter";
-        args.region = region;
-      } else {
-        const threshRaw = crossXRaw ?? crossYRaw!;
-        const thresh = parseNumberToken(threshRaw);
-        if (thresh === undefined || !Number.isFinite(thresh)) {
-          throw new ArgError("invalid_threshold");
-        }
-        const start = crossXRaw !== undefined ? args.targetX : args.targetY;
-        if (verb === "hold_until" && start === thresh) {
-          throw new ArgError("target_already_on_stop_line");
-        }
-        args.condition = crossXRaw !== undefined ? "cross_x" : "cross_y";
-        args.threshold = thresh;
-        const dirRaw = (
-          optMap.get("dir")?.text ?? optMap.get("direction")?.text
-        )
-          ?.trim()
-          .toLowerCase();
-        if (dirRaw !== undefined) {
-          if (dirRaw === "inc" || dirRaw === "increasing") {
-            args.direction = "increasing";
-          } else if (dirRaw === "dec" || dirRaw === "decreasing") {
-            args.direction = "decreasing";
-          } else {
-            throw new ArgError("invalid_direction");
-          }
-        }
-      }
-
-      const timeoutToken =
-        optMap.get("timeout")?.text ?? optMap.get("timeout_ms")?.text;
-      let timeoutMs = LIVE_VISUAL_PRIMITIVE_DEFAULT_TIMEOUT_MS;
-      if (timeoutToken !== undefined) {
-        const parsedTimeout = parsePositiveHoldMs(timeoutToken);
-        if (parsedTimeout === undefined) {
-          throw new ArgError("invalid_timeout");
-        }
-        timeoutMs = Math.max(
-          LIVE_VISUAL_PRIMITIVE_MIN_TIMEOUT_MS,
-          Math.min(LIVE_VISUAL_PRIMITIVE_MAX_TIMEOUT_MS, Math.round(parsedTimeout)),
-        );
-      }
-      args.timeoutMs = timeoutMs;
-
-      const clickOpt = optMap.get("click")?.text;
-      const keyOpt = optMap.get("key");
-      // A visual action has one key or one click. Never join stray tokens into a key.
-      if (
-        optMap.size !== options.length ||
-        positionalRaw.length > 1 ||
-        (keyOpt && positionalRaw.length > 0)
-      ) {
-        throw new ArgError("ambiguous_trigger_action");
-      }
-      const keyToken = keyOpt ?? positionalRaw[0];
-      if (clickOpt !== undefined) {
-        if (verb === "hold_until") {
-          throw new ArgError("unsupported_hold_target");
-        }
-        if (keyToken) throw new ArgError("ambiguous_trigger_action");
-        const clickPt = parseTuple(clickOpt, 2, "invalid_click");
-        if (clickPt[0]! < 0 || clickPt[1]! < 0) {
-          throw new ArgError("invalid_click");
-        }
-        args.clickX = clickPt[0]!;
-        args.clickY = clickPt[1]!;
-      } else {
-        const key = keyToken && normalizeKeyCombo([keyToken]);
-        if (!key || /^(mouse|key|name)$/i.test(key) || key.includes("+")) {
-          throw new ArgError(
-            verb === "hold_until" ? "missing_key" : "missing_action",
-          );
-        }
-        args.key = key;
-      }
       return { kind: "gui", args };
     }
     case "key_down": {

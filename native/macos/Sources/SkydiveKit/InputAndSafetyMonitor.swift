@@ -768,7 +768,7 @@ public enum ModePolicy {
 
     public static let actingVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "sleep", "open", "focus", "inspect",
-        "menu", "set_value", "select", "scroll_to", "confirm", "window", "hold_until", "trigger_once",
+        "menu", "set_value", "select", "scroll_to", "confirm", "window",
     ]
 
     private static let backgroundBlockedCombos: Set<String> = [
@@ -1746,8 +1746,6 @@ public struct CommandExecutionOutcome: Sendable {
     public let heldModifiers: [String]
     public let completedMonotonicMs: Double
     public let observedMonotonicMs: Double?
-    public let localVisionProcessMs: Double?
-    public let visualOutcome: VisualPrimitiveOutcome?
     public let abortedAt: Int?
     public let postState: CommandPostState?
     public let lastPointerPoint: CGPoint?
@@ -1763,8 +1761,6 @@ public struct CommandExecutionOutcome: Sendable {
         heldModifiers: [String] = [],
         completedMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
         observedMonotonicMs: Double? = nil,
-        localVisionProcessMs: Double? = nil,
-        visualOutcome: VisualPrimitiveOutcome? = nil,
         abortedAt: Int? = nil,
         postState: CommandPostState? = nil,
         lastPointerPoint: CGPoint? = nil
@@ -1779,8 +1775,6 @@ public struct CommandExecutionOutcome: Sendable {
         self.heldModifiers = heldModifiers
         self.completedMonotonicMs = completedMonotonicMs
         self.observedMonotonicMs = observedMonotonicMs
-        self.localVisionProcessMs = localVisionProcessMs
-        self.visualOutcome = visualOutcome
         self.abortedAt = abortedAt
         self.postState = postState
         self.lastPointerPoint = lastPointerPoint
@@ -1792,7 +1786,6 @@ public struct CommandExecutionOutcome: Sendable {
         Self(ok: false, error: CommandResultCode.effectUnknown.rawValue, nackReason: nackReason,
              observed: observed, status: .error, code: .effectUnknown, heldModifiers: heldModifiers,
              completedMonotonicMs: completedMonotonicMs, observedMonotonicMs: observedMonotonicMs,
-             localVisionProcessMs: localVisionProcessMs, visualOutcome: visualOutcome,
              abortedAt: abortedAt, postState: postState, lastPointerPoint: lastPointerPoint)
     }
 
@@ -1915,9 +1908,6 @@ public final class CommandExecutor: @unchecked Sendable {
     private var lastActingFrameSeq: UInt64?
     private var liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)?
     private let backgroundSecureFieldChecker: @Sendable (pid_t) -> Bool
-    private let localVisualBuffer: LocalVisualRingBuffer?
-    private let setLocalControlBoost: (@Sendable (Bool) -> Void)?
-    var isVisualPrimitiveSupported: @Sendable () -> Bool = { true }
     var axTrustedOverride: (@Sendable () -> Bool)?
     var foregroundWindowsOverride: (@Sendable (CGPoint, CGPoint?) -> [SharedPointer.Window])?
     var pointerBoundaryOverride: (@Sendable (CGPoint, Bool, UInt32?) -> CGPoint?)?
@@ -1941,9 +1931,7 @@ public final class CommandExecutor: @unchecked Sendable {
         checkBeforeDown: (@Sendable (CGPoint, UInt64) -> ClickFrameResult)? = nil,
         cropProvider: (@Sendable (CGRect) -> Data?)? = nil,
         liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)? = nil,
-        backgroundSecureFieldChecker: (@Sendable (pid_t) -> Bool)? = nil,
-        localVisualBuffer: LocalVisualRingBuffer? = nil,
-        setLocalControlBoost: (@Sendable (Bool) -> Void)? = nil
+        backgroundSecureFieldChecker: (@Sendable (pid_t) -> Bool)? = nil
     ) {
         self.privacyPolicy = privacyPolicy
         self.frameFence = frameFence
@@ -1965,8 +1953,6 @@ public final class CommandExecutor: @unchecked Sendable {
         self.backgroundSecureFieldChecker = backgroundSecureFieldChecker ?? { [axBuilder] pid in
             axBuilder.isFocusedElementSecure(pid: pid)
         }
-        self.localVisualBuffer = localVisualBuffer
-        self.setLocalControlBoost = setLocalControlBoost
     }
 
     public func setVisuals(_ visuals: OverlayCommandVisuals?) {
@@ -2777,8 +2763,6 @@ public final class CommandExecutor: @unchecked Sendable {
                     heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
                     completedMonotonicMs: stepResult.completedMonotonicMs,
                     observedMonotonicMs: stepResult.observedMonotonicMs,
-                    localVisionProcessMs: stepResult.localVisionProcessMs,
-                    visualOutcome: stepResult.visualOutcome,
                     abortedAt: stepResult.abortedAt ?? itemIndex,
                     postState: accumulatedPostState.isEmpty ? stepResult.postState : accumulatedPostState,
                     lastPointerPoint: batchLastPointerPoint
@@ -2806,8 +2790,6 @@ public final class CommandExecutor: @unchecked Sendable {
             heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
             completedMonotonicMs: SkydiveProtocolConstants.monotonicNowMs(),
             observedMonotonicMs: lastOutcome.observedMonotonicMs,
-            localVisionProcessMs: lastOutcome.localVisionProcessMs,
-            visualOutcome: lastOutcome.visualOutcome,
             postState: accumulatedPostState.isEmpty ? lastOutcome.postState : accumulatedPostState,
             lastPointerPoint: batchLastPointerPoint ?? lastOutcome.lastPointerPoint
         )
@@ -3040,7 +3022,6 @@ public final class CommandExecutor: @unchecked Sendable {
         let keyboardActivation = held.isEmpty && NativeGuardian.activationKey(cmd) != nil
         let activatesControl = ["click", "double", "select"].contains(verb) ||
             (verb == "press" && cmd.element != nil) ||
-            (verb == "trigger_once" && cmd.visualPrimitive?.clickPoint != nil) ||
             keyboardActivation
         let bundle: String?
         if mode == .background {
@@ -3082,7 +3063,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 if let inputPID, frontmostPIDProvider() != inputPID { return false }
             }
             let access = axBuilder.currentWindowAccess
-            if let point, ["click", "double", "drag", "scroll", "hold", "press", "hold_until", "trigger_once"].contains(verb),
+            if let point, ["click", "double", "drag", "scroll", "hold", "press"].contains(verb),
                access.containsExcludedPoint(point) { return false }
             if let permit {
                 guard permitLive(), let points = NativeGuardian.points(for: cmd) else { return false }
@@ -3120,7 +3101,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     return false
                 }
             }
-            if ["type", "set_value", "press", "hold", "hold_until", "trigger_once"].contains(verb), cmd.element == nil,
+            if ["type", "set_value", "press", "hold"].contains(verb), cmd.element == nil,
                let pid, backgroundSecureFieldChecker(pid) { return false }
             return canAct()
         }
@@ -4488,21 +4469,6 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             return CommandExecutionOutcome(ok: true, observed: observed)
 
-        case "hold_until", "trigger_once":
-            return executeVisualPrimitive(
-                verb: verb,
-                cmd: cmd,
-                mode: mode,
-                targetBundleId: targetBundleId,
-                inputPID: inputPID,
-                batchSeq: batchSeq,
-                snapshot: snapshot,
-                generation: generation,
-                canDeliver: canDeliver,
-                mayDeliver: mayDeliver,
-                permitLive: permitLive
-            )
-
         default:
             return CommandExecutionOutcome(ok: false, error: "unknown_verb_\(verb)")
         }
@@ -4697,141 +4663,6 @@ public final class CommandExecutor: @unchecked Sendable {
         if interrupted { return cancelledInput().withUnknownEffect() }
         return CommandExecutionOutcome(ok: true, observed: ["timed_release": key,
                                                               "via": targetPID == nil ? "hid-events" : "pid-events"])
-    }
-
-    private struct ExecutorVisualContext: VisualPrimitiveContext {
-        let executor: CommandExecutor
-        let mode: SkydiveMode
-        let targetBundleId: String?
-        let inputPID: pid_t?
-        let frontPID: pid_t?
-        let generation: UInt64
-        let holdEpoch: UInt64
-        let interruption: UInt64
-        let holdOwner: ModifierTracker.HoldOwner
-        let expectedFrameGen: UInt64
-
-        var visualBuffer: LocalVisualRingBuffer? { executor.localVisualBuffer }
-        func isSupported() -> Bool { executor.isVisualPrimitiveSupported() }
-        func isAXTrusted() -> Bool { executor.isAXTrusted() }
-        func resolveHoldKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? { executor.timedKeyStroke(rawKey) }
-        func resolveTriggerKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? {
-            executor.timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased())
-        }
-        func waitForClickQuiet() -> Bool { executor.waitForChannelQuiet(.click, generation: generation) }
-        func waitForKeyboardQuiet() -> Bool { executor.waitForChannelQuiet(.keyboard, generation: generation) }
-        func isCancelled() -> Bool { executor.isCancelled(generation) }
-        func isFrontmostValidAndBound() -> Bool {
-            guard let frontPID, frontPID > 0, frontPID != executor.ownPID else { return false }
-            return inputPID == nil || frontPID == inputPID
-        }
-        func isFrontmostProtected() -> Bool { frontPID.map(executor.isPIDProtected) == true }
-        func stillBound(clickPoint: CGPoint?, canDeliver: () -> Bool, mayDeliver: (CGPoint?) -> Bool) -> Bool {
-            guard !executor.isCancelled(generation),
-                  executor.currentHoldEpoch() == holdEpoch,
-                  executor.currentInterruptionRevision() == interruption,
-                  !executor.isHeldForVoice(),
-                  executor.privacyPolicy.evaluate(
-                      frontmostBundleID: executor.frontmostBundleIDProvider(),
-                      secureInputChecker: executor.secureInputChecker
-                  ) == .allowed,
-                  executor.frameFence.currentSnapshot().frameGen == expectedFrameGen,
-                  let frontPID, frontPID > 0, frontPID != executor.ownPID,
-                  executor.frontmostPIDProvider() == frontPID,
-                  !executor.isPIDProtected(frontPID) else {
-                return false
-            }
-            if let clickPt = clickPoint { return mayDeliver(clickPt) }
-            return canDeliver()
-        }
-        func setLocalControlBoost(_ active: Bool) { executor.setLocalControlBoost?(active) }
-        func pressKeyDown(name: String, stroke: ResolvedKeyStroke, permitLive: () -> Bool) -> Bool {
-            let flags = executor.modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
-            return executor.beginKeyPress(
-                .key(name),
-                code: stroke.code,
-                flags: flags,
-                targetPID: nil,
-                generation: generation,
-                owner: holdOwner,
-                permitLive: permitLive,
-                send: executor.postKey
-            )
-        }
-        func releaseKeyUp(name: String, stroke: ResolvedKeyStroke) -> Bool {
-            guard let press = executor.modifierTracker.takePress(
-                .key(name),
-                code: stroke.code,
-                preferredPID: nil,
-                exactPID: true
-            ) else {
-                return false
-            }
-            let flags = executor.modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
-            return press.code.map {
-                executor.postKey(code: $0, keyDown: false, flags: flags, targetPID: press.targetPID)
-            } ?? false
-        }
-        func sleepInterruptible(_ duration: TimeInterval) -> Bool {
-            executor.sleepInterruptible(duration, generation: generation)
-        }
-        func performClick(
-            at point: CGPoint,
-            mayDeliver: (CGPoint?) -> Bool,
-            permitLive: () -> Bool,
-            validate: () -> Bool
-        ) -> CommandExecutionOutcome {
-            executor.performCoordinateClick(
-                at: point,
-                button: "left",
-                clickCount: 1,
-                mode: mode,
-                targetBundleId: targetBundleId,
-                preferredPID: frontPID,
-                inputPID: inputPID,
-                generation: generation,
-                authorize: mayDeliver,
-                permitLive: permitLive,
-                validate: validate
-            )
-        }
-        func makeTracker() -> LocalTargetTracker { TemplateLocalTargetTracker() }
-    }
-
-    private func executeVisualPrimitive(
-        verb: String,
-        cmd: ComputerCommand,
-        mode: SkydiveMode,
-        targetBundleId: String?,
-        inputPID: pid_t?,
-        batchSeq: UInt64?,
-        snapshot: DisplayFrameSnapshot,
-        generation: UInt64,
-        canDeliver: () -> Bool,
-        mayDeliver: (CGPoint?) -> Bool,
-        permitLive: () -> Bool
-    ) -> CommandExecutionOutcome {
-        let context = ExecutorVisualContext(
-            executor: self,
-            mode: mode,
-            targetBundleId: targetBundleId,
-            inputPID: inputPID,
-            frontPID: frontmostPIDProvider(),
-            generation: generation,
-            holdEpoch: currentHoldEpoch(),
-            interruption: currentInterruptionRevision(),
-            holdOwner: ModifierTracker.HoldOwner(mode: mode, bundle: targetBundleId, batch: batchSeq),
-            expectedFrameGen: snapshot.frameGen
-        )
-        return VisualPrimitiveRunner.run(
-            verb: verb,
-            cmd: cmd,
-            mode: mode,
-            context: context,
-            canDeliver: canDeliver,
-            mayDeliver: mayDeliver,
-            permitLive: permitLive
-        )
     }
 
     private func missingBackgroundTarget(_ inputPID: pid_t?) -> CommandExecutionOutcome {

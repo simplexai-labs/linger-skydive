@@ -74,7 +74,6 @@ extension ComputerCommandsPayload {
     private static let physicalHIDVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll",
         "type", "press", "hold", "release", "steer",
-        "hold_until", "trigger_once",
     ]
 
     var usesPhysicalHID: Bool {
@@ -292,7 +291,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private let axPrivacy = AXPrivacyCoverage()
     private var supportsAXUnchanged = false
     private var supportsAXRevision = false
-    private var supportsVisualPrimitiveV1 = false
     private var axScanScheduled = false
     private var axScheduledWorkItem: DispatchWorkItem?
     private var axScheduledIsDelayed = false
@@ -366,10 +364,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             },
             cropProvider: { [captureManager] rect in
                 captureManager.cropLatestFrameJPEG(globalRect: rect)
-            },
-            localVisualBuffer: captureManager.localVisualBuffer,
-            setLocalControlBoost: { [captureManager] active in
-                captureManager.setLocalControlBoost(active)
             }
         )
         self.micCapture = MicAudioCapture()
@@ -378,9 +372,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         self.hotKeyManager = HotKeyManager()
         self.permissionsManager = PermissionsManager()
         self.axObserverMonitor = AXObserverMonitor()
-        self.commandExecutor.isVisualPrimitiveSupported = { [weak self] in
-            self?.stateLock.withLock { self?.supportsVisualPrimitiveV1 ?? false } ?? false
-        }
 
         wireCallbacks()
     }
@@ -572,7 +563,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         hasSpeechHoldV2 = false
         hasTsSpeechGate = false
         hasPartialStop = false
-        supportsVisualPrimitiveV1 = false
         speechStop = SpeechStopWindow()
         actuatorLease = SessionActuatorLease()
         pointerLeaseEpoch = nil
@@ -2337,7 +2327,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             supportsAXDemand = data["negotiated_capabilities"]?.arrayValue?.contains(.string("ax_on_demand_v1")) == true
             supportsAXRevision = capabilities?.contains(.string("ax_revision_v1")) == true
             supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
-            supportsVisualPrimitiveV1 = data["negotiated_capabilities"]?.arrayValue?.contains(.string("visual_primitive_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
@@ -2597,7 +2586,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if outcome.ok { waiter?.completed(at: outcome.completedMonotonicMs) }
                 if payload.mode == .drive, outcome.ok, !payload.isHeldInputCleanup,
                    let verb = payload.cmds.last?.verb,
-                   ["drag", "scroll", "click", "double", "release", "press", "hold", "hold_until", "trigger_once"].contains(verb),
+                   ["drag", "scroll", "click", "double", "release", "press", "hold"].contains(verb),
                    self.modifierTracker.snapshotHeld().isEmpty {
                     self.inputTap.returnPointerAfterAction()
                 }
@@ -2667,12 +2656,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             ]
             if let observedMs = outcome.observedMonotonicMs {
                 resultObj["observed_monotonic_ms"] = .double(observedMs)
-            }
-            if let localProcMs = outcome.localVisionProcessMs {
-                resultObj["local_vision_process_ms"] = .double(localProcMs)
-            }
-            if let visualOutcome = outcome.visualOutcome {
-                resultObj["visual_outcome"] = .object(visualOutcome.toJSONObject())
             }
             if let epoch = effectiveLeaseEpoch {
                 resultObj["lease_epoch"] = .int(epoch)

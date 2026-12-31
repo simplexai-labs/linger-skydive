@@ -14,7 +14,6 @@ import type {
   DisplayInfo,
   OtherDisplayWindowInfo,
   SkydiveMode,
-  VisualPrimitiveCapabilityProfile,
 } from "../protocol/types.js";
 
 export const MODE_FAST = "[GEAR: REFLEX]";
@@ -188,79 +187,14 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
   },
 });
 
-export const VISUAL_TARGET_RULE =
-  "Use two distinct numeric screen positions. Set target=X,Y to the moving object's current center. The line or region stays fixed. When the view scrolls, track the content moving toward that fixed reference.";
-
-function visualActionRules(profile?: VisualPrimitiveCapabilityProfile) {
-  const reflex: string[] = [];
-  const arbiter: string[] = [];
-  if (!profile) return { reflex, arbiter };
-
-  const { anchor, conditions, operations } = profile;
-  // Show one complete command shape per action. Keep alternatives out of the template.
-  const formats = [
-    ["cross_x", "cross_x=LINE", "horizontal motion"],
-    ["cross_y", "cross_y=LINE", "vertical motion"],
-    ["enter", "enter=X,Y,W,H", "a region"],
-  ] as const;
-  const [primary, ...others] = formats.filter(([name]) =>
-    conditions.includes(name),
-  );
-  if (!primary || !operations.length || !anchor.length)
-    return { reflex, arbiter };
-
-  const box = anchor.includes("point") ? "" : " bbox=X,Y,W,H";
-  const action = {
-    hold_until:
-      "Hold immediately to move something, then release at the destination",
-    trigger_once:
-      "If the object already moves on its own, wait for the event and tap once",
-  };
-  reflex.push(
-    "- For visual timing, choose by when the key goes DOWN. Use the key from the user or the visible controls.",
-  );
-  for (const op of operations) {
-    reflex.push(
-      `- ${action[op]}:`,
-      `${op} key=NAME target=X,Y${box} ${primary[1]}`,
-    );
-  }
-
-  const holds = operations.includes("hold_until");
-  const triggers = operations.includes("trigger_once");
-  const hints: string[] = [];
-  if (others.length) {
-    const choices = others.map(([, syntax, use]) => `${syntax} for ${use}`);
-    hints.push(`Use ${choices.join(" or ")}.`);
-  }
-  if (triggers)
-    hints.push("For a timed click replace key=NAME with click=X,Y.");
-  if (hints.length) reflex.push(`- ${hints.join(" ")}`);
-  reflex.push(`- ${VISUAL_TARGET_RULE}`);
-
-  const choices = [
-    holds && "hold_until to move until arrival",
-    triggers && "trigger_once to wait for an event",
-  ].filter(Boolean);
-  const plan = [
-    `- For a visible motion goal, start \`next_plan\` with one complete visual command. Prefer ${choices.join(" and ")}.`,
-  ];
-  if (holds)
-    plan.push("Use a timed hold only when no reliable visual stop exists.");
-  arbiter.push(plan.join(" "));
-  return { reflex, arbiter };
-}
-
 export function buildLiveSystemPrompt(options: {
   readonly os: LiveTargetOs | (string & {});
   readonly hostPlatform?: string;
   readonly customInstructions?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
-  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
 }): string {
   const resolvedOs = normalizeLiveTargetOs(options.os);
   const profile = TARGET_ENVIRONMENT_PROFILES[resolvedOs];
-  const visual = visualActionRules(options.visualPrimitives);
   const hostPlat = options.hostPlatform ?? process.platform;
   const shellNote = hostPlat === "win32" ? WINDOWS_CMD_SHELL_NOTE : "";
   const custom = options.customInstructions?.trim();
@@ -307,7 +241,6 @@ export function buildLiveSystemPrompt(options: {
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
     "- For diagonal or combined movement+action use hold_key KEY+KEY MS (e.g. one horizontal and one vertical/jump key) with no other key held. In active real-time moving scenes, avoid blind holds > 500 ms: use short reactive holds (180..450 ms) to observe oncoming hazards, use brief hold_key KEY 180..300 instead of a tiny press tap when jump/action height depends on hold duration, and never emit done after a single move during continuous play/control.",
-    ...visual.reflex,
     canvasShapeDsl,
     hudInkDsl,
     '- escalate "reason" (hand off to Arbiter gear for shell probes or timeline recall) | noop | done "summary"',
@@ -332,8 +265,7 @@ export function buildLiveSystemPrompt(options: {
     'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
     `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, \`run_shell <command>\`, or \`run_code <js>\` (isolated deterministic JS sandbox with \`math\`, \`json\`, \`csv\`, \`dom\`, \`text\` helpers returning structured JSON).${shellNote}`,
-    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Never set \`goal_met=true\` while \`next_plan\` still prescribes an action or an ongoing interactive control/play goal continues; in live moving scenes prefer short reactive holds (200..450 ms), combined \`hold_key K1+K2 MS\`${visual.arbiter.length > 0 ? ", or visual primitives" : ""} instead of multi-second blind holds. Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
-    ...visual.arbiter,
+    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Never set \`goal_met=true\` while \`next_plan\` still prescribes an action or an ongoing interactive control/play goal continues; in live moving scenes prefer short reactive holds (200..450 ms) or combined \`hold_key K1+K2 MS\` instead of multi-second blind holds. Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
     "",
     "## Ambient Screen-Change Watch",
     'On `Trigger: screen change` turns without user input, emit `noop` unless an active watch condition fired or immediate assistance is warranted (`say "…"` or 1 action).',

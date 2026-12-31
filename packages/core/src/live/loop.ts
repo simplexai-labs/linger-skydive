@@ -25,7 +25,6 @@ import {
 import type {
   SkydiveMode,
   VisionShmDescriptor,
-  VisualPrimitiveCapabilityProfile,
 } from "../protocol/types.js";
 import {
   ContextOverflowError,
@@ -112,7 +111,6 @@ import {
 } from "./params.js";
 import {
   MODE_FAST,
-  VISUAL_TARGET_RULE,
   afterSlowTurn,
   buildLiveSystemPrompt,
   fastContinuationTurn,
@@ -243,8 +241,6 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
-  /** Negotiated native visual primitive profile (`visual_primitive_v1`), if supported. */
-  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
     cmd: LiveCommand,
@@ -512,7 +508,6 @@ interface FastStepOutcome {
   readonly actionExecMs?: number;
   readonly modelFrameAgeMs?: number;
   readonly executionFrameAgeMs?: number;
-  readonly localVisionProcessMs?: number;
 }
 
 interface RecentInstantEntry {
@@ -894,7 +889,6 @@ export class LiveLoop {
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
-  #visualPrimitives: VisualPrimitiveCapabilityProfile | undefined;
   readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
@@ -996,7 +990,6 @@ export class LiveLoop {
       ? normalizeLiveTargetOs(options.os)
       : defaultTargetOs();
     this.#customInstructions = options.customInstructions;
-    this.#visualPrimitives = options.visualPrimitives;
     this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
 
     const systemPrompt =
@@ -1006,9 +999,6 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
-          : {}),
-        ...(this.#visualPrimitives !== undefined
-          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       });
 
@@ -1277,19 +1267,6 @@ export class LiveLoop {
     return this.syncTargetPrompt();
   }
 
-  /** Updates negotiated visual primitive capabilities, syncing Message 0 only if changed. */
-  setVisualPrimitives(
-    profile: VisualPrimitiveCapabilityProfile | undefined,
-  ): boolean {
-    const prevJson = this.#visualPrimitives
-      ? JSON.stringify(this.#visualPrimitives)
-      : "";
-    const nextJson = profile ? JSON.stringify(profile) : "";
-    if (prevJson === nextJson) return false;
-    this.#visualPrimitives = profile;
-    return this.syncTargetPrompt();
-  }
-
   /**
    * Synchronizes Message 0 with the active target OS,
    * preserving `prefixEpoch` when unchanged.
@@ -1305,9 +1282,6 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
-          : {}),
-        ...(this.#visualPrimitives !== undefined
-          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       }),
     );
@@ -3797,9 +3771,6 @@ export class LiveLoop {
           ...(stepRes.executionFrameAgeMs !== undefined
             ? { executionFrameAgeMs: stepRes.executionFrameAgeMs }
             : {}),
-          ...(stepRes.localVisionProcessMs !== undefined
-            ? { localVisionProcessMs: stepRes.localVisionProcessMs }
-            : {}),
           ...(settleWaitMs !== undefined ? { settleWaitMs } : {}),
         });
       };
@@ -4944,22 +4915,12 @@ export class LiveLoop {
         Number.isFinite(heldKeyMs) &&
         heldKeyMs > 600
       ) {
-        const visualHint =
-          (this.#visualPrimitives?.operations.length ?? 0) > 0
-            ? ", or hold_until/trigger_once"
-            : "";
-        const msg = `Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving${visualHint}.`;
+        const msg =
+          "Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms) or combined keys (hold_key K1+K2 MS) to jump/act while moving.";
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
       if (
-        (heldKey || (direction && activeVisualMotion)) &&
-        this.#visualPrimitives?.operations.includes("hold_until")
-      ) {
-        const msg = `If movement should stop at a visible position, use hold_until. ${VISUAL_TARGET_RULE}`;
-        nextTurnWarnings.push(msg);
-        slowWarnings.push(msg);
-      } else if (
         direction &&
         lastGui?.command.verb === "press" &&
         hasActiveMotionAtLatest
@@ -6610,8 +6571,6 @@ export class LiveLoop {
       "mouse_down",
       "mouse_up",
       "hold_key",
-      "hold_until",
-      "trigger_once",
       "key_down",
       "key_up",
     ]);
@@ -7936,9 +7895,6 @@ export class LiveLoop {
         ...(actionTiming.executionFrameAgeMs !== undefined
           ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
           : {}),
-        ...(actionTiming.localVisionProcessMs !== undefined
-          ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
-          : {}),
       };
     }
 
@@ -8035,9 +7991,6 @@ export class LiveLoop {
         : {}),
       ...(actionTiming.executionFrameAgeMs !== undefined
         ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
-        : {}),
-      ...(actionTiming.localVisionProcessMs !== undefined
-        ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
         : {}),
     };
   }

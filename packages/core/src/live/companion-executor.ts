@@ -39,7 +39,6 @@ import {
   type ComputerCommandItem,
   type ComputerCommandResultsData,
   type ComputerCommandTargetPoint,
-  type ComputerCommandVisualPrimitive,
   type ComputerCommandsData,
   type ComputerInputNackData,
   type ConfirmRequestData,
@@ -51,9 +50,6 @@ import {
   type SkydiveLogger,
   type SkydiveMode,
   type SkydiveTileBudgetTier,
-  type VisualPrimitiveCapabilityProfile,
-  type VisualPrimitiveCondition,
-  type VisualPrimitiveOutcome,
 } from "../protocol/types.js";
 import {
   SafetyGate,
@@ -510,10 +506,6 @@ export interface CompanionExecutorOptions {
   readonly getActiveTurnId?: () => string;
   /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
-  /** Negotiated native visual primitive profile (`visual_primitive_v1`), if active. */
-  readonly getVisualPrimitives?: () =>
-    | VisualPrimitiveCapabilityProfile
-    | undefined;
   readonly safetyGate?: SafetyGate;
   readonly confirmCountdownSeconds?: number;
   readonly supportsCompanionConfirm?: () => boolean;
@@ -1137,9 +1129,6 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #getSessionId: () => string;
   readonly #getActiveTurnId: () => string;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
-  readonly #getVisualPrimitives:
-    | (() => VisualPrimitiveCapabilityProfile | undefined)
-    | undefined;
   readonly #safetyGate: SafetyGate;
   readonly #confirmCountdownSeconds: number;
   readonly #supportsCompanionConfirm: () => boolean;
@@ -1269,7 +1258,6 @@ export class CompanionExecutor implements LiveExecutor {
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
     this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
-    this.#getVisualPrimitives = options.getVisualPrimitives;
     this.#safetyGate = options.safetyGate ?? new SafetyGate();
     const rawCountdown =
       options.confirmCountdownSeconds ?? DEFAULT_CONFIRM_COUNTDOWN_S;
@@ -3075,24 +3063,6 @@ export class CompanionExecutor implements LiveExecutor {
       });
     }
 
-    if (cmd.verb === "hold_until" || cmd.verb === "trigger_once") {
-      const profile = this.#getVisualPrimitives?.();
-      const cond = String(cmd.args.condition ?? "") as VisualPrimitiveCondition;
-      const requiredAnchor = Array.isArray(cmd.args.bbox) ? "bbox" : "point";
-      if (
-        !profile ||
-        !profile.operations.includes(cmd.verb) ||
-        !profile.conditions.includes(cond) ||
-        !profile.anchor.includes(requiredAnchor)
-      ) {
-        // Fail closed: never silently degrade closed-loop primitives to blind open-loop input.
-        return refuse("unsupported_visual_primitive");
-      }
-      if (mode !== "drive" && mode !== "dry-run") {
-        return refuse("visual_primitive_requires_drive");
-      }
-    }
-
     const initialBuilt =
       cmd.verb === "hold_key"
         ? {
@@ -3534,12 +3504,7 @@ export class CompanionExecutor implements LiveExecutor {
       const receiptTimeoutOverride =
         cmd.verb === "open_app" || cmd.verb === "open_url"
           ? Math.max(this.#receiptTimeoutMs, 7_500)
-          : cmd.verb === "hold_until" || cmd.verb === "trigger_once"
-            ? Math.max(
-                this.#receiptTimeoutMs,
-                Math.round(Number(cmd.args.timeoutMs ?? 2_000)) + 1_500,
-              )
-            : undefined;
+          : undefined;
       const receiptPromise = this.#waitForReceipt(
         cmdId,
         signal,
@@ -3646,8 +3611,6 @@ export class CompanionExecutor implements LiveExecutor {
         !built.compoundCenter &&
         !retriedContext &&
         !signal.aborted &&
-        cmd.verb !== "hold_until" &&
-        cmd.verb !== "trigger_once" &&
         receipt.error !== "user_input_superseded_frame" &&
         receipt.observed?.skipped_before_down !== "image_superseded" &&
         (code === "stale_context" ||
@@ -3771,8 +3734,6 @@ export class CompanionExecutor implements LiveExecutor {
           receivedMonotonicMs: receipt.received_monotonic_ms,
           startedMonotonicMs: receipt.started_monotonic_ms,
           observedMonotonicMs: receipt.observed_monotonic_ms,
-          localVisionProcessMs: receipt.local_vision_process_ms,
-          visualOutcome: receipt.visual_outcome,
         },
       );
       if (
@@ -5178,120 +5139,6 @@ export class CompanionExecutor implements LiveExecutor {
         });
       }
 
-      case "hold_until":
-      case "trigger_once": {
-        const targetX = Number(cmd.args.targetX ?? NaN);
-        const targetY = Number(cmd.args.targetY ?? NaN);
-        const cond = String(cmd.args.condition ?? "") as VisualPrimitiveCondition;
-        const timeoutMs = Number(cmd.args.timeoutMs ?? 2_000);
-        if (
-          !Number.isFinite(targetX) ||
-          !Number.isFinite(targetY) ||
-          !Number.isFinite(timeoutMs) ||
-          timeoutMs <= 0
-        ) {
-          return undefined;
-        }
-        const anchorPt = this.#projectPoint(targetX, targetY, frame);
-        let bbox: readonly [number, number, number, number] | undefined;
-        if (Array.isArray(cmd.args.bbox) && cmd.args.bbox.length === 4) {
-          const [bx, by, bw, bh] = cmd.args.bbox;
-          const b0 = this.#projectPoint(bx!, by!, frame);
-          const b1 = this.#projectPoint(bx! + bw!, by! + bh!, frame);
-          bbox = [
-            b0.gx,
-            b0.gy,
-            Math.max(1, round2(b1.gx - b0.gx)),
-            Math.max(1, round2(b1.gy - b0.gy)),
-          ];
-        }
-        let region: readonly [number, number, number, number] | undefined;
-        let threshold: number | undefined;
-        if (cond === "enter") {
-          if (!Array.isArray(cmd.args.region) || cmd.args.region.length !== 4) {
-            return undefined;
-          }
-          const [rx, ry, rw, rh] = cmd.args.region;
-          const r0 = this.#projectPoint(rx!, ry!, frame);
-          const r1 = this.#projectPoint(rx! + rw!, ry! + rh!, frame);
-          region = [
-            r0.gx,
-            r0.gy,
-            Math.max(1, round2(r1.gx - r0.gx)),
-            Math.max(1, round2(r1.gy - r0.gy)),
-          ];
-        } else if (cond === "cross_x" || cond === "cross_y") {
-          const rawThresh = Number(cmd.args.threshold ?? NaN);
-          if (!Number.isFinite(rawThresh)) return undefined;
-          threshold =
-            cond === "cross_x"
-              ? this.#projectPoint(rawThresh, targetY, frame).gx
-              : this.#projectPoint(targetX, rawThresh, frame).gy;
-        } else {
-          return undefined;
-        }
-
-        const direction =
-          cmd.args.direction === "increasing" ||
-          cmd.args.direction === "decreasing"
-            ? cmd.args.direction
-            : undefined;
-        const key =
-          typeof cmd.args.key === "string" && cmd.args.key.trim().length > 0
-            ? cmd.args.key.trim().toLowerCase()
-            : undefined;
-        let clickPoint: readonly [number, number] | undefined;
-        let target: ComputerCommandTargetPoint | undefined;
-        let landing: [number, number] | undefined;
-        if (
-          cmd.verb === "trigger_once" &&
-          typeof cmd.args.clickX === "number" &&
-          typeof cmd.args.clickY === "number"
-        ) {
-          const cp = this.#projectPointerPoint(
-            cmd.args.clickX,
-            cmd.args.clickY,
-            frame,
-          );
-          clickPoint = [cp.gx, cp.gy];
-          target = makeTarget(cp.gx, cp.gy, cp.displayId);
-          landing = [cp.frameX, cp.frameY];
-        }
-        if (key === undefined && clickPoint === undefined) return undefined;
-
-        const refSeq = frame?.companionSeq ?? this.#latestMeta?.seq ?? 0;
-        const spec: ComputerCommandVisualPrimitive = {
-          operation: cmd.verb,
-          condition: cond,
-          anchor: {
-            x: anchorPt.gx,
-            y: anchorPt.gy,
-            ...(bbox ? { bbox } : {}),
-          },
-          ...(region ? { region } : {}),
-          ...(threshold !== undefined ? { threshold } : {}),
-          ...(direction ? { direction } : {}),
-          reference_frame_seq: Math.max(0, Math.round(refSeq)),
-          timeout_ms: Math.round(timeoutMs),
-          ...(key ? { key } : {}),
-          ...(clickPoint ? { click_point: clickPoint } : {}),
-        };
-        return {
-          cmds: [
-            {
-              line: cmd.raw,
-              verb: cmd.verb,
-              args: key ? [key] : [],
-              ...(target ? { target } : {}),
-              visual_primitive: spec,
-            },
-          ],
-          ...(landing ? { landing } : {}),
-          holdsInput: cmd.verb === "hold_until",
-          releasesMouse: false,
-        };
-      }
-
       default:
         return undefined;
     }
@@ -6303,13 +6150,8 @@ export class CompanionExecutor implements LiveExecutor {
       case "hotkey":
         return `Pressing ${String(cmd.args.keys ?? cmd.args.key ?? "key")}...`;
       case "hold_key":
-      case "hold_until":
       case "key_down":
         return `Holding ${String(cmd.args.key ?? "key")}...`;
-      case "trigger_once":
-        return cmd.args.key
-          ? `Tracking for ${String(cmd.args.key)}...`
-          : "Tracking target...";
       case "key_up":
         return `Releasing ${String(cmd.args.key ?? "key")}...`;
       case "scroll":
@@ -6557,7 +6399,6 @@ export class CompanionExecutor implements LiveExecutor {
         break;
       }
       case "hold_key":
-      case "hold_until":
       case "key_down": {
         const combo = String(cmd.args.key ?? "")
           .trim()
@@ -6569,45 +6410,6 @@ export class CompanionExecutor implements LiveExecutor {
           args: [combo],
           keys: splitCombo(combo),
         };
-        break;
-      }
-      case "trigger_once": {
-        let clickPt = primary?.target
-          ? ([primary.target.x, primary.target.y] as const)
-          : undefined;
-        if (
-          !clickPt &&
-          typeof cmd.args.clickX === "number" &&
-          typeof cmd.args.clickY === "number"
-        ) {
-          const projected = this.#projectPoint(
-            cmd.args.clickX,
-            cmd.args.clickY,
-            frame,
-          );
-          clickPt = [projected.gx, projected.gy];
-        }
-        if (clickPt) {
-          parsed = {
-            line: cmd.raw,
-            verb: "click",
-            category: "acting",
-            args: [clickPt[0], clickPt[1], "left"],
-            targetPoint: [clickPt[0], clickPt[1]],
-            clickCount: 1,
-          };
-        } else {
-          const combo = String(cmd.args.key ?? "")
-            .trim()
-            .toLowerCase();
-          parsed = {
-            line: cmd.raw,
-            verb: "press",
-            category: "acting",
-            args: [combo],
-            keys: splitCombo(combo),
-          };
-        }
         break;
       }
       case "key_up": {
@@ -7045,8 +6847,6 @@ export class CompanionExecutor implements LiveExecutor {
       readonly receivedMonotonicMs?: number;
       readonly startedMonotonicMs?: number;
       readonly observedMonotonicMs?: number;
-      readonly localVisionProcessMs?: number;
-      readonly visualOutcome?: VisualPrimitiveOutcome;
     },
   ): LiveActionResult {
     const finishedAt = Math.max(startedAt, this.#clock());
@@ -7066,12 +6866,6 @@ export class CompanionExecutor implements LiveExecutor {
       ...(completedMonotonicMs !== undefined ? { completedMonotonicMs } : {}),
       ...(nativeTiming?.observedMonotonicMs !== undefined
         ? { observedMonotonicMs: nativeTiming.observedMonotonicMs }
-        : {}),
-      ...(nativeTiming?.localVisionProcessMs !== undefined
-        ? { localVisionProcessMs: nativeTiming.localVisionProcessMs }
-        : {}),
-      ...(nativeTiming?.visualOutcome !== undefined
-        ? { visualOutcome: nativeTiming.visualOutcome }
         : {}),
       ...(settledFrameSeq !== undefined ? { settledFrameSeq } : {}),
       ...(landing !== undefined ? { landing } : {}),

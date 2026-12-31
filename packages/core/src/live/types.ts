@@ -10,7 +10,6 @@ import type {
   DisplayInfo,
   OtherDisplayWindowInfo,
   VisionShmDescriptor,
-  VisualPrimitiveOutcome,
 } from "../protocol/types.js";
 import type { SafetyVerdict } from "../safety/safety-gate.js";
 
@@ -159,10 +158,6 @@ export interface LiveActionResult {
   completedMonotonicMs?: number;
   /** Companion monotonic clock of the visual frame used for dispatch (`receipt.observed_monotonic_ms`). */
   observedMonotonicMs?: number;
-  /** Local vision processing latency (ms) reported by companion (`receipt.local_vision_process_ms`). */
-  localVisionProcessMs?: number;
-  /** Native visual closed-loop outcome reported by companion (`visual_primitive_v1`). */
-  visualOutcome?: VisualPrimitiveOutcome;
   /** Companion frame seq settled by native `ActionSettler` (`receipt.post_state?.settled_frame_seq`). */
   settledFrameSeq?: number;
   /** Native menu-open notification for a successful pointer action. */
@@ -454,14 +449,9 @@ export interface FastStepTimingSample {
   readonly settleWaitMs?: number;
   readonly modelFrameAgeMs?: number;
   readonly executionFrameAgeMs?: number;
-  readonly localVisionProcessMs?: number;
 }
 
-export type VisualPipelineRateKind =
-  | "nativeCapture"
-  | "localControl"
-  | "jpegPublish"
-  | "modelVisionOffer";
+export type VisualPipelineRateKind = "jpegPublish" | "modelVisionOffer";
 
 export interface LiveMetricsSink {
   recordObservation?(event: ObservationEvent): void;
@@ -469,10 +459,7 @@ export interface LiveMetricsSink {
   recordUsage?(usage: Usage): void;
   recordTtft?(ms: number): void;
   recordFastStepTiming?(sample: FastStepTimingSample): void;
-  recordVisualPipelineFrame?(
-    kind: VisualPipelineRateKind,
-    reportedFps?: number,
-  ): void;
+  recordVisualPipelineFrame?(kind: VisualPipelineRateKind): void;
   recordCaptureResize?(ms: number): void;
   recordTaskTotal?(ms: number): void;
 }
