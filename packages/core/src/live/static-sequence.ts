@@ -239,9 +239,17 @@ export function requiredStaticSequencePacingMs(
 }
 
 export interface StaticStepVerificationInput {
-  readonly baselineFrame: Pick<LiveFrame, "jpeg" | "width" | "height">;
-  readonly prevStepFrame: Pick<LiveFrame, "jpeg" | "width" | "height">;
-  readonly afterStepFrame: Pick<LiveFrame, "jpeg" | "width" | "height"> | undefined;
+  readonly baselineFrame: Pick<
+    LiveFrame,
+    "jpeg" | "width" | "height" | "pointerMarker"
+  >;
+  readonly prevStepFrame: Pick<
+    LiveFrame,
+    "jpeg" | "width" | "height" | "pointerMarker"
+  >;
+  readonly afterStepFrame:
+    | Pick<LiveFrame, "jpeg" | "width" | "height" | "pointerMarker">
+    | undefined;
   readonly prevClickPoint: readonly [number, number];
   readonly nextClickPoint: readonly [number, number];
   readonly receiptOk: boolean;
@@ -292,13 +300,24 @@ export function verifyStaticSequenceTransition(
         reason: "missing_post_step_frame",
       };
     }
+    const markerRects: Array<readonly [number, number, number, number]> = [
+      ...(input.excludeRects ?? []),
+    ];
+    for (const marker of [
+      input.prevStepFrame.pointerMarker,
+      input.afterStepFrame.pointerMarker,
+    ]) {
+      if (marker) {
+        markerRects.push([marker[0] - 25, marker[1] - 25, 50, 50]);
+      }
+    }
     effectDiff = measureTiledEffectDiff(
       input.prevStepFrame.jpeg,
       input.afterStepFrame.jpeg,
       {
         ...(input.effectRoi ? { effectRoi: input.effectRoi } : {}),
         clickPoint: input.prevClickPoint,
-        ...(input.excludeRects ? { excludeRects: input.excludeRects } : {}),
+        ...(markerRects.length > 0 ? { excludeRects: markerRects } : {}),
       },
     );
     if (effectDiff.changed) {
@@ -321,6 +340,10 @@ export function verifyStaticSequenceTransition(
       input.baselineFrame.jpeg,
       input.afterStepFrame.jpeg,
       input.nextClickPoint,
+      {
+        excludeMarker: input.afterStepFrame.pointerMarker,
+        f0ExcludeMarker: input.baselineFrame.pointerMarker,
+      },
     );
     if (freshness.status === "changed" || freshness.status === "ambiguous") {
       return {

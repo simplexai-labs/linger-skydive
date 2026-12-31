@@ -768,7 +768,7 @@ public enum ModePolicy {
 
     public static let actingVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "sleep", "open", "focus", "inspect",
-        "menu", "set_value", "select", "scroll_to", "confirm", "window",
+        "menu", "set_value", "select", "scroll_to", "confirm", "window", "hold_until", "trigger_once",
     ]
 
     private static let backgroundBlockedCombos: Set<String> = [
@@ -2773,6 +2773,9 @@ public final class CommandExecutor: @unchecked Sendable {
                     code: stepResult.code,
                     heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
                     completedMonotonicMs: stepResult.completedMonotonicMs,
+                    observedMonotonicMs: stepResult.observedMonotonicMs,
+                    localVisionProcessMs: stepResult.localVisionProcessMs,
+                    visualOutcome: stepResult.visualOutcome,
                     abortedAt: stepResult.abortedAt ?? itemIndex,
                     postState: accumulatedPostState.isEmpty ? stepResult.postState : accumulatedPostState,
                     lastPointerPoint: batchLastPointerPoint
@@ -2799,6 +2802,9 @@ public final class CommandExecutor: @unchecked Sendable {
             code: lastOutcome.code,
             heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
             completedMonotonicMs: SkydiveProtocolConstants.monotonicNowMs(),
+            observedMonotonicMs: lastOutcome.observedMonotonicMs,
+            localVisionProcessMs: lastOutcome.localVisionProcessMs,
+            visualOutcome: lastOutcome.visualOutcome,
             postState: accumulatedPostState.isEmpty ? lastOutcome.postState : accumulatedPostState,
             lastPointerPoint: batchLastPointerPoint ?? lastOutcome.lastPointerPoint
         )

@@ -33,6 +33,10 @@ export interface StaticTargetFreshnessOptions {
   readonly minMatchNcc?: number;
   /** Minimum margin between best peak and competing distant peak (default 0.06). */
   readonly minPeakMargin?: number;
+  /** Optional landing crosshair position on `fNow` to mask out during repeat-click verification. */
+  readonly excludeMarker?: readonly [number, number];
+  /** Optional landing crosshair position on `f0` to mask out during comparison. */
+  readonly f0ExcludeMarker?: readonly [number, number];
 }
 
 export type StaticClickRefinementVerdict = "ok" | "refined" | "gap_ambiguous";
@@ -51,6 +55,26 @@ export interface StaticClickRefinementOptions {
   readonly maxNudgePx?: number;
   /** Minimum edge gradient strength (0..255) to recognize a sharp control border/gap (default 28). */
   readonly edgeThreshold?: number;
+  /** Optional landing crosshair position stamped onto the image; skips edge analysis when overlapping `point`. */
+  readonly excludeMarker?: readonly [number, number];
+}
+
+function isOnPointerCrosshair(
+  px: number,
+  py: number,
+  marker: readonly [number, number] | undefined,
+): boolean {
+  if (!marker) return false;
+  const dx = px - marker[0];
+  const dy = py - marker[1];
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (adx > 25 || ady > 25) return false;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= 6) return true;
+  if (dist >= 10 && dist <= 19) return true;
+  if ((adx <= 24 && ady <= 4) || (ady <= 24 && adx <= 4)) return true;
+  return false;
 }
 
 function lumaAt(img: DecodedRgbaImage, x: number, y: number): number {
@@ -179,6 +203,102 @@ export function verifyStaticTargetFreshness(
   const maxShift = Math.max(2, Math.min(32, options.maxShiftPx ?? 16));
   const minMatchNcc = options.minMatchNcc ?? 0.8;
   const minPeakMargin = options.minPeakMargin ?? 0.06;
+
+  const markerOverlaps = (marker: readonly [number, number] | undefined): boolean =>
+    marker !== undefined &&
+    Math.abs(marker[0] - cx) <= radius + 25 &&
+    Math.abs(marker[1] - cy) <= radius + 25;
+
+  // When a landing crosshair is stamped over/near the target (e.g. repeated clicks
+  // on the same button), evaluate masked NCC + MAD strictly on unmasked pixels in an
+  // expanded neighborhood so the crosshair neither breaks repeat hits nor hides vanishing targets.
+  if (
+    markerOverlaps(options.excludeMarker) ||
+    markerOverlaps(options.f0ExcludeMarker)
+  ) {
+    const maskRadius = Math.max(radius, 20);
+    const f0Vals: number[] = [];
+    const fNowVals: number[] = [];
+    for (let dy = -maskRadius; dy <= maskRadius; dy++) {
+      const py = cy + dy;
+      if (py < 0 || py >= f0.height) continue;
+      for (let dx = -maskRadius; dx <= maskRadius; dx++) {
+        const px = cx + dx;
+        if (px < 0 || px >= f0.width) continue;
+        if (
+          isOnPointerCrosshair(px, py, options.excludeMarker) ||
+          isOnPointerCrosshair(px, py, options.f0ExcludeMarker)
+        ) {
+          continue;
+        }
+        f0Vals.push(lumaAt(f0, px, py));
+        fNowVals.push(lumaAt(fNow, px, py));
+      }
+    }
+    const n = f0Vals.length;
+    if (n >= 64) {
+      let mean0 = 0;
+      let mean1 = 0;
+      let absDiff = 0;
+      for (let i = 0; i < n; i++) {
+        mean0 += f0Vals[i]!;
+        mean1 += fNowVals[i]!;
+        absDiff += Math.abs(f0Vals[i]! - fNowVals[i]!);
+      }
+      mean0 /= n;
+      mean1 /= n;
+      const mad = absDiff / n;
+      let var0 = 0;
+      let var1 = 0;
+      let dot = 0;
+      for (let i = 0; i < n; i++) {
+        const a = f0Vals[i]! - mean0;
+        const b = fNowVals[i]! - mean1;
+        var0 += a * a;
+        var1 += b * b;
+        dot += a * b;
+      }
+      const std0 = Math.sqrt(var0 / n);
+      const denom = Math.sqrt(var0 * var1);
+      const ncc = denom > 1e-3 ? dot / denom : 0;
+      if (std0 < 4.0) {
+        if (mad <= 12.0) {
+          return {
+            status: "matched",
+            dx: 0,
+            dy: 0,
+            adjustedPoint: [point[0], point[1]],
+            ncc: 1,
+          };
+        }
+        return {
+          status: "changed",
+          dx: 0,
+          dy: 0,
+          adjustedPoint: [point[0], point[1]],
+          ncc: 0,
+          reason: "masked_uniform_patch_changed",
+        };
+      }
+      if (ncc >= minMatchNcc && mad <= 22.0) {
+        return {
+          status: "matched",
+          dx: 0,
+          dy: 0,
+          adjustedPoint: [point[0], point[1]],
+          ncc: Number(ncc.toFixed(4)),
+        };
+      }
+      return {
+        status: "changed",
+        dx: 0,
+        dy: 0,
+        adjustedPoint: [point[0], point[1]],
+        ncc: Number(ncc.toFixed(4)),
+        reason: "masked_patch_changed",
+      };
+    }
+  }
 
   const refPatch = extractPatchLuma(f0, cx, cy, radius);
   const count = refPatch.length;
@@ -497,6 +617,13 @@ export function refineStaticClickPoint(
   const maxNudge = Math.max(2, Math.min(12, options.maxNudgePx ?? 8));
   const edgeThreshold = options.edgeThreshold ?? 28;
 
+  if (
+    options.excludeMarker &&
+    Math.hypot(options.excludeMarker[0] - cx, options.excludeMarker[1] - cy) <= 26
+  ) {
+    return { verdict: "ok", point: [point[0], point[1]], shiftPx: 0 };
+  }
+
   const availX = Math.min(cx, img.width - 1 - cx);
   const availY = Math.min(cy, img.height - 1 - cy);
   const radiusX = Math.min(requestedRadius, availX);
@@ -558,12 +685,37 @@ export function refineStaticClickPoint(
   const xEnclosed = isEnclosed(xAxis, radiusX);
   const yEnclosed = isEnclosed(yAxis, radiusY);
 
+  const confirmBorderPersistence = (
+    axisName: "x" | "y",
+    signedOffset: number,
+    axisRadius: number,
+    orthoAvail: number,
+  ): boolean => {
+    if (orthoAvail < 10) return true;
+    const hasEdgeNear = (strip: readonly number[]): boolean => {
+      const targetIdx = axisRadius + signedOffset;
+      for (let d = -1; d <= 1; d++) {
+        const i = targetIdx + d;
+        if (i >= 1 && i < strip.length - 1) {
+          const g = Math.abs(strip[i + 1]! - strip[i - 1]!) * 0.5;
+          if (g >= edgeThreshold * 0.7) return true;
+        }
+      }
+      return false;
+    };
+    const upper = sampleAxisStrip(img, cx, cy, axisName, axisRadius, -7, 1);
+    const lower = sampleAxisStrip(img, cx, cy, axisName, axisRadius, 7, 1);
+    return hasEdgeNear(upper) && hasEdgeNear(lower);
+  };
+
   // If point lies comfortably inside an enclosed control (or along one axis of a wide
   // control whose orthogonal axis is enclosed) and sits within 1..4px of one border,
   // gently nudge inward toward safe interior without crossing any boundary.
   const computeNudge = (
+    axisName: "x" | "y",
     axis: AxisProfileAnalysis,
     axisRadius: number,
+    orthoAvail: number,
     orthoEnclosed: boolean,
   ): number => {
     if (axis.negEdgeDist !== undefined && axis.posEdgeDist !== undefined) {
@@ -571,6 +723,20 @@ export function refineStaticClickPoint(
       if (span < 12 || span > axisRadius * 2 - 2) return 0;
       const minEdge = Math.min(axis.negEdgeDist, axis.posEdgeDist);
       if (minEdge > 4) return 0;
+      const nearSignedOffset =
+        axis.negEdgeDist <= axis.posEdgeDist
+          ? -axis.negEdgeDist
+          : axis.posEdgeDist;
+      if (
+        !confirmBorderPersistence(
+          axisName,
+          nearSignedOffset,
+          axisRadius,
+          orthoAvail,
+        )
+      ) {
+        return 0;
+      }
       const centerOffset = Math.round((axis.posEdgeDist - axis.negEdgeDist) / 2);
       if (Math.abs(centerOffset) < 2) return 0;
       const maxSafe = Math.max(axis.negEdgeDist, axis.posEdgeDist) - 2;
@@ -582,7 +748,8 @@ export function refineStaticClickPoint(
       axis.negEdgeDist !== undefined &&
       axis.negEdgeDist <= 4 &&
       axis.posEdgeDist === undefined &&
-      axis.posSideFlat
+      axis.posSideFlat &&
+      confirmBorderPersistence(axisName, -axis.negEdgeDist, axisRadius, orthoAvail)
     ) {
       return Math.min(maxNudge, 8 - axis.negEdgeDist);
     }
@@ -590,15 +757,16 @@ export function refineStaticClickPoint(
       axis.posEdgeDist !== undefined &&
       axis.posEdgeDist <= 4 &&
       axis.negEdgeDist === undefined &&
-      axis.negSideFlat
+      axis.negSideFlat &&
+      confirmBorderPersistence(axisName, axis.posEdgeDist, axisRadius, orthoAvail)
     ) {
       return -Math.min(maxNudge, 8 - axis.posEdgeDist);
     }
     return 0;
   };
 
-  const nudgeX = computeNudge(xAxis, radiusX, yEnclosed);
-  const nudgeY = computeNudge(yAxis, radiusY, xEnclosed);
+  const nudgeX = computeNudge("x", xAxis, radiusX, availY, yEnclosed);
+  const nudgeY = computeNudge("y", yAxis, radiusY, availX, xEnclosed);
 
   if (nudgeX !== 0 || nudgeY !== 0) {
     const nextX = Math.max(0, Math.min(img.width - 1, point[0] + nudgeX));

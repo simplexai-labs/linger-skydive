@@ -1,6 +1,7 @@
 import * as jpegJs from "jpeg-js";
 import { describe, expect, it } from "vitest";
 import type { MediaFrameMetaData } from "../protocol/types.js";
+import { drawPointerCrosshair } from "./frames.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   measureTiledEffectDiff,
@@ -230,6 +231,43 @@ describe("P1 static precision grounding", () => {
       [70, 107],
     );
     expect(withGlyph.verdict).not.toBe("gap_ambiguous");
+  });
+
+  it("handles repeat-click targets overlaid with Skydive's red landing crosshair without false stale rejects or missed disappearances", () => {
+    const f0 = makeKeypadScene({ digitsShown: 1 });
+    const fStillThereMarked = drawPointerCrosshair(
+      makeKeypadScene({ digitsShown: 2 }),
+      114,
+      107,
+    );
+    const fVanishedMarked = drawPointerCrosshair(
+      makeKeypadScene({ digitsShown: 2, wipeButtonAt: 2 }),
+      114,
+      107,
+    );
+
+    const sameUnderCrosshair = verifyStaticTargetFreshness(
+      f0,
+      fStillThereMarked,
+      [114, 107],
+      { excludeMarker: [114, 107] },
+    );
+    expect(sameUnderCrosshair.status).toBe("matched");
+
+    const vanishedUnderCrosshair = verifyStaticTargetFreshness(
+      f0,
+      fVanishedMarked,
+      [114, 107],
+      { excludeMarker: [114, 107] },
+    );
+    expect(vanishedUnderCrosshair.status).toBe("changed");
+
+    const refinedUnderCrosshair = refineStaticClickPoint(
+      fStillThereMarked,
+      [114, 107],
+      { excludeMarker: [114, 107] },
+    );
+    expect(refinedUnderCrosshair.verdict).toBe("ok");
   });
 });
 

@@ -5524,6 +5524,7 @@ export class LiveSkydiveHost extends EventEmitter {
                   const refined = refineStaticClickPoint(
                     afterStepFrame.jpeg,
                     finalPt,
+                    { excludeMarker: afterStepFrame.pointerMarker },
                   );
                   if (refined.verdict === "gap_ambiguous") {
                     const abortReport = seq.buildAbortReport(
@@ -5750,6 +5751,10 @@ export class LiveSkydiveHost extends EventEmitter {
                   activeChunkFrame.jpeg,
                   liveNow.jpeg,
                   groundedPt,
+                  {
+                    excludeMarker: liveNow.pointerMarker,
+                    f0ExcludeMarker: activeChunkFrame.pointerMarker,
+                  },
                 );
                 if (
                   freshness.status === "changed" ||
@@ -5761,8 +5766,12 @@ export class LiveSkydiveHost extends EventEmitter {
                 }
               }
               if (preemptReason === undefined) {
-                const refJpeg = (liveNow ?? activeChunkFrame).jpeg;
-                const refined = refineStaticClickPoint(refJpeg, groundedPt);
+                const refFrame = liveNow ?? activeChunkFrame;
+                const refined = refineStaticClickPoint(
+                  refFrame.jpeg,
+                  groundedPt,
+                  { excludeMarker: refFrame.pointerMarker },
+                );
                 if (refined.verdict === "gap_ambiguous") {
                   preemptReason = "gap_ambiguous";
                 } else if (refined.verdict === "refined") {
