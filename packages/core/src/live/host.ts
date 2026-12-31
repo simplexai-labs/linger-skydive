@@ -164,8 +164,8 @@ import {
   type VoiceIntentClassifier,
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
-  hasSpokenReplacement,
   isSpokenStop,
+  isSpokenVoiceExit,
   triageUtterance,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
@@ -282,6 +282,12 @@ function needsFollowUpDecision(
     ctx.activeTaskRunning &&
     (reason === "active_task_supersede" || reason === "inactive_or_non_drive")
   );
+}
+
+interface StopOptions {
+  readonly origin?: StopSessionOrigin;
+  readonly globalBrakeReason?: GlobalBrakeReason;
+  readonly emitGlobalBrake?: boolean;
 }
 
 interface ActiveTurnCollector {
@@ -781,8 +787,6 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #speechGateWaiters = new Set<
     (resolution: "allow" | "discard") => void
   >();
-  #consecutivePartialStopKey: string | undefined;
-  #consecutivePartialStopCount = 0;
   #recentDroppedVoiceTimestamps: number[] = [];
   #adaptiveHoldBypassUntilMs = 0;
   readonly #autoVoiceIntent: "auto" | "strict" | false;
@@ -1509,6 +1513,8 @@ export class LiveSkydiveHost extends EventEmitter {
           : undefined,
       isAgentBusy: () =>
         this.isRunning ||
+        this.#loop.hasActiveTask ||
+        this.#directActionAbort !== undefined ||
         this.#loop.state === "watching" ||
         this.#loop.isSoftPaused,
       isMicSuppressed: () => this.#micSuppressed(),
@@ -1555,10 +1561,11 @@ export class LiveSkydiveHost extends EventEmitter {
         if (!trimmed) return;
         this.#sendUserCaption(trimmed, isFinal, "voice");
         if (!isFinal) {
-          this.#handleIncomingPartialTranscript(trimmed);
+          this.#handleIncomingPartialTranscript(trimmed, "voice");
           return;
         }
-        this.#resetPartialStopTracker();
+        if (this.#exitVoiceIfRequested(trimmed)) return;
+        this.#voice.resetPartialStopState();
         this.#triggerRouter.onUtteranceStart();
         this.emit("voiceTranscript", trimmed);
         if (this.#server.isClientConnected && !this.isRunning) {
@@ -1587,7 +1594,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#speechActiveStartedAtMs === undefined) {
           this.#speechActiveStartedAtMs = this.#clock();
         }
-        this.#resetPartialStopTracker();
+        this.#voice.resetPartialStopState();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
         if (this.#loop.state === "watching") {
@@ -1603,7 +1610,7 @@ export class LiveSkydiveHost extends EventEmitter {
       onNoSpeech: (reason) => {
         this.#cancelEarlyApp();
         this.#logger.info("skydive.voice.no_speech", { reason });
-        this.#resetPartialStopTracker();
+        this.#voice.resetPartialStopState();
         if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
           this.#speechActiveStartedAtMs = undefined;
           this.#releaseSpeechHold("allow");
@@ -1621,7 +1628,7 @@ export class LiveSkydiveHost extends EventEmitter {
           );
           this.#sendUserCaption(trimmed, false, "voice");
         }
-        this.#handleIncomingPartialTranscript(trimmed);
+        this.#handleIncomingPartialTranscript(trimmed, "voice");
       },
       onExecuteDelegatedTurn: async (req) => {
         if (req.signal?.aborted) {
@@ -1655,28 +1662,17 @@ export class LiveSkydiveHost extends EventEmitter {
         });
       },
       onStopRequested: (reason, automatic) => {
-        if (!automatic) {
-          if (this.#speechHoldStartedAtMs !== undefined) {
-            this.#metrics.recordPartialStopLatency(
-              Math.max(0, this.#clock() - this.#speechHoldStartedAtMs),
-            );
-          }
-          this.#metrics.recordVoiceTriage("stop");
-          if (
-            this.isRunning ||
-            this.#loop.hasActiveTask ||
-            this.#directActionAbort !== undefined
-          ) {
-            this.#speechHoldEpoch += 1;
-            this.#sendComputerHold(true, this.#pendingSpeechSeq);
-          }
+        if (automatic) {
+          this.stopSession(reason, { emitGlobalBrake: false });
+          return;
         }
-        this.#directActionAbort?.abort();
-        this.#releaseSpeechHold("discard");
-        this.stopSession(reason, {
-          globalBrakeReason: "voice_stop",
-          emitGlobalBrake: !automatic,
-        });
+        if (this.#speechHoldStartedAtMs !== undefined) {
+          this.#metrics.recordPartialStopLatency(
+            Math.max(0, this.#clock() - this.#speechHoldStartedAtMs),
+          );
+        }
+        this.#metrics.recordVoiceTriage("stop");
+        this.#stopVoiceTask();
       },
       onBargeIn: () => {
         if (this.#micSuppressed()) return;
@@ -2015,12 +2011,36 @@ export class LiveSkydiveHost extends EventEmitter {
 
   stopSession(
     reason: SkydiveStopReason = "user_stop",
-    options?: {
-      readonly origin?: StopSessionOrigin;
-      readonly globalBrakeReason?: GlobalBrakeReason;
-      readonly emitGlobalBrake?: boolean;
-    },
+    options?: StopOptions,
   ): void {
+    this.#voice.resetSession();
+    if (this.#companionCapabilities.has("mic_control")) {
+      this.#server.sendJson("mic.control", { action: "stop", commit: false });
+    }
+    this.#stopTask(reason, options);
+  }
+
+  #exitVoiceIfRequested(text: string): boolean {
+    if (!isSpokenVoiceExit(text)) return false;
+    this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
+    return true;
+  }
+
+  #stopVoiceTask(): void {
+    if (
+      this.isRunning ||
+      this.#loop.hasActiveTask ||
+      this.#directActionAbort !== undefined
+    ) {
+      this.#speechHoldEpoch += 1;
+      this.#sendComputerHold(true, this.#pendingSpeechSeq);
+    }
+    this.#voice.supersedePendingRecognition("stop");
+    this.#voice.cancelActiveSpeech();
+    this.#stopTask("user_stop", { globalBrakeReason: "voice_stop" });
+  }
+
+  #stopTask(reason: SkydiveStopReason, options?: StopOptions): void {
     const activeHandoffIds = this.getActiveHandoffIds();
     this.#stopEpoch += 1;
     this.#activeHandoffs.clear();
@@ -2028,7 +2048,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#cancelIntent(reason === "shutdown");
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
-    this.#resetPartialStopTracker();
+    this.#voice.resetPartialStopState();
     this.#speechActiveStartedAtMs = undefined;
     this.#lastPointerLanding = undefined;
     this.#recentDroppedVoiceTimestamps = [];
@@ -2037,7 +2057,6 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#releaseSpeechHold("discard");
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
-    this.#voice.resetSession();
     this.#triggerRouter.onStop();
 
     if (reason === "escape_killswitch") {
@@ -2061,9 +2080,6 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#lastError = undefined;
     this.#launcher.working = false;
     if (!this.#companionConnected) this.#launcher.visible = false;
-    if (this.#companionCapabilities.has("mic_control")) {
-      this.#server.sendJson("mic.control", { action: "stop", commit: false });
-    }
     this.#server.sendJson("audio.clear", {
       reason: reason === "escape_killswitch" ? "escape" : "stop",
     });
@@ -5009,12 +5025,6 @@ export class LiveSkydiveHost extends EventEmitter {
     return resolution;
   }
 
-  #resetPartialStopTracker(): void {
-    this.#consecutivePartialStopKey = undefined;
-    this.#consecutivePartialStopCount = 0;
-    this.#voice?.resetPartialStopState();
-  }
-
   #cancelEarlyApp(): void {
     this.#partialApp?.controller.abort();
     this.#partialApp = undefined;
@@ -5119,56 +5129,17 @@ export class LiveSkydiveHost extends EventEmitter {
     );
   }
 
-  #handleIncomingPartialTranscript(rawText: string): boolean {
+  #handleIncomingPartialTranscript(
+    rawText: string,
+    source: "companion" | "voice",
+  ): boolean {
     const trimmed = rawText.trim();
     if (!trimmed) return false;
-    if (isSpokenStop(trimmed, true)) this.#cancelEarlyApp();
-    const activeBusy =
-      this.isRunning ||
-      this.#loop.hasActiveTask ||
-      this.#directActionAbort !== undefined;
-    if (activeBusy && isSpokenStop(trimmed, true)) {
-      const key = trimmed
-        .normalize("NFKC")
-        .toLowerCase()
-        .replace(/[\s\p{P}\p{S}]+/gu, "");
-      if (key.length > 0) {
-        if (this.#consecutivePartialStopKey === key) {
-          this.#consecutivePartialStopCount += 1;
-        } else {
-          this.#consecutivePartialStopKey = key;
-          this.#consecutivePartialStopCount = 1;
-        }
-        if (this.#consecutivePartialStopCount >= 2) {
-          const now = this.#clock();
-          if (this.#speechHoldStartedAtMs !== undefined) {
-            this.#metrics.recordPartialStopLatency(
-              Math.max(0, now - this.#speechHoldStartedAtMs),
-            );
-          } else {
-            this.#metrics.recordPartialStopLatency(0);
-          }
-          this.#metrics.recordVoiceTriage("stop");
-          this.#logger.info("skydive.voice.partial_stop_triggered", {
-            text: trimmed,
-            key,
-          });
-          // Track U4: Only spoken stop retains native `computer.hold(true)` cancel.
-          this.#speechHoldEpoch += 1;
-          this.#sendComputerHold(true, this.#pendingSpeechSeq);
-          this.#resetPartialStopTracker();
-          this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
-          return true;
-        }
-      }
-      // Never trigger speculative VLM prefetch on a stop candidate partial.
+    // Local STT and realtime transcripts already pass through the voice controller.
+    if (source === "companion" && this.#voice.handleStopPartial(trimmed))
       return true;
-    }
-
-    this.#consecutivePartialStopKey = undefined;
-    this.#consecutivePartialStopCount = 0;
-
-    if (isSpokenStop(trimmed, false)) {
+    if (isSpokenStop(trimmed, true)) {
+      this.#cancelEarlyApp();
       return true;
     }
     if (this.#voiceIntent) {
@@ -8118,7 +8089,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (partialTrimmed) {
           this.#sendUserCaption(partialTrimmed, false, "voice");
         }
-        this.#handleIncomingPartialTranscript(msg.data.partial_text);
+        this.#handleIncomingPartialTranscript(partialTrimmed, "companion");
         break;
       }
 
@@ -8132,10 +8103,14 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         this.#wakeCaptureForActivity("voice_speculative_pause");
-        if (msg.data.partial_text?.trim()) {
-          if (this.#handleIncomingPartialTranscript(msg.data.partial_text)) {
-            break;
-          }
+        if (
+          msg.data.partial_text &&
+          this.#handleIncomingPartialTranscript(
+            msg.data.partial_text,
+            "companion",
+          )
+        ) {
+          break;
         }
         this.#loop.softPause(true);
         this.#voice.handleSpeculativePause(
@@ -8756,7 +8731,7 @@ export class LiveSkydiveHost extends EventEmitter {
     const now = this.#clock();
     const trimmed = rawText.trim();
     this.#speechActiveStartedAtMs = undefined;
-    this.#resetPartialStopTracker();
+    this.#voice.resetPartialStopState();
     this.#cancelIntent();
     if (
       (this.#voiceIntent || this.#followUp) &&
@@ -8787,8 +8762,6 @@ export class LiveSkydiveHost extends EventEmitter {
       lastSayAtMs: this.#lastAgentSayAtMs,
       nowMs: now,
     };
-    // Only match 别动 on a final. A partial can still grow into a constraint
-    // on a specific target followed by another instruction.
     if (
       isSpokenStop(trimmed, ctx.activeTaskRunning) ||
       /^请?别动[。！.!]*$/u.test(trimmed)
@@ -8808,6 +8781,7 @@ export class LiveSkydiveHost extends EventEmitter {
       });
       return;
     }
+    if (this.#exitVoiceIfRequested(trimmed)) return;
     if (!this.#voiceIntent) {
       const local = triageUtterance(trimmed, ctx);
       // Preserve immediate stop, echo, confirmations and the zero-call idle path.
@@ -9002,8 +8976,10 @@ export class LiveSkydiveHost extends EventEmitter {
         (classify ? "jev_" : "chat_") +
         score.choice +
         (completedDuringOngoingIntent ? "_after_complete" : "");
-      // Only override weak raw scores when the final supplies independent
-      // evidence for an action. Explicit spoken stops bypass JEV entirely.
+      // Uncalibrated local JEV scores can have raw-logit bias toward IGNORE or
+      // low-confidence idle CLARIFY on continuous speech. Guard ONLY low-confidence
+      // explicit desktop/screen IGNORE and non-blocked/non-AFTER low-confidence idle
+      // CLARIFY so ambient chatter and NEW_AFTER prerequisite safety remain intact.
       const jevScore = classify
         ? (score as Awaited<ReturnType<VoiceIntentClassifier>>)
         : undefined;
@@ -9015,16 +8991,6 @@ export class LiveSkydiveHost extends EventEmitter {
           lowConfidence &&
           (hasExplicitDesktopActionIntent(text) ||
             hasScreenObservationIntent(text));
-        const correctedStop =
-          decision === "stop" &&
-          lowConfidence &&
-          !ctx.pendingConfirm &&
-          !this.#executor.hasPendingConfirmation &&
-          !input.task_ended &&
-          (progress.status === "idle" ||
-            progress.status === "completed" ||
-            progress.status === "running") &&
-          hasSpokenReplacement(text);
         const idleUncalibratedClarify =
           decision === "clarify" &&
           lowConfidence &&
@@ -9034,11 +9000,7 @@ export class LiveSkydiveHost extends EventEmitter {
           progress.status !== "blocked" &&
           progress.status !== "waiting" &&
           jevScore.choice !== "IGNORE";
-        if (
-          correctedStop ||
-          weakUncalibratedIgnore ||
-          idleUncalibratedClarify
-        ) {
+        if (weakUncalibratedIgnore || idleUncalibratedClarify) {
           const freshCtx = {
             ...ctx,
             activeTaskRunning: this.#loop.hasActiveTask,
@@ -9049,11 +9011,9 @@ export class LiveSkydiveHost extends EventEmitter {
               this.#loop.hasActiveTask && fallback.decision === "new_task"
                 ? "hard_steer"
                 : fallback.decision;
-            reason = correctedStop
-              ? "jev_uncalibrated_stop_correction"
-              : weakUncalibratedIgnore
-                ? "jev_uncalibrated_ignore_fallback"
-                : "jev_uncalibrated_clarify_fallback";
+            reason = weakUncalibratedIgnore
+              ? "jev_uncalibrated_ignore_fallback"
+              : "jev_uncalibrated_clarify_fallback";
           } else if (idleUncalibratedClarify) {
             decision = "drop";
             reason = fallback.reason;
@@ -9246,13 +9206,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (triage.decision === "stop") {
       this.#sendUserCaption(trimmed, true, "voice");
       this.emit("voiceTranscript", trimmed);
-      this.#directActionAbort?.abort();
-      if (this.isRunning) {
-        this.#speechHoldEpoch += 1;
-        this.#sendComputerHold(true, this.#pendingSpeechSeq);
-      }
-      this.#releaseSpeechHold("discard");
-      this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
+      this.#stopVoiceTask();
       return;
     }
 
@@ -9406,7 +9360,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #holdForSpeech(speechSeq?: number): void {
     this.#cancelIntent();
-    this.#resetPartialStopTracker();
+    this.#voice.resetPartialStopState();
     this.#triggerRouter.onUtteranceStart();
     // Track U3: Always release the companion's native `speech_hold_v2` lock
     // immediately so the companion never runs `cancelActiveExecutionFromHost`

@@ -92,7 +92,12 @@ async function fixture(
     protocol_minor: 1,
     app_version: "test",
     pid: 1234,
-    capabilities: ["protocol.v1.1", "lease.actuator_epoch", "mic_control"],
+    capabilities: [
+      "protocol.v1.1",
+      "lease.actuator_epoch",
+      "mic_control",
+      "turn_cancel",
+    ],
   });
   client.sendEnvelope("permissions.status", {
     screen_recording: screen,
@@ -103,7 +108,24 @@ async function fixture(
   const send = (text: string) =>
     client.sendEnvelope("input.text", { source: "voice", text });
   const counters = () => host.getFullDuplexRuntimeSnapshot().voiceTriage;
-  return { host, client, send, counters, says, synthesized, pair, prefill };
+  const listen = () => {
+    client.sendEnvelope("mic.state", { state: "listening" });
+    client.sendEnvelope("input.audio.start", {
+      sample_rate: 24000,
+      until_release: false,
+    });
+  };
+  return {
+    host,
+    client,
+    send,
+    counters,
+    says,
+    synthesized,
+    pair,
+    prefill,
+    listen,
+  };
 }
 
 describe("voice final intent routing", () => {
@@ -657,96 +679,85 @@ describe("voice final intent routing", () => {
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     expect(submit).toHaveBeenCalledWith("写一份周报", "voice");
   });
-  it("keeps listening when a weak raw STOP contradicts a corrected instruction", async () => {
-    const { host, send, counters, client } = await fixture(async () => ({
-      ...score("STOP"),
-      calibrated: false,
-      confidence: 0.612,
-      margin: 0.382,
-    }));
-    await host.runTurn("画面下方是什么？");
-    const micStops: string[] = [];
-    client.on("message", (msg: HostToCompanionMessage) => {
-      if (msg.type === "mic.control" && msg.data.action === "stop")
-        micStops.push(msg.data.action);
-    });
-    const submit = vi.spyOn(host.loop, "submitTask");
-    const instruction = "啊，不是我想游戏画面下面有道具吧，你赶紧把磁铁吃了。";
-    send(instruction);
-    await vi.waitFor(() =>
-      expect(counters().new_task + counters().stop).toBe(1),
-    );
-    expect(micStops).toHaveLength(0);
-    expect(submit).toHaveBeenCalledWith(instruction, "voice");
-
-    send("停止");
-    await vi.waitFor(() => expect(micStops).toHaveLength(1));
-    expect(counters().stop).toBe(1);
-  });
-
-  it("steers the running task on a replacement without starting a second task", async () => {
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const { host, send, counters } = await fixture(
-      async () => ({
-        ...score("STOP"),
-        calibrated: false,
-        confidence: 0.61,
-        margin: 0.38,
-      }),
-      false,
-      pending,
-    );
-    const original = host.runTurn("打开日历");
-    try {
-      await vi.waitFor(() => expect(host.loop.hasActiveTask).toBe(true));
-      send("不对，打开计算器。");
-      await vi.waitFor(() => expect(counters().hard_steer).toBe(1));
-      expect(host.loop.activeGoalAmendments).toContain("不对，打开计算器。");
-      expect(counters().stop).toBe(0);
+  it.each([
+    ["停止", "final"],
+    ["别动！", "final"],
+    ["取消任务", "final"],
+    ["停", "partial"],
+    ["停", "companion"],
+    ["啊，不是，赶紧把道具吃了。", "jev"],
+    ["不要关闭麦克风", "jev"],
+  ] as const)(
+    "stops work but keeps listening after %s (%s)",
+    async (text, source) => {
+      const classify = vi.fn<VoiceIntentClassifier>(async ({ utterance }) =>
+        utterance === text
+          ? {
+              ...score("STOP"),
+              calibrated: false,
+              confidence: 0.61,
+              margin: 0.38,
+            }
+          : { ...score("NEW"), transition: "NOW" as const },
+      );
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { host, send, counters, client, listen } = await fixture(
+        classify,
+        false,
+        pending,
+      );
+      listen();
+      const messages: string[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        if (msg.type === "turn.cancel") messages.push("cancel");
+        if (msg.type === "mic.control") messages.push(msg.data.action);
+      });
+      const original = host.runTurn("打开日历");
+      try {
+        await vi.waitFor(() => expect(host.loop.hasActiveTask).toBe(true));
+        if (source === "partial") {
+          host.voice.handleStopPartial(text);
+          host.voice.handleStopPartial(text);
+        } else if (source === "companion") {
+          for (const partial_text of [text, text + "。"])
+            client.sendEnvelope("voice.partial_transcript", {
+              seq: 1,
+              partial_text,
+            });
+        } else {
+          send(text);
+        }
+        await vi.waitFor(() => expect(counters().stop).toBe(1));
+      } finally {
+        release();
+      }
+      expect((await original).status).toBe("cancelled");
+      expect(classify).toHaveBeenCalledTimes(source === "jev" ? 1 : 0);
+      expect(messages).toEqual(["cancel"]);
+      expect(host.voice.isRecording).toBe(true);
       expect(counters().new_task).toBe(0);
-    } finally {
-      release();
-      await original;
-    }
-  });
-
-  it.each(["停止", "别动！", "stop"])(
-    "honors the explicit brake %s without waiting for a classifier",
-    async (text) => {
-      const classify = vi.fn<VoiceIntentClassifier>(async () => score("NEW"));
-      const { send, counters } = await fixture(classify);
-      send(text);
-      expect(counters().stop).toBe(1);
-      expect(classify).not.toHaveBeenCalled();
+      send("打开计算器");
+      await vi.waitFor(() => expect(counters().new_task).toBe(1));
     },
   );
 
-  it.each([
-    ["不是，别动了。", false, 0.61, 0.38],
-    ["不是打开计算器。", false, 0.61, 0.38],
-    ["不是让你点击保存。", false, 0.61, 0.38],
-    ["不是，我在说这句话，输入密码。", false, 0.61, 0.38],
-    ["不是，点击保存，算了。", false, 0.61, 0.38],
-    ["不对，你赶紧把它停了。", false, 0.61, 0.38],
-    ["不是，我说的是「打开计算器」。", false, 0.61, 0.38],
-    ["不是，打开计算器。", true, 0.61, 0.38],
-    ["不是，打开计算器。", false, 0.97, 0.91],
-  ] as const)(
-    "preserves an unchallenged STOP for %s (calibrated %s, confidence %s)",
-    async (text, calibrated, confidence, margin) => {
-      const { host, send, counters } = await fixture(async () => ({
-        ...score("STOP"),
-        calibrated,
-        confidence,
-        margin,
-      }));
-      const submit = vi.spyOn(host.loop, "submitTask");
+  it.each(["退出语音模式", "关闭麦克风。", "结束语音", "stop listening"])(
+    "ends listening only on an explicit voice exit such as %s",
+    async (text) => {
+      const classify = vi.fn<VoiceIntentClassifier>(async () => score("NEW"));
+      const { host, send, client, listen } = await fixture(classify);
+      listen();
+      const actions: string[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        if (msg.type === "mic.control") actions.push(msg.data.action);
+      });
       send(text);
-      await vi.waitFor(() => expect(counters().stop).toBe(1));
-      expect(submit).not.toHaveBeenCalled();
+      expect(actions).toEqual(["stop"]);
+      expect(host.voice.isRecording).toBe(false);
+      expect(classify).not.toHaveBeenCalled();
     },
   );
 

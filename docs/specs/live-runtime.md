@@ -355,12 +355,12 @@ With JEV active, cancel background prefix prefill at speech onset and before
 classification. Defer new prefix warmup during voice activity, transcription
 or a pending decision. The 450 ms classification deadline remains in force.
 
-Explicit stop commands bypass classification. A standalone 别动 also stops the
-session once the transcript is final. For weak, uncalibrated STOP decisions
-(confidence below 0.88 or margin below 0.7), check locally for a correction
-followed by a separate affirmative command. Preserve the full transcript when
-steering a running task or submitting the replacement. Keep the stop in effect
-for pending approvals, interrupted tasks and ambiguous speech.
+Explicit stop commands bypass classification. A spoken stop, a standalone
+final 别动 or a JEV STOP cancels the current task and playback while keeping
+hands-free listening active. Apply STOP directly regardless of calibration or
+confidence. Never reinterpret it as a replacement command. Only an explicit
+final voice exit such as 退出语音模式, 关闭麦克风 or "stop listening" closes
+the microphone by voice.
 
 If discovery fails, an active foreground task
 can route a final follow-up via the selected local or private LAN OpenAI Chat
