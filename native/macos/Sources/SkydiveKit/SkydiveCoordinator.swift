@@ -553,6 +553,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func setDrivingTurnActive(_ active: Bool) {
         inputTap.setDrivingTurn(active)
         overlayController.setDrivingActuationActive(active)
+        let shouldPrewarm = active && stateLock.withLock { supportsVisualPrimitiveV1 }
+        captureManager.setDrivingTurnLocalBoost(shouldPrewarm)
     }
 
     private func resetSessionLocked() {
@@ -573,6 +575,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         hasTsSpeechGate = false
         hasPartialStop = false
         supportsVisualPrimitiveV1 = false
+        captureManager.setDrivingTurnLocalBoost(false)
         speechStop = SpeechStopWindow()
         actuatorLease = SessionActuatorLease()
         pointerLeaseEpoch = nil
@@ -2338,6 +2341,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             supportsAXRevision = capabilities?.contains(.string("ax_revision_v1")) == true
             supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
             supportsVisualPrimitiveV1 = data["negotiated_capabilities"]?.arrayValue?.contains(.string("visual_primitive_v1")) == true
+            if supportsVisualPrimitiveV1 {
+                DispatchQueue.global(qos: .utility).async {
+                    HybridLocalTargetTracker.warmUp()
+                }
+            }
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
