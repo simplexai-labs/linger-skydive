@@ -348,6 +348,12 @@ interface ActiveRunHandle {
   uncertainText?: Set<string>;
   uncertainTypingTarget?: TypingTargetContext;
   lastClickTarget?: TypingTargetContext["clickPoint"];
+  // Texts whose `effect_unknown` happened in the immediately preceding burst
+  // and were confirmed absent by SlowGear (`progressMade: false`), eligible
+  // for at most one controlled retry after a focus-changing recovery GUI action.
+  uncertainTextRetryEligible?: Set<string>;
+  // Texts already visually confirmed present or already retried once (never retry again).
+  uncertainTextRetryConsumed?: Set<string>;
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -2097,17 +2103,21 @@ export class LiveLoop {
   #rejectedClickScope(
     frame: LiveFrame | undefined,
     coordSpace: ResolvedCoordinateSpace,
+    goal?: string,
   ): {
     readonly coordSpace: ResolvedCoordinateSpace;
     readonly app?: string;
     readonly displayId?: number;
+    readonly goalKey?: string;
   } {
+    const goalKey = goal?.trim().toLowerCase().replace(/\s+/gu, " ");
     return {
       coordSpace,
       ...(frame?.frontmostApp !== undefined ? { app: frame.frontmostApp } : {}),
       ...(frame?.activeDisplayId !== undefined
         ? { displayId: frame.activeDisplayId }
         : {}),
+      ...(goalKey ? { goalKey } : {}),
     };
   }
 
@@ -2661,9 +2671,12 @@ export class LiveLoop {
       !this.#closed;
 
     // Idle rollover + AOT idle-slice compaction + background prefill (§4 & §9.9) when returning to idle.
+    // Never rewrite the ledger prefix on mid-utterance `speculative` probes right
+    // before the final voice utterance arrives, or the final turn suffers a cold
+    // 10k-17k token KV-cache miss.
     let startedPrefill = false;
     let shouldScheduleAot = false;
-    if (!willDrainPartial && status !== "superseded" && !this.#closed) {
+    if (kind !== "speculative" && status !== "superseded" && !this.#closed) {
       const aotEligible =
         this.#aotIdleCompaction &&
         this.#hasReachedAotWatermark() &&
@@ -3144,6 +3157,9 @@ export class LiveLoop {
     let quadrantRescueAttempted = false;
     let roiVetoCountInTask = 0;
     let allowRecoveryRoi = false;
+    let lastAskText: string | undefined;
+    let lastAskAmendmentCount = this.#goalAmendments.length;
+    let burstUncertainTexts = new Set<string>();
     let consecutiveRejectedClickBlocks = 0;
     let lastStepSingleClick: ClickPointRecord | undefined;
     // Successful toggles are transient, never part of cross-task rejection memory.
@@ -3394,7 +3410,7 @@ export class LiveLoop {
       const rejectedClickWarning = repeatRequested
         ? undefined
         : this.#rejectedClicks.formatWarning(
-            this.#rejectedClickScope(currentFrame, coordSpace),
+            this.#rejectedClickScope(currentFrame, coordSpace, effectiveGoal),
             stepTs,
           );
       if (recentMenuClick) {
@@ -3610,7 +3626,11 @@ export class LiveLoop {
           this.#rejectedClicks.findMatch(
             {
               ...controlClick,
-              ...this.#rejectedClickScope(executionFrame, coordSpace),
+              ...this.#rejectedClickScope(
+                executionFrame,
+                coordSpace,
+                effectiveGoal,
+              ),
               ...(executionFrame?.width !== undefined
                 ? { frameWidth: executionFrame.width }
                 : {}),
@@ -3682,11 +3702,15 @@ export class LiveLoop {
         hasActivePlan: activePlan !== undefined && !singleTargetActivePlan,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         allowStage2NoopVeto:
-          roiVetoCountInTask < (allowRecoveryRoi ? 2 : 1) &&
-          (!taskHadAnyGuiAction || allowRecoveryRoi) &&
-          (activePlan === undefined ||
-            (allowRecoveryRoi && singleTargetActivePlan)) &&
+          !awaitingSlowRoiVerification &&
+          roiVetoCountInTask < (roiMismatchContinuationUsed ? 2 : 1) &&
+          !taskHadAnyGuiAction &&
+          activePlan === undefined &&
           step < stepLimit,
+        lastAskText:
+          this.#goalAmendments.length === lastAskAmendmentCount
+            ? lastAskText
+            : undefined,
         allowRejectedClickRepeat: repeatRequested,
         recentMenuClick,
         abortedTargetSeqs,
@@ -5016,8 +5040,44 @@ export class LiveLoop {
       }
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= stepLimit;
+      const hitScreenEdge = guiResults.some(
+        (r) => !r.ok && r.error === "screen_edge",
+      );
+      if (hitScreenEdge) {
+        slowWarnings.push(
+          "Pointer click was rejected by protected screen_edge (macOS menu bar / Dock boundary). Do NOT retry near the screen edge; use a keyboard shortcut (e.g. hotkey cmd+, for app Settings) or click an in-window control, or ask the user briefly.",
+        );
+      }
+      for (const r of guiResults) {
+        if (isUncertainTyping(r) && typeof r.command.args.text === "string") {
+          burstUncertainTexts.add(r.command.args.text);
+        }
+      }
+      if (this.#goalAmendments.length !== lastAskAmendmentCount) {
+        lastAskText = undefined;
+        lastAskAmendmentCount = this.#goalAmendments.length;
+      }
+      const normalizedAskText =
+        stepRes.terminalReplyVerb === "ask" && stepRes.terminalReplyText
+          ? stepRes.terminalReplyText.trim().replace(/\s+/gu, " ").toLowerCase()
+          : undefined;
+      const repeatedIdenticalAsk =
+        normalizedAskText !== undefined &&
+        lastAskText !== undefined &&
+        normalizedAskText === lastAskText;
+      if (normalizedAskText) {
+        lastAskText = normalizedAskText;
+      }
+      if (repeatedIdenticalAsk) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+        };
+      }
       const stopFast =
         uncertainType ||
+        hitScreenEdge ||
         stepRes.roiVetoed !== undefined ||
         stepRes.rejectedClickBlocked !== undefined ||
         noCommands ||
@@ -5125,7 +5185,11 @@ export class LiveLoop {
             x: stepRes.roiVetoed.x,
             y: stepRes.roiVetoed.y,
             verb: "click",
-            ...this.#rejectedClickScope(executionFrame, coordSpace),
+            ...this.#rejectedClickScope(
+              executionFrame,
+              coordSpace,
+              effectiveGoal,
+            ),
             ...(executionFrame?.width !== undefined
               ? { frameWidth: executionFrame.width }
               : {}),
@@ -5373,7 +5437,7 @@ export class LiveLoop {
         );
       } else if (stepRes.roiVetoed === undefined && !repeatRequested) {
         const activeRejectWarning = this.#rejectedClicks.formatWarning(
-          this.#rejectedClickScope(currentFrame, coordSpace),
+          this.#rejectedClickScope(currentFrame, coordSpace, effectiveGoal),
           this.#clock(),
         );
         if (activeRejectWarning !== undefined) {
@@ -6132,6 +6196,24 @@ export class LiveLoop {
           stalledBursts: consecutiveStalledBursts,
         });
       }
+      if (burstUncertainTexts.size > 0) {
+        if (
+          slowRes.decision.progressMade === false &&
+          slowRes.decision.shouldContinue === true
+        ) {
+          for (const t of burstUncertainTexts) {
+            if (!handle.uncertainTextRetryConsumed?.has(t)) {
+              (handle.uncertainTextRetryEligible ??= new Set()).add(t);
+            }
+          }
+        } else {
+          for (const t of burstUncertainTexts) {
+            handle.uncertainTextRetryEligible?.delete(t);
+            (handle.uncertainTextRetryConsumed ??= new Set()).add(t);
+          }
+        }
+        burstUncertainTexts = new Set<string>();
+      }
       activePlan = nextPlan;
       recalledSummary = slowRes.recalledSummary;
       // Keep Stage-2 Zoom Consistency snapping enabled after SlowGear `roi_zoom`:
@@ -6267,6 +6349,7 @@ export class LiveLoop {
     readonly skipAuto4KRoiZoom?: boolean;
     readonly allowPointGrounding?: boolean;
     readonly allowStage2NoopVeto?: boolean;
+    readonly lastAskText?: string;
     readonly allowRejectedClickRepeat?: boolean;
     readonly recentMenuClick?: MenuClick | undefined;
     readonly dedupReplyText?: string;
@@ -6822,6 +6905,7 @@ export class LiveLoop {
                   ...this.#rejectedClickScope(
                     input.executionFrame,
                     this.#getCoordinateSpace(),
+                    input.targetGoal,
                   ),
                   ...(input.executionFrame?.width !== undefined
                     ? { frameWidth: input.executionFrame.width }
@@ -7140,10 +7224,17 @@ export class LiveLoop {
             : "";
         const skipDuplicateTts =
           isTerminalReply &&
-          input.dedupReplyText !== undefined &&
           replyTextRaw.length > 0 &&
-          replyTextRaw.replace(/\s+/gu, " ").toLowerCase() ===
-            input.dedupReplyText.trim().replace(/\s+/gu, " ").toLowerCase();
+          ((input.dedupReplyText !== undefined &&
+            replyTextRaw.replace(/\s+/gu, " ").toLowerCase() ===
+              input.dedupReplyText
+                .trim()
+                .replace(/\s+/gu, " ")
+                .toLowerCase()) ||
+            (effectiveCmd.verb === "ask" &&
+              input.lastAskText !== undefined &&
+              replyTextRaw.replace(/\s+/gu, " ").toLowerCase() ===
+                input.lastAskText));
         try {
           const actionId = isGuiCmd
             ? this.#observations?.beginAction?.(
@@ -7169,6 +7260,21 @@ export class LiveLoop {
           if (isGuiCmd) this.#observations?.finishAction?.(actionId, res);
         } finally {
           if (isGuiCmd) executingGuiAction = false;
+        }
+        if (
+          res.ok &&
+          isGuiCmd &&
+          effectiveCmd.verb !== "type" &&
+          effectiveCmd.verb !== "move" &&
+          effectiveCmd.verb !== "scroll" &&
+          handle.uncertainTextRetryEligible &&
+          handle.uncertainTextRetryEligible.size > 0
+        ) {
+          for (const verifiedText of handle.uncertainTextRetryEligible) {
+            handle.uncertainText?.delete(verifiedText);
+            (handle.uncertainTextRetryConsumed ??= new Set()).add(verifiedText);
+          }
+          handle.uncertainTextRetryEligible.clear();
         }
         if (
           res.ok &&

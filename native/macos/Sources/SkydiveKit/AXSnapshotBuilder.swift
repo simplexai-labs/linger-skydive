@@ -2804,6 +2804,85 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let verify: (() -> Bool)?
         var requiresReadback = false
         var useProcessUnicode = false
+        var allowUnverifiedProcessUnicode = false
+    }
+
+    static func isFeishuBundle(_ bundleID: String?) -> Bool {
+        bundleID == "com.bytedance.macos.feishu" || bundleID == "com.electron.lark"
+    }
+
+    /// Builds a readback-verified or process-Unicode keyboard target for Feishu
+    /// single-line / search inputs, where HID Unicode events are dropped.
+    static func feishuSingleLineKeyboardTarget(
+        text: String,
+        current: @escaping () -> Bool,
+        read: @escaping () -> String?,
+        selection: () -> CFRange?,
+        placeholder: () -> String?
+    ) -> KeyboardTarget {
+        guard current(), !text.isEmpty else {
+            return KeyboardTarget(
+                current: current,
+                verify: nil,
+                requiresReadback: true,
+                useProcessUnicode: true,
+                allowUnverifiedProcessUnicode: false
+            )
+        }
+        let unverifiedDirect = KeyboardTarget(
+            current: current,
+            verify: nil,
+            requiresReadback: true,
+            useProcessUnicode: true,
+            allowUnverifiedProcessUnicode: true
+        )
+        // Single-line inputs treat Enter/Tab as submit/focus navigation rather
+        // than literal characters, so skip AX value readback and let visual
+        // post-action verification check the result.
+        guard !text.contains(where: { $0.isNewline || $0 == "\t" }) else {
+            return unverifiedDirect
+        }
+        let rawBefore = read()
+        let hint = placeholder()
+        let rawSelection = selection()
+        let before: String?
+        let effectiveSelection: CFRange?
+        if let rawBefore, let hint, !hint.isEmpty, rawBefore == hint {
+            before = ""
+            if let sel = rawSelection, sel.location >= 0, sel.length >= 0,
+               sel.location + sel.length <= hint.utf16.count {
+                effectiveSelection = CFRange(location: 0, length: 0)
+            } else {
+                effectiveSelection = rawSelection
+            }
+        } else {
+            before = rawBefore
+            effectiveSelection = rawSelection
+        }
+        guard let before, let expected = expectedInsertion(
+            before: before,
+            selected: effectiveSelection,
+            text: text,
+            allowRichTextEmptyPlaceholder: false
+        ), expected != before else {
+            // Still deliver UTF-16 directly to the bound Feishu process so non-ASCII
+            // text is not dropped by HID, while keeping `requiresReadback = true` so
+            // the caller reports `effect_unknown` for visual post-action verification.
+            return unverifiedDirect
+        }
+        return KeyboardTarget(
+            current: current,
+            verify: {
+                awaitValue(
+                    expected,
+                    canAct: current,
+                    read: read,
+                    allowRichTextNormalization: false
+                )
+            },
+            requiresReadback: true,
+            useProcessUnicode: true
+        )
     }
 
     /// A successful key post only records delivery. Bind to one editor for
@@ -2827,12 +2906,21 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
         let allowRichTextNormalization = webEditor && role == "AXTextArea"
         let read = { [self] in copyStringAttribute(field, kAXValueAttribute as CFString) }
-        if allowRichTextNormalization, foregroundBundle == "com.bytedance.macos.feishu",
+        if allowRichTextNormalization, Self.isFeishuBundle(foregroundBundle),
            let classes = attributes(of: field, ["AXDOMClassList"])[0] as? [String],
            classes.contains("editor-kit-container") {
             return Self.feishuKeyboardTarget(text: text, current: current, read: read,
                 selection: { [self] in copySelectedTextRange(field) },
                 placeholder: { [self] in feishuPlaceholder(in: field) })
+        }
+        if Self.isFeishuBundle(foregroundBundle) && !allowRichTextNormalization {
+            return Self.feishuSingleLineKeyboardTarget(
+                text: text,
+                current: current,
+                read: read,
+                selection: { [self] in copySelectedTextRange(field) },
+                placeholder: { [self] in copyStringAttribute(field, kAXPlaceholderValueAttribute as CFString) }
+            )
         }
         guard let before = read(), let expected = Self.expectedInsertion(
             before: before,
@@ -2976,7 +3064,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     public func performType(
-        tableId: String, index: Int, text: String, background: Bool = false, canAct: () -> Bool = { true }
+        tableId: String, index: Int, text: String, background: Bool = false,
+        skipAXInsert: Bool = false, canAct: () -> Bool = { true }
     ) -> Result<Void, AXExecutionError> {
         let target: ValidatedElement
         switch validatedElement(tableId: tableId, index: index) {
@@ -3025,6 +3114,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         if focus == .cannotComplete { return .failure(.effectUnknown) }
         guard canAct() else { return .failure(.cancelled) }
         guard stillTargeted() else { return .failure(.staleTarget("focus_changed")) }
+        if skipAXInsert { return .failure(.actionUnsupported("feishu_direct_unicode")) }
         return insertTextIntoAXElement(
             stored.element,
             role: stored.role,

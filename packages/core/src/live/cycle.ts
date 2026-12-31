@@ -169,6 +169,7 @@ export interface RejectedClickEntry {
   readonly coordSpace: ResolvedCoordinateSpace;
   readonly app?: string;
   readonly displayId?: number;
+  readonly goalKey?: string;
   readonly reason: RejectedClickReason;
   readonly recordedAt: number;
 }
@@ -181,6 +182,7 @@ export interface RejectedClickLookup {
   readonly coordSpace: ResolvedCoordinateSpace;
   readonly app?: string;
   readonly displayId?: number;
+  readonly goalKey?: string;
   readonly frameWidth?: number;
 }
 
@@ -271,6 +273,7 @@ export class RejectedClickMemory {
       readonly coordSpace: ResolvedCoordinateSpace;
       readonly app?: string;
       readonly displayId?: number;
+      readonly goalKey?: string;
       readonly frameWidth?: number;
     },
     reason: RejectedClickReason,
@@ -281,12 +284,14 @@ export class RejectedClickMemory {
     const radius = rejectedClickRadius(point.coordSpace, point.frameWidth);
     const appKey = point.app ?? "";
     const displayKey = point.displayId ?? -1;
+    const goalKey = reason === "roi_veto" ? point.goalKey : undefined;
     const normButton = normalizeClickButton(point.verb, point.button);
     const existingIdx = this.#entries.findIndex(
       (entry) =>
         entry.coordSpace === point.coordSpace &&
         (entry.app ?? "") === appKey &&
         (entry.displayId ?? -1) === displayKey &&
+        (reason !== "roi_veto" || (entry.goalKey ?? "") === (goalKey ?? "")) &&
         (reason === "roi_veto" || sameClickAction(entry, point)) &&
         Math.hypot(entry.x - point.x, entry.y - point.y) <= radius,
     );
@@ -300,6 +305,7 @@ export class RejectedClickMemory {
       coordSpace: point.coordSpace,
       ...(point.app !== undefined ? { app: point.app } : {}),
       ...(point.displayId !== undefined ? { displayId: point.displayId } : {}),
+      ...(goalKey !== undefined ? { goalKey } : {}),
       reason,
       recordedAt: now,
     };
@@ -317,6 +323,7 @@ export class RejectedClickMemory {
       readonly coordSpace: ResolvedCoordinateSpace;
       readonly app?: string;
       readonly displayId?: number;
+      readonly goalKey?: string;
     },
     now: number,
   ): readonly RejectedClickEntry[] {
@@ -327,7 +334,11 @@ export class RejectedClickMemory {
       (entry) =>
         entry.coordSpace === scope.coordSpace &&
         (entry.app ?? "") === appKey &&
-        (entry.displayId ?? -1) === displayKey,
+        (entry.displayId ?? -1) === displayKey &&
+        (entry.reason !== "roi_veto" ||
+          entry.goalKey === undefined ||
+          scope.goalKey === undefined ||
+          entry.goalKey === scope.goalKey),
     );
   }
 
@@ -348,6 +359,7 @@ export class RejectedClickMemory {
       readonly coordSpace: ResolvedCoordinateSpace;
       readonly app?: string;
       readonly displayId?: number;
+      readonly goalKey?: string;
     },
     now: number,
   ): string | undefined {

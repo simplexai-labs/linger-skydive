@@ -1194,6 +1194,13 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  #lastExplicitSwitchDisplay:
+    | {
+        readonly displayId: number;
+        readonly atMs: number;
+        readonly frontmostApp?: string;
+      }
+    | undefined;
   readonly #onDemandAx: () => boolean;
   readonly #onAxObservation: CompanionExecutorOptions["onAxObservation"];
   // Count a consulted/decision-bearing table once, regardless of how many
@@ -2533,6 +2540,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#cancelPendingConfirm("confirm_stale_context");
     this.#flushAllMetaAndAxWaiters();
     this.#lastSecondaryPeekMeta = undefined;
+    this.#lastExplicitSwitchDisplay = undefined;
     this.#latestMeta = undefined;
     this.#scrollMeta = undefined;
     this.#latestAx = undefined;
@@ -2551,6 +2559,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#displayLocked = false;
     this.#lockedDisplayId = undefined;
     this.#switchingDisplayToId = undefined;
+    this.#lastExplicitSwitchDisplay = undefined;
     this.#suppressedDisplayMismatchSeq = undefined;
     this.#batchSeq = 0;
     this.#mouseHeld = false;
@@ -4177,6 +4186,14 @@ export class CompanionExecutor implements LiveExecutor {
       frame,
       signal,
     );
+    if (switched) {
+      const frontmostApp = this.#latestMeta?.frontmost_app?.trim();
+      this.#lastExplicitSwitchDisplay = {
+        displayId: targetId,
+        atMs: this.#clock(),
+        ...(frontmostApp ? { frontmostApp } : {}),
+      };
+    }
     return this.#finishResult(
       cmd,
       startedAt,
@@ -5400,6 +5417,20 @@ export class CompanionExecutor implements LiveExecutor {
     const meta = this.#latestMeta;
     const frontApp = meta?.frontmost_app?.trim();
     if (!meta || !frontApp || (meta.displays?.length ?? 0) <= 1) return false;
+    // Preserve a recent explicit `switch_display` (e.g. from a speculative
+    // utterance seconds earlier) instead of yanking capture back before the
+    // final utterance runs.
+    if (
+      this.#lastExplicitSwitchDisplay !== undefined &&
+      this.#lastExplicitSwitchDisplay.displayId === meta.display_id &&
+      (this.#lastExplicitSwitchDisplay.frontmostApp === undefined ||
+        this.#lastExplicitSwitchDisplay.frontmostApp === frontApp)
+    ) {
+      const elapsed = this.#clock() - this.#lastExplicitSwitchDisplay.atMs;
+      if (elapsed >= 0 && elapsed < 5_000) {
+        return false;
+      }
+    }
     const targetDisplay = this.#findOtherDisplayForApp(frontApp, frontApp);
     if (targetDisplay === undefined || targetDisplay === meta.display_id) {
       return false;
