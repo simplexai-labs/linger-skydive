@@ -10,13 +10,14 @@ import { readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
-import * as jpegJs from "jpeg-js";
+import { resizeRgbaLanczos3 } from "./resize.js";
+import * as jpegCodec from "./jpeg-codec.js";
 import type {
   DownscaleWorkerItem,
   DownscaleWorkerResult,
   FramesWorkerRequest,
   FramesWorkerResponse,
-} from "./frames-worker.js";
+} from "./frames-worker-protocol.js";
 import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,
@@ -86,6 +87,7 @@ let syncFallbackJobsCount = 0;
 
 function resolveFramesWorkerUrls(): readonly URL[] {
   const candidates = [
+    new URL("./frames-worker.mjs", import.meta.url),
     new URL("./frames-worker.js", import.meta.url),
     new URL("./frames-worker.ts", import.meta.url),
     new URL("../../dist/live/frames-worker.js", import.meta.url),
@@ -180,6 +182,7 @@ function acquireWorkerSlot(): PooledWorkerSlot | undefined {
 
 async function runFramesWorkerOp(
   buildRequest: (id: number) => FramesWorkerRequest,
+  transfers?: readonly ArrayBuffer[],
 ): Promise<FramesWorkerResponse | undefined> {
   const slot = acquireWorkerSlot();
   if (!slot) return undefined;
@@ -198,7 +201,7 @@ async function runFramesWorkerOp(
     });
     slot.worker.ref();
     try {
-      slot.worker.postMessage(req);
+      slot.worker.postMessage(req, transfers);
     } catch {
       slot.pending.delete(id);
       if (slot.pending.size === 0) {
@@ -333,7 +336,7 @@ let decodedJpegCacheBytes = 0;
 
 /**
  * Decodes JPEG bytes to RGBA with a bounded read-only LRU cache (eliminates
- * redundant 4K `jpeg-js` decodes across multi-crop ROI zoom, 2x2 quadrant
+ * redundant 4K JPEG decodes across multi-crop ROI zoom, 2x2 quadrant
  * rescue, and patch diffing). Callers MUST NOT mutate `result.data`.
  */
 function decodeJpegSafe(
@@ -353,13 +356,7 @@ function decodeJpegSafe(
     return cached.image;
   }
   try {
-    const decoded = jpegJs.decode(jpeg, {
-      useTArray: true,
-      formatAsRGBA: true,
-      tolerantDecoding: true,
-      maxResolutionInMP: 64,
-      maxMemoryUsageInMB: 512,
-    });
+    const decoded = jpegCodec.decode(jpeg);
     if (
       decoded.width <= 0 ||
       decoded.height <= 0 ||
@@ -404,20 +401,8 @@ function encodeRgbaToJpeg(
   image: DecodedRgbaImage,
   quality: number,
 ): Uint8Array {
-  const clampedQuality = Math.min(100, Math.max(1, Math.round(quality)));
-  const encoded = jpegJs.encode(
-    {
-      width: image.width,
-      height: image.height,
-      data: image.data,
-    },
-    clampedQuality,
-  );
-  return new Uint8Array(
-    encoded.data.buffer,
-    encoded.data.byteOffset,
-    encoded.data.byteLength,
-  );
+  const { data } = jpegCodec.encode(image, quality);
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 }
 
 export type RoiRect = readonly [number, number, number, number];
@@ -534,34 +519,26 @@ export function cropJpegRegion(
     );
   }
 
-  const encoded = encodeRgbaToJpeg(
-    { width: cropW, height: cropH, data: croppedData },
-    options?.quality ?? 90,
-  );
-  const maxEdge = options?.maxEdge ?? 2048;
-  if (Math.max(cropW, cropH) > maxEdge) {
-    const scaled = downscaleJpegWithDimensions(
-      encoded,
-      maxEdge,
-      options?.quality ?? 90,
-      {
-        width: cropW,
-        height: cropH,
-      },
-    );
-    return {
-      jpeg: scaled.jpeg,
-      width: scaled.width,
-      height: scaled.height,
-      pixelRect: [x0, y0, cropW, cropH],
-      sourceWidth: srcW,
-      sourceHeight: srcH,
-    };
-  }
-  return {
-    jpeg: encoded,
+  const maxEdge = Math.max(1, Math.round(options?.maxEdge ?? 2048));
+  const quality = options?.quality ?? 90;
+  let output: DecodedRgbaImage = {
     width: cropW,
     height: cropH,
+    data: croppedData,
+  };
+  const longest = Math.max(cropW, cropH);
+  if (longest > maxEdge) {
+    const scale = maxEdge / longest;
+    output = resizeRgbaLanczos3(
+      output,
+      Math.max(1, Math.round(cropW * scale)),
+      Math.max(1, Math.round(cropH * scale)),
+    );
+  }
+  return {
+    jpeg: encodeRgbaToJpeg(output, quality),
+    width: output.width,
+    height: output.height,
     pixelRect: [x0, y0, cropW, cropH],
     sourceWidth: srcW,
     sourceHeight: srcH,
@@ -1392,8 +1369,18 @@ export function conditionalRoiSkipReason(
   const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
   const srcW = frame.sourceWidth ?? frame.width;
   const srcH = frame.sourceHeight ?? frame.height;
-  if (input.pointCrop)
-    return Math.max(srcW, srcH) >= 2200 ? undefined : "source_edge";
+  if (input.pointCrop) {
+    if (Math.max(srcW, srcH) >= 1800) return undefined;
+    if (
+      Math.max(frame.width, frame.height) >= DEFAULT_ROI_MIN_FRAME_EDGE &&
+      frame.width > 0 &&
+      frame.height > 0 &&
+      Math.max(srcW / frame.width, srcH / frame.height) >= 1.45
+    ) {
+      return undefined;
+    }
+    return "source_edge";
+  }
   if (Math.max(srcW, srcH) > minEdge) return undefined;
   if (
     input.minSourceEdge !== undefined &&
@@ -1719,173 +1706,6 @@ export function clampRoiRectToBounds(input: {
   return [cx, cy, cw, ch];
 }
 
-const LANCZOS_A = 3;
-
-interface LanczosTapTable {
-  readonly maxTaps: number;
-  readonly starts: Int32Array;
-  readonly counts: Int32Array;
-  readonly weights: Float32Array;
-}
-
-function lanczosKernel3(x: number): number {
-  const ax = Math.abs(x);
-  if (ax < 1e-7) return 1;
-  if (ax >= LANCZOS_A) return 0;
-  const pix = Math.PI * x;
-  const pixOverA = pix / LANCZOS_A;
-  return (Math.sin(pix) / pix) * (Math.sin(pixOverA) / pixOverA);
-}
-
-function buildLanczosTapTable(
-  srcSize: number,
-  dstSize: number,
-): LanczosTapTable {
-  const scale = srcSize / dstSize;
-  const filterScale = Math.max(1, scale);
-  const support = LANCZOS_A * filterScale;
-  const invFilterScale = 1 / filterScale;
-  const maxTaps = Math.max(2, Math.ceil(support * 2) + 2);
-  const starts = new Int32Array(dstSize);
-  const counts = new Int32Array(dstSize);
-  const weights = new Float32Array(dstSize * maxTaps);
-
-  for (let d = 0; d < dstSize; d += 1) {
-    const center = (d + 0.5) * scale;
-    const rawMin = Math.max(0, Math.floor(center - support + 0.5));
-    const rawMax = Math.min(
-      srcSize - 1,
-      Math.min(rawMin + maxTaps - 1, Math.floor(center + support - 0.5)),
-    );
-    const baseOffset = d * maxTaps;
-
-    if (rawMax < rawMin) {
-      const nearest = Math.max(0, Math.min(srcSize - 1, Math.floor(center)));
-      starts[d] = nearest;
-      counts[d] = 1;
-      weights[baseOffset] = 1;
-      continue;
-    }
-
-    const count = rawMax - rawMin + 1;
-    starts[d] = rawMin;
-    counts[d] = count;
-
-    let sum = 0;
-    for (let k = 0; k < count; k += 1) {
-      const sCenter = rawMin + k + 0.5;
-      const w = lanczosKernel3((sCenter - center) * invFilterScale);
-      weights[baseOffset + k] = w;
-      sum += w;
-    }
-
-    if (Math.abs(sum) > 1e-8) {
-      const invSum = 1 / sum;
-      for (let k = 0; k < count; k += 1) {
-        weights[baseOffset + k] = (weights[baseOffset + k] ?? 0) * invSum;
-      }
-    } else {
-      counts[d] = 1;
-      weights[baseOffset] = 1;
-    }
-  }
-
-  return { maxTaps, starts, counts, weights };
-}
-
-function clampByte(value: number): number {
-  const rounded = Math.round(value);
-  return rounded < 0 ? 0 : rounded > 255 ? 255 : rounded;
-}
-
-/**
- * Separable 2-pass anti-aliased Lanczos-3 RGBA resampler (filter support dilated
- * by `max(1, src / dst)` on downscale so 1px UI icon strokes, spinbuttons, and
- * thin text glyphs never alias or drop between sample taps).
- */
-function resizeRgbaLanczos3(
-  src: DecodedRgbaImage,
-  dstW: number,
-  dstH: number,
-): DecodedRgbaImage {
-  if (src.width === dstW && src.height === dstH) {
-    return src;
-  }
-  const srcW = src.width;
-  const srcH = src.height;
-  const srcData = src.data;
-
-  const xTable = buildLanczosTapTable(srcW, dstW);
-  const yTable = buildLanczosTapTable(srcH, dstH);
-
-  // Pass 1: Horizontal (`srcW × srcH` Uint8 RGBA -> `dstW × srcH` Float32 RGB).
-  const horiz = new Float32Array(dstW * srcH * 3);
-  const xStarts = xTable.starts;
-  const xCounts = xTable.counts;
-  const xWeights = xTable.weights;
-  const xMaxTaps = xTable.maxTaps;
-
-  for (let y = 0; y < srcH; y += 1) {
-    const srcRowOffset = y * srcW * 4;
-    const horizRowOffset = y * dstW * 3;
-    for (let dx = 0; dx < dstW; dx += 1) {
-      const startX = xStarts[dx] ?? 0;
-      const tapCount = xCounts[dx] ?? 0;
-      const wBase = dx * xMaxTaps;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = 0; k < tapCount; k += 1) {
-        const w = xWeights[wBase + k] ?? 0;
-        const sIdx = srcRowOffset + (startX + k) * 4;
-        r += (srcData[sIdx] ?? 0) * w;
-        g += (srcData[sIdx + 1] ?? 0) * w;
-        b += (srcData[sIdx + 2] ?? 0) * w;
-      }
-      const hIdx = horizRowOffset + dx * 3;
-      horiz[hIdx] = r;
-      horiz[hIdx + 1] = g;
-      horiz[hIdx + 2] = b;
-    }
-  }
-
-  // Pass 2: Vertical (`dstW × srcH` Float32 RGB -> `dstW × dstH` Uint8 RGBA).
-  const dstData = new Uint8Array(dstW * dstH * 4);
-  const yStarts = yTable.starts;
-  const yCounts = yTable.counts;
-  const yWeights = yTable.weights;
-  const yMaxTaps = yTable.maxTaps;
-  const horizStride = dstW * 3;
-
-  for (let dy = 0; dy < dstH; dy += 1) {
-    const startY = yStarts[dy] ?? 0;
-    const tapCount = yCounts[dy] ?? 0;
-    const wBase = dy * yMaxTaps;
-    const dstRowOffset = dy * dstW * 4;
-
-    for (let dx = 0; dx < dstW; dx += 1) {
-      const colOffset = dx * 3;
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = 0; k < tapCount; k += 1) {
-        const w = yWeights[wBase + k] ?? 0;
-        const hIdx = (startY + k) * horizStride + colOffset;
-        r += (horiz[hIdx] ?? 0) * w;
-        g += (horiz[hIdx + 1] ?? 0) * w;
-        b += (horiz[hIdx + 2] ?? 0) * w;
-      }
-      const outIdx = dstRowOffset + dx * 4;
-      dstData[outIdx] = clampByte(r);
-      dstData[outIdx + 1] = clampByte(g);
-      dstData[outIdx + 2] = clampByte(b);
-      dstData[outIdx + 3] = 255;
-    }
-  }
-
-  return { width: dstW, height: dstH, data: dstData };
-}
-
 /**
  * Downscales and re-encodes a JPEG so its longest edge is `<= maxEdge` at the
  * requested JPEG `quality`, returning both bytes and resulting dimensions.
@@ -1954,11 +1774,14 @@ export async function downscaleJpegWithDimensionsAsync(
     width: Math.max(0, Math.round(fallbackDims?.width ?? 0)),
     height: Math.max(0, Math.round(fallbackDims?.height ?? 0)),
   };
-  const response = await runFramesWorkerOp((id) => ({
-    id,
-    op: "downscaleBatch",
-    items: [item],
-  }));
+  const response = await runFramesWorkerOp(
+    (id) => ({
+      id,
+      op: "downscaleBatch",
+      items: [item],
+    }),
+    [copy.buffer],
+  );
   if (
     response &&
     "op" in response &&
@@ -3277,6 +3100,10 @@ export class LiveFrameStore implements LiveFrameSource {
   readonly #persistentMask = new Uint8Array(DIFF_GRID_CELLS);
   readonly #waiters = new Set<FreshFrameWaiter>();
   readonly #frameVisionShm = new WeakMap<LiveFrame, VisionShmDescriptor>();
+  readonly #pointGroundingCache = new WeakMap<
+    LiveFrame,
+    { readonly maxEdge: number; readonly quality: number; readonly jpeg: Uint8Array }
+  >();
 
   constructor(options: LiveFrameStoreOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -3912,6 +3739,52 @@ export class LiveFrameStore implements LiveFrameSource {
     });
   }
 
+  /**
+   * Exports a crisp full-frame JPEG (`1280px Q85` by default) directly from the
+   * retained raw companion capture when `frame` was downscaled/compressed for
+   * streaming watch. Cached weakly per `LiveFrame` so an exclusion re-ask reuses
+   * the exact same buffer in 0 ms without re-encoding.
+   */
+  exportPointGroundingFrame(
+    frame: LiveFrame | undefined,
+    maxEdge = 1280,
+    quality = 85,
+  ): Uint8Array | undefined {
+    const refFrame = frame ?? this.#latestFrame;
+    if (
+      !refFrame ||
+      refFrame.secureInput === true ||
+      this.#latestFrame?.secureInput === true
+    ) {
+      return undefined;
+    }
+    const cached = this.#pointGroundingCache.get(refFrame);
+    if (cached && cached.maxEdge === maxEdge && cached.quality === quality) {
+      return cached.jpeg;
+    }
+    const rawMatchesRef =
+      this.#lastRawCompanionJpeg !== undefined &&
+      (this.#latestFrame === undefined ||
+        refFrame.seq === this.#latestFrame.seq);
+    if (!rawMatchesRef || !this.#lastRawCompanionJpeg) return undefined;
+    // If raw bytes were already kept verbatim (e.g. native 1280x720), no re-encode needed.
+    if (this.#lastRawCompanionJpeg === refFrame.jpeg) return undefined;
+    const srcW = refFrame.sourceWidth ?? refFrame.width;
+    const srcH = refFrame.sourceHeight ?? refFrame.height;
+    const scaled = downscaleJpegWithDimensions(
+      this.#lastRawCompanionJpeg,
+      maxEdge,
+      quality,
+      srcW > 0 && srcH > 0 ? { width: srcW, height: srcH } : undefined,
+    );
+    this.#pointGroundingCache.set(refFrame, {
+      maxEdge,
+      quality,
+      jpeg: scaled.jpeg,
+    });
+    return scaled.jpeg;
+  }
+
   sampleMotion(
     frames: readonly LiveFrame[],
     maxFrames: number = this.#params.motionSampleMaxFrames,
@@ -3988,11 +3861,14 @@ export class LiveFrameStore implements LiveFrameSource {
       }
     }
     if (uncachedJpegs.length > 0) {
-      const gridRes = await runFramesWorkerOp((id) => ({
-        id,
-        op: "lumaGridBatch",
-        items: uncachedJpegs,
-      }));
+      const gridRes = await runFramesWorkerOp(
+        (id) => ({
+          id,
+          op: "lumaGridBatch",
+          items: uncachedJpegs,
+        }),
+        uncachedJpegs.map((buf) => buf.buffer as ArrayBuffer),
+      );
       if (gridRes && "op" in gridRes && gridRes.op === "lumaGridBatch") {
         for (let j = 0; j < uncachedIndices.length; j += 1) {
           const grid = gridRes.results[j];
@@ -4063,11 +3939,14 @@ export class LiveFrameStore implements LiveFrameSource {
     }
 
     if (workerItems.length > 0) {
-      const workerRes = await runFramesWorkerOp((id) => ({
-        id,
-        op: "downscaleBatch",
-        items: workerItems,
-      }));
+      const workerRes = await runFramesWorkerOp(
+        (id) => ({
+          id,
+          op: "downscaleBatch",
+          items: workerItems,
+        }),
+        workerItems.map((item) => item.jpeg.buffer as ArrayBuffer),
+      );
       for (let j = 0; j < workerIndices.length; j += 1) {
         const idx = workerIndices[j]!;
         const frame = picked[idx]!;

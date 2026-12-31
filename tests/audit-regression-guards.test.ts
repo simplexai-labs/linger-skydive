@@ -1,18 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
-
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
 
 import { runPtcCode } from "../packages/core/src/live/ptc-runtime.js";
 import { FrameDedupClient } from "../packages/core/src/models/frame-dedup.js";
@@ -51,7 +41,7 @@ function makeJpeg(width = 64, height = 48, seed = 21): Uint8Array {
     rgba[i * 4 + 2] = (i * 19 + seed) & 0xff;
     rgba[i * 4 + 3] = 255;
   }
-  return new Uint8Array(jpegJs.encode({ width, height, data: rgba }, 70).data);
+  return new Uint8Array(jpegCodec.encode({ width, height, data: rgba }, 70).data);
 }
 
 describe("Adversarial /mr-ready audit regression guards", () => {

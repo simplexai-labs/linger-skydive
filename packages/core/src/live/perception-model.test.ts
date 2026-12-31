@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_FULL_DUPLEX_TUNING } from "../engine/full-duplex-tuning.js";
 import {
@@ -97,7 +97,7 @@ function makeSolidJpeg(
       }
     }
   }
-  const encoded = jpegJs.encode({ width, height, data }, quality);
+  const encoded = jpegCodec.encode({ width, height, data }, quality);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,
@@ -583,7 +583,7 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
       const mid = sampled[i]!;
       expect(mid.width).toBe(640);
       expect(mid.height).toBe(360);
-      const decodedMid = jpegJs.decode(mid.jpeg, { useTArray: true });
+      const decodedMid = jpegCodec.decode(mid.jpeg);
       expect(decodedMid.width).toBe(640);
       expect(decodedMid.height).toBe(360);
     }
@@ -591,7 +591,7 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
     const finalFrame = sampled[4]!;
     expect(finalFrame.width).toBe(1280);
     expect(finalFrame.height).toBe(720);
-    const decodedFinal = jpegJs.decode(finalFrame.jpeg, { useTArray: true });
+    const decodedFinal = jpegCodec.decode(finalFrame.jpeg);
     expect(decodedFinal.width).toBe(1280);
     expect(decodedFinal.height).toBe(720);
 
@@ -721,16 +721,12 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
 
     for (let i = 0; i < imgParts.length - 1; i += 1) {
       const b64 = imgParts[i]!.image_url!.url.split(",")[1]!;
-      const decoded = jpegJs.decode(Buffer.from(b64, "base64"), {
-        useTArray: true,
-      });
+      const decoded = jpegCodec.decode(Buffer.from(b64, "base64"));
       expect(decoded.width).toBe(640);
     }
     const lastB64 =
       imgParts[imgParts.length - 1]!.image_url!.url.split(",")[1]!;
-    const lastDecoded = jpegJs.decode(Buffer.from(lastB64, "base64"), {
-      useTArray: true,
-    });
+    const lastDecoded = jpegCodec.decode(Buffer.from(lastB64, "base64"));
     expect(lastDecoded.width).toBe(800);
   });
 });
@@ -1044,7 +1040,7 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
 
     // Crosshair helper paints high-red pixels at target and survives synthetic bytes.
     const marked = drawPointerCrosshair(first.frame.jpeg, 200, 150);
-    const decodedMarked = jpegJs.decode(marked, { useTArray: true });
+    const decodedMarked = jpegCodec.decode(marked);
     const centerIdx = (150 * decodedMarked.width + 200) * 4;
     expect(decodedMarked.data[centerIdx]!).toBeGreaterThan(170);
     expect(decodedMarked.data[centerIdx + 1]!).toBeLessThan(90);

@@ -6,7 +6,7 @@ import { LiveSkydiveHost } from "../../packages/core/dist/live/host.js";
 import { createInMemoryCompanionTransportPair } from "../../packages/core/dist/transport/companion-transport.js";
 import { voiceIntentFromEnv } from "../../packages/core/dist/voice/jev-intent.js";
 import { BINARY_KIND_JPEG } from "../../packages/core/dist/protocol/types.js";
-import jpeg from "../../packages/core/node_modules/jpeg-js/index.js";
+import * as jpeg from "../../packages/core/dist/live/jpeg-codec.js";
 import { followups } from "./followups.mjs";
 import { interrupted } from "./interrupted.mjs";
 import { playFollowUp } from "./cases.mjs";

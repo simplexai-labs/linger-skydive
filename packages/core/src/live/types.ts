@@ -82,6 +82,16 @@ export interface LiveFrameSource {
   }): Promise<LiveFrame | undefined>;
   /** Optional zero-copy loopback SHM descriptor lookup for `frame` (`SKYDIVE_VISION_SHM=1`). */
   getVisionShm?(frame: LiveFrame | undefined): VisionShmDescriptor | undefined;
+  /**
+   * Optional crisp full-frame JPEG export from the un-downscaled raw capture
+   * buffer for stateless single-click grounding (e.g. 1280px Q85 instead of
+   * the Q65 streaming watch frame).
+   */
+  exportPointGroundingFrame?(
+    frame: LiveFrame | undefined,
+    maxEdge?: number,
+    quality?: number,
+  ): Uint8Array | undefined;
 }
 
 // ---------------------------------------------------------------------------

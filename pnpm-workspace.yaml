@@ -9,3 +9,9 @@ overrides:
   lightningcss: "1.32.0"
 allowBuilds:
   esbuild: true
+  "@julusian/jpeg-turbo": false
+# The Apple Silicon release runner packages both Mac architectures.
+supportedArchitectures:
+  cpu:
+    - current
+    - x64

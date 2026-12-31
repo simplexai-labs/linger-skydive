@@ -5,7 +5,7 @@
  *   <out>/
  *   ├── manifest.json
  *   ├── runtime/
- *   │   └── linger-skydive.mjs      # Self-contained ESM bundle (core + cli + jpeg-js)
+ *   │   └── linger-skydive.mjs      # ESM entry, frame worker and target-specific JPEG and resize binaries
  *   └── native/
  *       ├── LingerSkydive.app/      # darwin-arm64 / darwin-x64
  *       └── skydive-helper.exe      # win32-x64
@@ -20,12 +20,15 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -135,18 +138,26 @@ async function bundleRuntime(runtimeDir) {
   const outFile = path.join(runtimeDir, "linger-skydive.mjs");
 
   await esbuild.build({
-    entryPoints: [path.join(ROOT, "packages/cli/src/cli.ts")],
+    entryPoints: {
+      "linger-skydive": path.join(ROOT, "packages/cli/src/cli.ts"),
+      "frames-worker": path.join(
+        ROOT,
+        "packages/core/src/live/frames-worker.ts",
+      ),
+    },
     bundle: true,
     platform: "node",
     format: "esm",
     target: "node22",
-    outfile: outFile,
-    external: ["node:*", "@livekit/*"],
+    outdir: runtimeDir,
+    outExtension: { ".js": ".mjs" },
+    external: ["node:*", "@livekit/*", "@napi-rs/image-*", "*.node"],
     banner: {
       js: [
         "#!/usr/bin/env node",
         'import { createRequire as __skydiveCreateRequire } from "node:module";',
         "const require = __skydiveCreateRequire(import.meta.url);",
+        "const __dirname = import.meta.dirname;",
       ].join("\n"),
     },
     define: {
@@ -157,6 +168,108 @@ async function bundleRuntime(runtimeDir) {
   });
   chmodSync(outFile, 0o755);
   return outFile;
+}
+
+function stageJpeg(runtimeDir, target) {
+  const fromCore = createRequire(path.join(ROOT, "packages/core/package.json"));
+  const source = path.dirname(fromCore.resolve("@julusian/jpeg-turbo"));
+  const relative = `prebuilds/jpeg-turbo-${target}`;
+  const dir = path.join(runtimeDir, relative);
+  // Linux resolves libturbojpeg.so.0 next to the addon via $ORIGIN.
+  cpSync(path.join(source, relative), dir, { recursive: true });
+  const describe = (file) => ({
+    relativePath: `runtime/${relative}/${file}`,
+    sha256: sha256File(path.join(dir, file)),
+  });
+  const addon = "node-napi-v10.node";
+  const companions = readdirSync(dir)
+    .filter((file) => file !== addon)
+    .sort()
+    .map(describe);
+  cpSync(
+    path.join(source, "LICENSE"),
+    path.join(runtimeDir, "jpeg-turbo-LICENSE"),
+  );
+  return { ...describe(addon), companions };
+}
+
+// Resolve from the binding package so pnpm's isolated optional dependencies work.
+function stageResize(runtimeDir, target) {
+  const core = createRequire(path.join(ROOT, "packages/core/package.json"));
+  const binding = createRequire(core.resolve("@napi-rs/image"));
+  const suffix = target.startsWith("win32-")
+    ? "-msvc"
+    : target.startsWith("linux-")
+      ? "-gnu"
+      : "";
+  const name = "@napi-rs/image-" + target + suffix;
+  const file = binding.resolve(name);
+  if (
+    binding(name + "/package.json").version !==
+    binding("./package.json").version
+  )
+    throw new Error("Mismatched native resize package: " + name);
+  const dest = path.join(runtimeDir, path.basename(file));
+  cpSync(file, dest);
+  cpSync(binding.resolve("./LICENSE"), path.join(runtimeDir, "image-LICENSE"));
+  return {
+    relativePath: "runtime/" + path.basename(dest),
+    sha256: sha256File(dest),
+  };
+}
+
+function smokeNativeWorker(workerFile, cwd) {
+  const fromCore = createRequire(path.join(ROOT, "packages/core/package.json"));
+  const turbo = fromCore("@julusian/jpeg-turbo");
+  const w = 64;
+  const h = 36;
+  const rgba = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = (i * 7) & 255;
+    rgba[i + 1] = (i * 13) & 255;
+    rgba[i + 2] = (i * 29) & 255;
+    rgba[i + 3] = 255;
+  }
+  const sampleB64 = turbo
+    .compressSync(rgba, {
+      width: w,
+      height: h,
+      format: turbo.FORMAT_RGBA,
+      subsampling: turbo.SAMP_444,
+      quality: 85,
+    })
+    .toString("base64");
+  const probe = [
+    'import { Worker } from "node:worker_threads";',
+    'import { pathToFileURL } from "node:url";',
+    "const worker = new Worker(pathToFileURL(process.argv[1]), { execArgv: [] });",
+    'const jpeg = Uint8Array.from(Buffer.from(process.argv[2], "base64"));',
+    "const msg = await new Promise((resolve, reject) => {",
+    '  worker.once("message", resolve);',
+    '  worker.once("error", reject);',
+    '  worker.once("exit", (c) => { if (c !== 0) reject(new Error("worker_exit_" + c)); });',
+    '  worker.postMessage({ id: 1, op: "downscaleBatch", items: [{ jpeg, maxEdge: 32, quality: 75, width: 64, height: 36 }] }, [jpeg.buffer]);',
+    "});",
+    "await worker.terminate();",
+    "if (msg.error) throw new Error(msg.error);",
+    "const out = msg.results?.[0];",
+    "if (!out || out.width !== 32 || out.height !== 18 || out.jpeg[0] !== 0xff || out.jpeg[1] !== 0xd8 || out.jpeg.byteLength < 100) {",
+    '  throw new Error("Invalid worker output: " + JSON.stringify({ w: out?.width, h: out?.height, len: out?.jpeg?.byteLength }));',
+    "}",
+    'console.log(JSON.stringify({ ok: true, width: out.width, height: out.height, bytes: out.jpeg.byteLength }));',
+  ].join("\n");
+  const raw = execFileSync(
+    process.execPath,
+    ["--input-type=module", "-e", probe, "--", workerFile, sampleB64],
+    { cwd, encoding: "utf8" },
+  ).trim();
+  const report = JSON.parse(raw);
+  if (report.ok !== true || report.width !== 32 || report.height !== 18) {
+    throw new Error(`Standalone frames-worker.mjs smoke failed: ${raw}`);
+  }
+  console.log(
+    `[smoke] frames-worker.mjs downscaleBatch: ok (${report.width}x${report.height}, ${report.bytes} bytes)`,
+  );
 }
 
 function stageNative(opts, nativeDir) {
@@ -336,17 +449,13 @@ async function main() {
       "Next",
       "On Error GoTo 0",
       "WScript.Sleep 250",
-      // Prefer Node >= 22 (Linger bundled runtime first, then Program Files Node 22+, then PATH).
+      // Prefer a Node 22+ runtime with Node-API 10 from Linger or Program Files, then try PATH.
       'nodeExe = "node.exe"',
       'lingerNode = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\\Programs\\Linger\\resources\\runtime\\bin\\node.exe")',
       'pfNode = sh.ExpandEnvironmentStrings("%ProgramFiles%\\nodejs\\node.exe")',
-      "If fso.FileExists(lingerNode) And IsNode22Plus(lingerNode) Then",
+      "If fso.FileExists(lingerNode) And SupportsNativeJpeg(lingerNode) Then",
       "  nodeExe = lingerNode",
-      "ElseIf fso.FileExists(pfNode) And IsNode22Plus(pfNode) Then",
-      "  nodeExe = pfNode",
-      "ElseIf fso.FileExists(lingerNode) Then",
-      "  nodeExe = lingerNode",
-      "ElseIf fso.FileExists(pfNode) Then",
+      "ElseIf fso.FileExists(pfNode) And SupportsNativeJpeg(pfNode) Then",
       "  nodeExe = pfNode",
       "End If",
       // Invoke node directly (no cmd.exe /c shell expansion of %VAR%) with native --log-file sink.
@@ -354,11 +463,11 @@ async function main() {
       "sh.CurrentDirectory = root",
       "sh.Run cmd, 0, False",
       "",
-      "Function IsNode22Plus(exePath)",
-      "  IsNode22Plus = False",
+      "Function SupportsNativeJpeg(exePath)",
+      "  SupportsNativeJpeg = False",
       "  On Error Resume Next",
-      '  rc = sh.Run("""" & exePath & """ -e ""process.exit(Number(process.versions.node.split(\x27.\x27)[0]) >= 22 ? 0 : 1)""", 0, True)',
-      "  If Err.Number = 0 And rc = 0 Then IsNode22Plus = True",
+      '  rc = sh.Run("""" & exePath & """ -e ""process.exit(parseInt(process.versions.node, 10) >= 22 && Number(process.versions.napi) >= 10 ? 0 : 1)""", 0, True)',
+      "  If Err.Number = 0 And rc = 0 Then SupportsNativeJpeg = True",
       "  On Error GoTo 0",
       "End Function",
       "",
@@ -376,6 +485,12 @@ async function main() {
     runtime: {
       entry: "runtime/linger-skydive.mjs",
       sha256: sha256File(bundleFile),
+      worker: {
+        relativePath: "runtime/frames-worker.mjs",
+        sha256: sha256File(path.join(runtimeDir, "frames-worker.mjs")),
+      },
+      jpeg: stageJpeg(runtimeDir, opts.target),
+      resize: stageResize(runtimeDir, opts.target),
     },
     native: nativeMeta,
   };
@@ -388,27 +503,51 @@ async function main() {
 
   // Smoke-verify the standalone bundle without any workspace node_modules,
   // asserting real JSON report output (never accept empty exit-0).
-  for (const cmd of ["doctor", "demo"]) {
-    const raw = execFileSync(process.execPath, [bundleFile, cmd], {
-      cwd: opts.outDir,
-      encoding: "utf8",
-    }).trim();
-    if (!raw) {
-      throw new Error(`Standalone bundle "${cmd}" produced empty stdout`);
+  const host = `${process.platform}-${process.arch}`;
+  // Stage cross-build smoke tests outside the release tree, even on failure.
+  const scratch =
+    host === opts.target
+      ? undefined
+      : mkdtempSync(path.join(tmpdir(), "skydive-smoke-"));
+  try {
+    let entry = bundleFile;
+    if (scratch) {
+      entry = path.join(scratch, path.basename(bundleFile));
+      cpSync(bundleFile, entry);
+      cpSync(
+        path.join(runtimeDir, "frames-worker.mjs"),
+        path.join(scratch, "frames-worker.mjs"),
+      );
+      stageJpeg(scratch, host);
+      stageResize(scratch, host);
     }
-    const report = JSON.parse(raw);
-    if (
-      report.ok !== true ||
-      !Array.isArray(report.checks) ||
-      report.checks.length === 0
-    ) {
-      throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
+    for (const cmd of ["doctor", "demo"]) {
+      const raw = execFileSync(process.execPath, [entry, cmd], {
+        cwd: opts.outDir,
+        encoding: "utf8",
+      }).trim();
+      if (!raw) {
+        throw new Error(`Standalone bundle "${cmd}" produced empty stdout`);
+      }
+      const report = JSON.parse(raw);
+      if (
+        report.ok !== true ||
+        !Array.isArray(report.checks) ||
+        report.checks.length === 0
+      ) {
+        throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
+      }
+      console.log(
+        `[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`,
+      );
     }
-    console.log(
-      `[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`,
+    smokeNativeWorker(
+      path.join(path.dirname(entry), "frames-worker.mjs"),
+      opts.outDir,
     );
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
-
   if (opts.makeArchive) {
     const archivePath = createArchive(opts);
     const digest = sha256File(archivePath);

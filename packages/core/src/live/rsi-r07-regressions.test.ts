@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
@@ -28,7 +28,7 @@ function makeSolidJpeg(
     rgba[i + 2] = b;
     rgba[i + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 70);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 70);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

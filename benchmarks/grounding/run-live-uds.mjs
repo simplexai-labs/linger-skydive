@@ -9,7 +9,7 @@
  */
 
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+
 import path from "node:path";
 import { createTraceWriter } from "../shared/trace.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,6 @@ import {
   assertDesktopSystemPrompt,
   unavailableShell,
   desktopPromptProfile,
-  REPO_ROOT,
   clamp,
   clampRoiRect,
   defaultTargetOs,
@@ -33,10 +32,18 @@ import {
   wilsonCi95,
 } from "../shared/runtime-config.mjs";
 
-const coreRequire = createRequire(
-  path.join(REPO_ROOT, "packages", "core", "package.json"),
-);
-const jpegJs = coreRequire("jpeg-js");
+let cachedJpegCodec;
+async function loadJpegCodec(coreDist = DEFAULT_CORE_DIST) {
+  const codecPath = path.join(
+    path.dirname(path.resolve(coreDist)),
+    "live",
+    "jpeg-codec.js",
+  );
+  if (cachedJpegCodec?.path === codecPath) return cachedJpegCodec.mod;
+  const mod = await import(pathToFileURL(codecPath).href);
+  cachedJpegCodec = { path: codecPath, mod };
+  return mod;
+}
 
 const SANITY_REFERENCES = Object.freeze({
   "0FOB4CLBT2-0": [1430, 344],
@@ -223,6 +230,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
   } = ctx;
 
   const jpegBuf = loadItemJpegBuffer(manifestPath, item);
+  const jpegCodec = ctx.jpegCodec ?? (await loadJpegCodec(ctx.coreDist));
   const W = item.origW;
   const H = item.origH;
   const t0 = performance.now();
@@ -372,7 +380,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         const roi = msg.data?.rect;
         if (Array.isArray(roi) && roi.length === 4 && companion.isConnected) {
           try {
-            const decoded = jpegJs.decode(jpegBuf, { useTArray: true });
+            const decoded = jpegCodec.decode(jpegBuf);
             const { rx, ry, rw, rh } = clampRoiRect(
               roi,
               decoded.width,
@@ -386,7 +394,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
                 row * rw * 4,
               );
             }
-            const roiJpeg = jpegJs.encode(
+            const roiJpeg = jpegCodec.encode(
               { data: cropped, width: rw, height: rh },
               88,
             ).data;
@@ -627,6 +635,7 @@ async function main() {
     : undefined;
   const ctx = {
     core,
+    coreDist: opts.coreDist,
     profile,
     endpoint,
     frameMaxEdge: opts.frameMaxEdge,

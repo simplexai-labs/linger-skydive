@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import {
   PlaywrightBackgroundWorkerPool,
@@ -20,16 +20,6 @@ import type {
   LiveFrame,
   LiveFrameSource,
 } from "../packages/core/src/live/types.js";
-
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
 
 function encodeSolidJpeg(
   width: number,
@@ -60,7 +50,7 @@ function encodeSolidJpeg(
       data[i + 3] = 255;
     }
   }
-  return new Uint8Array(jpegJs.encode({ data, width, height }, 85).data);
+  return new Uint8Array(jpegCodec.encode({ data, width, height }, 85).data);
 }
 
 function createSseResponse(

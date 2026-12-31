@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import jpeg from "jpeg-js";
+import * as jpeg from "./jpeg-codec.js";
 import { computeFrameLumaDiffRatio, LiveFrameStore } from "./frames.js";
 import { LiveLedger } from "./ledger.js";
 import { LiveLoop } from "./loop.js";

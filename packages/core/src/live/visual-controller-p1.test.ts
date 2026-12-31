@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import type { MediaFrameMetaData } from "../protocol/types.js";
 import { drawPointerCrosshair } from "./frames.js";
@@ -42,7 +42,7 @@ function encodeGrayCanvas(
     rgba[idx + 3] = 255;
   };
   draw(setPx);
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 92);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 92);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

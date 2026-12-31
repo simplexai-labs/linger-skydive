@@ -70,11 +70,22 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ">=22.18.0 <23"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm typecheck
+      - name: Check downstream NodeNext source imports
+        run: pnpm exec tsc --ignoreConfig --target es2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck --noEmit --types node --strict packages/core/src/index.ts
+      - name: Verify standalone Linux runtime
+        run: |
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          node scripts/package-dist.mjs --target linux-x64 --skip-native-build --out "$out/dist"
+          cd "$out/dist"
+          lib=runtime/prebuilds/jpeg-turbo-linux-x64/libturbojpeg.so.0
+          test -s "$lib"
+          node -p 'require("./manifest.json").runtime.jpeg.companions.find(c => c.relativePath === process.argv[1]).sha256 + "  " + process.argv[1]' "$lib" | sha256sum -c -
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm check:brand
@@ -101,7 +112,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ">=22.18.0 <23"
       - uses: pnpm/action-setup@v4
       - name: Configure persistent pnpm store (macOS)
         shell: bash
@@ -123,6 +134,16 @@ jobs:
       - run: node scripts/benchmark/desktop.mjs --smoke
       - run: pnpm linger-skydive demo
       - run: pnpm linger-skydive doctor
+      - name: Verify Intel Mac runtime staging on Apple Silicon
+        run: |
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          mkdir "$out/Fixture.app"
+          node scripts/package-dist.mjs --target darwin-x64 --mac-app "$out/Fixture.app" --out "$out/dist"
+          file "$out/dist/runtime/image.darwin-x64.node" | grep x86_64
+          file "$out/dist/runtime/prebuilds/jpeg-turbo-darwin-x64/node-napi-v10.node" | grep x86_64
+          test ! -e "$out/dist/runtime/image.darwin-arm64.node"
+          test ! -e "$out/dist/runtime/prebuilds/jpeg-turbo-darwin-arm64"
       - name: Build SkydiveAEC3, run Swift XCTests, verify signed bundle & flat swiftc
         run: >-
           SKYDIVE_AEC3_CACHE_DIR="${SKYDIVE_AEC3_CACHE_DIR:-$HOME/.cache/skydive-aec3-2.1}"

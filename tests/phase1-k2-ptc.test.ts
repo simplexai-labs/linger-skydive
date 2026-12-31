@@ -1,18 +1,8 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
 
 import { classifyFormSequenceStep } from "../packages/core/src/live/companion-executor.js";
 import { parseLiveCommand, parseLiveLine } from "../packages/core/src/live/grammar.js";
@@ -52,7 +42,7 @@ import { SafetyGate } from "../packages/core/src/safety/safety-gate.js";
 import { createInMemoryCompanionTransportPair } from "../packages/core/src/transport/companion-transport.js";
 
 function makeSolidJpeg(fill: number): Uint8Array {
-  const encoded = jpegJs.encode(
+  const encoded = jpegCodec.encode(
     { data: Buffer.alloc(16 * 16 * 4, fill), width: 16, height: 16 },
     70,
   );

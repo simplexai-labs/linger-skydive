@@ -1,4 +1,4 @@
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import { validateCompanionMessage } from "../protocol/codec.js";
@@ -186,7 +186,7 @@ function harness(
           const idx = (y * width + x) * 4;
           data[idx] = data[idx + 1] = data[idx + 2] = luminance;
         }
-      image = jpegJs.encode({ width, height, data }, 85).data;
+      image = jpegCodec.encode({ width, height, data }, 85).data;
     }
     return frames.ingestCompanionFrame(meta, image).frame;
   }

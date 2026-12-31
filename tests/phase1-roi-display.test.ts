@@ -1,15 +1,6 @@
-import { createRequire } from "node:module";
+import * as jpegCodec from "../packages/core/src/live/jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 
-const requireFromCore = createRequire(
-  new URL("../packages/core/package.json", import.meta.url),
-);
-const jpegJs = requireFromCore("jpeg-js") as {
-  encode: (
-    img: { width: number; height: number; data: Uint8Array },
-    quality: number,
-  ) => { data: Uint8Array };
-};
 import { LiveHistory } from "../packages/core/src/live/history.js";
 import { LiveLedger } from "../packages/core/src/live/ledger.js";
 import {
@@ -56,7 +47,7 @@ function createTestJpeg(width: number, height: number, seed = 17): Uint8Array {
     rgba[i * 4 + 2] = ((i >> 5) + seed * 7) & 0xff;
     rgba[i * 4 + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

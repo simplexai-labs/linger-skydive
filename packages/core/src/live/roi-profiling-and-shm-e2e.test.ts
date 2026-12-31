@@ -12,7 +12,7 @@
  */
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { computeFrameBlobKey } from "../models/frame-dedup.js";
 import type {
@@ -44,7 +44,7 @@ function makeJpeg(
     data[i + 2] = rgb[2];
     data[i + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width: w, height: h, data }, 85);
+  const encoded = jpegCodec.encode({ width: w, height: h, data }, 85);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

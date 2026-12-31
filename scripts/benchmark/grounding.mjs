@@ -2,13 +2,9 @@
 // answer boxes, image names, bucket names or the other prediction to a model.
 import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
-const coreRequire = createRequire(
-  new URL("../../packages/core/package.json", import.meta.url),
-);
-const jpegPkg = coreRequire("jpeg-js");
+import * as jpegPkg from "../../packages/core/dist/live/jpeg-codec.js";
 import {
   LineParser,
   MultiDisplayComposition,
@@ -132,9 +128,7 @@ export async function ground(
 }
 
 export function cropJpegNorm1000(base64Jpeg, cxNorm, cyNorm, windowNorm = 280) {
-  const raw = jpegPkg.decode(Buffer.from(base64Jpeg, "base64"), {
-    useTArray: true,
-  });
+  const raw = jpegPkg.decode(Buffer.from(base64Jpeg, "base64"));
   const half = windowNorm / 2;
   const x0N = Math.max(0, Math.min(1000 - windowNorm, cxNorm - half));
   const y0N = Math.max(0, Math.min(1000 - windowNorm, cyNorm - half));

@@ -1,5 +1,5 @@
 import net from "node:net";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import {
@@ -79,7 +79,7 @@ function makeSolidJpeg(
       rgba[offset + 3] = 255;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 70);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 70);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,
@@ -4034,7 +4034,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     // 1. Verify bold high-visibility crosshair geometry (r=14 3px red ring, white outer halo, filled center dot).
     const baseJpeg = makeSolidJpeg(160, 120, 40, 44, 52);
     const stamped = drawPointerCrosshair(baseJpeg, 80, 60, 95);
-    const decoded = jpegJs.decode(stamped, { useTArray: true });
+    const decoded = jpegCodec.decode(stamped);
     const pixelAt = (px: number, py: number): [number, number, number] => {
       const idx = (py * decoded.width + px) * 4;
       return [
@@ -4292,7 +4292,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         rgba[idx + 3] = 255;
       }
     }
-    const highQSource = jpegJs.encode(
+    const highQSource = jpegCodec.encode(
       { width: srcW, height: srcH, data: rgba },
       100,
     );
@@ -4306,7 +4306,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(out.width).toBe(100);
     expect(out.height).toBe(60);
 
-    const decoded = jpegJs.decode(out.jpeg, { useTArray: true });
+    const decoded = jpegCodec.decode(out.jpeg);
     // Column ~10 (from x=30 / 3) at row 20 (away from y=45 horizontal line) must remain clearly brighter than background (16).
     let peakVerticalStrokeLuma = 0;
     for (let dx = 9; dx <= 11; dx += 1) {
@@ -4344,7 +4344,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       fhdRgba[idx + 1] = 255;
       fhdRgba[idx + 2] = 255;
     }
-    const fhdEncoded = jpegJs.encode(
+    const fhdEncoded = jpegCodec.encode(
       { width: fhdW, height: fhdH, data: fhdRgba },
       100,
     );
@@ -4356,7 +4356,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const hdOut = downscaleJpegWithDimensions(fhdBytes, 1280);
     expect(hdOut.width).toBe(1280);
     expect(hdOut.height).toBe(720);
-    const hdDecoded = jpegJs.decode(hdOut.jpeg, { useTArray: true });
+    const hdDecoded = jpegCodec.decode(hdOut.jpeg);
     let hdVertPeak = 0;
     for (let dx = 639; dx <= 642; dx += 1) {
       const idx = (250 * hdDecoded.width + dx) * 4;
