@@ -541,13 +541,17 @@ public struct ActionSettlerStateMachine: Sendable {
         case .menuOpened:
             relevant = true
             observedMenuOpened = true
+        case .menuClosed:
+            // Moving across toolbar buttons can open a menu on hover and
+            // close it again on mouse-down, all within one click receipt.
+            observedMenuOpened = false
         case .focusChanged:
             relevant = true
             observedFocusChanged = true
         case .valueChanged where event.matchesActionTarget:
             relevant = true
             observedValueChanged = true
-        case .menuClosed, .uiElementDestroyed, .valueChanged:
+        case .uiElementDestroyed, .valueChanged:
             break
         }
         if relevant {

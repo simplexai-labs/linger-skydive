@@ -121,6 +121,207 @@ function extractLastUserText(messages: readonly ChatMessage[]): string {
 }
 
 describe("LiveLoop ROI veto, recovery ROI, and rejected-click memory", () => {
+  it.each([
+    { first: "click 200 100", replay: "click 200 100" },
+    { first: "move 200 100\nclick 200 100", replay: "click 200 100" },
+    { first: "right_click 200 100", replay: "click 200 100 right" },
+    { first: "click 200 100 right", replay: "right_click 200 100" },
+  ])(
+    "keeps progressing through two suppressed menu replays after $first",
+    async ({ first, replay }) => {
+      let now = 1000;
+      const clock = () => now;
+      const dispatched: LiveCommand[] = [];
+      const recorder = createRecordingExecutor(clock, dispatched);
+      const lines = [
+        first,
+        replay,
+        "click 400 250",
+        "click 400 250",
+        "click 700 450",
+      ];
+      const slow: string[] = [];
+      const frame = (seq: number) => ({
+        ...makeDownscaledFrame({
+          seq,
+          ts: now,
+          frontmostApp: "Browser",
+          sourceWidth: 1280,
+          sourceHeight: 720,
+        }),
+        jpeg: createTestJpeg(160, 90, seq * 29),
+      });
+      const frames = new MutableFrameSource(frame(1));
+      let clicks = 0;
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast() {
+            yield (lines.shift() ?? 'done "selected"') + "\n";
+          },
+          async completeSlow(messages) {
+            slow.push(extractLastUserText(messages));
+            const done = lines.length === 0;
+            return {
+              content: JSON.stringify({
+                goal_met: done,
+                keep_running: !done,
+                next_plan: done ? "" : "Choose the next visible menu item",
+                user_reply: "",
+                progress_made: true,
+              }),
+              elapsedMs: 10,
+            };
+          },
+        },
+        executor: {
+          ...recorder,
+          async execute(...args) {
+            const result = await recorder.execute(...args);
+            if (result.command.verb === "move") return result;
+            now += 100;
+            frames.setFrame(frame(++clicks + 1));
+            return clicks === 1 ? { ...result, menuOpened: true } : result;
+          },
+        },
+        frames,
+        clock,
+        sleep: async () => {},
+        getCoordinateSpace: () => "norm1000",
+        params: {
+          fastBurstMaxSteps: 6,
+          postActionSettleMs: 0,
+          maxConsecutiveStalledBursts: 2,
+        },
+      });
+      try {
+        const task = await loop.submitTask(
+          "Open the nested bookmark in the browser",
+        );
+        expect(
+          dispatched.filter((c) => c.verb !== "move").map((c) => c.args.x),
+        ).toEqual([200, 400, 700]);
+        expect(slow[0]).toContain("menu opened");
+        expect(slow[1]).toContain("menu item");
+        expect(slow.join(" ")).not.toContain("Stall budget: 1/2");
+        expect(task.status).toBe("completed");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    { goal: "Open the nested menu item", menu: true, clicks: [835, 841] },
+    {
+      goal: "Open the menu with a queued stale command",
+      menu: true,
+      queued: true,
+      clicks: [835, 841],
+    },
+    {
+      goal: "Revisit an expired menu position",
+      menu: true,
+      expired: true,
+      clicks: [835, 838, 841],
+    },
+    {
+      goal: "Open the link in the submenu",
+      menu: true,
+      selection: true,
+      clicks: [835, 867, 738],
+    },
+    {
+      goal: "Open the link in a hover submenu",
+      menu: true,
+      selection: true,
+      hover: true,
+      clicks: [835, 867, 738],
+    },
+    {
+      goal: "Click twice then select the item",
+      menu: true,
+      clicks: [835, 838, 841],
+    },
+    { goal: "Step through the wizard", menu: false, clicks: [835, 838, 841] },
+  ])(
+    "handles a near-repeat after a click — $goal",
+    async ({ goal, menu, clicks, selection, hover, queued, expired }) => {
+      const dispatched: LiveCommand[] = [];
+      const fast: string[] = [];
+      const slow: string[] = [];
+      const lines = selection
+        ? ["click 835 89", "click 867 205", "click 738 243", "click 738 243"]
+        : ["click 835 89", "click 838 95", "click 841 130"];
+      if (hover) lines.splice(1, 0, "move 867 205");
+      if (queued) lines[0] += "\nclick 838 95";
+      if (expired) lines.splice(1, 0, "wait 500");
+      let now = 1_000;
+      const clock = () => now;
+      const recorder = createRecordingExecutor(clock, dispatched);
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast(messages) {
+            fast.push(extractLastUserText(messages));
+            if (expired && fast.length === 2) now += 11_000;
+            yield (lines.shift() ?? 'done "selected"') + "\n";
+          },
+          async completeSlow(messages) {
+            slow.push(extractLastUserText(messages));
+            const done = lines.length === 0;
+            return {
+              content: JSON.stringify({
+                goal_met: done,
+                keep_running: !done,
+                next_plan: done ? "" : "Select the item at 841 130",
+                user_reply: "",
+                progress_made: true,
+              }),
+              elapsedMs: 10,
+            };
+          },
+        },
+        executor: {
+          ...recorder,
+          async execute(...args) {
+            const result = await recorder.execute(...args);
+            return menu && dispatched.length <= (selection && !hover ? 2 : 1)
+              ? { ...result, menuOpened: true }
+              : result;
+          },
+        },
+        frames: new MutableFrameSource(
+          makeDownscaledFrame({
+            frontmostApp: "Browser",
+            activeDisplayId: 1,
+            sourceWidth: 1280,
+            sourceHeight: 720,
+          }),
+        ),
+        clock,
+        sleep: async () => {},
+        getCoordinateSpace: () => "norm1000",
+        params: { fastBurstMaxSteps: 6, postActionSettleMs: 0 },
+      });
+      try {
+        const task = await loop.submitTask(goal);
+        expect(
+          dispatched.filter((c) => c.verb === "click").map((c) => c.args.x),
+        ).toEqual(clicks);
+        if (selection) {
+          expect(fast[hover ? 4 : 3]).toContain("menu item");
+          expect(slow[0]).toContain("menu item");
+          expect(task.status).toBe("completed");
+        } else if (clicks.length === 2) {
+          expect(fast[1]).toContain("menu opened");
+          expect(slow[0]).toContain("menu opened");
+          expect(task.status).toBe("completed");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it("vetoes zoomout_tight_rejected and blocks retrying the vetoed coordinate across tasks", async () => {
     let now = 10_000;
     const clock = () => now;
