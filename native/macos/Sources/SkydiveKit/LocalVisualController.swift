@@ -69,10 +69,9 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
     private var requestedPinSeq: UInt64?
     private var activeFrameGen: UInt64?
     private var activeDisplayID: CGDirectDisplayID?
+    private var clearEpoch: UInt64 = 0
     private var nativeCaptureTimestamps: [Double] = []
     private var localControlTimestamps: [Double] = []
-
-    public var onFrameAppended: (@Sendable (LocalVisualFrame) -> Void)?
 
     public init(capacity: Int = LocalVisualRingBuffer.defaultCapacity) {
         self.capacity = max(4, capacity)
@@ -115,7 +114,7 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
     ) -> (dx: Double, dy: Double, confidence: Double) {
         let count = width * height
         guard count > 0, prev.count == count, curr.count == count,
-              width >= 64, height >= 48 else {
+              maxShift >= 0, width >= 64, height >= 48 else {
             return (0, 0, 0)
         }
         let block = 16
@@ -252,6 +251,10 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
         }
     }
 
+    public func currentClearEpoch() -> UInt64 {
+        lock.withLock { clearEpoch }
+    }
+
     @discardableResult
     public func append(
         gray: [UInt8],
@@ -262,14 +265,18 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
         scale: Double,
         frameGen: UInt64,
         captureMonotonicMs: Double,
-        publishedSeq: UInt64?
+        publishedSeq: UInt64?,
+        expectedClearEpoch: UInt64? = nil
     ) -> LocalVisualFrame? {
         guard width > 0, height > 0, gray.count == width * height,
               captureMonotonicMs.isFinite, captureMonotonicMs >= 0 else {
             return nil
         }
 
-        let (frame, callback) = lock.withLock { () -> (LocalVisualFrame, (@Sendable (LocalVisualFrame) -> Void)?) in
+        return lock.withLock { () -> LocalVisualFrame? in
+            if let expectedClearEpoch, expectedClearEpoch != clearEpoch {
+                return nil
+            }
             if activeFrameGen != frameGen || activeDisplayID != displayID {
                 frames.removeAll(keepingCapacity: true)
                 pinnedOrder.removeAll(keepingCapacity: true)
@@ -314,11 +321,8 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
                 pinFrameLocked(created, publishedSeq: publishedSeq)
             }
             Self.pushTimestamp(&localControlTimestamps, nowMs: captureMonotonicMs)
-            return (created, onFrameAppended)
+            return created
         }
-
-        callback?(frame)
-        return frame
     }
 
     /// Pins the local frame matching `publishedSeq` so `F0` survives eviction during
@@ -372,9 +376,18 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
         lock.withLock { frames.count }
     }
 
-    public func rates() -> (nativeCaptureFps: Double?, localControlFps: Double?) {
+    public func rates(nowMs: Double? = nil) -> (nativeCaptureFps: Double?, localControlFps: Double?) {
         lock.withLock {
-            (
+            if let nowMs, nowMs.isFinite, nowMs >= 0 {
+                let cutoff = nowMs - 2_000.0
+                while let first = nativeCaptureTimestamps.first, first < cutoff {
+                    nativeCaptureTimestamps.removeFirst()
+                }
+                while let first = localControlTimestamps.first, first < cutoff {
+                    localControlTimestamps.removeFirst()
+                }
+            }
+            return (
                 Self.computeFps(nativeCaptureTimestamps),
                 Self.computeFps(localControlTimestamps)
             )
@@ -383,6 +396,7 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
 
     public func clear() {
         lock.withLock {
+            clearEpoch &+= 1
             frames.removeAll(keepingCapacity: false)
             pinnedOrder.removeAll(keepingCapacity: false)
             pinnedByPublishedSeq.removeAll(keepingCapacity: false)
@@ -411,7 +425,10 @@ public final class LocalVisualRingBuffer: @unchecked Sendable {
     private static func computeFps(_ list: [Double]) -> Double? {
         guard list.count >= 2, let first = list.first, let last = list.last else { return nil }
         let spanMs = last - first
-        guard spanMs > 0 else { return nil }
-        return (((Double(list.count - 1) * 1000.0) / spanMs) * 10.0).rounded() / 10.0
+        // Require a minimum 50ms measurement window and clamp to [0, 240] so two closely spaced
+        // frames during wake/backfill never emit an unphysical FPS spike that trips codec validation.
+        guard spanMs >= 50.0 else { return nil }
+        let raw = (((Double(list.count - 1) * 1000.0) / spanMs) * 10.0).rounded() / 10.0
+        return max(0.0, min(240.0, raw))
     }
 }

@@ -285,7 +285,67 @@ final class LocalVisualTrackerTests: XCTestCase {
         XCTAssertFalse(NativeGuardian.requiresMailEditor(makeVisualCmd("hold_until", key: "right"), held: []))
     }
 
-    func testVisualPrimitiveRunnerUsesInterruptibleKeyPressAndRespectsSupportGate() {
+    private final class MockVisualContext: VisualPrimitiveContext {
+        let visualBuffer: LocalVisualRingBuffer?
+        var supported = true
+        var axTrusted = true
+        var cancelAfterSleep = false
+        private var didSleep = false
+        var stillBoundResult = true
+        var events: [String] = []
+
+        init(visualBuffer: LocalVisualRingBuffer?) {
+            self.visualBuffer = visualBuffer
+        }
+
+        func isSupported() -> Bool { supported }
+        func isAXTrusted() -> Bool { axTrusted }
+        func resolveHoldKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? {
+            ["space", "up", "down", "left", "right", "a", "d", "w", "s"].contains(rawKey.lowercased())
+                ? ResolvedKeyStroke(code: 49, flags: [])
+                : nil
+        }
+        func resolveTriggerKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? {
+            ResolvedKeyStroke(code: 49, flags: [])
+        }
+        func waitForClickQuiet() -> Bool { true }
+        func waitForKeyboardQuiet() -> Bool { true }
+        func isCancelled() -> Bool { cancelAfterSleep && didSleep }
+        func isFrontmostValidAndBound() -> Bool { true }
+        func isFrontmostProtected() -> Bool { false }
+        func stillBound(clickPoint: CGPoint?, canDeliver: () -> Bool, mayDeliver: (CGPoint?) -> Bool) -> Bool {
+            stillBoundResult
+        }
+        func setLocalControlBoost(_ active: Bool) { events.append(active ? "boost:on" : "boost:off") }
+        func pressKeyDown(name: String, stroke: ResolvedKeyStroke, permitLive: () -> Bool) -> Bool {
+            events.append("down:\(name)")
+            return true
+        }
+        func releaseKeyUp(name: String, stroke: ResolvedKeyStroke) -> Bool {
+            events.append("up:\(name)")
+            return true
+        }
+        func sleepInterruptible(_ duration: TimeInterval) -> Bool {
+            events.append("sleep")
+            if cancelAfterSleep {
+                didSleep = true
+                return false
+            }
+            return true
+        }
+        func performClick(
+            at point: CGPoint,
+            mayDeliver: (CGPoint?) -> Bool,
+            permitLive: () -> Bool,
+            validate: () -> Bool
+        ) -> CommandExecutionOutcome {
+            events.append("click:\(Int(point.x)),\(Int(point.y))")
+            return CommandExecutionOutcome(ok: true, lastPointerPoint: point)
+        }
+        func makeTracker() -> LocalTargetTracker { TemplateLocalTargetTracker() }
+    }
+
+    func testVisualPrimitiveRunnerSafetyGatesBoostLifecycleAndInterruptedHold() {
         let buffer = LocalVisualRingBuffer()
         let f0 = makeFrame(localSeq: 1, publishedSeq: 70, monoMs: 7000, spriteX: 80, spriteY: 90)
         _ = buffer.append(
@@ -299,7 +359,13 @@ final class LocalVisualTrackerTests: XCTestCase {
             captureMonotonicMs: f0.captureMonotonicMs,
             publishedSeq: f0.publishedSeq
         )
-        let cmd = ComputerCommand(
+
+        // 1) Out-of-display anchor fails closed instead of clamping to the screen edge.
+        XCTAssertNil(TemplateLocalTargetTracker.globalToGrid(point: CGPoint(x: -50, y: 100), in: f0))
+        XCTAssertNil(TemplateLocalTargetTracker.globalToGrid(point: CGPoint(x: 1500, y: 100), in: f0))
+
+        // 2) Unsupported capability gate blocks before touching boost or input.
+        let triggerCmd = ComputerCommand(
             line: "trigger_once space",
             verb: "trigger_once",
             args: [],
@@ -314,56 +380,107 @@ final class LocalVisualTrackerTests: XCTestCase {
                 key: "space"
             )
         )
-
-        var events: [String] = []
-        let unsupportedHooks = VisualPrimitiveHooks(
-            isSupported: { false },
-            isAXTrusted: { true },
-            resolveKeyStroke: { _ in ResolvedKeyStroke(code: 49, flags: []) },
-            waitForClickQuiet: { true },
-            waitForKeyboardQuiet: { true },
-            isCancelled: { false },
-            isFrontmostBound: { true },
-            isFrontmostProtected: { false },
-            canDeliverKeyboard: { true },
-            mayDeliverClick: { _ in true },
-            stillBound: { _ in true },
-            setLocalControlBoost: { events.append($0 ? "boost:on" : "boost:off") },
-            visualBuffer: buffer,
-            pressKeyDown: { key, _ in events.append("down:\(key)"); return true },
-            releaseKeyUp: { key, _ in events.append("up:\(key)"); return true },
-            sleepInterruptible: { _ in events.append("sleep"); return true },
-            performClick: { _ in CommandExecutionOutcome(ok: true) },
-            makeTracker: { TemplateLocalTargetTracker() }
+        let deniedCtx = MockVisualContext(visualBuffer: buffer)
+        deniedCtx.supported = false
+        let denied = VisualPrimitiveRunner.run(
+            verb: "trigger_once", cmd: triggerCmd, mode: .drive, context: deniedCtx,
+            canDeliver: { true }, mayDeliver: { _ in true }, permitLive: { true }
         )
-        let denied = VisualPrimitiveRunner.run(verb: "trigger_once", cmd: cmd, mode: .drive, hooks: unsupportedHooks)
         XCTAssertFalse(denied.ok)
         XCTAssertEqual(denied.error, "unsupported_visual_primitive")
-        XCTAssertEqual(events, [])
+        XCTAssertEqual(deniedCtx.events, [])
 
-        let supportedHooks = VisualPrimitiveHooks(
-            isSupported: { true },
-            isAXTrusted: { true },
-            resolveKeyStroke: { _ in ResolvedKeyStroke(code: 49, flags: []) },
-            waitForClickQuiet: { true },
-            waitForKeyboardQuiet: { true },
-            isCancelled: { false },
-            isFrontmostBound: { true },
-            isFrontmostProtected: { false },
-            canDeliverKeyboard: { true },
-            mayDeliverClick: { _ in true },
-            stillBound: { _ in true },
-            setLocalControlBoost: { events.append($0 ? "boost:on" : "boost:off") },
-            visualBuffer: buffer,
-            pressKeyDown: { key, _ in events.append("down:\(key)"); return true },
-            releaseKeyUp: { key, _ in events.append("up:\(key)"); return true },
-            sleepInterruptible: { _ in events.append("sleep"); return true },
-            performClick: { _ in CommandExecutionOutcome(ok: true) },
-            makeTracker: { TemplateLocalTargetTracker() }
+        // 3) Invalid condition spec (enter missing region) and non-whitelisted hold key fail closed upfront.
+        let invalidCondCmd = ComputerCommand(
+            line: "hold_until d",
+            verb: "hold_until",
+            args: [],
+            visualPrimitive: VisualPrimitiveSpec(
+                operation: "hold_until",
+                condition: "enter",
+                anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+                region: nil,
+                referenceFrameSeq: 70,
+                timeoutMs: 1000,
+                key: "d"
+            )
         )
-        let ok = VisualPrimitiveRunner.run(verb: "trigger_once", cmd: cmd, mode: .drive, hooks: supportedHooks)
+        let badCondCtx = MockVisualContext(visualBuffer: buffer)
+        let badCond = VisualPrimitiveRunner.run(
+            verb: "hold_until", cmd: invalidCondCmd, mode: .drive, context: badCondCtx,
+            canDeliver: { true }, mayDeliver: { _ in true }, permitLive: { true }
+        )
+        XCTAssertFalse(badCond.ok)
+        XCTAssertEqual(badCond.error, "invalid_visual_primitive")
+        XCTAssertEqual(badCondCtx.events, [])
+
+        let badHoldKeyCmd = ComputerCommand(
+            line: "hold_until delete",
+            verb: "hold_until",
+            args: [],
+            visualPrimitive: VisualPrimitiveSpec(
+                operation: "hold_until",
+                condition: "cross_x",
+                anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+                threshold: 500,
+                direction: "increasing",
+                referenceFrameSeq: 70,
+                timeoutMs: 1000,
+                key: "delete"
+            )
+        )
+        let badKeyCtx = MockVisualContext(visualBuffer: buffer)
+        let badKey = VisualPrimitiveRunner.run(
+            verb: "hold_until", cmd: badHoldKeyCmd, mode: .drive, context: badKeyCtx,
+            canDeliver: { true }, mayDeliver: { _ in true }, permitLive: { true }
+        )
+        XCTAssertFalse(badKey.ok)
+        XCTAssertEqual(badKey.error, "unsupported_hold_key")
+        XCTAssertEqual(badKeyCtx.events, [])
+
+        // 4) Immediate F_now hit fires interruptible press/sleep/release WITHOUT spinning up 20 FPS boost.
+        let immediateCtx = MockVisualContext(visualBuffer: buffer)
+        let ok = VisualPrimitiveRunner.run(
+            verb: "trigger_once", cmd: triggerCmd, mode: .drive, context: immediateCtx,
+            canDeliver: { true }, mayDeliver: { _ in true }, permitLive: { true }
+        )
         XCTAssertTrue(ok.ok)
         XCTAssertEqual(ok.visualOutcome?.status, "triggered")
-        XCTAssertEqual(events, ["boost:on", "down:space", "sleep", "up:space", "boost:off"])
+        XCTAssertEqual(immediateCtx.events, ["down:space", "sleep", "up:space"])
+
+        // 5) Interrupted hold_until after keyDown returns .error/.effectUnknown, pairs key-up, and disables boost.
+        let holdCmd = ComputerCommand(
+            line: "hold_until d",
+            verb: "hold_until",
+            args: [],
+            visualPrimitive: VisualPrimitiveSpec(
+                operation: "hold_until",
+                condition: "cross_x",
+                anchor: VisualPrimitiveAnchor(x: 320, y: 360),
+                threshold: 600,
+                direction: "increasing",
+                referenceFrameSeq: 70,
+                timeoutMs: 1000,
+                key: "d"
+            )
+        )
+        let interruptedCtx = MockVisualContext(visualBuffer: buffer)
+        interruptedCtx.cancelAfterSleep = true
+        let interrupted = VisualPrimitiveRunner.run(
+            verb: "hold_until", cmd: holdCmd, mode: .drive, context: interruptedCtx,
+            canDeliver: { true }, mayDeliver: { _ in true }, permitLive: { true }
+        )
+        XCTAssertFalse(interrupted.ok)
+        XCTAssertEqual(interrupted.status, .error)
+        XCTAssertEqual(interrupted.code, .effectUnknown)
+        XCTAssertEqual(interrupted.visualOutcome?.status, "cancelled")
+        XCTAssertEqual(interruptedCtx.events, ["boost:on", "down:d", "sleep", "up:d", "boost:off"])
+
+        // 6) Both visual primitive verbs count as physical HID so human takeover stays armed in drive mode.
+        let hidPayload = ComputerCommandsPayload(
+            cmdId: "hid-1", mode: .drive, frameSeq: 70, frameGen: 1,
+            cmds: [holdCmd]
+        )
+        XCTAssertTrue(hidPayload.usesPhysicalHID)
     }
 }

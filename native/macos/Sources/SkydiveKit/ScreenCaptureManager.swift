@@ -4723,7 +4723,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return
         }
         let publication = stateLock.withLock {
-            () -> (DisplayFrameSnapshot, UInt32, UInt64?, String?, ActionFrameBaseline?, ActionFrameBaseline?)? in
+            () -> (DisplayFrameSnapshot, UInt32, UInt64?, String?, ActionFrameBaseline?, ActionFrameBaseline?, UInt64)? in
             guard isRunning, self.stream === stream, let source = snapshotSource, lastSuppressedReason == nil,
                   composerGate.accepts(captureMonoMs), streamEpoch == epoch,
                   postActionFrames.publish(at: captureMonoMs, request: request) else { return nil }
@@ -4761,22 +4761,29 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid, labelArea: area, labelKey: labelKey)
             let peek = pendingPeek?.id == currentDisplayID ? pendingPeek?.request : nil
             if peek != nil { pendingPeek = nil }
-            return (fenceSnap, frameSeq, clicks.replaced, peek, verification, latestStandard)
+            let clearEpoch = localVisualBuffer.currentClearEpoch()
+            return (fenceSnap, frameSeq, clicks.replaced, peek, verification, latestStandard, clearEpoch)
         }
-        guard let (fenceSnap, seq, replaced, peek, verification, observed) = publication else { return }
+        guard let (fenceSnap, seq, replaced, peek, verification, observed, localClearEpoch) = publication else { return }
 
         if tier == .standard, let localGray = LocalVisualRingBuffer.downsampleGrayscale(from: encoded.image) {
-            localVisualBuffer.append(
-                gray: localGray,
-                displayID: currentDisplayID,
-                displayRect: displayRect,
-                scale: scale,
-                frameGen: fenceSnap.frameGen,
-                captureMonotonicMs: captureMonoMs,
-                publishedSeq: UInt64(seq)
-            )
+            let stillValid = stateLock.withLock {
+                isRunning && self.stream === stream && streamEpoch == epoch && lastSuppressedReason == nil
+            }
+            if stillValid {
+                localVisualBuffer.append(
+                    gray: localGray,
+                    displayID: currentDisplayID,
+                    displayRect: displayRect,
+                    scale: scale,
+                    frameGen: fenceSnap.frameGen,
+                    captureMonotonicMs: captureMonoMs,
+                    publishedSeq: UInt64(seq),
+                    expectedClearEpoch: localClearEpoch
+                )
+            }
         }
-        let localRates = localVisualBuffer.rates()
+        let localRates = localVisualBuffer.rates(nowMs: captureMonoMs)
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -4902,20 +4909,23 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         captureMonoMs: Double,
         frontInfo: (bundleID: String?, appName: String?, pid: pid_t?, cursor: CGPoint)
     ) {
+        let clearEpochAtCapture = localVisualBuffer.currentClearEpoch()
         guard let masks = redaction(for: frontInfo.pid) else { return }
         guard let original = frameImage(pixelBuffer),
               let redacted = CaptureRedaction.masking(original, in: displayRect, fields: masks.fields) else {
             return
         }
         guard masks.valid() else { return }
-        guard privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) == .allowed else {
-            _ = captureAllowed(frontBundle: frontInfo.bundleID)
+        let liveFrontBundle = readFrontmostAndCursor().bundleID
+        guard privacyPolicy.evaluate(frontmostBundleID: liveFrontBundle) == .allowed else {
+            _ = captureAllowed(frontBundle: liveFrontBundle)
             return
         }
         guard let gray = LocalVisualRingBuffer.downsampleGrayscale(from: redacted) else { return }
         let frameGen: UInt64? = stateLock.withLock {
             guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
-                  composerGate.accepts(captureMonoMs), streamEpoch == epoch else { return nil }
+                  composerGate.accepts(captureMonoMs), streamEpoch == epoch,
+                  localVisualBuffer.currentClearEpoch() == clearEpochAtCapture else { return nil }
             return frameFence.currentSnapshot().frameGen
         }
         guard let frameGen else { return }
@@ -4926,7 +4936,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             scale: scale,
             frameGen: frameGen,
             captureMonotonicMs: captureMonoMs,
-            publishedSeq: nil
+            publishedSeq: nil,
+            expectedClearEpoch: clearEpochAtCapture
         )
     }
 

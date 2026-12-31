@@ -88,9 +88,10 @@ public final class TemplateLocalTargetTracker: LocalTargetTracker {
         guard rect.width > 0, rect.height > 0, frame.width > 0, frame.height > 0 else { return nil }
         let nx = (point.x - rect.minX) / rect.width
         let ny = (point.y - rect.minY) / rect.height
-        guard nx.isFinite, ny.isFinite else { return nil }
-        let gx = max(0.0, min(Double(frame.width - 1), nx * Double(frame.width)))
-        let gy = max(0.0, min(Double(frame.height - 1), ny * Double(frame.height)))
+        // Fail closed on out-of-display coordinates rather than clamping to the screen edge.
+        guard nx.isFinite, ny.isFinite, nx >= 0.0, nx <= 1.0, ny >= 0.0, ny <= 1.0 else { return nil }
+        let gx = min(Double(frame.width - 1), nx * Double(frame.width))
+        let gy = min(Double(frame.height - 1), ny * Double(frame.height))
         return CGPoint(x: gx, y: gy)
     }
 
@@ -209,18 +210,19 @@ public final class TemplateLocalTargetTracker: LocalTargetTracker {
         }
 
         let dtSec = max(0.0, (frame.captureMonotonicMs - prev.monotonicMs) / 1000.0)
-        // Predict next grid position from global background motion + bounded velocity.
+        // Predict next grid position: once screen-space velocity is established, it already
+        // incorporates camera/scroll drift, so only apply globalMotion on the initial step
+        // before velocity exists to avoid 2x overshoot during scrolling.
         var predGridX = prev.gridPoint.x
         var predGridY = prev.gridPoint.y
-        if frame.globalMotionConfidence >= 0.35 {
-            predGridX += frame.globalMotionDx
-            predGridY += frame.globalMotionDy
-        }
         if hasVelocity && dtSec > 0 && dtSec <= 0.35 && frame.displayRect.width > 0 && frame.displayRect.height > 0 {
             let velGridX = (smoothVelX / frame.displayRect.width) * Double(frame.width)
             let velGridY = (smoothVelY / frame.displayRect.height) * Double(frame.height)
             predGridX += max(-24.0, min(24.0, velGridX * dtSec))
             predGridY += max(-24.0, min(24.0, velGridY * dtSec))
+        } else if frame.globalMotionConfidence >= 0.35 {
+            predGridX += frame.globalMotionDx
+            predGridY += frame.globalMotionDy
         }
         predGridX = max(Double(patchRadiusX), min(Double(frame.width - 1 - patchRadiusX), predGridX))
         predGridY = max(Double(patchRadiusY), min(Double(frame.height - 1 - patchRadiusY), predGridY))
@@ -552,6 +554,43 @@ public enum VisualPrimitiveEvaluator {
     public static let maxLeadCompensationMs: Double = 80.0
     public static let defaultBacktrackBudgetMs: Double = 30.0
 
+    /// Validates all required condition, anchor, and timeout parameters upfront so an invalid
+    /// payload fails closed before boosting capture or holding any key down.
+    public static func isValidSpec(_ spec: VisualPrimitiveSpec, expectedVerb: String) -> Bool {
+        guard spec.operation == expectedVerb,
+              spec.timeoutMs.isFinite,
+              spec.timeoutMs >= 50,
+              spec.timeoutMs <= 15_000,
+              spec.anchor.x.isFinite,
+              spec.anchor.y.isFinite else {
+            return false
+        }
+        if let bbox = spec.anchor.bbox {
+            guard bbox.count == 4, bbox.allSatisfy(\.isFinite), bbox[2] > 0, bbox[3] > 0 else {
+                return false
+            }
+        }
+        switch spec.condition {
+        case "enter":
+            guard let region = spec.region,
+                  region.count == 4,
+                  region.allSatisfy(\.isFinite),
+                  region[2] > 0,
+                  region[3] > 0 else {
+                return false
+            }
+            return true
+        case "cross_x", "cross_y":
+            guard let threshold = spec.threshold, threshold.isFinite else { return false }
+            if let dir = spec.direction, dir != "increasing" && dir != "decreasing" {
+                return false
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func evaluateCondition(
         spec: VisualPrimitiveSpec,
         current: VisualTrackSample,
@@ -750,27 +789,31 @@ public enum VisualPrimitiveEvaluator {
     }
 }
 
-/// Narrow injected OS/safety callbacks so `VisualPrimitiveRunner` owns the P2 closed-loop
-/// lifecycle without bloating `InputAndSafetyMonitor.swift`.
-struct VisualPrimitiveHooks {
-    let isSupported: () -> Bool
-    let isAXTrusted: () -> Bool
-    let resolveKeyStroke: (String) -> ResolvedKeyStroke?
-    let waitForClickQuiet: () -> Bool
-    let waitForKeyboardQuiet: () -> Bool
-    let isCancelled: () -> Bool
-    let isFrontmostBound: () -> Bool
-    let isFrontmostProtected: () -> Bool
-    let canDeliverKeyboard: () -> Bool
-    let mayDeliverClick: (CGPoint) -> Bool
-    let stillBound: (CGPoint?) -> Bool
-    let setLocalControlBoost: (Bool) -> Void
-    let visualBuffer: LocalVisualRingBuffer?
-    let pressKeyDown: (String, ResolvedKeyStroke) -> Bool
-    let releaseKeyUp: (String, ResolvedKeyStroke) -> Bool
-    let sleepInterruptible: (TimeInterval) -> Bool
-    let performClick: (CGPoint) -> CommandExecutionOutcome
-    let makeTracker: () -> LocalTargetTracker
+/// Narrow injected OS/safety context so `VisualPrimitiveRunner` owns the P2 closed-loop
+/// lifecycle without bloating `InputAndSafetyMonitor.swift` or requiring escaping closures.
+protocol VisualPrimitiveContext {
+    var visualBuffer: LocalVisualRingBuffer? { get }
+    func isSupported() -> Bool
+    func isAXTrusted() -> Bool
+    func resolveHoldKeyStroke(_ rawKey: String) -> ResolvedKeyStroke?
+    func resolveTriggerKeyStroke(_ rawKey: String) -> ResolvedKeyStroke?
+    func waitForClickQuiet() -> Bool
+    func waitForKeyboardQuiet() -> Bool
+    func isCancelled() -> Bool
+    func isFrontmostValidAndBound() -> Bool
+    func isFrontmostProtected() -> Bool
+    func stillBound(clickPoint: CGPoint?, canDeliver: () -> Bool, mayDeliver: (CGPoint?) -> Bool) -> Bool
+    func setLocalControlBoost(_ active: Bool)
+    func pressKeyDown(name: String, stroke: ResolvedKeyStroke, permitLive: () -> Bool) -> Bool
+    func releaseKeyUp(name: String, stroke: ResolvedKeyStroke) -> Bool
+    func sleepInterruptible(_ duration: TimeInterval) -> Bool
+    func performClick(
+        at point: CGPoint,
+        mayDeliver: (CGPoint?) -> Bool,
+        permitLive: () -> Bool,
+        validate: () -> Bool
+    ) -> CommandExecutionOutcome
+    func makeTracker() -> LocalTargetTracker
 }
 
 /// Executes P2 `hold_until` and `trigger_once` visual primitives against the native
@@ -778,11 +821,14 @@ struct VisualPrimitiveHooks {
 enum VisualPrimitiveRunner {
     static let triggerTapHoldSeconds: TimeInterval = 0.018
 
-    static func run(
+    static func run<C: VisualPrimitiveContext>(
         verb: String,
         cmd: ComputerCommand,
         mode: SkydiveMode,
-        hooks: VisualPrimitiveHooks
+        context: C,
+        canDeliver: () -> Bool,
+        mayDeliver: (CGPoint?) -> Bool,
+        permitLive: () -> Bool
     ) -> CommandExecutionOutcome {
         if mode == .dryRun {
             return CommandExecutionOutcome(
@@ -806,7 +852,7 @@ enum VisualPrimitiveRunner {
                 visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
             )
         }
-        guard hooks.isSupported(), let visualBuffer = hooks.visualBuffer else {
+        guard context.isSupported(), let visualBuffer = context.visualBuffer else {
             return CommandExecutionOutcome(
                 ok: false,
                 error: "unsupported_visual_primitive",
@@ -816,10 +862,7 @@ enum VisualPrimitiveRunner {
             )
         }
         guard let spec = cmd.visualPrimitive,
-              spec.operation == verb,
-              spec.timeoutMs.isFinite,
-              spec.timeoutMs >= 50,
-              spec.timeoutMs <= 15_000 else {
+              VisualPrimitiveEvaluator.isValidSpec(spec, expectedVerb: verb) else {
             return CommandExecutionOutcome(
                 ok: false,
                 error: "invalid_visual_primitive",
@@ -828,17 +871,19 @@ enum VisualPrimitiveRunner {
                 visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
             )
         }
-        guard hooks.isAXTrusted() else {
+        guard context.isAXTrusted() else {
             return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
         }
 
         // Validate action key or click point before enabling high-FPS capture or touching OS input.
+        // `hold_until` strictly uses the safe `timedKeyStroke` whitelist (never arbitrary keys).
         var resolvedKeyStroke: (name: String, stroke: ResolvedKeyStroke)?
         var triggerClickPoint: CGPoint?
         if verb == "hold_until" {
-            guard let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard spec.clickPoint == nil,
+                  let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawKey.isEmpty,
-                  let stroke = hooks.resolveKeyStroke(rawKey) else {
+                  let stroke = context.resolveHoldKeyStroke(rawKey) else {
                 return CommandExecutionOutcome(
                     ok: false,
                     error: "unsupported_hold_key",
@@ -848,25 +893,38 @@ enum VisualPrimitiveRunner {
                 )
             }
             resolvedKeyStroke = (rawKey.lowercased(), stroke)
-        } else if let cp = spec.clickPoint, cp.count == 2, cp[0].isFinite, cp[1].isFinite {
-            triggerClickPoint = CGPoint(x: cp[0], y: cp[1])
-        } else if let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawKey.isEmpty,
-                  let stroke = hooks.resolveKeyStroke(rawKey) {
-            resolvedKeyStroke = (rawKey.lowercased(), stroke)
         } else {
-            return CommandExecutionOutcome(
-                ok: false,
-                error: "invalid_visual_primitive_action",
-                status: .skipped,
-                code: .executionFailed,
-                visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
-            )
+            let hasClick = spec.clickPoint != nil
+            let hasKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            guard hasClick != hasKey else {
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: "invalid_visual_primitive_action",
+                    status: .skipped,
+                    code: .executionFailed,
+                    visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
+                )
+            }
+            if let cp = spec.clickPoint, cp.count == 2, cp[0].isFinite, cp[1].isFinite {
+                triggerClickPoint = CGPoint(x: cp[0], y: cp[1])
+            } else if let rawKey = spec.key?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawKey.isEmpty,
+                      let stroke = context.resolveTriggerKeyStroke(rawKey) {
+                resolvedKeyStroke = (rawKey.lowercased(), stroke)
+            } else {
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: "invalid_visual_primitive_action",
+                    status: .skipped,
+                    code: .executionFailed,
+                    visualOutcome: VisualPrimitiveOutcome(status: "unsupported")
+                )
+            }
         }
 
         let stale = CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
         if let clickPt = triggerClickPoint {
-            guard hooks.waitForClickQuiet() else {
+            guard context.waitForClickQuiet() else {
                 return CommandExecutionOutcome(
                     ok: false,
                     error: "cancelled",
@@ -875,9 +933,9 @@ enum VisualPrimitiveRunner {
                     visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
                 )
             }
-            guard hooks.mayDeliverClick(clickPt) else { return stale }
+            guard mayDeliver(clickPt) else { return stale }
         } else {
-            guard hooks.waitForKeyboardQuiet() else {
+            guard context.waitForKeyboardQuiet() else {
                 return CommandExecutionOutcome(
                     ok: false,
                     error: "cancelled",
@@ -886,11 +944,11 @@ enum VisualPrimitiveRunner {
                     visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
                 )
             }
-            guard hooks.canDeliverKeyboard() else { return stale }
+            guard canDeliver() else { return stale }
         }
 
-        guard hooks.isFrontmostBound() else { return stale }
-        if hooks.isFrontmostProtected() {
+        guard context.isFrontmostValidAndBound() else { return stale }
+        if context.isFrontmostProtected() {
             return CommandExecutionOutcome(
                 ok: false,
                 error: "protected_app",
@@ -900,10 +958,6 @@ enum VisualPrimitiveRunner {
                 visualOutcome: VisualPrimitiveOutcome(status: "cancelled")
             )
         }
-
-        // Enable temporary 20 FPS native local visual tracking strictly for the primitive's lifetime.
-        hooks.setLocalControlBoost(true)
-        defer { hooks.setLocalControlBoost(false) }
 
         let backtrackFrames = visualBuffer.framesForBacktrack(fromPublishedSeq: spec.referenceFrameSeq)
         guard !backtrackFrames.isEmpty else {
@@ -920,7 +974,7 @@ enum VisualPrimitiveRunner {
             )
         }
 
-        let tracker = hooks.makeTracker()
+        let tracker = context.makeTracker()
         let bt = VisualPrimitiveEvaluator.runBacktrack(spec: spec, frames: backtrackFrames, tracker: tracker)
         var totalVisionMs = bt.backtrackMs
         var framesProcessed = bt.framesProcessed
@@ -932,7 +986,8 @@ enum VisualPrimitiveRunner {
             code: CommandResultCode = .ok,
             outcomeStatus: String,
             sample: VisualTrackSample?,
-            leadMs: Double = 0
+            leadMs: Double = 0,
+            lastPointerPoint: CGPoint? = nil
         ) -> CommandExecutionOutcome {
             let finalPt = sample.map { [Double($0.globalPoint.x), Double($0.globalPoint.y)] }
             return CommandExecutionOutcome(
@@ -954,7 +1009,8 @@ enum VisualPrimitiveRunner {
                     backtrackMs: bt.backtrackMs,
                     leadCompensationMs: leadMs,
                     finalPoint: finalPt
-                )
+                ),
+                lastPointerPoint: lastPointerPoint
             )
         }
 
@@ -1002,8 +1058,12 @@ enum VisualPrimitiveRunner {
             )
         }
 
+        func stillBoundNow(_ clickPt: CGPoint?) -> Bool {
+            context.stillBound(clickPoint: clickPt, canDeliver: canDeliver, mayDeliver: mayDeliver)
+        }
+
         func fireTriggerOnce(at sample: VisualTrackSample, leadMs: Double) -> CommandExecutionOutcome {
-            guard hooks.stillBound(triggerClickPoint) else {
+            guard stillBoundNow(triggerClickPoint) else {
                 return makeOutcome(
                     ok: false,
                     error: "cancelled",
@@ -1014,7 +1074,12 @@ enum VisualPrimitiveRunner {
                 )
             }
             if let clickPt = triggerClickPoint {
-                let clickRes = hooks.performClick(clickPt)
+                let clickRes = context.performClick(
+                    at: clickPt,
+                    mayDeliver: mayDeliver,
+                    permitLive: permitLive,
+                    validate: { stillBoundNow(clickPt) }
+                )
                 return CommandExecutionOutcome(
                     ok: clickRes.ok,
                     error: clickRes.error,
@@ -1031,30 +1096,31 @@ enum VisualPrimitiveRunner {
                         backtrackMs: bt.backtrackMs,
                         leadCompensationMs: leadMs,
                         finalPoint: [Double(sample.globalPoint.x), Double(sample.globalPoint.y)]
-                    )
+                    ),
+                    lastPointerPoint: clickRes.lastPointerPoint
                 )
             }
             if let keySpec = resolvedKeyStroke {
                 // Register in ModifierTracker atomically with `!inputTap.ownsKeyboard` so Esc x 2
                 // and ParentDeathWatchdog always see and drain the held key cleanly.
-                guard hooks.pressKeyDown(keySpec.name, keySpec.stroke) else {
+                guard context.pressKeyDown(name: keySpec.name, stroke: keySpec.stroke, permitLive: permitLive) else {
                     return makeOutcome(
                         ok: false,
-                        error: hooks.isCancelled() ? "cancelled" : "stale_context",
+                        error: context.isCancelled() ? "cancelled" : "stale_context",
                         status: .skipped,
-                        code: hooks.isCancelled() ? .cancelled : .staleContext,
+                        code: context.isCancelled() ? .cancelled : .staleContext,
                         outcomeStatus: "cancelled",
                         sample: sample
                     )
                 }
-                let completedSleep = hooks.sleepInterruptible(Self.triggerTapHoldSeconds)
-                let released = hooks.releaseKeyUp(keySpec.name, keySpec.stroke)
+                let completedSleep = context.sleepInterruptible(Self.triggerTapHoldSeconds)
+                let released = context.releaseKeyUp(name: keySpec.name, stroke: keySpec.stroke)
                 guard completedSleep, released else {
                     return makeOutcome(
                         ok: false,
-                        error: hooks.isCancelled() ? "cancelled" : "effect_unknown",
+                        error: "effect_unknown",
                         status: .error,
-                        code: hooks.isCancelled() ? .cancelled : .effectUnknown,
+                        code: .effectUnknown,
                         outcomeStatus: "cancelled",
                         sample: sample
                     )
@@ -1076,7 +1142,7 @@ enum VisualPrimitiveRunner {
             )
         }
 
-        // Handle immediate condition satisfaction right at F_now.
+        // Handle immediate condition satisfaction right at F_now without spinning up a 20 FPS boost.
         if bt.conditionMetAtNow {
             if verb == "hold_until" {
                 return makeOutcome(
@@ -1089,23 +1155,37 @@ enum VisualPrimitiveRunner {
             return fireTriggerOnce(at: lastSample, leadMs: bt.leadCompensationMs)
         }
 
+        // Enable temporary 20 FPS native local visual tracking strictly for the live closed loop.
+        context.setLocalControlBoost(true)
+        defer { context.setLocalControlBoost(false) }
+
         // Press key for `hold_until` before entering live tracking loop, with guaranteed paired key-up.
+        var keyHeldDown = false
         if verb == "hold_until", let keySpec = resolvedKeyStroke {
-            guard hooks.stillBound(nil), hooks.pressKeyDown(keySpec.name, keySpec.stroke) else {
+            guard stillBoundNow(nil),
+                  context.pressKeyDown(name: keySpec.name, stroke: keySpec.stroke, permitLive: permitLive) else {
                 return makeOutcome(
                     ok: false,
-                    error: hooks.isCancelled() ? "cancelled" : "stale_context",
+                    error: context.isCancelled() ? "cancelled" : "stale_context",
                     status: .skipped,
-                    code: hooks.isCancelled() ? .cancelled : .staleContext,
+                    code: context.isCancelled() ? .cancelled : .staleContext,
                     outcomeStatus: "cancelled",
                     sample: lastSample
                 )
             }
+            keyHeldDown = true
         }
 
         func releaseHeldKeyIfNeeded() -> Bool {
-            guard verb == "hold_until", let keySpec = resolvedKeyStroke else { return true }
-            return hooks.releaseKeyUp(keySpec.name, keySpec.stroke)
+            guard keyHeldDown, let keySpec = resolvedKeyStroke else { return true }
+            keyHeldDown = false
+            return context.releaseKeyUp(name: keySpec.name, stroke: keySpec.stroke)
+        }
+
+        defer {
+            if keyHeldDown {
+                _ = releaseHeldKeyIfNeeded()
+            }
         }
 
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(spec.timeoutMs) * 1_000_000
@@ -1113,13 +1193,15 @@ enum VisualPrimitiveRunner {
         var prevSample: VisualTrackSample? = lastSample
 
         while DispatchTime.now().uptimeNanoseconds < deadlineNs {
-            if !hooks.stillBound(triggerClickPoint) {
-                _ = releaseHeldKeyIfNeeded()
+            if !stillBoundNow(triggerClickPoint) {
+                let hadHeldKey = keyHeldDown
+                let released = releaseHeldKeyIfNeeded()
+                let unknownEffect = hadHeldKey || !released
                 return makeOutcome(
                     ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
+                    error: unknownEffect ? "effect_unknown" : "cancelled",
+                    status: unknownEffect ? .error : .skipped,
+                    code: unknownEffect ? .effectUnknown : .cancelled,
                     outcomeStatus: "cancelled",
                     sample: lastSample
                 )
@@ -1136,12 +1218,14 @@ enum VisualPrimitiveRunner {
                 lastSample = nextSample
 
                 if nextSample.state == .lost {
-                    _ = releaseHeldKeyIfNeeded()
+                    let hadHeldKey = keyHeldDown
+                    let released = releaseHeldKeyIfNeeded()
+                    let unknownEffect = hadHeldKey || !released
                     return makeOutcome(
                         ok: false,
-                        error: "visual_target_lost",
+                        error: unknownEffect ? "effect_unknown" : "visual_target_lost",
                         status: .error,
-                        code: .staleContext,
+                        code: unknownEffect ? .effectUnknown : .staleContext,
                         outcomeStatus: "lost",
                         sample: nextSample
                     )
@@ -1181,13 +1265,15 @@ enum VisualPrimitiveRunner {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             guard nowNs < deadlineNs else { break }
             let remainingNs = deadlineNs - nowNs
-            if !hooks.sleepInterruptible(min(Double(remainingNs) / 1_000_000_000.0, 0.008)) {
-                _ = releaseHeldKeyIfNeeded()
+            if !context.sleepInterruptible(min(Double(remainingNs) / 1_000_000_000.0, 0.008)) {
+                let hadHeldKey = keyHeldDown
+                let released = releaseHeldKeyIfNeeded()
+                let unknownEffect = hadHeldKey || !released
                 return makeOutcome(
                     ok: false,
-                    error: "cancelled",
-                    status: .skipped,
-                    code: .cancelled,
+                    error: unknownEffect ? "effect_unknown" : "cancelled",
+                    status: unknownEffect ? .error : .skipped,
+                    code: unknownEffect ? .effectUnknown : .cancelled,
                     outcomeStatus: "cancelled",
                     sample: lastSample
                 )
@@ -1195,12 +1281,14 @@ enum VisualPrimitiveRunner {
         }
 
         // Timeout reached: safely release held key (if hold_until) and NEVER fire blindly (if trigger_once).
-        _ = releaseHeldKeyIfNeeded()
+        let hadHeldKey = keyHeldDown
+        let released = releaseHeldKeyIfNeeded()
+        let unknownEffect = hadHeldKey && !released
         return makeOutcome(
             ok: false,
-            error: "visual_primitive_timeout",
+            error: unknownEffect ? "effect_unknown" : "visual_primitive_timeout",
             status: .error,
-            code: .staleContext,
+            code: unknownEffect ? .effectUnknown : .staleContext,
             outcomeStatus: "timeout",
             sample: lastSample
         )

@@ -74,6 +74,7 @@ extension ComputerCommandsPayload {
     private static let physicalHIDVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll",
         "type", "press", "hold", "release", "steer",
+        "hold_until", "trigger_once",
     ]
 
     var usesPhysicalHID: Bool {
@@ -2596,7 +2597,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if outcome.ok { waiter?.completed(at: outcome.completedMonotonicMs) }
                 if payload.mode == .drive, outcome.ok, !payload.isHeldInputCleanup,
                    let verb = payload.cmds.last?.verb,
-                   ["drag", "scroll", "click", "double", "release", "press", "hold"].contains(verb),
+                   ["drag", "scroll", "click", "double", "release", "press", "hold", "hold_until", "trigger_once"].contains(verb),
                    self.modifierTracker.snapshotHeld().isEmpty {
                     self.inputTap.returnPointerAfterAction()
                 }

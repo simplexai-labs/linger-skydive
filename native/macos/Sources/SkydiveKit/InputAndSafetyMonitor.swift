@@ -1791,7 +1791,9 @@ public struct CommandExecutionOutcome: Sendable {
     func withUnknownEffect() -> Self {
         Self(ok: false, error: CommandResultCode.effectUnknown.rawValue, nackReason: nackReason,
              observed: observed, status: .error, code: .effectUnknown, heldModifiers: heldModifiers,
-             completedMonotonicMs: completedMonotonicMs, abortedAt: abortedAt, postState: postState)
+             completedMonotonicMs: completedMonotonicMs, observedMonotonicMs: observedMonotonicMs,
+             localVisionProcessMs: localVisionProcessMs, visualOutcome: visualOutcome,
+             abortedAt: abortedAt, postState: postState, lastPointerPoint: lastPointerPoint)
     }
 
     // A background open can rebind the target without activating a window.
@@ -4692,6 +4694,105 @@ public final class CommandExecutor: @unchecked Sendable {
                                                               "via": targetPID == nil ? "hid-events" : "pid-events"])
     }
 
+    private struct ExecutorVisualContext: VisualPrimitiveContext {
+        let executor: CommandExecutor
+        let mode: SkydiveMode
+        let targetBundleId: String?
+        let inputPID: pid_t?
+        let frontPID: pid_t?
+        let generation: UInt64
+        let holdEpoch: UInt64
+        let interruption: UInt64
+        let holdOwner: ModifierTracker.HoldOwner
+        let expectedFrameGen: UInt64
+
+        var visualBuffer: LocalVisualRingBuffer? { executor.localVisualBuffer }
+        func isSupported() -> Bool { executor.isVisualPrimitiveSupported() }
+        func isAXTrusted() -> Bool { executor.isAXTrusted() }
+        func resolveHoldKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? { executor.timedKeyStroke(rawKey) }
+        func resolveTriggerKeyStroke(_ rawKey: String) -> ResolvedKeyStroke? {
+            executor.timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased())
+        }
+        func waitForClickQuiet() -> Bool { executor.waitForChannelQuiet(.click, generation: generation) }
+        func waitForKeyboardQuiet() -> Bool { executor.waitForChannelQuiet(.keyboard, generation: generation) }
+        func isCancelled() -> Bool { executor.isCancelled(generation) }
+        func isFrontmostValidAndBound() -> Bool {
+            guard let frontPID, frontPID > 0, frontPID != executor.ownPID else { return false }
+            return inputPID == nil || frontPID == inputPID
+        }
+        func isFrontmostProtected() -> Bool { frontPID.map(executor.isPIDProtected) == true }
+        func stillBound(clickPoint: CGPoint?, canDeliver: () -> Bool, mayDeliver: (CGPoint?) -> Bool) -> Bool {
+            guard !executor.isCancelled(generation),
+                  executor.currentHoldEpoch() == holdEpoch,
+                  executor.currentInterruptionRevision() == interruption,
+                  !executor.isHeldForVoice(),
+                  executor.privacyPolicy.evaluate(
+                      frontmostBundleID: executor.frontmostBundleIDProvider(),
+                      secureInputChecker: executor.secureInputChecker
+                  ) == .allowed,
+                  executor.frameFence.currentSnapshot().frameGen == expectedFrameGen,
+                  let frontPID, frontPID > 0, frontPID != executor.ownPID,
+                  executor.frontmostPIDProvider() == frontPID,
+                  !executor.isPIDProtected(frontPID) else {
+                return false
+            }
+            if let clickPt = clickPoint { return mayDeliver(clickPt) }
+            return canDeliver()
+        }
+        func setLocalControlBoost(_ active: Bool) { executor.setLocalControlBoost?(active) }
+        func pressKeyDown(name: String, stroke: ResolvedKeyStroke, permitLive: () -> Bool) -> Bool {
+            let flags = executor.modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
+            return executor.beginKeyPress(
+                .key(name),
+                code: stroke.code,
+                flags: flags,
+                targetPID: nil,
+                generation: generation,
+                owner: holdOwner,
+                permitLive: permitLive,
+                send: executor.postKey
+            )
+        }
+        func releaseKeyUp(name: String, stroke: ResolvedKeyStroke) -> Bool {
+            guard let press = executor.modifierTracker.takePress(
+                .key(name),
+                code: stroke.code,
+                preferredPID: nil,
+                exactPID: true
+            ) else {
+                return false
+            }
+            let flags = executor.modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
+            return press.code.map {
+                executor.postKey(code: $0, keyDown: false, flags: flags, targetPID: press.targetPID)
+            } ?? false
+        }
+        func sleepInterruptible(_ duration: TimeInterval) -> Bool {
+            executor.sleepInterruptible(duration, generation: generation)
+        }
+        func performClick(
+            at point: CGPoint,
+            mayDeliver: (CGPoint?) -> Bool,
+            permitLive: () -> Bool,
+            validate: () -> Bool
+        ) -> CommandExecutionOutcome {
+            executor.performCoordinateClick(
+                at: point,
+                button: "left",
+                clickCount: 1,
+                mode: mode,
+                targetBundleId: targetBundleId,
+                preferredPID: frontPID,
+                inputPID: inputPID,
+                generation: generation,
+                authorize: mayDeliver,
+                permitLive: permitLive,
+                validate: validate
+            )
+        }
+        func makeTracker() -> LocalTargetTracker { TemplateLocalTargetTracker() }
+    }
+
     private func executeVisualPrimitive(
         verb: String,
         cmd: ComputerCommand,
@@ -4705,100 +4806,27 @@ public final class CommandExecutor: @unchecked Sendable {
         mayDeliver: (CGPoint?) -> Bool,
         permitLive: () -> Bool
     ) -> CommandExecutionOutcome {
-        let frontPID = frontmostPIDProvider()
-        let holdEpoch = currentHoldEpoch()
-        let interruption = currentInterruptionRevision()
-        let holdOwner = ModifierTracker.HoldOwner(mode: mode, bundle: targetBundleId, batch: batchSeq)
-        let expectedFrameGen = snapshot.frameGen
-
-        return withoutActuallyEscaping(canDeliver) { canDeliverEsc in
-            withoutActuallyEscaping(mayDeliver) { mayDeliverEsc in
-                withoutActuallyEscaping(permitLive) { permitLiveEsc in
-                    func stillBound(clickPoint: CGPoint?) -> Bool {
-                        guard !isCancelled(generation),
-                              currentHoldEpoch() == holdEpoch,
-                              currentInterruptionRevision() == interruption,
-                              !isHeldForVoice(),
-                              privacyPolicy.evaluate(
-                                  frontmostBundleID: frontmostBundleIDProvider(),
-                                  secureInputChecker: secureInputChecker
-                              ) == .allowed,
-                              frameFence.currentSnapshot().frameGen == expectedFrameGen else {
-                            return false
-                        }
-                        if let frontPID {
-                            guard frontmostPIDProvider() == frontPID, !isPIDProtected(frontPID) else { return false }
-                        }
-                        if let clickPt = clickPoint {
-                            return mayDeliverEsc(clickPt)
-                        }
-                        return canDeliverEsc()
-                    }
-
-                    let hooks = VisualPrimitiveHooks(
-                        isSupported: isVisualPrimitiveSupported,
-                        isAXTrusted: isAXTrusted,
-                        resolveKeyStroke: { [self] rawKey in
-                            timedKeyStroke(rawKey) ?? KeyboardLayout.shared.resolveStroke(rawKey.lowercased())
-                        },
-                        waitForClickQuiet: { [self] in waitForChannelQuiet(.click, generation: generation) },
-                        waitForKeyboardQuiet: { [self] in waitForChannelQuiet(.keyboard, generation: generation) },
-                        isCancelled: { [self] in isCancelled(generation) },
-                        isFrontmostBound: { inputPID == nil || frontPID == inputPID },
-                        isFrontmostProtected: { [self] in frontPID.map(isPIDProtected) == true },
-                        canDeliverKeyboard: canDeliverEsc,
-                        mayDeliverClick: { mayDeliverEsc($0) },
-                        stillBound: stillBound,
-                        setLocalControlBoost: { [self] active in setLocalControlBoost?(active) },
-                        visualBuffer: localVisualBuffer,
-                        pressKeyDown: { [self] keyName, stroke in
-                            let flags = modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
-                            return beginKeyPress(
-                                .key(keyName),
-                                code: stroke.code,
-                                flags: flags,
-                                targetPID: nil,
-                                generation: generation,
-                                owner: holdOwner,
-                                permitLive: permitLiveEsc,
-                                send: postKey
-                            )
-                        },
-                        releaseKeyUp: { [self] keyName, stroke in
-                            guard let press = modifierTracker.takePress(
-                                .key(keyName),
-                                code: stroke.code,
-                                preferredPID: nil,
-                                exactPID: true
-                            ) else {
-                                return false
-                            }
-                            let flags = modifierTracker.activeModifierFlags(targetPID: nil).union(stroke.flags)
-                            return press.code.map { postKey(code: $0, keyDown: false, flags: flags, targetPID: press.targetPID) } ?? false
-                        },
-                        sleepInterruptible: { [self] duration in sleepInterruptible(duration, generation: generation) },
-                        performClick: { [self] clickPt in
-                            performCoordinateClick(
-                                at: clickPt,
-                                button: "left",
-                                clickCount: 1,
-                                mode: mode,
-                                targetBundleId: targetBundleId,
-                                preferredPID: frontPID,
-                                inputPID: inputPID,
-                                generation: generation,
-                                authorize: mayDeliverEsc,
-                                permitLive: permitLiveEsc,
-                                validate: { stillBound(clickPoint: clickPt) }
-                            )
-                        },
-                        makeTracker: { TemplateLocalTargetTracker() }
-                    )
-
-                    return VisualPrimitiveRunner.run(verb: verb, cmd: cmd, mode: mode, hooks: hooks)
-                }
-            }
-        }
+        let context = ExecutorVisualContext(
+            executor: self,
+            mode: mode,
+            targetBundleId: targetBundleId,
+            inputPID: inputPID,
+            frontPID: frontmostPIDProvider(),
+            generation: generation,
+            holdEpoch: currentHoldEpoch(),
+            interruption: currentInterruptionRevision(),
+            holdOwner: ModifierTracker.HoldOwner(mode: mode, bundle: targetBundleId, batch: batchSeq),
+            expectedFrameGen: snapshot.frameGen
+        )
+        return VisualPrimitiveRunner.run(
+            verb: verb,
+            cmd: cmd,
+            mode: mode,
+            context: context,
+            canDeliver: canDeliver,
+            mayDeliver: mayDeliver,
+            permitLive: permitLive
+        )
     }
 
     private func missingBackgroundTarget(_ inputPID: pid_t?) -> CommandExecutionOutcome {

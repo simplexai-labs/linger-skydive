@@ -100,5 +100,36 @@ final class LocalVisualControllerTests: XCTestCase {
         let rates = buffer.rates()
         XCTAssertEqual(rates.nativeCaptureFps ?? 0, 20.0, accuracy: 0.5)
         XCTAssertEqual(rates.localControlFps ?? 0, 10.0, accuracy: 0.5)
+        // Stale idle window prunes expired timestamps cleanly.
+        let staleRates = buffer.rates(nowMs: 20_000.0)
+        XCTAssertNil(staleRates.nativeCaptureFps)
+        XCTAssertNil(staleRates.localControlFps)
+    }
+
+    func testClearEpochBlocksStaleWritebackAndFpsClampsBurstSpikes() {
+        let buffer = LocalVisualRingBuffer(capacity: 8)
+        let rect = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let grid = makeTexturedGrid()
+
+        // Closely spaced 2ms frames must not report unphysical >240 FPS spikes.
+        buffer.recordNativeSample(monotonicMs: 1_000.0)
+        buffer.recordNativeSample(monotonicMs: 1_002.0)
+        XCTAssertNil(buffer.rates().nativeCaptureFps)
+
+        // Privacy clear invalidates an earlier clearEpoch token so in-flight frames cannot write back.
+        let epochBeforeClear = buffer.currentClearEpoch()
+        buffer.clear()
+        let stale = buffer.append(
+            gray: grid,
+            displayID: 1,
+            displayRect: rect,
+            scale: 2.0,
+            frameGen: 1,
+            captureMonotonicMs: 2_000.0,
+            publishedSeq: 1,
+            expectedClearEpoch: epochBeforeClear
+        )
+        XCTAssertNil(stale)
+        XCTAssertEqual(buffer.count(), 0)
     }
 }
