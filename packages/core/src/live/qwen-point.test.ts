@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { isDirectLeftClick, LiveFrameStore } from "./frames.js";
 import * as jpegCodec from "./jpeg-codec.js";
+import { LiveLoop } from "./loop.js";
 import { LiveModelClient } from "./model-client.js";
-import type { ChatMessage } from "./types.js";
+import type {
+  ChatMessage,
+  LiveActionResult,
+  LiveCommand,
+  LiveExecutor,
+  LiveFrameSource,
+  LiveFreshFrameResult,
+} from "./types.js";
 
 const messages: ChatMessage[] = [
   { role: "system", content: "Original Fast instructions" },
@@ -291,5 +299,178 @@ describe("Qwen4 point protocol", () => {
       rawJpeg,
     );
     expect(store.exportPointGroundingFrame(secureFrame, 1280, 85)).toBeUndefined();
+  });
+
+  it("reports supportsPointGrounding accurately, activates Stage-2 point pyramid for non-'Click' 4K left-click goals, and vetoes confirmed-absent targets", async () => {
+    let qwenCall = 0;
+    const qwenClient = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+      apiKey: "test",
+      fetchFn: async (_url, init) => {
+        qwenCall += 1;
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        return body.response_format
+          ? new Response("Unsupported response_format", { status: 422 })
+          : response("click 10 20 left");
+      },
+    });
+    expect(qwenClient.supportsPointGrounding()).toBe(true);
+    await qwenClient.collectFast(messages, new AbortController().signal, {
+      pointGrounding,
+    });
+    expect(qwenCall).toBe(2);
+    // After HTTP 422 schema rejection, supportsPointGrounding flips to false.
+    expect(qwenClient.supportsPointGrounding()).toBe(false);
+
+    const otherClient = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "gpt-4o",
+      apiKey: "test",
+      fetchFn: async () => response("click 10 20 left"),
+    });
+    expect(otherClient.supportsPointGrounding()).toBe(false);
+
+    // End-to-end LiveLoop: Pass 1 receives a ScreenSpot-Pro style goal ("switch to brush tool")
+    // that does NOT satisfy isDirectLeftClick, runs normal Fast grammar, emits `click 400 400`,
+    // and Stage 2 automatically activates the Qwen4 500x500 -> 260x260 point pyramid.
+    const bodies: Record<string, unknown>[] = [];
+    let callIdx = 0;
+    const loopModel = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "qwen4-local",
+      apiKey: "test",
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body !== "string") throw new Error("Missing body");
+        const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        bodies.push(parsed);
+        callIdx += 1;
+        if (callIdx === 1) {
+          // Pass 1: normal Fast grammar (no response_format json_schema)
+          return response("click 400 400\n");
+        }
+        if (callIdx === 2) {
+          // Hop 1 (500x500 wide crop centered at 400,400 -> [150,150,500,500]):
+          // return crop-local (540, 520) -> full (420, 410), separation 22.36 > 10 -> triggers tight hop.
+          return response('{"x":540,"y":520}');
+        }
+        // Hop 2 (260x260 tight crop centered at 420,410 -> [290,280,260,260]):
+        // return crop-local (525, 500) -> full (426.5, 410).
+        return response('{"x":525,"y":500}');
+      },
+    });
+    expect(loopModel.supportsPointGrounding()).toBe(true);
+    expect(isDirectLeftClick("switch to brush tool")).toBe(false);
+
+    const w = 500;
+    const h = 500;
+    const rgba = new Uint8Array(w * h * 4).fill(180);
+    const jpeg = new Uint8Array(
+      jpegCodec.encode({ data: rgba, width: w, height: h }, 85).data,
+    );
+    const frame4k = {
+      seq: 1,
+      ts: 1000,
+      jpeg,
+      width: 1280,
+      height: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      companionSeq: 1,
+      frameGen: 1,
+    };
+    const frameSource: LiveFrameSource = {
+      latest: () => frame4k,
+      waitFresh: async (): Promise<LiveFreshFrameResult> => ({
+        frame: frame4k,
+        fresh: true,
+      }),
+      capture: async () => frame4k,
+    };
+    const executed: LiveCommand[] = [];
+    const executor: LiveExecutor = {
+      beginTask() {},
+      async endTask() {},
+      async releaseAll() {},
+      async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+        executed.push(cmd);
+        return { command: cmd, ok: true, startedAt: 1010, finishedAt: 1020 };
+      },
+    };
+    const loop = new LiveLoop({
+      model: loopModel,
+      executor,
+      frames: frameSource,
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      clock: () => 1000,
+      sleep: async () => {},
+      params: { maxStepsPerTask: 1, fastBurstMaxSteps: 1 },
+    });
+    await loop.submitTask("switch to brush tool", "voice");
+    expect(executed).toHaveLength(1);
+    expect(executed[0]).toMatchObject({
+      verb: "click",
+      args: { x: 426.5, y: 410 },
+    });
+    // Pass 1 stayed in normal Fast grammar (no screen_point json_schema);
+    // Hops 1 & 2 used structured Qwen4 crop schema.
+    expect(bodies[0]?.response_format).toBeUndefined();
+    expect(bodies[1]?.response_format).toMatchObject({
+      type: "json_schema",
+      json_schema: { name: "screen_point" },
+    });
+    expect(bodies[2]?.response_format).toMatchObject({
+      type: "json_schema",
+      json_schema: { name: "screen_point" },
+    });
+
+    // Fail-closed veto: when wide crop returns not_in_crop (-1,-1) AND exclusion re-ask
+    // confirms absent (-1,-1), the loop MUST veto before OS dispatch and hand off to Slow Gear.
+    let vetoCall = 0;
+    const vetoExecuted: LiveCommand[] = [];
+    const vetoModel = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "qwen4-local",
+      apiKey: "test",
+      fetchFn: async () => {
+        vetoCall += 1;
+        if (vetoCall === 1) return response("click 400 400\n");
+        if (vetoCall === 2) return response('{"x":-1,"y":-1}');
+        if (vetoCall === 3) return response('{"where":"not visible","x":-1,"y":-1}');
+        // Slow Gear reflection after veto
+        return response(
+          JSON.stringify({
+            goal_met: true,
+            keep_running: false,
+            progress_made: false,
+            next_plan: "",
+            user_reply: "Target not found on screen.",
+          }),
+        );
+      },
+    });
+    const vetoLoop = new LiveLoop({
+      model: vetoModel,
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+          vetoExecuted.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1010, finishedAt: 1020 };
+        },
+      },
+      frames: frameSource,
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      clock: () => 1000,
+      sleep: async () => {},
+      params: { maxStepsPerTask: 3, fastBurstMaxSteps: 1 },
+    });
+    const vetoOutcome = await vetoLoop.submitTask("Toggle Auto-Save", "voice");
+    expect(vetoExecuted.filter((c) => c.kind === "gui")).toHaveLength(0);
+    expect(vetoCall).toBeGreaterThanOrEqual(4);
+    expect(vetoOutcome.status).toBe("completed");
   });
 });

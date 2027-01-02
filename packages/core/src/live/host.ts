@@ -4747,6 +4747,7 @@ export class LiveSkydiveHost extends EventEmitter {
         opts?: LiveModelCallOptions,
       ): Promise<void>;
       probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+      supportsPointGrounding?(): boolean;
       offerVisionFrame?(frame: VisionCandidate): void;
       prepareActionVision?(
         sessionId: string,
@@ -4935,6 +4936,11 @@ export class LiveSkydiveHost extends EventEmitter {
         ? {
             probeLoadsIdle: (signal?: AbortSignal) =>
               ext.probeLoadsIdle!(signal),
+          }
+        : {}),
+      ...(typeof ext.supportsPointGrounding === "function"
+        ? {
+            supportsPointGrounding: () => ext.supportsPointGrounding!(),
           }
         : {}),
       ...(baseModel.joinVisionFrame
@@ -5861,6 +5867,7 @@ export class LiveSkydiveHost extends EventEmitter {
                     liveNow.jpeg,
                     groundedPt,
                     {
+                      maxTrackShiftPx: 96,
                       excludeMarker: liveNow.pointerMarker,
                       f0ExcludeMarker: activeChunkFrame.pointerMarker,
                     },

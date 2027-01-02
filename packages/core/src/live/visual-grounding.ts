@@ -29,6 +29,8 @@ export interface StaticTargetFreshnessOptions {
   readonly patchRadius?: number;
   /** Maximum local shift search radius in pixels (default 16). */
   readonly maxShiftPx?: number;
+  /** Maximum wide template-tracking radius for smoothly moving targets (default 0 = disabled; live preflight opts in with 96). */
+  readonly maxTrackShiftPx?: number;
   /** Minimum NCC to consider a patch matched (default 0.80). */
   readonly minMatchNcc?: number;
   /** Minimum margin between best peak and competing distant peak (default 0.06). */
@@ -166,6 +168,343 @@ function computeNccFromWindow(
   return dot / (refNorm * candNorm);
 }
 
+interface PatchMatchStats {
+  readonly ncc: number;
+  readonly mean: number;
+  readonly std: number;
+}
+
+function computePatchStatsFromWindow(
+  refZeroMean: Float32Array,
+  refNorm: number,
+  win: Float32Array,
+  winW: number,
+  topLeftX: number,
+  topLeftY: number,
+  patchSize: number,
+): PatchMatchStats {
+  const count = patchSize * patchSize;
+  let sum = 0;
+  let sumSq = 0;
+  let dot = 0;
+  let k = 0;
+  for (let py = 0; py < patchSize; py++) {
+    let wIdx = (topLeftY + py) * winW + topLeftX;
+    for (let px = 0; px < patchSize; px++) {
+      const v = win[wIdx++]!;
+      sum += v;
+      sumSq += v * v;
+      dot += refZeroMean[k++]! * v;
+    }
+  }
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq - count * mean * mean);
+  const candNorm = Math.sqrt(variance);
+  const std = Math.sqrt(variance / count);
+  const ncc = candNorm < 1e-3 || refNorm < 1e-3 ? 0 : dot / (refNorm * candNorm);
+  return { ncc, mean, std };
+}
+
+function downsampleBoxLuma(
+  buf: Float32Array,
+  w: number,
+  h: number,
+  scale: number,
+): { readonly data: Float32Array; readonly width: number; readonly height: number } {
+  const dw = Math.floor(w / scale);
+  const dh = Math.floor(h / scale);
+  const out = new Float32Array(dw * dh);
+  const inv = 1 / (scale * scale);
+  for (let dy = 0; dy < dh; dy++) {
+    const sy0 = dy * scale;
+    for (let dx = 0; dx < dw; dx++) {
+      const sx0 = dx * scale;
+      let sum = 0;
+      for (let oy = 0; oy < scale; oy++) {
+        const rowOff = (sy0 + oy) * w + sx0;
+        for (let ox = 0; ox < scale; ox++) {
+          sum += buf[rowOff + ox]!;
+        }
+      }
+      out[dy * dw + dx] = sum * inv;
+    }
+  }
+  return { data: out, width: dw, height: dh };
+}
+
+/**
+ * Wide coarse-to-fine local template tracker invoked only when the tight ±16 px
+ * check misses (e.g. a button sliding continuously during model inference).
+ * Uses a 3x3 box-filtered coarse pyramid (alias-free on 1-2 px text strokes)
+ * followed by exact 1 px full-resolution refinement. Requires a textured
+ * reference patch, high NCC (>= 0.90), luminance consistency, destination change
+ * (stationary-sibling guard), and a unique peak (margin >= 0.10).
+ */
+function trackWideMovingTarget(
+  f0: DecodedRgbaImage,
+  fNow: DecodedRgbaImage,
+  point: readonly [number, number],
+  cx: number,
+  cy: number,
+  baseRadius: number,
+  maxTrackShift: number,
+): StaticTargetFreshnessResult | undefined {
+  if (maxTrackShift <= 0) return undefined;
+  const maxSafeRadius = Math.floor(Math.min(f0.width, f0.height) / 6);
+  const candidateRadii =
+    baseRadius < 20 && maxSafeRadius >= 20
+      ? [baseRadius, 20]
+      : [baseRadius];
+
+  let trackRadius = baseRadius;
+  let refPatch: Float32Array | undefined;
+  let refMean = 0;
+  let refStd = 0;
+  let refZeroMean: Float32Array | undefined;
+  let refNorm = 0;
+
+  for (const r of candidateRadii) {
+    if (
+      cx < r ||
+      cx >= f0.width - r ||
+      cy < r ||
+      cy >= f0.height - r
+    ) {
+      continue;
+    }
+    const patch = extractPatchLuma(f0, cx, cy, r);
+    const n = patch.length;
+    let m = 0;
+    for (let i = 0; i < n; i++) m += patch[i]!;
+    m /= n;
+    const zm = new Float32Array(n);
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      const d = patch[i]! - m;
+      zm[i] = d;
+      sq += d * d;
+    }
+    const std = Math.sqrt(sq / n);
+    if (std >= 8.0) {
+      trackRadius = r;
+      refPatch = patch;
+      refMean = m;
+      refStd = std;
+      refZeroMean = zm;
+      refNorm = Math.sqrt(sq);
+      break;
+    }
+  }
+  if (!refPatch || !refZeroMean || refNorm < 1e-3) return undefined;
+
+  const patchSize = trackRadius * 2 + 1;
+  const minDx = Math.max(-maxTrackShift, trackRadius - cx);
+  const maxDx = Math.min(maxTrackShift, fNow.width - 1 - trackRadius - cx);
+  const minDy = Math.max(-maxTrackShift, trackRadius - cy);
+  const maxDy = Math.min(maxTrackShift, fNow.height - 1 - trackRadius - cy);
+  if (minDx > maxDx || minDy > maxDy) return undefined;
+
+  const winX0 = cx + minDx - trackRadius;
+  const winY0 = cy + minDy - trackRadius;
+  const winW = maxDx - minDx + patchSize;
+  const winH = maxDy - minDy + patchSize;
+  const searchWin = extractLumaWindow(fNow, winX0, winY0, winW, winH);
+
+  // Build 2x2 box-filtered coarse pyramid to avoid phase aliasing on 1-2 px text strokes.
+  const pyrScale = 2;
+  const refPyr = downsampleBoxLuma(refPatch, patchSize, patchSize, pyrScale);
+  const winPyr = downsampleBoxLuma(searchWin, winW, winH, pyrScale);
+  if (
+    refPyr.width < 4 ||
+    refPyr.height < 4 ||
+    winPyr.width < refPyr.width ||
+    winPyr.height < refPyr.height
+  ) {
+    return undefined;
+  }
+
+  let refPyrMean = 0;
+  for (let i = 0; i < refPyr.data.length; i++) refPyrMean += refPyr.data[i]!;
+  refPyrMean /= refPyr.data.length;
+  const refPyrZero = new Float32Array(refPyr.data.length);
+  let refPyrSq = 0;
+  for (let i = 0; i < refPyr.data.length; i++) {
+    const d = refPyr.data[i]! - refPyrMean;
+    refPyrZero[i] = d;
+    refPyrSq += d * d;
+  }
+  const refPyrNorm = Math.sqrt(refPyrSq);
+  if (refPyrNorm < 1e-3) return undefined;
+
+  const coarseCandidates: Array<{ dx: number; dy: number; ncc: number }> = [];
+  const maxPy = winPyr.height - refPyr.height;
+  const maxPx = winPyr.width - refPyr.width;
+  for (let py = 0; py <= maxPy; py++) {
+    const dy = minDy + py * pyrScale;
+    if (dy > maxDy) break;
+    for (let px = 0; px <= maxPx; px++) {
+      const dx = minDx + px * pyrScale;
+      if (dx > maxDx) break;
+      const ncc = computeNccFromWindow(
+        refPyrZero,
+        refPyrNorm,
+        winPyr.data,
+        winPyr.width,
+        px,
+        py,
+        refPyr.width,
+      );
+      if (ncc >= 0.55) {
+        coarseCandidates.push({ dx, dy, ncc });
+      }
+    }
+  }
+  if (coarseCandidates.length === 0) return undefined;
+  coarseCandidates.sort((a, b) => b.ncc - a.ncc);
+
+  const nmsSeeds: Array<{ dx: number; dy: number; ncc: number }> = [];
+  for (const cand of coarseCandidates) {
+    if (
+      nmsSeeds.every((s) => Math.hypot(cand.dx - s.dx, cand.dy - s.dy) >= 8)
+    ) {
+      nmsSeeds.push(cand);
+      if (nmsSeeds.length >= 24) break;
+    }
+  }
+  const topSeeds = nmsSeeds.slice(0, 6);
+
+  const visited = new Set<number>();
+  const refinedPeaks: Array<{
+    dx: number;
+    dy: number;
+    ncc: number;
+    mean: number;
+    std: number;
+  }> = [];
+  const spanX = maxDx - minDx + 1;
+  const refineRadius = pyrScale + 1;
+  for (const seed of topSeeds) {
+    const yStart = Math.max(minDy, seed.dy - refineRadius);
+    const yEnd = Math.min(maxDy, seed.dy + refineRadius);
+    const xStart = Math.max(minDx, seed.dx - refineRadius);
+    const xEnd = Math.min(maxDx, seed.dx + refineRadius);
+    for (let dy = yStart; dy <= yEnd; dy++) {
+      const topY = dy - minDy;
+      for (let dx = xStart; dx <= xEnd; dx++) {
+        const key = (dy - minDy) * spanX + (dx - minDx);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        const stats = computePatchStatsFromWindow(
+          refZeroMean,
+          refNorm,
+          searchWin,
+          winW,
+          dx - minDx,
+          topY,
+          patchSize,
+        );
+        refinedPeaks.push({ dx, dy, ...stats });
+      }
+    }
+  }
+  if (refinedPeaks.length === 0) return undefined;
+
+  let best = refinedPeaks[0]!;
+  for (const p of refinedPeaks) {
+    if (p.ncc > best.ncc) best = p;
+  }
+  if (best.ncc < 0.9) return undefined;
+  if (
+    Math.abs(best.mean - refMean) > 18.0 ||
+    Math.abs(best.std - refStd) > Math.max(8.0, refStd * 0.35)
+  ) {
+    return undefined;
+  }
+
+  // Stationary-sibling guard: a genuinely moving target occupies pixels that
+  // were NOT already identical at the destination in F0. If F0 and F_now are
+  // virtually unchanged at (cx + best.dx, cy + best.dy), that match is an
+  // existing stationary sibling control rather than our translated target.
+  const destF0 = extractPatchLuma(f0, cx + best.dx, cy + best.dy, trackRadius);
+  const destFNow = extractPatchLuma(
+    fNow,
+    cx + best.dx,
+    cy + best.dy,
+    trackRadius,
+  );
+  let destAbsDiff = 0;
+  for (let i = 0; i < destF0.length; i++) {
+    destAbsDiff += Math.abs(destF0[i]! - destFNow[i]!);
+  }
+  if (destAbsDiff / destF0.length <= 10.0) {
+    return undefined;
+  }
+
+  let secondPeakNcc = -1;
+  for (const p of refinedPeaks) {
+    if (
+      p.ncc > secondPeakNcc &&
+      Math.hypot(p.dx - best.dx, p.dy - best.dy) >= 6
+    ) {
+      secondPeakNcc = p.ncc;
+    }
+  }
+  // Also refine distinct distant NMS coarse peaks beyond topSeeds so an
+  // identical duplicate control is never hidden behind raw grid halos.
+  for (const c of nmsSeeds.slice(6)) {
+    if (Math.hypot(c.dx - best.dx, c.dy - best.dy) < 10) continue;
+    const yStart = Math.max(minDy, c.dy - pyrScale);
+    const yEnd = Math.min(maxDy, c.dy + pyrScale);
+    const xStart = Math.max(minDx, c.dx - pyrScale);
+    const xEnd = Math.min(maxDx, c.dx + pyrScale);
+    for (let dy = yStart; dy <= yEnd; dy++) {
+      for (let dx = xStart; dx <= xEnd; dx++) {
+        if (Math.hypot(dx - best.dx, dy - best.dy) < 6) continue;
+        const key = (dy - minDy) * spanX + (dx - minDx);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        const stats = computePatchStatsFromWindow(
+          refZeroMean,
+          refNorm,
+          searchWin,
+          winW,
+          dx - minDx,
+          dy - minDy,
+          patchSize,
+        );
+        if (stats.ncc > secondPeakNcc) secondPeakNcc = stats.ncc;
+      }
+    }
+  }
+
+  if (secondPeakNcc >= best.ncc - 0.1) {
+    return {
+      status: "ambiguous",
+      dx: best.dx,
+      dy: best.dy,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(best.ncc.toFixed(4)),
+      secondPeakNcc: Number(secondPeakNcc.toFixed(4)),
+      reason: "wide_track_competing_peaks",
+    };
+  }
+
+  return {
+    status: "shifted",
+    dx: best.dx,
+    dy: best.dy,
+    adjustedPoint: [
+      Math.max(0, Math.min(fNow.width - 1, point[0] + best.dx)),
+      Math.max(0, Math.min(fNow.height - 1, point[1] + best.dy)),
+    ],
+    ncc: Number(best.ncc.toFixed(4)),
+    ...(secondPeakNcc > -1
+      ? { secondPeakNcc: Number(secondPeakNcc.toFixed(4)) }
+      : {}),
+    reason: "wide_motion_track",
+  };
+}
+
 /**
  * Verifies that the visual patch around `point` on reference frame `F0` still matches
  * live frame `F_now`, following bounded small shifts and rejecting altered or ambiguous regions.
@@ -210,6 +549,10 @@ export function verifyStaticTargetFreshness(
 
   const radius = Math.max(4, Math.min(24, options.patchRadius ?? 12));
   const maxShift = Math.max(2, Math.min(32, options.maxShiftPx ?? 16));
+  const maxTrackShift =
+    options.maxTrackShiftPx === undefined
+      ? 0
+      : Math.max(0, Math.min(160, Math.round(options.maxTrackShiftPx)));
   const minMatchNcc = options.minMatchNcc ?? 0.8;
   const minPeakMargin = options.minPeakMargin ?? 0.06;
 
@@ -341,6 +684,18 @@ export function verifyStaticTargetFreshness(
         ncc: 1,
       };
     }
+    if (maxTrackShift > maxShift) {
+      const wideTracked = trackWideMovingTarget(
+        f0,
+        fNow,
+        point,
+        cx,
+        cy,
+        radius,
+        maxTrackShift,
+      );
+      if (wideTracked) return wideTracked;
+    }
     return {
       status: "changed",
       dx: 0,
@@ -427,6 +782,18 @@ export function verifyStaticTargetFreshness(
   }
 
   if (bestNcc < minMatchNcc) {
+    if (maxTrackShift > maxShift) {
+      const wideTracked = trackWideMovingTarget(
+        f0,
+        fNow,
+        point,
+        cx,
+        cy,
+        radius,
+        maxTrackShift,
+      );
+      if (wideTracked) return wideTracked;
+    }
     return {
       status: "changed",
       dx: bestDx,

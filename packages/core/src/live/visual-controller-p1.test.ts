@@ -577,4 +577,83 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
       expect(resizedCheck.code).toBe("stale_context");
     }
   });
+
+  it("keeps strict ±16 px by default and tracks smoothly moving targets when maxTrackShiftPx is opted in, while rejecting vanished siblings and duplicate matches", () => {
+    // 1) Smoothly moving button (+58 px horizontally, e.g. 110 px/s over ~520 ms inference).
+    const f0Moving = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 50, 90, 64, 34, 150, 220);
+      drawUniqueButtonGlyph(setPx, 82, 107, 3);
+    });
+    const fNowMoving = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 108, 90, 64, 34, 150, 220);
+      drawUniqueButtonGlyph(setPx, 140, 107, 3);
+    });
+    // Default (maxTrackShiftPx omitted = 0) stays strictly fail-closed at ±16 px
+    // so bounded static sequences never jump across a layout change.
+    expect(verifyStaticTargetFreshness(f0Moving, fNowMoving, [82, 107]).status).toBe(
+      "changed",
+    );
+
+    // Live preflight opts in with maxTrackShiftPx: 96 -> tracks smoothly to live position.
+    const tracked = verifyStaticTargetFreshness(f0Moving, fNowMoving, [82, 107], {
+      maxTrackShiftPx: 96,
+    });
+    expect(tracked.status).toBe("shifted");
+    expect(tracked.reason).toBe("wide_motion_track");
+    expect(Math.abs(tracked.adjustedPoint[0] - 140)).toBeLessThanOrEqual(1);
+    expect(Math.abs(tracked.adjustedPoint[1] - 107)).toBeLessThanOrEqual(1);
+
+    // 1b) Thin 1px outline icon shifted by (+55, +1) -> 2x2 pyramid avoids phase aliasing.
+    const f0Thin = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 72, 97, 20, 20, 40, 235);
+      drawRect(setPx, 78, 103, 8, 1, 235);
+      drawRect(setPx, 82, 103, 1, 8, 235);
+    });
+    const fNowThin = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 127, 98, 20, 20, 40, 235);
+      drawRect(setPx, 133, 104, 8, 1, 235);
+      drawRect(setPx, 137, 104, 1, 8, 235);
+    });
+    const trackedThin = verifyStaticTargetFreshness(f0Thin, fNowThin, [82, 107], {
+      maxTrackShiftPx: 96,
+    });
+    expect(trackedThin.status).toBe("shifted");
+    expect(Math.abs(trackedThin.adjustedPoint[0] - 137)).toBeLessThanOrEqual(1);
+    expect(Math.abs(trackedThin.adjustedPoint[1] - 108)).toBeLessThanOrEqual(1);
+
+    // 2) Stationary-sibling guard: left identical button disappears while right identical button
+    // remains stationary at +60 px -> must NOT jump to the stationary sibling.
+    const f0Siblings = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 50, 90, 40, 34, 165, 220);
+      drawUniqueButtonGlyph(setPx, 70, 107, 5);
+      drawRect(setPx, 110, 90, 40, 34, 165, 220);
+      drawUniqueButtonGlyph(setPx, 130, 107, 5);
+    });
+    const fNowLeftVanished = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 110, 90, 40, 34, 165, 220);
+      drawUniqueButtonGlyph(setPx, 130, 107, 5);
+    });
+    const vanishedSibling = verifyStaticTargetFreshness(
+      f0Siblings,
+      fNowLeftVanished,
+      [70, 107],
+      { maxTrackShiftPx: 96 },
+    );
+    expect(vanishedSibling.status).toBe("changed");
+
+    // 3) Duplicate moving targets shifting into empty space -> rejected as ambiguous.
+    const fNowTwinCopies = encodeGrayCanvas(320, 240, (setPx) => {
+      drawRect(setPx, 108, 90, 64, 34, 150, 220);
+      drawUniqueButtonGlyph(setPx, 140, 107, 3);
+      drawRect(setPx, 108, 146, 64, 34, 150, 220);
+      drawUniqueButtonGlyph(setPx, 140, 163, 3);
+    });
+    const ambiguousMove = verifyStaticTargetFreshness(
+      f0Moving,
+      fNowTwinCopies,
+      [82, 107],
+      { maxTrackShiftPx: 96 },
+    );
+    expect(ambiguousMove.status).toBe("ambiguous");
+  });
 });

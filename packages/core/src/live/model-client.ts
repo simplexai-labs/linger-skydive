@@ -1585,6 +1585,20 @@ export class LiveModelClient implements LiveModel {
     return nextPrimary;
   }
 
+  #supportsPointGroundingEndpoint(cfg: ResolvedLiveModelConfig): boolean {
+    return (
+      cfg.transport === "http" &&
+      cfg.wireProtocol === "openai-chat" &&
+      /(?:^|[^a-z0-9])qwen[-_]?4(?!\d)/i.test(cfg.model) &&
+      !this.#unsupportedPointSchemas.has(this.#endpointKey(cfg))
+    );
+  }
+
+  supportsPointGrounding(): boolean {
+    const cfg = this.#endpoints[this.#activeIndex];
+    return cfg !== undefined && this.#supportsPointGroundingEndpoint(cfg);
+  }
+
   streamPlan(
     messages: ChatMessage[],
     signal: AbortSignal,
@@ -1671,11 +1685,7 @@ export class LiveModelClient implements LiveModel {
           let yieldedAny = false;
           const point = options?.pointGrounding;
           const grounding =
-            point &&
-            cfg.transport === "http" &&
-            cfg.wireProtocol === "openai-chat" &&
-            /(?:^|[^a-z0-9])qwen[-_]?4(?!\d)/i.test(cfg.model) &&
-            !client.#unsupportedPointSchemas.has(client.#endpointKey(cfg))
+            point && client.#supportsPointGroundingEndpoint(cfg)
               ? pointMessages(messages, point)
               : undefined;
           callState.point = grounding ? point : undefined;
