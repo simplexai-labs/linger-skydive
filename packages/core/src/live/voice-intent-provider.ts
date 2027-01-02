@@ -166,6 +166,10 @@ export async function explainVoiceTask(
     signal,
   );
   if (typeof answer !== "string") return;
+  // Match actual DSL command syntax rather than bare English sentence starters
+  // ("Window focus shifted...", "Wait for the dialog...", "Click the canvas...").
+  const dslCommandRe =
+    /^(?:(?:set_keys|hold_key|key_down|key_up|open_app|open_url|double_click|right_click|switch_display|run_shell|run_code|roi_zoom|escalate|noop)(?:\s|$)|(?:click|move|scroll|drag)\s+-?\d+(?:\s+-?\d+)*\b|wait\s+\d+\b|(?:type|say|ask|answer|refuse|done)\s+"|(?:press|key|hotkey)\s+[a-z0-9_+]+(?:\s*$)|window\s+(?:snap|scale|nudge|rect)\b|(?:clear|done)$)/i;
   const rawLines = answer.split(/[\r\n]+/);
   const lines: string[] = [];
   for (const rawLine of rawLines) {
@@ -176,11 +180,7 @@ export async function explainVoiceTask(
       .replace(/^(?:[-•]|\d+[.)])\s+/, "")
       .trim();
     if (!cleaned) continue;
-    if (
-      /^(?:click|double_click|right_click|move|drag|scroll|type|key|press|hotkey|hold_key|key_down|key_up|set_keys|open_app|open_url|switch_display|window|wait|done|ask|say|answer|refuse|escalate|noop|clear|run_shell|run_code|roi_zoom)(?:\s|$)/i.test(
-        cleaned,
-      )
-    ) {
+    if (dslCommandRe.test(cleaned)) {
       return;
     }
     lines.push(cleaned);
