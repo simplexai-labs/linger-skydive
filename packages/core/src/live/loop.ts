@@ -301,6 +301,7 @@ interface ExtendedLiveModel extends LiveModel {
     options?: LiveModelCallOptions,
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+  supportsPointGrounding?(): boolean;
   offerVisionFrame?(frame: VisionCandidate): void;
   prepareActionVision?(
     sessionId: string,
@@ -6103,12 +6104,16 @@ export class LiveLoop {
         };
       }
 
+      const plannedWaitPlan =
+        /^\s*(?:1[.)、）]\s*)?(?:wait\b|等待|稍等|继续等待|保持等待|先等|观察等待)/iu.test(
+          slowRes.decision.nextActionPlan,
+        );
       const slowPlannedWaitWithProgress =
         slowRes.decision.progressMade === true &&
         slowRes.decision.stuck !== true &&
         effectiveBurstStallSignal === undefined &&
-        !burstHadGuiAttempt &&
-        /^\s*(?:1\)\s*)?wait\b/i.test(slowRes.decision.nextActionPlan) &&
+        (!burstHadGuiAttempt || !hostNoProgress) &&
+        plannedWaitPlan &&
         consecutivePlannedWaitReflects < 4;
       if (slowPlannedWaitWithProgress) {
         consecutivePlannedWaitReflects += 1;
@@ -6956,25 +6961,35 @@ export class LiveLoop {
           input.executionFrame,
           input.targetGoal,
         );
+        const isSimpleLeftClick =
+          cmd.kind === "gui" &&
+          cmd.verb === "click" &&
+          (cmd.args.button === undefined || cmd.args.button === "left");
+        const usePointCropPyramid =
+          usedPointPrompt ||
+          (isSimpleLeftClick &&
+            this.#getCoordinateSpace() === "norm1000" &&
+            (this.#model as ExtendedLiveModel).supportsPointGrounding?.() ===
+              true);
         const skipReason = input.skipAuto4KRoiZoom
           ? "automatic_disabled"
           : roiZoomUsedInStep
             ? "already_used"
             : conditionalRoiSkipReason({
                 pointCrop: usedPointPrompt,
-                  command: cmd,
-                  frame: input.executionFrame,
-                  hasHighConfidenceAxHit: axHit,
-                  isMotionTurn: hasMotionContext,
-                  isTaskKind: handle.kind === "task",
-                  isSpeculative: input.speculative,
-                  hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
-                  hasPriorTaskActions: input.hasPriorTaskActions === true,
-                  hasActivePlan: input.hasActivePlan === true,
-                  ...(input.targetGoal !== undefined
-                    ? { targetGoal: input.targetGoal }
-                    : {}),
-                });
+                command: cmd,
+                frame: input.executionFrame,
+                hasHighConfidenceAxHit: axHit,
+                isMotionTurn: hasMotionContext,
+                isTaskKind: handle.kind === "task",
+                isSpeculative: input.speculative,
+                hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+                hasPriorTaskActions: input.hasPriorTaskActions === true,
+                hasActivePlan: input.hasActivePlan === true,
+                ...(input.targetGoal !== undefined
+                  ? { targetGoal: input.targetGoal }
+                  : {}),
+              });
         this.#diagnostic?.("roi.gate", {
           step,
           candidate: cmd.raw,
@@ -7003,8 +7018,9 @@ export class LiveLoop {
               input.executionFrame!,
               input.targetGoal,
               signal,
-              usedPointPrompt,
-              usedPointPrompt ? resolvePointImageUrl : undefined,
+              usePointCropPyramid,
+              usePointCropPyramid ? resolvePointImageUrl : undefined,
+              !usedPointPrompt,
             );
             roiZoomMs += Math.max(0, this.#clock() - roiStart);
             effectiveCmd = roiRefinement.command;
@@ -7012,7 +7028,7 @@ export class LiveLoop {
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
               (input.allowStage2NoopVeto === true ||
-                (usedPointPrompt &&
+                (usePointCropPyramid &&
                   roiRefinement.vetoedReason === "roi_mismatch")) &&
               !hasPriorGuiResult;
             this.#diagnostic?.("roi.choice", {
@@ -8548,7 +8564,8 @@ export class LiveLoop {
       signal.aborted ||
       !this.#tokenBudgetGuard.checkBudget().allowed ||
       frame.secureInput === true ||
-      this.#frames.latest()?.secureInput === true
+      this.#frames.latest()?.secureInput === true ||
+      (this.#model as ExtendedLiveModel).supportsPointGrounding?.() === false
     ) {
       return {
         budgetExceeded: !this.#tokenBudgetGuard.checkBudget().allowed,
@@ -8739,6 +8756,7 @@ export class LiveLoop {
     readonly coordSpace: ResolvedCoordinateSpace;
     readonly signal: AbortSignal;
     readonly resolvePointImageUrl?: () => string | undefined;
+    readonly vetoNoopOnMiss?: boolean;
   }): Promise<{
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
@@ -9053,15 +9071,32 @@ export class LiveLoop {
       c2:
         c2 !== undefined && Number.isFinite(c2) ? Number(c2.toFixed(4)) : null,
     });
+    this.#diagnostic?.("roi.point", {
+      frameSeq: frame.seq,
+      coarse: [coarseX, coarseY],
+      refined: [finalX, finalY],
+      accepted,
+      reason,
+      hops,
+    });
 
     if (!accepted) {
+      const vetoedReason: Stage2RoiVetoReason | undefined =
+        reason === "roi_mismatch"
+          ? "roi_mismatch"
+          : input.vetoNoopOnMiss === true &&
+              (reason === "point_wide_noop_keep_coarse" ||
+                reason === "point_tight_noop_keep_coarse")
+            ? "zoomout_noop"
+            : undefined;
       return {
         command: cmd,
         budgetExceeded: totalBudgetExceeded,
-        ...(reason === "roi_mismatch"
+        ...(vetoedReason !== undefined
           ? {
-              vetoedReason: "roi_mismatch" as const,
-              ...(mismatchVetoReason !== undefined
+              vetoedReason,
+              ...(vetoedReason === "roi_mismatch" &&
+              mismatchVetoReason !== undefined
                 ? { mismatchReason: mismatchVetoReason }
                 : {}),
             }
@@ -9348,6 +9383,7 @@ export class LiveLoop {
     signal: AbortSignal,
     pointCrop: boolean,
     resolvePointImageUrl?: () => string | undefined,
+    vetoNoopOnMiss = false,
   ): Promise<{
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
@@ -9385,6 +9421,7 @@ export class LiveLoop {
         coordSpace: this.#getCoordinateSpace(),
         signal,
         ...(resolvePointImageUrl ? { resolvePointImageUrl } : {}),
+        ...(vetoNoopOnMiss ? { vetoNoopOnMiss: true } : {}),
       });
     }
     const dragStartPromptFactory = isDrag

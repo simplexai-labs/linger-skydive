@@ -29,6 +29,8 @@ export interface StaticTargetFreshnessOptions {
   readonly patchRadius?: number;
   /** Maximum local shift search radius in pixels (default 16). */
   readonly maxShiftPx?: number;
+  /** Maximum wide template-tracking radius for smoothly moving targets (default 0 = disabled; live preflight opts in with 96). */
+  readonly maxTrackShiftPx?: number;
   /** Minimum NCC to consider a patch matched (default 0.80). */
   readonly minMatchNcc?: number;
   /** Minimum margin between best peak and competing distant peak (default 0.06). */
@@ -136,7 +138,53 @@ function extractLumaWindow(
   return out;
 }
 
-function computeNccFromWindow(
+interface PatchMatchStats {
+  readonly ncc: number;
+  readonly mean: number;
+  readonly std: number;
+}
+
+interface ZeroMeanPatch {
+  readonly raw: Float32Array;
+  readonly zeroMean: Float32Array;
+  readonly mean: number;
+  readonly std: number;
+  readonly norm: number;
+}
+
+interface CoarsePeak {
+  readonly dx: number;
+  readonly dy: number;
+  readonly ncc: number;
+}
+
+interface RefinedPeak extends PatchMatchStats {
+  readonly dx: number;
+  readonly dy: number;
+}
+
+function buildZeroMeanPatch(data: Float32Array): ZeroMeanPatch {
+  const n = data.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += data[i]!;
+  mean /= Math.max(1, n);
+  const zeroMean = new Float32Array(n);
+  let sq = 0;
+  for (let i = 0; i < n; i++) {
+    const d = data[i]! - mean;
+    zeroMean[i] = d;
+    sq += d * d;
+  }
+  return {
+    raw: data,
+    zeroMean,
+    mean,
+    std: Math.sqrt(sq / Math.max(1, n)),
+    norm: Math.sqrt(sq),
+  };
+}
+
+function computePatchStatsFromWindow(
   refZeroMean: Float32Array,
   refNorm: number,
   win: Float32Array,
@@ -144,7 +192,7 @@ function computeNccFromWindow(
   topLeftX: number,
   topLeftY: number,
   patchSize: number,
-): number {
+): PatchMatchStats {
   const count = patchSize * patchSize;
   let sum = 0;
   let sumSq = 0;
@@ -162,8 +210,398 @@ function computeNccFromWindow(
   const mean = sum / count;
   const variance = Math.max(0, sumSq - count * mean * mean);
   const candNorm = Math.sqrt(variance);
-  if (candNorm < 1e-3 || refNorm < 1e-3) return 0;
-  return dot / (refNorm * candNorm);
+  const std = Math.sqrt(variance / count);
+  const ncc = candNorm < 1e-3 || refNorm < 1e-3 ? 0 : dot / (refNorm * candNorm);
+  return { ncc, mean, std };
+}
+
+function computeNccFromWindow(
+  refZeroMean: Float32Array,
+  refNorm: number,
+  win: Float32Array,
+  winW: number,
+  topLeftX: number,
+  topLeftY: number,
+  patchSize: number,
+): number {
+  return computePatchStatsFromWindow(
+    refZeroMean,
+    refNorm,
+    win,
+    winW,
+    topLeftX,
+    topLeftY,
+    patchSize,
+  ).ncc;
+}
+
+function downsampleBoxLuma(
+  buf: Float32Array,
+  w: number,
+  h: number,
+  scale: number,
+): { readonly data: Float32Array; readonly width: number; readonly height: number } {
+  const dw = Math.floor(w / scale);
+  const dh = Math.floor(h / scale);
+  const out = new Float32Array(dw * dh);
+  const inv = 1 / (scale * scale);
+  for (let dy = 0; dy < dh; dy++) {
+    const sy0 = dy * scale;
+    for (let dx = 0; dx < dw; dx++) {
+      const sx0 = dx * scale;
+      let sum = 0;
+      for (let oy = 0; oy < scale; oy++) {
+        const rowOff = (sy0 + oy) * w + sx0;
+        for (let ox = 0; ox < scale; ox++) {
+          sum += buf[rowOff + ox]!;
+        }
+      }
+      out[dy * dw + dx] = sum * inv;
+    }
+  }
+  return { data: out, width: dw, height: dh };
+}
+
+function patchRgbMean(
+  img: DecodedRgbaImage,
+  cx: number,
+  cy: number,
+  radius: number,
+): readonly [number, number, number] {
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  for (let dy = -radius; dy <= radius; dy++) {
+    const py = Math.max(0, Math.min(img.height - 1, cy + dy));
+    const rowOff = py * img.width;
+    for (let dx = -radius; dx <= radius; dx++) {
+      const px = Math.max(0, Math.min(img.width - 1, cx + dx));
+      const idx = (rowOff + px) * 4;
+      rSum += img.data[idx]!;
+      gSum += img.data[idx + 1]!;
+      bSum += img.data[idx + 2]!;
+      count += 1;
+    }
+  }
+  const n = Math.max(1, count);
+  return [rSum / n, gSum / n, bSum / n];
+}
+
+/**
+ * Verifies RGB channel consistency so same-luminance colored decoys (e.g.
+ * primary blue #2563eb vs danger red #dc2626) are never matched across a shift.
+ */
+function hasConsistentPatchRgb(
+  f0: DecodedRgbaImage,
+  fNow: DecodedRgbaImage,
+  cx0: number,
+  cy0: number,
+  cx1: number,
+  cy1: number,
+  radius: number,
+): boolean {
+  const [r0, g0, b0] = patchRgbMean(f0, cx0, cy0, radius);
+  const [r1, g1, b1] = patchRgbMean(fNow, cx1, cy1, radius);
+  const dr = Math.abs(r0 - r1);
+  const dg = Math.abs(g0 - g1);
+  const db = Math.abs(b0 - b1);
+  return (
+    Math.max(dr, dg, db) <= 24 &&
+    Math.hypot(dr, dg, db) <= 32
+  );
+}
+
+function selectTexturedReferencePatch(
+  f0: DecodedRgbaImage,
+  cx: number,
+  cy: number,
+  baseRadius: number,
+): { readonly radius: number; readonly patch: ZeroMeanPatch } | undefined {
+  const maxSafeRadius = Math.floor(Math.min(f0.width, f0.height) / 6);
+  const candidateRadii =
+    baseRadius < 20 && maxSafeRadius >= 20 ? [baseRadius, 20] : [baseRadius];
+  for (const r of candidateRadii) {
+    if (cx < r || cx >= f0.width - r || cy < r || cy >= f0.height - r) {
+      continue;
+    }
+    const patch = buildZeroMeanPatch(extractPatchLuma(f0, cx, cy, r));
+    if (patch.std >= 8.0 && patch.norm >= 1e-3) {
+      return { radius: r, patch };
+    }
+  }
+  return undefined;
+}
+
+function findCoarseNmsSeeds(
+  refPatch: Float32Array,
+  patchSize: number,
+  searchWin: Float32Array,
+  winW: number,
+  winH: number,
+  minDx: number,
+  maxDx: number,
+  minDy: number,
+  maxDy: number,
+  pyrScale: number,
+): readonly CoarsePeak[] {
+  const refPyr = downsampleBoxLuma(refPatch, patchSize, patchSize, pyrScale);
+  const winPyr = downsampleBoxLuma(searchWin, winW, winH, pyrScale);
+  if (
+    refPyr.width < 4 ||
+    refPyr.height < 4 ||
+    winPyr.width < refPyr.width ||
+    winPyr.height < refPyr.height
+  ) {
+    return [];
+  }
+  const refPyrStats = buildZeroMeanPatch(refPyr.data);
+  if (refPyrStats.norm < 1e-3) return [];
+
+  const coarseCandidates: CoarsePeak[] = [];
+  const maxPy = winPyr.height - refPyr.height;
+  const maxPx = winPyr.width - refPyr.width;
+  for (let py = 0; py <= maxPy; py++) {
+    const dy = minDy + py * pyrScale;
+    if (dy > maxDy) break;
+    for (let px = 0; px <= maxPx; px++) {
+      const dx = minDx + px * pyrScale;
+      if (dx > maxDx) break;
+      const ncc = computeNccFromWindow(
+        refPyrStats.zeroMean,
+        refPyrStats.norm,
+        winPyr.data,
+        winPyr.width,
+        px,
+        py,
+        refPyr.width,
+      );
+      if (ncc >= 0.55) {
+        coarseCandidates.push({ dx, dy, ncc });
+      }
+    }
+  }
+  coarseCandidates.sort((a, b) => b.ncc - a.ncc);
+
+  const nmsSeeds: CoarsePeak[] = [];
+  for (const cand of coarseCandidates) {
+    if (
+      nmsSeeds.every((s) => Math.hypot(cand.dx - s.dx, cand.dy - s.dy) >= 8)
+    ) {
+      nmsSeeds.push(cand);
+      if (nmsSeeds.length >= 24) break;
+    }
+  }
+  return nmsSeeds;
+}
+
+function refineSeedsAtFullRes(
+  seeds: readonly CoarsePeak[],
+  refineRadius: number,
+  bounds: {
+    readonly minDx: number;
+    readonly maxDx: number;
+    readonly minDy: number;
+    readonly maxDy: number;
+  },
+  ref: ZeroMeanPatch,
+  searchWin: Float32Array,
+  winW: number,
+  patchSize: number,
+  visited: Set<number>,
+  onCandidate: (peak: RefinedPeak) => void,
+): void {
+  const spanX = bounds.maxDx - bounds.minDx + 1;
+  for (const seed of seeds) {
+    const yStart = Math.max(bounds.minDy, seed.dy - refineRadius);
+    const yEnd = Math.min(bounds.maxDy, seed.dy + refineRadius);
+    const xStart = Math.max(bounds.minDx, seed.dx - refineRadius);
+    const xEnd = Math.min(bounds.maxDx, seed.dx + refineRadius);
+    for (let dy = yStart; dy <= yEnd; dy++) {
+      const topY = dy - bounds.minDy;
+      for (let dx = xStart; dx <= xEnd; dx++) {
+        const key = (dy - bounds.minDy) * spanX + (dx - bounds.minDx);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        const stats = computePatchStatsFromWindow(
+          ref.zeroMean,
+          ref.norm,
+          searchWin,
+          winW,
+          dx - bounds.minDx,
+          topY,
+          patchSize,
+        );
+        onCandidate({ dx, dy, ...stats });
+      }
+    }
+  }
+}
+
+/**
+ * Wide coarse-to-fine local template tracker invoked only when the tight ±16 px
+ * check misses (e.g. a button sliding continuously during model inference).
+ * Uses a 2x2 box-filtered coarse pyramid (alias-free on 1-2 px text strokes)
+ * followed by exact 1 px full-resolution refinement. Requires a textured
+ * reference patch, high NCC (>= 0.90), luma + RGB consistency, destination
+ * change (stationary-sibling guard), and a unique peak (margin >= 0.10).
+ */
+function trackWideMovingTarget(
+  f0: DecodedRgbaImage,
+  fNow: DecodedRgbaImage,
+  point: readonly [number, number],
+  cx: number,
+  cy: number,
+  baseRadius: number,
+  maxTrackShift: number,
+): StaticTargetFreshnessResult | undefined {
+  if (maxTrackShift <= 0) return undefined;
+  const selected = selectTexturedReferencePatch(f0, cx, cy, baseRadius);
+  if (!selected) return undefined;
+  const { radius: trackRadius, patch: ref } = selected;
+
+  const patchSize = trackRadius * 2 + 1;
+  const bounds = {
+    minDx: Math.max(-maxTrackShift, trackRadius - cx),
+    maxDx: Math.min(maxTrackShift, fNow.width - 1 - trackRadius - cx),
+    minDy: Math.max(-maxTrackShift, trackRadius - cy),
+    maxDy: Math.min(maxTrackShift, fNow.height - 1 - trackRadius - cy),
+  };
+  if (bounds.minDx > bounds.maxDx || bounds.minDy > bounds.maxDy) {
+    return undefined;
+  }
+
+  const winX0 = cx + bounds.minDx - trackRadius;
+  const winY0 = cy + bounds.minDy - trackRadius;
+  const winW = bounds.maxDx - bounds.minDx + patchSize;
+  const winH = bounds.maxDy - bounds.minDy + patchSize;
+  const searchWin = extractLumaWindow(fNow, winX0, winY0, winW, winH);
+
+  const pyrScale = 2;
+  const nmsSeeds = findCoarseNmsSeeds(
+    ref.raw,
+    patchSize,
+    searchWin,
+    winW,
+    winH,
+    bounds.minDx,
+    bounds.maxDx,
+    bounds.minDy,
+    bounds.maxDy,
+    pyrScale,
+  );
+  if (nmsSeeds.length === 0) return undefined;
+
+  const visited = new Set<number>();
+  const refinedPeaks: RefinedPeak[] = [];
+  refineSeedsAtFullRes(
+    nmsSeeds.slice(0, 6),
+    pyrScale + 1,
+    bounds,
+    ref,
+    searchWin,
+    winW,
+    patchSize,
+    visited,
+    (p) => refinedPeaks.push(p),
+  );
+  if (refinedPeaks.length === 0) return undefined;
+
+  let best = refinedPeaks[0]!;
+  for (const p of refinedPeaks) {
+    if (p.ncc > best.ncc) best = p;
+  }
+  if (best.ncc < 0.9) return undefined;
+  if (
+    Math.abs(best.mean - ref.mean) > 18.0 ||
+    Math.abs(best.std - ref.std) > Math.max(8.0, ref.std * 0.35) ||
+    !hasConsistentPatchRgb(
+      f0,
+      fNow,
+      cx,
+      cy,
+      cx + best.dx,
+      cy + best.dy,
+      trackRadius,
+    )
+  ) {
+    return undefined;
+  }
+
+  // Stationary-sibling guard: a genuinely moving target occupies pixels that
+  // were NOT already identical at the destination in F0.
+  const destF0 = extractPatchLuma(f0, cx + best.dx, cy + best.dy, trackRadius);
+  const destFNow = extractPatchLuma(
+    fNow,
+    cx + best.dx,
+    cy + best.dy,
+    trackRadius,
+  );
+  let destAbsDiff = 0;
+  for (let i = 0; i < destF0.length; i++) {
+    destAbsDiff += Math.abs(destF0[i]! - destFNow[i]!);
+  }
+  if (destAbsDiff / destF0.length <= 10.0) {
+    return undefined;
+  }
+
+  let secondPeakNcc = -1;
+  for (const p of refinedPeaks) {
+    if (
+      p.ncc > secondPeakNcc &&
+      Math.hypot(p.dx - best.dx, p.dy - best.dy) >= 6
+    ) {
+      secondPeakNcc = p.ncc;
+    }
+  }
+  const distantSeeds = nmsSeeds
+    .slice(6)
+    .filter((c) => Math.hypot(c.dx - best.dx, c.dy - best.dy) >= 10);
+  refineSeedsAtFullRes(
+    distantSeeds,
+    pyrScale,
+    bounds,
+    ref,
+    searchWin,
+    winW,
+    patchSize,
+    visited,
+    (p) => {
+      if (
+        p.ncc > secondPeakNcc &&
+        Math.hypot(p.dx - best.dx, p.dy - best.dy) >= 6
+      ) {
+        secondPeakNcc = p.ncc;
+      }
+    },
+  );
+
+  if (secondPeakNcc >= best.ncc - 0.1) {
+    return {
+      status: "ambiguous",
+      dx: best.dx,
+      dy: best.dy,
+      adjustedPoint: [point[0], point[1]],
+      ncc: Number(best.ncc.toFixed(4)),
+      secondPeakNcc: Number(secondPeakNcc.toFixed(4)),
+      reason: "wide_track_competing_peaks",
+    };
+  }
+
+  return {
+    status: "shifted",
+    dx: best.dx,
+    dy: best.dy,
+    adjustedPoint: [
+      Math.max(0, Math.min(fNow.width - 1, point[0] + best.dx)),
+      Math.max(0, Math.min(fNow.height - 1, point[1] + best.dy)),
+    ],
+    ncc: Number(best.ncc.toFixed(4)),
+    ...(secondPeakNcc > -1
+      ? { secondPeakNcc: Number(secondPeakNcc.toFixed(4)) }
+      : {}),
+    reason: "wide_motion_track",
+  };
 }
 
 /**
@@ -210,6 +648,10 @@ export function verifyStaticTargetFreshness(
 
   const radius = Math.max(4, Math.min(24, options.patchRadius ?? 12));
   const maxShift = Math.max(2, Math.min(32, options.maxShiftPx ?? 16));
+  const maxTrackShift =
+    options.maxTrackShiftPx === undefined
+      ? 0
+      : Math.max(0, Math.min(160, Math.round(options.maxTrackShiftPx)));
   const minMatchNcc = options.minMatchNcc ?? 0.8;
   const minPeakMargin = options.minPeakMargin ?? 0.06;
 
@@ -341,6 +783,18 @@ export function verifyStaticTargetFreshness(
         ncc: 1,
       };
     }
+    if (maxTrackShift > maxShift) {
+      const wideTracked = trackWideMovingTarget(
+        f0,
+        fNow,
+        point,
+        cx,
+        cy,
+        radius,
+        maxTrackShift,
+      );
+      if (wideTracked) return wideTracked;
+    }
     return {
       status: "changed",
       dx: 0,
@@ -427,6 +881,18 @@ export function verifyStaticTargetFreshness(
   }
 
   if (bestNcc < minMatchNcc) {
+    if (maxTrackShift > maxShift) {
+      const wideTracked = trackWideMovingTarget(
+        f0,
+        fNow,
+        point,
+        cx,
+        cy,
+        radius,
+        maxTrackShift,
+      );
+      if (wideTracked) return wideTracked;
+    }
     return {
       status: "changed",
       dx: bestDx,

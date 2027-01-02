@@ -408,6 +408,141 @@ describe("Canary live-testing field regressions (WHI-2039)", () => {
     expect(slowCalls).toBeGreaterThanOrEqual(4);
   });
 
+  it("Bug 3b: Chinese planned wait after a state-transition click resets stall budget, while a no-progress click + wait still stalls", async () => {
+    const runScenario = async (simulateVisualProgress: boolean) => {
+      let now = 20_000;
+      let seq = 1;
+      let fastCalls = 0;
+      let slowCalls = 0;
+      let startClicked = false;
+      const frameBefore = makeSolidJpeg(160, 90, 40, 40, 40);
+      const frameAfterStart = makeSolidJpeg(160, 90, 210, 210, 210);
+      const makeUnscaledFrame = (s: number, t: number): LiveFrame => ({
+        seq: s,
+        ts: t,
+        jpeg:
+          simulateVisualProgress && startClicked
+            ? frameAfterStart
+            : frameBefore,
+        width: 1280,
+        height: 720,
+        sourceWidth: 1280,
+        sourceHeight: 720,
+        companionSeq: s,
+        frameGen: 1,
+      });
+      const frameSource: LiveFrameSource = {
+        latest: () => makeUnscaledFrame(seq, now),
+        waitFresh: async (): Promise<LiveFreshFrameResult> => {
+          now += 50;
+          seq += 1;
+          return { frame: makeUnscaledFrame(seq, now), fresh: true };
+        },
+        capture: async () => makeUnscaledFrame(seq, now),
+      };
+      const executor: LiveExecutor = {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+          now += 20;
+          if (cmd.verb === "click" && cmd.args.y === 688) {
+            startClicked = true;
+          }
+          return { command: cmd, ok: true, startedAt: now - 20, finishedAt: now };
+        },
+      };
+      const model: LiveModel = {
+        async *streamFast() {
+          fastCalls += 1;
+          // Burst 1: initial miss click on identical frames -> consumes 1 stall burst.
+          if (fastCalls <= 2) {
+            yield "click 500 565\n";
+            return;
+          }
+          // Burst 2: clicks Start (causes visual transition when simulateVisualProgress=true),
+          // then yields `noop` (setting gaveUpWithNoop=true so `burstStalled` WOULD fire
+          // unless `slowPlannedWaitWithProgress` protects it).
+          if (fastCalls === 3) {
+            yield "click 500 688\n";
+            return;
+          }
+          if (fastCalls === 4) {
+            yield "noop\n";
+            return;
+          }
+          yield 'done "Memorization complete"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          slowCalls += 1;
+          if (slowCalls === 1) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: true,
+                progress_made: false,
+                stuck: false,
+                next_plan: "点击开始按钮（中心约 X 500 Y 688）",
+                user_reply: "",
+              }),
+              elapsedMs: 1,
+            };
+          }
+          if (slowCalls === 2) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: true,
+                progress_made: true,
+                stuck: false,
+                next_plan:
+                  "1. 等待记忆阶段结束进入包裹分拣阶段，记录当前订单：小猫-面包。",
+                user_reply: "正在记忆顾客订单...",
+              }),
+              elapsedMs: 1,
+            };
+          }
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              progress_made: true,
+              next_plan: "",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32_768;
+        },
+      };
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: frameSource,
+        getMode: () => "drive",
+        clock: () => now,
+        sleep: async () => {},
+        params: { fastBurstMaxSteps: 2 },
+      });
+      const outcome = await loop.submitTask("点击开始按钮一次并记住顾客订单", "voice");
+      return { outcome, slowCalls };
+    };
+
+    // Positive: Start click caused real visual transition (!hostNoProgress) + Chinese wait plan
+    // with progressMade=true -> resets stall counter and completes.
+    const progressed = await runScenario(true);
+    expect(progressed.outcome.status).toBe("completed");
+    expect(progressed.slowCalls).toBeGreaterThanOrEqual(3);
+
+    // Negative control: Start click produced zero visual change (hostNoProgress=true) ->
+    // Burst 2 still counts as stalled and trips stall_budget_exhausted.
+    const noProgress = await runScenario(false);
+    expect(noProgress.outcome.status).toBe("stuck");
+  });
+
   it("Bug 3: LiveSkydiveHost never auto-delegates Cloudflare/CAPTCHA human verification challenges to background CUA", async () => {
     const pair = createInMemoryCompanionTransportPair();
     const delegated: HostDelegateBackgroundTaskEvent[] = [];
