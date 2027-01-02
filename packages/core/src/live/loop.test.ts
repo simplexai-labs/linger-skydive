@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import { TokenBudgetGuard } from "../models/provider-matrix.js";
-import { DEFAULT_VISUAL_PRIMITIVE_PROFILE } from "../protocol/contracts.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
@@ -10,7 +9,6 @@ import { ContextOverflowError, LiveModelClient } from "./model-client.js";
 import {
   buildLiveSystemPrompt,
   STALE_FRAME_WARNING,
-  VISUAL_TARGET_RULE,
 } from "./prompts.js";
 import {
   parseShellDirective,
@@ -435,42 +433,6 @@ describe("Voice targets and action feedback", () => {
 // ---------------------------------------------------------------------------
 
 describe("Slow plan handoff", () => {
-  it.each([
-    ["a", "Move with WASD", true],
-    ["j", "Scroll a document to the marked row", true],
-    ["j", "Scroll a document to the marked row", false],
-  ] as const)(
-    "guides both gears after holding %s for %s (tracking %s)",
-    async (key, goal, enabled) => {
-      const clock = new FakeClock();
-      const model = new FakeModel();
-      const loop = new LiveLoop({
-        model,
-        executor: new FakeExecutor(clock),
-        clock: clock.fn,
-        sleep: fastSleep(clock),
-        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
-        params: { fastBurstMaxSteps: 2 },
-        ...(enabled
-          ? { visualPrimitives: DEFAULT_VISUAL_PRIMITIVE_PROFILE }
-          : {}),
-      });
-      model.enqueueFast([`hold_key ${key} 300\n`], [`hold_key ${key} 400\n`]);
-      try {
-        await loop.submitTask(goal);
-        for (const turn of [model.fastRequests[1], model.slowRequests[0]]) {
-          expect(turn).toBeDefined();
-          const text = extractMessageText(turn?.at(-1));
-          expect(text.includes("hold_until")).toBe(enabled);
-          expect(text.includes(VISUAL_TARGET_RULE)).toBe(enabled);
-          expect(text).not.toMatch(/\b(player|camera|item)\b/i);
-        }
-      } finally {
-        await loop.close();
-      }
-    },
-  );
-
   it("tries the keyboard plan after a repeated tab click even when the planner marks the old approach stuck", async () => {
     const clock = new FakeClock();
     const model = new FakeModel();

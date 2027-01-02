@@ -3396,7 +3396,7 @@ export class LiveFrameStore implements LiveFrameSource {
     }
     const timeoutMs = Math.max(
       1,
-      Math.min(200, Math.round(options.timeoutMs ?? 120)),
+      Math.min(450, Math.round(options.timeoutMs ?? 350)),
     );
     const { promise, cancel } = this.#waitNextArrival(timeoutMs);
     let resolveAbort!: (res: LiveFreshFrameResult) => void;

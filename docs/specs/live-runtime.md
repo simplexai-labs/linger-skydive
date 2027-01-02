@@ -1044,34 +1044,22 @@ Swift companion changes.
 
 ---
 
-## 22. Local Visual Controller Beneath Fast/Slow (P0–P2)
+## 22. Monotonic Timing & Static Visual Grounding
 
-A lightweight local visual control layer sits beneath the Fast/Slow dual-gear
-loop without modifying model-side vision pre-encoding (`VisionQueue` /
-`/v1/vision/preencode` / `linger-blob://`) or relaxing on-demand AX
-(`ax_on_demand_v1`), actuator leases, privacy masks, or confirmation gates.
+Monotonic action timing telemetry and static click grounding run beneath the
+Fast/Slow dual-gear loop without modifying model-side vision pre-encoding
+(`VisionQueue` / `/v1/vision/preencode` / `linger-blob://`) or relaxing
+on-demand AX (`ax_on_demand_v1`), actuator leases, privacy masks, or
+confirmation gates.
 
-### 22.1 P0 — Single-Clock Monotonic Timing, Protocol Contract & Decoupled Capture
+### 22.1 Single-Clock Monotonic Timing
 
 - **`live/observation-time.ts` & `live/metrics.ts`**:
   - Compute per-action timing telemetry strictly within the native monotonic
-    clock domain (`modelFrameAgeMs`, `executionFrameAgeMs`, `nativeExecMs`,
-    `localVisionProcessMs`) and track four independent rates
-    (`nativeCaptureFps`, `localControlFps`, `jpegPublishFps`,
-    `modelVisionOfferFps`).
-- **`protocol/{types,contracts,codec}.ts` & `WireProtocol.swift`**:
-  - Define `visual_primitive_v1`, `VisualPrimitiveCapabilityProfile`
-    intersection, `ComputerCommandVisualPrimitive`, and
-    `VisualPrimitiveOutcome` (`triggered`, `released`, `timeout`, `lost`,
-    `uncertain`, `cancelled`, `missed_historical`, `unsupported`) with strict
-    codec validation.
-- **`LocalVisualController.swift` & `ScreenCaptureManager.swift`**:
-  - Branch 320 × 180 grayscale frames after `CaptureRedaction.masking` +
-    privacy checks and before JPEG encoding into `LocalVisualRingBuffer`
-    (100-frame ring, max 2 pinned `F0` refs, sparse 3 × 3 global motion
-    consensus, cleared on every `clearFrameLocked()` boundary).
+    clock domain (`modelFrameAgeMs`, `executionFrameAgeMs`, `nativeExecMs`) and
+    track separated pipeline rates (`jpegPublishFps`, `modelVisionOfferFps`).
 
-### 22.2 P1 — Static Precision Grounding & Bounded Visually Verified Short Sequences
+### 22.2 Static Precision Grounding & Bounded Verified Short Sequences
 
 - **`live/observation-store.ts` & `live/visual-grounding.ts`**:
   - Pin the active Fast step's `F0` reference frame (max 2 pinned entries,
@@ -1093,31 +1081,3 @@ loop without modifying model-side vision pre-encoding (`VisionQueue` /
     around the click/hover point and top menu bar), and next target
     `F0 → F_now` freshness. Any failure aborts immediately with a structured
     `effect_unknown` or `stale_context` report listing dispatched steps.
-
-### 22.3 P2 — Native Dynamic Visual Tracker & Closed-Loop Primitives
-
-- **`LocalVisualTracker.swift` & `InputAndSafetyMonitor.swift`**:
-  - Define the pluggable `LocalTargetTracker` protocol and default
-    `TemplateLocalTargetTracker` (multi-scale template init on `F0` from point
-    or optional `bbox`, hybrid local-window NCC guided by global background
-    motion and bounded velocity, 3-state `tracking` / `uncertain` / `lost`).
-  - Replay `F0 → F_now` within a 30 ms hard budget before entering the live
-    8 ms control loop (`setLocalControlBoost(true)` for the primitive's
-    lifetime, guaranteed reset in `defer`). Strictly historical crossings prior
-    to `F_now` return `missed_historical` and never trigger retroactively.
-  - `hold_until` acquires a `ModifierTracker`-owned key hold and guarantees
-    paired key-up on condition satisfaction (with bounded `<= 80 ms` lead
-    compensation), target `lost`, timeout, focus loss, takeover, voice hold,
-    `frameGen` change, or cancellation.
-  - `trigger_once` holds zero input while tracking and fires one key press or
-    coordinate click only when `.tracking` satisfies `enter`, `cross_x`, or
-    `cross_y`; timeouts, `lost`, `uncertain`, `missed_historical`, and
-    unsupported peers never fire blindly.
-- **`live/{grammar,prompts,loop,companion-executor,host}.ts`**:
-  - Add single-primitive DSL verbs `hold_until` and `trigger_once` (`hold_until`
-    registered in `LIVE_HELD_INPUT_VERBS`), gate their prompt documentation
-    strictly behind negotiated `visual_primitive_v1` (preserving prompt prefix
-    cache when absent), project `norm1000`/pixel coordinates to global display
-    points, disable blind `stale_context` auto-retry on visual primitives, and
-    fail closed with `unsupported_visual_primitive` when the companion lacks
-    `visual_primitive_v1`.

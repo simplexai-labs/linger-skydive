@@ -25,7 +25,6 @@ import {
 import type {
   SkydiveMode,
   VisionShmDescriptor,
-  VisualPrimitiveCapabilityProfile,
 } from "../protocol/types.js";
 import {
   ContextOverflowError,
@@ -112,7 +111,6 @@ import {
 } from "./params.js";
 import {
   MODE_FAST,
-  VISUAL_TARGET_RULE,
   afterSlowTurn,
   buildLiveSystemPrompt,
   fastContinuationTurn,
@@ -243,8 +241,6 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
-  /** Negotiated native visual primitive profile (`visual_primitive_v1`), if supported. */
-  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
     cmd: LiveCommand,
@@ -512,7 +508,6 @@ interface FastStepOutcome {
   readonly actionExecMs?: number;
   readonly modelFrameAgeMs?: number;
   readonly executionFrameAgeMs?: number;
-  readonly localVisionProcessMs?: number;
 }
 
 interface RecentInstantEntry {
@@ -894,7 +889,6 @@ export class LiveLoop {
 
   #os: LiveTargetOs;
   #customInstructions: string | undefined;
-  #visualPrimitives: VisualPrimitiveCapabilityProfile | undefined;
   readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
@@ -996,7 +990,6 @@ export class LiveLoop {
       ? normalizeLiveTargetOs(options.os)
       : defaultTargetOs();
     this.#customInstructions = options.customInstructions;
-    this.#visualPrimitives = options.visualPrimitives;
     this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
 
     const systemPrompt =
@@ -1006,9 +999,6 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
-          : {}),
-        ...(this.#visualPrimitives !== undefined
-          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       });
 
@@ -1277,19 +1267,6 @@ export class LiveLoop {
     return this.syncTargetPrompt();
   }
 
-  /** Updates negotiated visual primitive capabilities, syncing Message 0 only if changed. */
-  setVisualPrimitives(
-    profile: VisualPrimitiveCapabilityProfile | undefined,
-  ): boolean {
-    const prevJson = this.#visualPrimitives
-      ? JSON.stringify(this.#visualPrimitives)
-      : "";
-    const nextJson = profile ? JSON.stringify(profile) : "";
-    if (prevJson === nextJson) return false;
-    this.#visualPrimitives = profile;
-    return this.syncTargetPrompt();
-  }
-
   /**
    * Synchronizes Message 0 with the active target OS,
    * preserving `prefixEpoch` when unchanged.
@@ -1305,9 +1282,6 @@ export class LiveLoop {
         coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
-          : {}),
-        ...(this.#visualPrimitives !== undefined
-          ? { visualPrimitives: this.#visualPrimitives }
           : {}),
       }),
     );
@@ -3797,9 +3771,6 @@ export class LiveLoop {
           ...(stepRes.executionFrameAgeMs !== undefined
             ? { executionFrameAgeMs: stepRes.executionFrameAgeMs }
             : {}),
-          ...(stepRes.localVisionProcessMs !== undefined
-            ? { localVisionProcessMs: stepRes.localVisionProcessMs }
-            : {}),
           ...(settleWaitMs !== undefined ? { settleWaitMs } : {}),
         });
       };
@@ -4142,31 +4113,71 @@ export class LiveLoop {
         if (uncertainType) {
           // Typing may be visible despite failed native readback. A staler
           // frame cannot establish what was inserted or justify another try.
-          const fresh = await this.#frames.waitFresh(
+          const isValidUncertainFresh = (
+            frame: LiveFrame | undefined,
+          ): frame is LiveFrame => {
+            if (
+              !frame ||
+              frame.secureInput ||
+              !(
+                capturedAfterAction(frame, lastGui) ??
+                frame.ts >= lastGui.finishedAt
+              ) ||
+              (this.#observations !== undefined &&
+                executionScope !== undefined &&
+                this.#observations.scopeOf(frame) !== executionScope)
+            ) {
+              return false;
+            }
+            // Identical pixels keep their image sequence. Only a new capture
+            // of the same target can reuse those pixels for review.
+            const recaptured =
+              executionFrame !== undefined &&
+              frame.seq === executionFrame.seq &&
+              frame.companionSeq > executionFrame.companionSeq &&
+              frame.frameGen === executionFrame.frameGen &&
+              frame.activeDisplayId === executionFrame.activeDisplayId &&
+              (!this.#observations ||
+                (this.#observations.contains(executionFrame) &&
+                  this.#observations.contains(frame)));
+            return frame.seq > preStepLatestSeq || recaptured;
+          };
+          const acceptUncertainWait = (frame: LiveFrame): boolean =>
+            frame.secureInput === true ||
+            (this.#observations !== undefined &&
+              executionScope !== undefined &&
+              this.#observations.scopeOf(frame) !== executionScope) ||
+            isValidUncertainFresh(frame);
+          let fresh = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
             signal,
+            acceptUncertainWait,
           );
           if (signal.aborted) break;
-          // Identical pixels keep their image sequence. Only a new capture
-          // of the same target can reuse those pixels for review.
-          const recaptured =
-            executionFrame &&
-            fresh.frame &&
-            fresh.frame.seq === executionFrame.seq &&
-            fresh.frame.companionSeq > executionFrame.companionSeq &&
-            fresh.frame.frameGen === executionFrame.frameGen &&
-            fresh.frame.activeDisplayId === executionFrame.activeDisplayId &&
-            (!this.#observations ||
-              (this.#observations.contains(executionFrame) &&
-                this.#observations.contains(fresh.frame)));
+          const latestObs = this.#observations?.latest();
           if (
-            !fresh.fresh ||
-            !fresh.frame ||
-            fresh.frame.secureInput ||
-            capturedAfterAction(fresh.frame, lastGui) === false ||
-            (fresh.frame.seq <= preStepLatestSeq && !recaptured)
+            !fresh.fresh &&
+            !latestObs?.secureInput &&
+            (!this.#observations ||
+              executionScope === undefined ||
+              (latestObs !== undefined &&
+                this.#observations.scopeOf(latestObs) === executionScope)) &&
+            this.#frames.captureAfterAction
           ) {
+            // Give a slow static-page AX refresh one bounded capture probe
+            // without ever replaying the uncertain text input.
+            const probed = await this.#frames
+              .captureAfterAction({
+                signal,
+                timeoutMs: 750,
+                accept: acceptUncertainWait,
+              })
+              .catch(() => undefined);
+            if (signal.aborted) break;
+            if (probed) fresh = { frame: probed, fresh: true };
+          }
+          if (!fresh.fresh || !isValidUncertainFresh(fresh.frame)) {
             flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
             return {
               steps: reportedSteps(),
@@ -4299,7 +4310,7 @@ export class LiveLoop {
             const probe = await this.#frames
               .captureAfterAction({
                 signal,
-                timeoutMs: 200,
+                timeoutMs: 750,
                 accept: isPostAction,
               })
               .catch(() => undefined);
@@ -4944,22 +4955,12 @@ export class LiveLoop {
         Number.isFinite(heldKeyMs) &&
         heldKeyMs > 600
       ) {
-        const visualHint =
-          (this.#visualPrimitives?.operations.length ?? 0) > 0
-            ? ", or hold_until/trigger_once"
-            : "";
-        const msg = `Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms), combined keys (hold_key K1+K2 MS) to jump/act while moving${visualHint}.`;
+        const msg =
+          "Avoid long blind holds (>600ms) while moving — use short reactive holds (180-450ms) or combined keys (hold_key K1+K2 MS) to jump/act while moving.";
         nextTurnWarnings.push(msg);
         slowWarnings.push(msg);
       }
       if (
-        (heldKey || (direction && activeVisualMotion)) &&
-        this.#visualPrimitives?.operations.includes("hold_until")
-      ) {
-        const msg = `If movement should stop at a visible position, use hold_until. ${VISUAL_TARGET_RULE}`;
-        nextTurnWarnings.push(msg);
-        slowWarnings.push(msg);
-      } else if (
         direction &&
         lastGui?.command.verb === "press" &&
         hasActiveMotionAtLatest
@@ -6610,8 +6611,6 @@ export class LiveLoop {
       "mouse_down",
       "mouse_up",
       "hold_key",
-      "hold_until",
-      "trigger_once",
       "key_down",
       "key_up",
     ]);
@@ -7097,7 +7096,7 @@ export class LiveLoop {
             try {
               const refreshed = await this.#frames.captureForPreflight({
                 signal,
-                timeoutMs: 120,
+                timeoutMs: 350,
               });
               if (refreshed && refreshed.seq > input.executionFrame.seq) {
                 latestLive = refreshed;
@@ -7936,9 +7935,6 @@ export class LiveLoop {
         ...(actionTiming.executionFrameAgeMs !== undefined
           ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
           : {}),
-        ...(actionTiming.localVisionProcessMs !== undefined
-          ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
-          : {}),
       };
     }
 
@@ -8035,9 +8031,6 @@ export class LiveLoop {
         : {}),
       ...(actionTiming.executionFrameAgeMs !== undefined
         ? { executionFrameAgeMs: actionTiming.executionFrameAgeMs }
-        : {}),
-      ...(actionTiming.localVisionProcessMs !== undefined
-        ? { localVisionProcessMs: actionTiming.localVisionProcessMs }
         : {}),
     };
   }

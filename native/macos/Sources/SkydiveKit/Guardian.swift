@@ -28,10 +28,6 @@ final class NativeGuardian: @unchecked Sendable {
         switch command.verb.lowercased() {
         case "press", "hold":
             return command.args.first?.stringValue
-        case "hold_until", "trigger_once":
-            guard let raw = command.visualPrimitive?.key?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else { return nil }
-            return raw
         default:
             return nil
         }
@@ -66,7 +62,7 @@ final class NativeGuardian: @unchecked Sendable {
                 return edits.contains { title.hasPrefix($0) }
             }
         }
-        guard ["hold", "hold_until", "trigger_once"].contains(verb) ||
+        guard verb == "hold" ||
             (verb == "press" && command.element == nil),
               let raw = keyInputRaw(command) else { return false }
         let parts = raw.lowercased().split(separator: "+").map {
@@ -621,7 +617,7 @@ final class NativeGuardian: @unchecked Sendable {
     static func requiresApproval(_ command: ComputerCommand, bundle: String?, held: [String]) -> Bool {
         let arg = command.args.last?.stringValue ?? ""
         switch command.verb.lowercased() {
-        case "press", "hold", "hold_until", "trigger_once":
+        case "press", "hold":
             let combo = keyInputRaw(command) ?? ""
             let parts = held + combo.lowercased().split(separator: "+").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)

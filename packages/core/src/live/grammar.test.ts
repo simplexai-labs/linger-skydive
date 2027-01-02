@@ -390,19 +390,49 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     ).toBeUndefined();
   });
 
-  it("recognizes only orthogonal movement pairs from the same control set", () => {
+  it("recognizes orthogonal and directional+space movement pairs and rejects placeholder hold_key tokens", () => {
     expect(movementPair("D+w")).toEqual(["d", "w"]);
     expect(movementPair("up+left")).toEqual(["up", "left"]);
+    expect(movementPair("ArrowRight+ArrowUp")).toEqual(["right", "up"]);
+    expect(movementPair("ArrowLeft+ArrowDown")).toEqual(["left", "down"]);
+    expect(movementPair("right+space")).toEqual(["right", "space"]);
+    expect(movementPair("d+space")).toEqual(["d", "space"]);
+    expect(movementPair("space+left")).toEqual(["space", "left"]);
+    expect(parseLiveCommand("hold_key ArrowRight+ArrowUp 300")?.args).toMatchObject({
+      key: "right+up",
+      ms: 300,
+    });
+    expect(parseLiveCommand("hold_key ArrowRight+Space 260")?.args).toMatchObject({
+      key: "right+space",
+      ms: 260,
+    });
     for (const key of [
       "d+d",
       "a+d",
       "up+down",
+      "space+space",
       "cmd+w",
+      "cmd+space",
       "w+left",
       "a+shift+w",
       "d+w+",
     ]) {
       expect(movementPair(key)).toBeUndefined();
+    }
+    for (const bad of [
+      "hold_key KEY 300",
+      "hold_key KEY+KEY 500",
+      "hold_key K1+K2 300",
+      "press KEY 300",
+      "press K1+K2 300",
+      "key_down KEY 300",
+      "key_down NAME",
+    ]) {
+      const parser = createLiveGrammarParser();
+      expect(parser.feed(`${bad}\n`)).toEqual([]);
+      expect(parser.drainErrors?.()).toMatchObject([
+        { reason: "placeholder_key" },
+      ]);
     }
   });
 

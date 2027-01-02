@@ -107,6 +107,52 @@ final class AXDemandTests: XCTestCase {
               case .start = state.lookup(pid: 42, access: access, complete: true, now: 0.3) else { return XCTFail() }
     }
 
+    func testWaitUntilIdleHandlesPreSettledTicketAsyncFinishAndBackoff() {
+        let state = AXPrivacyCoverage()
+
+        // Fast completion before waitUntilIdle is entered must not lose a wakeup.
+        guard case .start(let fast) = state.lookup(pid: 42, access: access, complete: true, now: 0) else { return XCTFail() }
+        XCTAssertTrue(state.finish(fast, rectangles: [rect], complete: true, now: 0.001))
+        XCTAssertTrue(state.waitUntilIdle(for: fast, deadline: .now() + .milliseconds(50)))
+        guard case .ready(let fastSnap) = state.lookup(pid: 42, access: access, complete: true, now: 0.002) else {
+            return XCTFail("Expected ready snapshot after pre-settled ticket")
+        }
+        XCTAssertEqual(fastSnap.rectangles, [rect])
+
+        // Async completion wakes waiters (including a second caller that saw .pending(ticket)).
+        state.invalidate(pid: 42)
+        guard case .start(let t) = state.lookup(pid: 42, access: access, complete: true, now: 0.01),
+              case .pending(let seen) = state.lookup(pid: 42, access: access, complete: true, now: 0.01),
+              seen == t else { return XCTFail() }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(15)) {
+            _ = state.finish(t, rectangles: [self.rect], complete: true, now: 0.02)
+        }
+        XCTAssertTrue(state.waitUntilIdle(for: t, deadline: .now() + .milliseconds(250)))
+        guard case .ready(let snapshot) = state.lookup(pid: 42, access: access, complete: true, now: 0.03) else {
+            return XCTFail("Expected ready snapshot after waitUntilIdle")
+        }
+        XCTAssertEqual(snapshot.rectangles, [rect])
+
+        // A nearly-expired snapshot refreshes proactively when minRemainingLifetime exceeds remaining TTL.
+        guard case .start(let refresh) = state.lookup(pid: 42, access: access, complete: false,
+                                                      minRemainingLifetime: 0.26, now: 0.30) else {
+            return XCTFail("Expected proactive refresh when remaining TTL is below minRemainingLifetime")
+        }
+        XCTAssertTrue(state.finish(refresh, rectangles: [rect], complete: false, now: 0.31))
+        guard case .ready = state.lookup(pid: 42, access: access, complete: false,
+                                         minRemainingLifetime: 0.26, now: 0.32) else {
+            return XCTFail("Expected fresh snapshot to satisfy minRemainingLifetime")
+        }
+
+        // After a failed discovery sets retryAfter backoff, lookup returns .pending(nil) so callers fail closed immediately.
+        state.invalidate(pid: 42)
+        guard case .start(let failed) = state.lookup(pid: 42, access: access, complete: true, now: 0.35) else { return XCTFail() }
+        XCTAssertFalse(state.finish(failed, rectangles: nil, complete: true, now: 0.36))
+        guard case .pending(nil) = state.lookup(pid: 42, access: access, complete: true, now: 0.40) else {
+            return XCTFail("Expected .pending(nil) during retryAfter backoff")
+        }
+    }
+
     func testSheetLinksAndEmptyDialogFallback() {
         let window = AXChildLinks.expand(role: "AXWindow", children: [1], sheets: { [1, 2] },
                                          contents: { [] }, visible: { [] }, focused: { nil })

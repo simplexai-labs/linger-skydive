@@ -3472,6 +3472,72 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       await executor.endTask();
     }
 
+    // Directional + space pair executes cleanly on a non-risky canvas, and refuses
+    // without dispatching physical input or prompting when a high-risk button is focused.
+    directLines.length = 0;
+    executor.beginTask();
+    const jumpRun = await executor.execute(
+      parseLiveCommand("hold_key ArrowRight+Space 60")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(jumpRun.ok, jumpRun.error).toBe(true);
+    expect(jumpRun.command.args.key).toBe("right+space");
+    expect(directLines).toEqual([
+      "hold right",
+      "hold space",
+      "release space",
+      "release right",
+    ]);
+    await executor.endTask();
+
+    const confirmCalls: unknown[] = [];
+    const riskyLines: string[] = [];
+    const riskyExecutor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson: (type, data) => {
+          if (type === "computer.commands") {
+            const payload = data as unknown as ComputerCommandsData;
+            for (const c of payload.cmds) riskyLines.push(c.line);
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      onConfirmRequested: (req) => confirmCalls.push(req),
+    });
+    riskyExecutor.onFrameMeta(makeFrameMeta(1, { capture_monotonic_ms: 4_000 }));
+    riskyExecutor.onAxElements({
+      table_id: "ax-pay",
+      frame_seq: 1,
+      target_bundle_id: "com.apple.Safari",
+      target_pid: 4242,
+      truncated: false,
+      elements: [
+        {
+          n: 1,
+          role: "AXButton",
+          name: "Pay now",
+          enabled: true,
+          bounds: [200, 200, 120, 36],
+          actions: ["AXPress"],
+          is_focused_editable: true,
+        },
+      ],
+    });
+    riskyExecutor.beginTask();
+    const blockedPair = await riskyExecutor.execute(
+      parseLiveCommand("hold_key right+space 300")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(blockedPair.ok).toBe(false);
+    expect(blockedPair.error).toBe("paired_movement_requires_confirmation");
+    expect(riskyLines).toEqual([]);
+    expect(confirmCalls).toEqual([]);
+    await riskyExecutor.endTask();
+
     // Unpaired `key_down shift` -> `endTask()` sends `release all`.
     directLines.length = 0;
     executor.beginTask();

@@ -91,147 +91,6 @@ function validClickPacing(
   );
 }
 
-const VALID_VISUAL_PRIMITIVE_OPS = new Set(["hold_until", "trigger_once"]);
-const VALID_VISUAL_PRIMITIVE_CONDITIONS = new Set([
-  "enter",
-  "cross_x",
-  "cross_y",
-]);
-const VALID_VISUAL_PRIMITIVE_ANCHORS = new Set(["point", "bbox"]);
-const VALID_VISUAL_PRIMITIVE_OUTCOME_STATUSES = new Set([
-  "triggered",
-  "released",
-  "timeout",
-  "lost",
-  "uncertain",
-  "cancelled",
-  "missed_historical",
-  "unsupported",
-]);
-
-function isValidVisualPrimitiveProfile(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    value.version === 1 &&
-    Array.isArray(value.operations) &&
-    value.operations.length > 0 &&
-    value.operations.every(
-      (op) => typeof op === "string" && VALID_VISUAL_PRIMITIVE_OPS.has(op),
-    ) &&
-    Array.isArray(value.conditions) &&
-    value.conditions.length > 0 &&
-    value.conditions.every(
-      (cond) =>
-        typeof cond === "string" &&
-        VALID_VISUAL_PRIMITIVE_CONDITIONS.has(cond),
-    ) &&
-    Array.isArray(value.anchor) &&
-    value.anchor.length > 0 &&
-    value.anchor.every(
-      (kind) =>
-        typeof kind === "string" && VALID_VISUAL_PRIMITIVE_ANCHORS.has(kind),
-    ) &&
-    isNonNegativeSafeInt(value.max_targets) &&
-    value.max_targets >= 1 &&
-    value.max_targets <= 8
-  );
-}
-
-function isValidVisualPrimitiveSpec(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (
-    typeof value.operation !== "string" ||
-    !VALID_VISUAL_PRIMITIVE_OPS.has(value.operation) ||
-    typeof value.condition !== "string" ||
-    !VALID_VISUAL_PRIMITIVE_CONDITIONS.has(value.condition)
-  ) {
-    return false;
-  }
-  if (
-    !isRecord(value.anchor) ||
-    !isFiniteNumber(value.anchor.x) ||
-    !isFiniteNumber(value.anchor.y) ||
-    (value.anchor.bbox !== undefined &&
-      (!isTuple4Numbers(value.anchor.bbox) ||
-        value.anchor.bbox[2] <= 0 ||
-        value.anchor.bbox[3] <= 0))
-  ) {
-    return false;
-  }
-  if (value.condition === "enter") {
-    if (
-      !isTuple4Numbers(value.region) ||
-      value.region[2] <= 0 ||
-      value.region[3] <= 0
-    ) {
-      return false;
-    }
-  } else {
-    if (!isFiniteNumber(value.threshold)) return false;
-    if (
-      value.direction !== undefined &&
-      value.direction !== "increasing" &&
-      value.direction !== "decreasing"
-    ) {
-      return false;
-    }
-  }
-  if (
-    !isNonNegativeSafeInt(value.reference_frame_seq) ||
-    !isFiniteNumber(value.timeout_ms) ||
-    value.timeout_ms < 50 ||
-    value.timeout_ms > 15_000
-  ) {
-    return false;
-  }
-  if (value.key !== undefined && !isNonEmptyString(value.key)) return false;
-  if (value.click_point !== undefined && !isTuple2Numbers(value.click_point)) {
-    return false;
-  }
-  const hasKey = value.key !== undefined;
-  const hasClick = value.click_point !== undefined;
-  if (value.operation === "hold_until") {
-    return hasKey && !hasClick;
-  }
-  // `trigger_once` must specify strictly one of `key` or `click_point`.
-  return hasKey !== hasClick;
-}
-
-function validCommandVisualPrimitives(commands: readonly unknown[]): boolean {
-  for (const cmd of commands) {
-    if (!isRecord(cmd) || cmd.visual_primitive === undefined) continue;
-    if (!isValidVisualPrimitiveSpec(cmd.visual_primitive)) return false;
-    if (
-      typeof cmd.verb === "string" &&
-      isRecord(cmd.visual_primitive) &&
-      cmd.verb.toLowerCase() !== cmd.visual_primitive.operation
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isValidVisualPrimitiveOutcome(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    typeof value.status === "string" &&
-    VALID_VISUAL_PRIMITIVE_OUTCOME_STATUSES.has(value.status) &&
-    (value.tracker_state === undefined ||
-      value.tracker_state === "tracking" ||
-      value.tracker_state === "uncertain" ||
-      value.tracker_state === "lost") &&
-    (value.frames_processed === undefined ||
-      isNonNegativeSafeInt(value.frames_processed)) &&
-    (value.backtrack_ms === undefined ||
-      (isFiniteNumber(value.backtrack_ms) && value.backtrack_ms >= 0)) &&
-    (value.lead_compensation_ms === undefined ||
-      (isFiniteNumber(value.lead_compensation_ms) &&
-        value.lead_compensation_ms >= 0)) &&
-    (value.final_point === undefined || isTuple2Numbers(value.final_point))
-  );
-}
-
 function validCommandWaypoints(commands: readonly unknown[]): boolean {
   for (const cmd of commands) {
     if (!isRecord(cmd) || cmd.waypoints === undefined) continue;
@@ -659,9 +518,7 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           d.pid > 0 &&
           (d.capabilities === undefined ||
             (Array.isArray(d.capabilities) &&
-              d.capabilities.every((c) => typeof c === "string"))) &&
-          (d.visual_primitives === undefined ||
-            isValidVisualPrimitiveProfile(d.visual_primitives)),
+              d.capabilities.every((c) => typeof c === "string"))),
         env.type,
         "requires token, integer protocol_version >= 1, app_version, positive integer pid",
       );
@@ -902,14 +759,6 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
               d.interruption_revision !== undefined)) &&
           (d.capture_monotonic_ms === undefined ||
             isFiniteNumber(d.capture_monotonic_ms)) &&
-          (d.native_capture_fps === undefined ||
-            (isFiniteNumber(d.native_capture_fps) &&
-              d.native_capture_fps >= 0 &&
-              d.native_capture_fps <= 1000)) &&
-          (d.local_control_fps === undefined ||
-            (isFiniteNumber(d.local_control_fps) &&
-              d.local_control_fps >= 0 &&
-              d.local_control_fps <= 1000)) &&
           (d.request_id === undefined || typeof d.request_id === "string"),
         env.type,
         "requires seq, frame_gen, display_id, dimensions, rect, displays, cursor",
@@ -1041,12 +890,7 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           (d.post_state === undefined || isRecord(d.post_state)) &&
           (d.observed_monotonic_ms === undefined ||
             (isFiniteNumber(d.observed_monotonic_ms) &&
-              d.observed_monotonic_ms >= 0)) &&
-          (d.local_vision_process_ms === undefined ||
-            (isFiniteNumber(d.local_vision_process_ms) &&
-              d.local_vision_process_ms >= 0)) &&
-          (d.visual_outcome === undefined ||
-            isValidVisualPrimitiveOutcome(d.visual_outcome)),
+              d.observed_monotonic_ms >= 0)),
         env.type,
         "requires cmd_id and ok",
       );
@@ -1219,8 +1063,6 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.negotiated_capabilities === undefined ||
             (Array.isArray(d.negotiated_capabilities) &&
               d.negotiated_capabilities.every((c) => typeof c === "string"))) &&
-          (d.visual_primitives === undefined ||
-            isValidVisualPrimitiveProfile(d.visual_primitives)) &&
           (d.protocol_version === undefined ||
             (typeof d.protocol_version === "number" &&
               Number.isSafeInteger(d.protocol_version) &&
@@ -1302,8 +1144,7 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
             isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds) &&
           validClickPacing(d, d.cmds) &&
-          validCommandWaypoints(d.cmds) &&
-          validCommandVisualPrimitives(d.cmds),
+          validCommandWaypoints(d.cmds),
         env.type,
         "requires cmd_id, mode, frame_seq, frame_gen, cmds[]",
       );

@@ -245,20 +245,7 @@ responses, ready receipts, rejections and joins. A ready receipt confirms
 pre-encoding at that point in time. Only reader-side metrics can establish
 a subsequent GPU cache hit.
 
-## Native local visual control stream and monotonic timing
-
-Local visual control runs beneath Fast/Slow on the companion without altering
-the existing LLM vision pre-encoding contract. On macOS, `ScreenCaptureManager`
-branches a compact 320 × 180 8-bit grayscale frame (`LocalVisualFrame`)
-strictly after `CaptureRedaction.masking`, `masks.valid()`, and privacy policy
-checks and strictly before JPEG encoding. `LocalVisualRingBuffer` holds up to
-100 recent frames (~5.76 MiB at 20 FPS), estimates sparse 3 × 3 textured-block
-global translation (`globalMotionDx`, `globalMotionDy`), and pins up to 2
-planning reference frames (`F0`) by published sequence number. Every
-`clearFrameLocked()` boundary (display change, frame generation bump, privacy
-hold, sleep, or stop) clears the ring and all pinned references. During active
-visual primitives, `setLocalControlBoost(true)` raises native capture to 20 FPS
-while keeping JPEG publication gated to the normal display frame rate.
+## Reference pinning and monotonic timing
 
 The host `ObservationStore` pins up to 2 active `F0` planning references across
 16-frame ring eviction and clears them on any scope, display, generation, or
@@ -266,14 +253,6 @@ privacy reset.
 
 Timing telemetry stays strictly within the native monotonic clock domain
 (`t_model`, `t_observed`, `t_dispatch`, `t_effect`, `model_frame_age_ms`,
-`execution_frame_age_ms`, `native_exec_ms`, `local_vision_process_ms`) without
-subtracting cross-clock host wall time from companion monotonic timestamps.
-Pipeline metrics report four separate frame rates: `native_capture_fps`,
-`local_control_fps`, `jpeg_publish_fps`, and `model_vision_offer_fps`.
-
-Native closed-loop primitives are gated behind the `visual_primitive_v1`
-capability and `visual_primitives` profile intersection (`version: 1`,
-`operations`, `conditions`, `anchor`, `max_targets`). The macOS companion
-advertises `visual_primitive_v1`; Windows and legacy peers omit it so both the
-system prompt and executor fail closed without emitting or degrading closed-loop
-primitives.
+`execution_frame_age_ms`, `native_exec_ms`) without subtracting cross-clock
+host wall time from companion monotonic timestamps. Pipeline metrics report
+separated frame rates for `jpeg_publish_fps` and `model_vision_offer_fps`.

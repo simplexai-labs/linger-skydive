@@ -51,6 +51,10 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(request.acceptsOwner(front: 21, mode: .background, target: replacement, streamPID: 42))
         XCTAssertFalse(request.acceptsOwner(front: 21, mode: .drive, target: nil, streamPID: nil))
         XCTAssertTrue(request.acceptsOwner(front: 42, mode: .drive, target: nil, streamPID: nil))
+
+        // Unpinned `.drive` post-action stills accept focus changes to another foreground app.
+        let unpinned = StillFrameRequest.postAction(afterMs: 120, owner: nil)
+        XCTAssertTrue(unpinned.acceptsOwner(front: 99, mode: .drive, target: nil, streamPID: nil))
     }
 
     func testStaticIdleNeverKeepsJPEGAliveButVerifiedActionsGetANewSequence() throws {
@@ -360,6 +364,66 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(clicks.matches(target, seq: 14))
         clicks.retain(nil)
         XCTAssertTrue(clicks.matches(target, seq: 14))
+    }
+
+    func testLateRetainAndRepeatedRetainSurviveBurstFramesWhenTargetPatchIsUnchanged() {
+        let rect = CGRect(x: 0, y: 0, width: 320, height: 160)
+        let target = CGPoint(x: 160, y: 80)
+        var clicks = ClickObservation(columns: 32, rows: 16)
+        var grid = [UInt8](repeating: 220, count: 32 * 16)
+        clicks.publish(seq: 100, rect: rect, grid: grid)
+        // Publish 12 unrelated frames before retain(100) arrives (simulating burst / queued voice turn).
+        for n in 101...112 {
+            grid[(n - 100) % 4] = UInt8((n * 7) % 100)
+            clicks.publish(seq: UInt64(n), rect: rect, grid: grid)
+        }
+        clicks.retain(100)
+        XCTAssertTrue(clicks.matches(target, seq: 100))
+
+        // Re-retaining seq 100 after >48 more unrelated frames preserves the already-pinned sample.
+        for n in 113...170 {
+            grid[(n - 100) % 4] = UInt8((n * 11) % 100)
+            clicks.publish(seq: UInt64(n), rect: rect, grid: grid)
+        }
+        clicks.retain(100)
+        XCTAssertTrue(clicks.matches(target, seq: 100))
+
+        // A real local change at the target still rejects the stale click.
+        for x in 12...21 { grid[8 * 32 + x] = 0 }
+        clicks.publish(seq: 171, rect: rect, grid: grid)
+        XCTAssertFalse(clicks.matches(target, seq: 100))
+    }
+
+    func testRepeatedRetainPreservesStickyReplacedSurfaceLatch() {
+        let display = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let surface = display.insetBy(dx: 60, dy: 60)
+        var clicks = ClickObservation(columns: 80, rows: 60)
+        var baseGrid = [UInt8](repeating: 30, count: 80 * 60)
+        func tile(_ grid: inout [UInt8], _ x: Int, _ y: Int, _ value: UInt8) {
+            for row in y..<(y + 6) {
+                for col in x..<(x + 6) { grid[row * 80 + col] = value }
+            }
+        }
+        tile(&baseGrid, 20, 20, 200)
+        clicks.publish(seq: 200, rect: display, grid: baseGrid)
+        clicks.retain(200, surface: surface)
+        XCTAssertNil(clicks.replaced)
+
+        // Sparse separated lightening and darkening inside `surface` latches `replaced = 200`.
+        var sparseGrid = baseGrid
+        tile(&sparseGrid, 20, 20, 30)
+        tile(&sparseGrid, 50, 38, 200)
+        clicks.publish(seq: 201, rect: display, grid: sparseGrid)
+        XCTAssertEqual(clicks.replaced, 200)
+
+        // A later broad change causes `replacedSurface` on `recent.last` to return `nil`,
+        // yet re-retaining the same `(200, surface)` must keep the sticky latch.
+        let broadGrid = [UInt8](repeating: 255, count: 80 * 60)
+        clicks.publish(seq: 202, rect: display, grid: broadGrid)
+        XCTAssertEqual(clicks.replaced, 200)
+        clicks.retain(200, surface: surface)
+        XCTAssertEqual(clicks.replaced, 200)
+        XCTAssertFalse(clicks.matches(CGPoint(x: 400, y: 300), seq: 200))
     }
 
     func testReusedButtonAndHiddenTargetsRequireReobservation() {

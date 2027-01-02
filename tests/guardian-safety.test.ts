@@ -136,6 +136,41 @@ describe("Local Guardian", () => {
         ).outcome,
       ).toBe("allow");
     }
+    for (const pair of [
+      ["right", "space"],
+      ["d", "space"],
+      ["space", "left"],
+    ] as const) {
+      const combo = pair.join("+");
+      const parsed = {
+        line: `hold_key ${combo} 300`,
+        verb: "hold" as const,
+        category: "acting" as const,
+        args: [combo],
+        keys: [...pair],
+      };
+      const focused = {
+        mode: "drive" as const,
+        targetElement: element("Pay now"),
+      };
+      expect((await gate.assess(parsed, focused)).outcome, combo).toBe(
+        "confirm",
+      );
+      expect(
+        isBenignNavigationOrTimingFastPath({ command: parsed, ...focused }),
+      ).toBe(false);
+      expect(
+        isBenignNavigationOrTimingFastPath({ command: parsed, mode: "drive" }),
+      ).toBe(true);
+      expect(
+        (
+          await gate.assess(parsed, {
+            mode: "drive",
+            targetElement: element("Checkout", "AXWebArea"),
+          })
+        ).outcome,
+      ).toBe("allow");
+    }
     for (const line of [
       "press cmd+space",
       "press ctrl+spacebar",

@@ -85,7 +85,6 @@ export interface FastStepStageBreakdown {
   readonly settleWait?: LatencySummaryStats;
   readonly modelFrameAge?: LatencySummaryStats;
   readonly executionFrameAge?: LatencySummaryStats;
-  readonly localVisionProcess?: LatencySummaryStats;
 }
 
 export interface VisualPipelineMetricsSnapshot {
@@ -93,8 +92,6 @@ export interface VisualPipelineMetricsSnapshot {
   readonly modelVisionOfferedFrames: number;
   readonly jpegPublishFps?: number;
   readonly modelVisionOfferFps?: number;
-  readonly nativeCaptureFps?: number;
-  readonly localControlFps?: number;
 }
 
 export interface FastTtftTelemetrySnapshot {
@@ -239,13 +236,10 @@ export class LiveMetrics implements LiveMetricsSink {
   #stageSettleWaitMs: number[] = [];
   #stageModelFrameAgeMs: number[] = [];
   #stageExecutionFrameAgeMs: number[] = [];
-  #stageLocalVisionProcessMs: number[] = [];
   #jpegPublishedFrames = 0;
   #modelVisionOfferedFrames = 0;
   #jpegPublishTimestamps: number[] = [];
   #modelVisionOfferTimestamps: number[] = [];
-  #reportedNativeCaptureFps: number | undefined;
-  #reportedLocalControlFps: number | undefined;
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -345,31 +339,12 @@ export class LiveMetrics implements LiveMetricsSink {
       this.#stageExecutionFrameAgeMs,
       sample.executionFrameAgeMs,
     );
-    this.#pushBoundedLatency(
-      this.#stageLocalVisionProcessMs,
-      sample.localVisionProcessMs,
-    );
   }
 
   recordVisualPipelineFrame(
     kind: VisualPipelineRateKind,
-    reportedFps?: number,
     nowMs = performance.now(),
   ): void {
-    const cleanFps =
-      typeof reportedFps === "number" &&
-      Number.isFinite(reportedFps) &&
-      reportedFps >= 0
-        ? Number(reportedFps.toFixed(1))
-        : undefined;
-    if (kind === "nativeCapture") {
-      if (cleanFps !== undefined) this.#reportedNativeCaptureFps = cleanFps;
-      return;
-    }
-    if (kind === "localControl") {
-      if (cleanFps !== undefined) this.#reportedLocalControlFps = cleanFps;
-      return;
-    }
     const pushStamp = (list: number[]): void => {
       list.push(nowMs);
       const cutoff = nowMs - 2_000;
@@ -403,9 +378,7 @@ export class LiveMetrics implements LiveMetricsSink {
     );
     if (
       this.#jpegPublishedFrames === 0 &&
-      this.#modelVisionOfferedFrames === 0 &&
-      this.#reportedNativeCaptureFps === undefined &&
-      this.#reportedLocalControlFps === undefined
+      this.#modelVisionOfferedFrames === 0
     ) {
       return undefined;
     }
@@ -414,12 +387,6 @@ export class LiveMetrics implements LiveMetricsSink {
       modelVisionOfferedFrames: this.#modelVisionOfferedFrames,
       ...(jpegPublishFps !== undefined ? { jpegPublishFps } : {}),
       ...(modelVisionOfferFps !== undefined ? { modelVisionOfferFps } : {}),
-      ...(this.#reportedNativeCaptureFps !== undefined
-        ? { nativeCaptureFps: this.#reportedNativeCaptureFps }
-        : {}),
-      ...(this.#reportedLocalControlFps !== undefined
-        ? { localControlFps: this.#reportedLocalControlFps }
-        : {}),
     };
   }
 
@@ -444,9 +411,6 @@ export class LiveMetrics implements LiveMetricsSink {
     const executionFrameAge = summarizeLatencySamples(
       this.#stageExecutionFrameAgeMs,
     );
-    const localVisionProcess = summarizeLatencySamples(
-      this.#stageLocalVisionProcessMs,
-    );
     const stages: FastStepStageBreakdown = {
       ...(captureResize ? { captureResize } : {}),
       ...(visionJoin ? { visionJoin } : {}),
@@ -458,7 +422,6 @@ export class LiveMetrics implements LiveMetricsSink {
       ...(settleWait ? { settleWait } : {}),
       ...(modelFrameAge ? { modelFrameAge } : {}),
       ...(executionFrameAge ? { executionFrameAge } : {}),
-      ...(localVisionProcess ? { localVisionProcess } : {}),
     };
     const hasStages = Object.keys(stages).length > 0;
     if (!all && !firstStep && !continuation && !visionJoined && !cold && !hasStages) {
@@ -634,13 +597,10 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#stageSettleWaitMs = [];
     this.#stageModelFrameAgeMs = [];
     this.#stageExecutionFrameAgeMs = [];
-    this.#stageLocalVisionProcessMs = [];
     this.#jpegPublishedFrames = 0;
     this.#modelVisionOfferedFrames = 0;
     this.#jpegPublishTimestamps = [];
     this.#modelVisionOfferTimestamps = [];
-    this.#reportedNativeCaptureFps = undefined;
-    this.#reportedLocalControlFps = undefined;
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {

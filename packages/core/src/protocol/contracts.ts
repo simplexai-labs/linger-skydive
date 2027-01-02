@@ -2,10 +2,6 @@ import {
   BINARY_KIND_ROI_JPEG,
   PROTECTED_MAC_BUNDLE_IDS,
   SKYDIVE_PROTOCOL_VERSION,
-  type VisualPrimitiveAnchorKind,
-  type VisualPrimitiveCapabilityProfile,
-  type VisualPrimitiveCondition,
-  type VisualPrimitiveOperation,
 } from "./types.js";
 
 export const SKYDIVE_PROTOCOL_MINOR_VERSION = 1 as const;
@@ -99,17 +95,7 @@ export const SKYDIVE_CAPABILITIES = [
   "guardian_patch_v1",
   "click_pacing_v1",
   "launcher_history_v1",
-  "visual_primitive_v1",
 ] as const;
-
-export const DEFAULT_VISUAL_PRIMITIVE_PROFILE: VisualPrimitiveCapabilityProfile =
-  Object.freeze({
-    version: 1,
-    operations: Object.freeze(["hold_until", "trigger_once"] as const),
-    conditions: Object.freeze(["enter", "cross_x", "cross_y"] as const),
-    anchor: Object.freeze(["point", "bbox"] as const),
-    max_targets: 2,
-  });
 
 export type SkydiveCapability = (typeof SKYDIVE_CAPABILITIES)[number];
 
@@ -205,74 +191,17 @@ export interface NegotiatedSkydiveCapabilities {
   readonly supportsPlaybackGeneration: boolean;
   readonly supportsCaptureIdleHibernate: boolean;
   readonly supportsCaptureIdleVisible: boolean;
-  readonly supportsVisualPrimitiveV1: boolean;
-  readonly visualPrimitives?: VisualPrimitiveCapabilityProfile;
-}
-
-function intersectVisualPrimitiveProfiles(
-  host: VisualPrimitiveCapabilityProfile,
-  companion: VisualPrimitiveCapabilityProfile,
-): VisualPrimitiveCapabilityProfile | undefined {
-  if (host.version !== 1 || companion.version !== 1) return undefined;
-  const companionOps = new Set<VisualPrimitiveOperation>(companion.operations);
-  const operations = [...new Set(host.operations)].filter((op) =>
-    companionOps.has(op),
-  );
-  const companionConds = new Set<VisualPrimitiveCondition>(
-    companion.conditions,
-  );
-  const conditions = [...new Set(host.conditions)].filter((cond) =>
-    companionConds.has(cond),
-  );
-  const companionAnchors = new Set<VisualPrimitiveAnchorKind>(companion.anchor);
-  const anchor = [...new Set(host.anchor)].filter((kind) =>
-    companionAnchors.has(kind),
-  );
-  const maxTargets = Math.min(host.max_targets, companion.max_targets);
-  if (
-    operations.length === 0 ||
-    conditions.length === 0 ||
-    anchor.length === 0 ||
-    !Number.isInteger(maxTargets) ||
-    maxTargets < 1
-  ) {
-    return undefined;
-  }
-  return {
-    version: 1,
-    operations,
-    conditions,
-    anchor,
-    max_targets: maxTargets,
-  };
 }
 
 export function negotiateSkydiveCapabilities(
   hostCapabilities: readonly string[],
   companionCapabilities: readonly string[] | undefined,
-  hostVisualPrimitives?: VisualPrimitiveCapabilityProfile,
-  companionVisualPrimitives?: VisualPrimitiveCapabilityProfile,
 ): NegotiatedSkydiveCapabilities {
   const companionSet = new Set(companionCapabilities ?? []);
-  let negotiated = [...new Set(hostCapabilities)]
+  const negotiated = [...new Set(hostCapabilities)]
     .filter((cap) => companionSet.has(cap))
     .sort((a, b) => a.localeCompare(b));
   const negSet = new Set(negotiated);
-
-  let visualPrimitives: VisualPrimitiveCapabilityProfile | undefined;
-  if (negSet.has("visual_primitive_v1")) {
-    const resolvedHost = hostVisualPrimitives ?? DEFAULT_VISUAL_PRIMITIVE_PROFILE;
-    const resolvedCompanion =
-      companionVisualPrimitives ?? DEFAULT_VISUAL_PRIMITIVE_PROFILE;
-    visualPrimitives = intersectVisualPrimitiveProfiles(
-      resolvedHost,
-      resolvedCompanion,
-    );
-    if (!visualPrimitives) {
-      negSet.delete("visual_primitive_v1");
-      negotiated = negotiated.filter((cap) => cap !== "visual_primitive_v1");
-    }
-  }
 
   return {
     negotiated,
@@ -286,9 +215,6 @@ export function negotiateSkydiveCapabilities(
     supportsPlaybackGeneration: negSet.has("audio.playback_gen"),
     supportsCaptureIdleHibernate: negSet.has("capture.idle_hibernate"),
     supportsCaptureIdleVisible: negSet.has("capture.idle_visible_v1"),
-    supportsVisualPrimitiveV1:
-      negSet.has("visual_primitive_v1") && visualPrimitives !== undefined,
-    ...(visualPrimitives ? { visualPrimitives } : {}),
   };
 }
 

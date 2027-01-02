@@ -68,7 +68,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
     enum Lookup {
         case ready(Snapshot)
         case start(Ticket)
-        case pending
+        case pending(Ticket?)
     }
 
     private let lock = NSLock()
@@ -77,12 +77,21 @@ final class AXPrivacyCoverage: @unchecked Sendable {
     private var inFlight: Ticket?
     private var permissionDenied = false
     private var retryAfter: TimeInterval = 0
+    private var waiters: [(id: UUID, sem: DispatchSemaphore)] = []
+
+    private func signalWaitersLocked() {
+        guard !waiters.isEmpty else { return }
+        let pending = waiters
+        waiters.removeAll()
+        for entry in pending { entry.sem.signal() }
+    }
 
     private func clearLocked() {
         revision &+= 1
         current = nil
         inFlight = nil
         retryAfter = 0
+        signalWaitersLocked()
     }
 
     func reset() {
@@ -115,20 +124,21 @@ final class AXPrivacyCoverage: @unchecked Sendable {
     }
 
     func lookup(pid: pid_t, access: AXWindowAccess, complete: Bool,
+                minRemainingLifetime: TimeInterval = 0,
                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Lookup {
         lock.withLock {
-            guard !permissionDenied, access.allowsProcess(pid) else { return .pending }
+            guard !permissionDenied, access.allowsProcess(pid) else { return .pending(nil) }
             let lifetime = complete ? 2.0 : 0.5
             if let current, current.ticket.pid == pid, current.ticket.generation == access.generation,
-               now - current.checkedAt < min(current.lifetime, lifetime) {
+               now - current.checkedAt + max(0, minRemainingLifetime) < min(current.lifetime, lifetime) {
                 return .ready(current)
             }
             current = nil
             if let inFlight {
                 if inFlight.pid != pid || inFlight.generation != access.generation { revision &+= 1 }
-                return .pending
+                return .pending(inFlight)
             }
-            guard now >= retryAfter else { return .pending }
+            guard now >= retryAfter else { return .pending(nil) }
             revision &+= 1
             let ticket = Ticket(pid: pid, generation: access.generation, revision: revision)
             inFlight = ticket
@@ -147,6 +157,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         lock.withLock {
             guard inFlight == ticket else { return false }
             inFlight = nil
+            defer { signalWaitersLocked() }
             guard ticket.revision == revision else { return true }
             guard let rectangles else {
                 retryAfter = now + 0.25
@@ -156,6 +167,24 @@ final class AXPrivacyCoverage: @unchecked Sendable {
                                lifetime: complete ? 2.0 : 0.5)
             return true
         }
+    }
+
+    /// Blocks until `ticket` is no longer in flight or `deadline` passes.
+    /// Returns `true` immediately when `ticket` already settled before waiting so
+    /// fast `axQueue` completions cannot lose a wakeup.
+    func waitUntilIdle(for ticket: Ticket, deadline: DispatchTime) -> Bool {
+        let entry: (id: UUID, sem: DispatchSemaphore)? = lock.withLock {
+            guard inFlight == ticket else { return nil }
+            let pair = (UUID(), DispatchSemaphore(value: 0))
+            waiters.append(pair)
+            return pair
+        }
+        guard let entry else { return true }
+        let waited = entry.sem.wait(timeout: deadline) == .success
+        lock.withLock {
+            waiters.removeAll { $0.id == entry.id }
+        }
+        return waited
     }
 
     func valid(_ snapshot: Snapshot, access: AXWindowAccess,

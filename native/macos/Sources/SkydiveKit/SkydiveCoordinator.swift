@@ -74,7 +74,6 @@ extension ComputerCommandsPayload {
     private static let physicalHIDVerbs: Set<String> = [
         "move", "click", "double", "drag", "scroll",
         "type", "press", "hold", "release", "steer",
-        "hold_until", "trigger_once",
     ]
 
     var usesPhysicalHID: Bool {
@@ -292,7 +291,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private let axPrivacy = AXPrivacyCoverage()
     private var supportsAXUnchanged = false
     private var supportsAXRevision = false
-    private var supportsVisualPrimitiveV1 = false
     private var axScanScheduled = false
     private var axScheduledWorkItem: DispatchWorkItem?
     private var axScheduledIsDelayed = false
@@ -366,10 +364,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             },
             cropProvider: { [captureManager] rect in
                 captureManager.cropLatestFrameJPEG(globalRect: rect)
-            },
-            localVisualBuffer: captureManager.localVisualBuffer,
-            setLocalControlBoost: { [captureManager] active in
-                captureManager.setLocalControlBoost(active)
             }
         )
         self.micCapture = MicAudioCapture()
@@ -378,9 +372,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         self.hotKeyManager = HotKeyManager()
         self.permissionsManager = PermissionsManager()
         self.axObserverMonitor = AXObserverMonitor()
-        self.commandExecutor.isVisualPrimitiveSupported = { [weak self] in
-            self?.stateLock.withLock { self?.supportsVisualPrimitiveV1 ?? false } ?? false
-        }
 
         wireCallbacks()
     }
@@ -572,7 +563,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         hasSpeechHoldV2 = false
         hasTsSpeechGate = false
         hasPartialStop = false
-        supportsVisualPrimitiveV1 = false
         speechStop = SpeechStopWindow()
         actuatorLease = SessionActuatorLease()
         pointerLeaseEpoch = nil
@@ -658,8 +648,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
-        captureManager.prepareSecureRects = { [weak self] pid, access, secondary in
-            self?.captureRedaction(pid: pid, access: access, secondary: secondary)
+        captureManager.prepareSecureRects = { [weak self] pid, access, secondary, deadline in
+            self?.captureRedaction(pid: pid, access: access, secondary: secondary, waitUpTo: deadline)
         }
         captureManager.onDisplayInvalidated = { [weak self] in
             // Do not wait for a new JPEG. A detached display may never
@@ -2337,7 +2327,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             supportsAXDemand = data["negotiated_capabilities"]?.arrayValue?.contains(.string("ax_on_demand_v1")) == true
             supportsAXRevision = capabilities?.contains(.string("ax_revision_v1")) == true
             supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
-            supportsVisualPrimitiveV1 = data["negotiated_capabilities"]?.arrayValue?.contains(.string("visual_primitive_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
@@ -2597,7 +2586,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if outcome.ok { waiter?.completed(at: outcome.completedMonotonicMs) }
                 if payload.mode == .drive, outcome.ok, !payload.isHeldInputCleanup,
                    let verb = payload.cmds.last?.verb,
-                   ["drag", "scroll", "click", "double", "release", "press", "hold", "hold_until", "trigger_once"].contains(verb),
+                   ["drag", "scroll", "click", "double", "release", "press", "hold"].contains(verb),
                    self.modifierTracker.snapshotHeld().isEmpty {
                     self.inputTap.returnPointerAfterAction()
                 }
@@ -2668,12 +2657,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if let observedMs = outcome.observedMonotonicMs {
                 resultObj["observed_monotonic_ms"] = .double(observedMs)
             }
-            if let localProcMs = outcome.localVisionProcessMs {
-                resultObj["local_vision_process_ms"] = .double(localProcMs)
-            }
-            if let visualOutcome = outcome.visualOutcome {
-                resultObj["visual_outcome"] = .object(visualOutcome.toJSONObject())
-            }
             if let epoch = effectiveLeaseEpoch {
                 resultObj["lease_epoch"] = .int(epoch)
             }
@@ -2725,9 +2708,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.activeSettler = waiter
                     }
                 }
+                // Only pin the post-action still owner when waiting on a specific
+                // launched app, background target, or OCR label read. A regular
+                // foreground `.drive` click can legitimately activate another app
+                // window; pinning the pre-click PID would discard its post-action still.
+                let postOwner: pid_t? = opened?.pid
+                    ?? ((payload.mode == .background || readNext) ? payload.inputCapturePID : nil)
                 self.captureManager.requestPostActionFrame(
                     after: outcome.completedMonotonicMs,
-                    readingFrom: readNext ? payload.frameSeq : nil, owner: opened?.pid ?? payload.inputCapturePID,
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: postOwner,
                     verification: verification
                 )
                 if outcome.ok && (waiter != nil || probe != nil) {
@@ -2823,8 +2812,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     /// Coverage is a prerequisite of every drive image, including warmup,
     /// independent of turn state or whether a microphone is streaming.
+    /// Continuous stream frames pass `deadline = nil` so they never block;
+    /// on-demand click checks and explicit still captures may pass a bounded
+    /// deadline so a just-expired or hover-invalidated privacy proof can refresh
+    /// before failing closed.
     private func captureRedaction(pid: pid_t?, access: AXWindowAccess,
-                                  secondary: Bool) -> ScreenCaptureManager.Redaction? {
+                                  secondary: Bool,
+                                  waitUpTo deadline: DispatchTime? = nil) -> ScreenCaptureManager.Redaction? {
         guard stateLock.withLock({ axDemandLocked.active }) else {
             return .init(fields: axBuilder.visibleSecureRects(), valid: { [weak self] in
                 guard let self else { return false }
@@ -2841,23 +2835,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         // A different display has its own filter. The active display's
         // permission proof cannot authorize a static secondary peek.
-        guard trusted, !secondary, let pid, pid != getpid(), access.allowsProcess(pid),
+        guard trusted, !secondary, let pid, pid != getpid(),
               !IsSecureEventInputEnabled(), stateLock.withLock({ isStarted && !voicePrivacy.blocked })
         else { return nil }
-        let complete = axObserverMonitor.privacyCoverageComplete(for: pid)
-        switch axPrivacy.lookup(pid: pid, access: access, complete: complete) {
-        case .pending: return nil
-        case .ready(let snapshot):
-            return .init(fields: snapshot.rectangles, valid: { [weak self] in
-                guard let self, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-                      self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active && !self.voicePrivacy.blocked }),
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-                return self.axPrivacy.valid(snapshot, access: self.captureManager.currentWindowAccess)
-            })
-        case .start(let ticket):
-            // Coalesce notifications before the first IPC. Never hold a capture
-            // buffer while waiting, and always re-sample pixels after discovery.
-            axQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+
+        func dispatchDiscovery(ticket: AXPrivacyCoverage.Ticket,
+                               access: AXWindowAccess,
+                               complete: Bool,
+                               immediate: Bool) {
+            let work = { [weak self] in
                 guard let self else { return }
                 let current = {
                     self.axPrivacy.isCurrent(ticket) &&
@@ -2872,12 +2858,58 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
                 let retry = self.axPrivacy.finish(ticket, rectangles: fields,
                     complete: complete && self.axObserverMonitor.privacyCoverageComplete(for: pid))
-                if retry && self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active }) {
+                if !immediate && retry && self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active }) {
                     self.captureManager.requestWarmupFrame()
                 }
             }
-            return nil
+            if immediate {
+                axQueue.async(execute: work)
+            } else {
+                // Coalesce notifications before the first IPC. Never hold a capture
+                // buffer while waiting, and always re-sample pixels after discovery.
+                axQueue.asyncAfter(deadline: .now() + .milliseconds(16), execute: work)
+            }
         }
+
+        // Never block the main thread waiting on axQueue (which may sync to Main).
+        let waitDeadline = Thread.isMainThread ? nil : deadline
+        let maxAttempts = waitDeadline == nil ? 1 : 3
+        var liveAccess = access
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 {
+                guard let waitDeadline, DispatchTime.now() < waitDeadline,
+                      AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                      stateLock.withLock({ isStarted && axDemandLocked.active && !voicePrivacy.blocked }) else {
+                    return nil
+                }
+                liveAccess = captureManager.currentWindowAccess
+            }
+            guard liveAccess.allowsProcess(pid) else { return nil }
+            let complete = axObserverMonitor.privacyCoverageComplete(for: pid)
+            // On-demand click/still checks spend up to 250 ms capturing a still before
+            // re-checking `masks.valid()`; refresh snapshots with < 260 ms remaining
+            // up front so they do not expire mid-capture and falsely return `.unavailable`.
+            let minRemaining: TimeInterval = waitDeadline != nil ? 0.26 : 0
+            let canWait = waitDeadline != nil && attempt + 1 < maxAttempts
+            switch axPrivacy.lookup(pid: pid, access: liveAccess, complete: complete,
+                                    minRemainingLifetime: minRemaining) {
+            case .ready(let snapshot):
+                return .init(fields: snapshot.rectangles, valid: { [weak self] in
+                    guard let self, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                          self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active && !self.voicePrivacy.blocked }),
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+                    return self.axPrivacy.valid(snapshot, access: self.captureManager.currentWindowAccess)
+                })
+            case .start(let ticket):
+                dispatchDiscovery(ticket: ticket, access: liveAccess, complete: complete, immediate: canWait)
+                guard canWait, let waitDeadline,
+                      axPrivacy.waitUntilIdle(for: ticket, deadline: waitDeadline) else { return nil }
+            case .pending(let ticket):
+                guard canWait, let waitDeadline, let ticket,
+                      axPrivacy.waitUntilIdle(for: ticket, deadline: waitDeadline) else { return nil }
+            }
+        }
+        return nil
     }
 
     private func shouldObserveAXLocked(nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()) -> Bool {
