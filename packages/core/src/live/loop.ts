@@ -22,10 +22,7 @@ import {
   TokenBudgetGuard,
   type TokenBudgetGuardOptions,
 } from "../models/provider-matrix.js";
-import type {
-  SkydiveMode,
-  VisionShmDescriptor,
-} from "../protocol/types.js";
+import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
 import {
   ContextOverflowError,
   type LiveModelCallMetrics,
@@ -137,7 +134,8 @@ import {
 } from "./slow-gear.js";
 import {
   createResizedFrameEncoder,
-  runTypedDecisionBurst,
+  runTypedControlSession,
+  type TypedControlSessionReflection,
 } from "./typed-decision.js";
 import { stripVoiceFillers } from "./triggers.js";
 import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
@@ -157,12 +155,25 @@ import type {
   LiveMetricsSink,
   LiveModel,
   LiveSlowCompletion,
+  LiveSlowDecision,
   LiveStuckSignal,
   LiveTaskCompletedEvent,
   LiveTaskKind,
   LiveTaskSource,
   LiveTaskStatus,
 } from "./types.js";
+
+function buildReplyCommand(
+  replyText: string | undefined,
+): LiveCommand | undefined {
+  const cleaned = replyText?.trim();
+  if (!cleaned) return undefined;
+  const escaped = cleaned
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, " ");
+  return parseLiveCommand(`say "${escaped}"`) ?? undefined;
+}
 
 export interface LivePushUpdate {
   /** Called when the next Fast message takes this speech note. */
@@ -938,7 +949,9 @@ export class LiveLoop {
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
-  readonly #setCaptureFrameRate: ((fps: number | undefined) => void) | undefined;
+  readonly #setCaptureFrameRate:
+    | ((fps: number | undefined) => void)
+    | undefined;
   readonly #onDemandAx: () => boolean;
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
@@ -4497,7 +4510,10 @@ export class LiveLoop {
               recovered = await this.#frames
                 .captureAfterAction({
                   signal,
-                  timeoutMs: Math.min(400, this.#params.postActionFreshTimeoutMs),
+                  timeoutMs: Math.min(
+                    400,
+                    this.#params.postActionFreshTimeoutMs,
+                  ),
                   accept: isNewerThanExecution,
                 })
                 .catch(() => undefined);
@@ -4611,7 +4627,10 @@ export class LiveLoop {
                 /^(?:enter|return)$/i.test(String(lastGui.command.args.key))));
           if (
             !postFrame &&
-            (movement || gameSelection || keyboardEdit || sameDisplayFocusShift) &&
+            (movement ||
+              gameSelection ||
+              keyboardEdit ||
+              sameDisplayFocusShift) &&
             latestObs &&
             ((executionScope !== undefined &&
               this.#observations?.scopeOf(latestObs) === executionScope) ||
@@ -4988,10 +5007,7 @@ export class LiveLoop {
           }
         } else {
           if (continuousActive) {
-            exitContinuousMode(
-              lastGui.command.verb,
-              nextTurnWarnings,
-            );
+            exitContinuousMode(lastGui.command.verb, nextTurnWarnings);
           }
           // After a discrete GUI interaction (e.g., dismissing a popup/menu),
           // allow re-synthesizing a control_palette once continuous keys resume.
@@ -5013,7 +5029,9 @@ export class LiveLoop {
             // detection to four-step workflows involving clicks or typing.
             const movementOnly =
               direction &&
-              cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
+              cycleWindow.items
+                .slice(-7)
+                .every((s) => s.startsWith("movement "));
             cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
 
             if (isSinglePointerClick) {
@@ -5386,7 +5404,9 @@ export class LiveLoop {
         const repeatedRaw = lastGui?.command.raw;
         const repeatedStartKey =
           lastGui?.command.verb === "press" &&
-          /^(?:enter|return|space)$/i.test(String(lastGui.command.args.key ?? ""));
+          /^(?:enter|return|space)$/i.test(
+            String(lastGui.command.args.key ?? ""),
+          );
         const pivotHint = repeatedStartKey
           ? ` Do NOT repeat "${repeatedRaw}" again — if the interactive canvas is already live (timer ticking, entities moving, or avatar visible), immediately emit control_palette JSON (2-8 movement/action options, ids 1..9) with stuck=false so the single-pass real-time controller takes over instead of pressing Enter/Start.`
           : repeatedRaw
@@ -5576,7 +5596,10 @@ export class LiveLoop {
 
       // Leaving Fast burst (reflection, done, escalate, or stall): release any
       // async-leased keys and restore normal capture frame rate before Slow thinks.
-      if (continuousActive || (this.#executor.activeLeasedKeys?.length ?? 0) > 0) {
+      if (
+        continuousActive ||
+        (this.#executor.activeLeasedKeys?.length ?? 0) > 0
+      ) {
         await this.#executor.releaseAll();
         exitContinuousMode(
           paletteHandoffRequested
@@ -6335,18 +6358,6 @@ export class LiveLoop {
           : {}),
       });
 
-      const buildReplyCommand = (
-        replyText: string | undefined,
-      ): LiveCommand | undefined => {
-        const cleaned = replyText?.trim();
-        if (!cleaned) return undefined;
-        const escaped = cleaned
-          .replace(/\\/g, "\\\\")
-          .replace(/"/g, '\\"')
-          .replace(/\r?\n/g, " ");
-        return parseLiveCommand(`say "${escaped}"`) ?? undefined;
-      };
-
       if (reflectSignal.aborted) continue;
       // Exhausting repeated probes is not a negative visual verdict. Do not
       // launch quadrant rescue solely on the original unverified Fast summary.
@@ -6741,12 +6752,8 @@ export class LiveLoop {
       }
 
       // Step 2: Single-Pass Typed Decision Loop (arXiv:2612.41022).
-      // When Arbiter emits a validated `control_palette`, run the high-frequency
-      // single-token typed controller until it escalates (0, modal transition,
-      // static stall, max_ticks, or interruption), then let Arbiter re-inspect.
-      // Track monotonic `#goalAmendmentSeq` (since `#goalAmendments` is capped at 6)
-      // so only a *new* amendment arriving after entering Step 2 interrupts it.
-      let seenAmendmentSeq = this.#goalAmendmentSeq;
+      // When Arbiter emits a validated `control_palette`, delegate the bounded
+      // real-time session + followSlow re-inspection to `runTypedControlSession`.
       const shouldDeferPaletteToDiscreteFirstStep =
         (!taskHadAnyGuiAction &&
           burstStallSignal === undefined &&
@@ -6759,50 +6766,34 @@ export class LiveLoop {
       ) {
         paletteDeferrals += 1;
       }
-      let activePalette =
+      const initialPalette =
         this.#getMode() === "drive" &&
         typeof this.#model.chooseTypedOption === "function" &&
         !shouldDeferPaletteToDiscreteFirstStep
           ? slowRes.decision.controlPalette
           : undefined;
       continuousMovingTicks = 0;
-      let typedRounds = 0;
-      const maxTypedRounds = hasExplicitStepBound
-        ? Math.max(1, stepLimit - step)
-        : 24;
-      while (
-        activePalette !== undefined &&
-        typedRounds < maxTypedRounds &&
-        this.#getMode() === "drive" &&
-        !signal.aborted &&
-        !this.#softPaused &&
-        !this.#hasPendingLiveSpeech &&
-        this.#goalAmendmentSeq === seenAmendmentSeq
-      ) {
-        typedRounds += 1;
-        let typedActionSucceeded = false;
-        const remainingBoundTicks = hasExplicitStepBound
-          ? Math.max(1, stepLimit - step)
-          : activePalette.maxTicks;
-        const boundedPalette =
-          remainingBoundTicks < activePalette.maxTicks
-            ? { ...activePalette, maxTicks: remainingBoundTicks }
-            : activePalette;
-        const typedOutcome = await runTypedDecisionBurst({
+      if (initialPalette !== undefined) {
+        const typedSession = await runTypedControlSession({
           taskId: handle.taskId,
           sessionId: this.#sessionId,
-          palette: boundedPalette,
-          initialFrame: currentFrame ?? this.#frames.latest(),
+          initialPalette,
+          initialFrame: currentFrame,
+          maxRounds: hasExplicitStepBound ? Math.max(1, stepLimit - step) : 24,
+          hasExplicitStepBound,
+          remainingStepBudget: () => stepLimit - step,
           model: this.#model,
           executor: this.#executor,
           frames: this.#frames,
           signal,
-          shouldInterrupt: () =>
+          getMode: () => this.#getMode(),
+          getAmendmentSeq: () => this.#goalAmendmentSeq,
+          isInterrupted: (seenSeq) =>
             signal.aborted ||
             this.#getMode() !== "drive" ||
             this.#softPaused ||
             this.#hasPendingLiveSpeech ||
-            this.#goalAmendmentSeq !== seenAmendmentSeq,
+            this.#goalAmendmentSeq !== seenSeq,
           captureFps: this.#params.continuousControlCaptureFps,
           frameQuality: this.#params.continuousControlFrameQuality,
           waitFreshMs: this.#params.continuousControlWaitFreshMs,
@@ -6823,7 +6814,6 @@ export class LiveLoop {
           },
           onActionExecuted: (_tick, result) => {
             if (result.ok) {
-              typedActionSucceeded = true;
               taskHadAnyGuiAction = true;
               if (hasExplicitStepBound) {
                 step += 1;
@@ -6832,192 +6822,54 @@ export class LiveLoop {
             }
             this.#history.recordActionResult(reportedSteps(), result);
           },
+          onHealthyBurst: () => {
+            consecutiveStalledBursts = 0;
+          },
+          reflectAfterBurst: (reflectFrame, warning) =>
+            this.#reflectAfterTypedBurst({
+              handle,
+              goal: resolveEffectiveGoal(),
+              step: reportedSteps(),
+              maxSteps,
+              frame: reflectFrame,
+              warning,
+              signal,
+            }),
+          dispatchFinalReply: (decision, replyFrame) =>
+            this.#dispatchTypedFinalReply({
+              handle,
+              step: reportedSteps(),
+              decision,
+              frame: replyFrame,
+              signal,
+              onFirstAction,
+            }),
+          sanitizeNextPlan: sanitizeSlowPlanForFastGear,
+          planStartsWithDiscreteStep,
           logger: this.#logger,
           clock: this.#clock,
         });
 
-        if (typedOutcome.lastFrame) {
-          currentFrame = typedOutcome.lastFrame;
-          pendingFrames =
-            typedOutcome.lastFrame.secureInput === true
-              ? []
-              : [typedOutcome.lastFrame];
-        }
-        const unhealthyTypedExit =
-          typedOutcome.exitReason === "static_stall" ||
-          typedOutcome.exitReason === "action_error" ||
-          typedOutcome.exitReason === "secure_input" ||
-          typedOutcome.exitReason === "invalid_choice";
-        if (typedActionSucceeded && !unhealthyTypedExit) {
-          consecutiveStalledBursts = 0;
-        }
-        if (typedOutcome.exitReason === "budget_exceeded") {
+        if (typedSession.kind === "terminal") {
           return {
             steps: reportedSteps(),
             ...(firstStepTtftMs !== undefined
               ? { ttftMs: firstStepTtftMs }
               : {}),
-            status: "failed",
-            reason: "budget_exceeded",
-          };
-        }
-        if (typedOutcome.exitReason === "interrupted" || signal.aborted) {
-          // Clear stale pre-burst plan so Fast re-evaluates fresh voice/user state.
-          activePlan = undefined;
-          recalledSummary = undefined;
-          justReflected = false;
-          break;
-        }
-        if (hasExplicitStepBound && step >= stepLimit) {
-          break;
-        }
-
-        // Escalated back to Arbiter: inspect the fresh post-burst screen.
-        const typedReflectFrame =
-          this.#frames.latest() ?? typedOutcome.lastFrame ?? currentFrame;
-        const attachTypedReflectFrame =
-          typedReflectFrame !== undefined &&
-          typedReflectFrame.secureInput !== true &&
-          typedReflectFrame.seq !== this.#lastCommittedImageSeq();
-        const choicesStr = Object.entries(typedOutcome.choiceCounts)
-          .map(([k, v]) => `${k}×${String(v)}`)
-          .join(", ");
-        const staticStallHint =
-          typedOutcome.exitReason === "static_stall"
-            ? " Sustained keyboard input caused near-zero cumulative screen change — the interactive canvas/iframe likely lacks keyboard focus, is blocked by an overlay/dialog, or expects different keys. Do NOT blindly re-emit the same control_palette: omit control_palette and set next_plan to click directly inside the active interactive canvas/iframe or test the visible controls first."
-            : "";
-        const typedWarning = `Typed single-pass controller ran ${String(typedOutcome.ticks)} tick(s) (choices: ${choicesStr || "none"}, avg=${String(typedOutcome.avgLatencyMs ?? 0)}ms, last="${typedOutcome.lastActionLabel ?? "none"}") and exited via "${typedOutcome.exitReason}"${typedOutcome.lastError ? ` (${typedOutcome.lastError})` : ""}.${staticStallHint} Inspect the latest screen: if a popup/dialog/focus click is needed, omit control_palette and set next_plan to that exact action; if the objective is met or waiting on the user, stop; otherwise emit an updated control_palette to continue.`;
-
-        const typedReflectAc = new AbortController();
-        handle.reflection = typedReflectAc;
-        const onParentAbort = (): void => {
-          typedReflectAc.abort(signal.reason);
-        };
-        signal.addEventListener("abort", onParentAbort, { once: true });
-        let followSlow;
-        try {
-          followSlow = await this.#slowGear.reflect({
-            goal: resolveEffectiveGoal(),
-            step: reportedSteps(),
-            maxSteps,
-            executed: [],
-            postFrame: typedReflectFrame,
-            attachPostFrame: attachTypedReflectFrame,
-            warnings: [typedWarning],
-            signal: typedReflectAc.signal,
-          });
-        } catch (err) {
-          if (!typedReflectAc.signal.aborted && !signal.aborted) {
-            throw err;
-          }
-        } finally {
-          signal.removeEventListener("abort", onParentAbort);
-          if (handle.reflection === typedReflectAc) {
-            handle.reflection = undefined;
-          }
-        }
-
-        if (!followSlow || signal.aborted || typedReflectAc.signal.aborted) {
-          activePlan = undefined;
-          recalledSummary = undefined;
-          justReflected = false;
-          currentFrame = this.#frames.latest() ?? typedReflectFrame;
-          pendingFrames =
-            currentFrame && currentFrame.secureInput !== true
-              ? [currentFrame]
-              : [];
-          break;
-        }
-        if (attachTypedReflectFrame && typedReflectFrame) {
-          this.#lastCommittedFrame = typedReflectFrame;
-        }
-
-        this.#emit({
-          type: "slow_decision",
-          taskId: handle.taskId,
-          step: reportedSteps(),
-          elapsedMs: followSlow.elapsedMs,
-          decision: followSlow.decision,
-        });
-        this.#logger?.info("skydive.live.slow_decision", {
-          taskId: handle.taskId,
-          step: reportedSteps(),
-          elapsedMs: followSlow.elapsedMs,
-          decision: followSlow.decision,
-        });
-
-        if (
-          followSlow.decision.taskCompleted ||
-          !followSlow.decision.shouldContinue
-        ) {
-          const replyCmd =
-            extractLeadingSayCommand(followSlow.decision.nextActionPlan) ??
-            buildReplyCommand(followSlow.decision.userReply);
-          if (replyCmd && !signal.aborted) {
-            const replyStep = reportedSteps();
-            const replyStartedAt = this.#clock();
-            this.#emit({
-              type: "command.dispatched",
-              taskId: handle.taskId,
-              command: replyCmd,
-              step: replyStep,
-            });
-            onFirstAction(replyStartedAt);
-            const replyRes = await this.#executor.execute(
-              replyCmd,
-              typedReflectFrame,
-              signal,
-            );
-            if (!replyRes.preempted) {
-              this.#recordActionFinished(replyRes.finishedAt);
-            }
-            this.#history.recordActionResult(replyStep, replyRes);
-            this.#emit({
-              type: "command.result",
-              taskId: handle.taskId,
-              result: replyRes,
-            });
-          }
-          return {
-            steps: reportedSteps(),
-            ...(firstStepTtftMs !== undefined
-              ? { ttftMs: firstStepTtftMs }
-              : {}),
-            status: followSlow.decision.taskCompleted ? "completed" : "paused",
-            ...(followSlow.decision.userReply
-              ? { reason: followSlow.decision.userReply }
+            status: typedSession.status,
+            ...(typedSession.reason !== undefined
+              ? { reason: typedSession.reason }
               : {}),
           };
         }
-
-        activePlan = sanitizeSlowPlanForFastGear(
-          followSlow.decision.nextActionPlan,
-        );
-        recalledSummary = followSlow.recalledSummary;
-        justReflected = true;
-        seenAmendmentSeq = this.#goalAmendmentSeq;
-        currentFrame = this.#frames.latest() ?? typedReflectFrame;
-        pendingFrames =
-          currentFrame && currentFrame.secureInput !== true
-            ? [currentFrame]
-            : [];
-
-        const immediateZeroEscalate =
-          typedOutcome.ticks <= 1 &&
-          typedOutcome.exitReason === "model_escalate";
-        if (
-          followSlow.decision.controlPalette &&
-          this.#getMode() === "drive" &&
-          !immediateZeroEscalate &&
-          !unhealthyTypedExit &&
-          !planStartsWithDiscreteStep(activePlan)
-        ) {
-          activePalette = followSlow.decision.controlPalette;
-        } else {
-          // Arbiter wants standard Reflex mode (e.g. click an upgrade/menu card,
-          // focus an iframe, or execute a discrete recovery step after tick-1 0
-          // or an unhealthy typed exit like static_stall / secure_input).
-          activePalette = undefined;
+        currentFrame = typedSession.currentFrame;
+        pendingFrames = typedSession.pendingFrames;
+        if (typedSession.planUpdate) {
+          activePlan = typedSession.planUpdate.activePlan;
+          recalledSummary = typedSession.planUpdate.recalledSummary;
+          justReflected = typedSession.planUpdate.justReflected;
+        }
+        if (typedSession.resetSlowDeclinedPalette) {
           slowDeclinedPaletteInTask = false;
           continuousMovingTicks = 0;
         }
@@ -7040,6 +6892,108 @@ export class LiveLoop {
       ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
       status: "max_steps",
     };
+  }
+
+  async #reflectAfterTypedBurst(input: {
+    readonly handle: ActiveRunHandle;
+    readonly goal: string;
+    readonly step: number;
+    readonly maxSteps: number;
+    readonly frame: LiveFrame | undefined;
+    readonly warning: string;
+    readonly signal: AbortSignal;
+  }): Promise<TypedControlSessionReflection | undefined> {
+    const attachPostFrame =
+      input.frame !== undefined &&
+      input.frame.secureInput !== true &&
+      input.frame.seq !== this.#lastCommittedImageSeq();
+    const typedReflectAc = new AbortController();
+    input.handle.reflection = typedReflectAc;
+    const onParentAbort = (): void => {
+      typedReflectAc.abort(input.signal.reason);
+    };
+    input.signal.addEventListener("abort", onParentAbort, { once: true });
+    let followSlow;
+    try {
+      followSlow = await this.#slowGear.reflect({
+        goal: input.goal,
+        step: input.step,
+        maxSteps: input.maxSteps,
+        executed: [],
+        postFrame: input.frame,
+        attachPostFrame,
+        warnings: [input.warning],
+        signal: typedReflectAc.signal,
+      });
+    } catch (err) {
+      if (!typedReflectAc.signal.aborted && !input.signal.aborted) {
+        throw err;
+      }
+    } finally {
+      input.signal.removeEventListener("abort", onParentAbort);
+      if (input.handle.reflection === typedReflectAc) {
+        input.handle.reflection = undefined;
+      }
+    }
+    if (!followSlow || input.signal.aborted || typedReflectAc.signal.aborted) {
+      return undefined;
+    }
+    if (attachPostFrame && input.frame) {
+      this.#lastCommittedFrame = input.frame;
+    }
+    this.#emit({
+      type: "slow_decision",
+      taskId: input.handle.taskId,
+      step: input.step,
+      elapsedMs: followSlow.elapsedMs,
+      decision: followSlow.decision,
+    });
+    this.#logger?.info("skydive.live.slow_decision", {
+      taskId: input.handle.taskId,
+      step: input.step,
+      elapsedMs: followSlow.elapsedMs,
+      decision: followSlow.decision,
+    });
+    return {
+      decision: followSlow.decision,
+      recalledSummary: followSlow.recalledSummary,
+    };
+  }
+
+  async #dispatchTypedFinalReply(input: {
+    readonly handle: ActiveRunHandle;
+    readonly step: number;
+    readonly decision: LiveSlowDecision;
+    readonly frame: LiveFrame | undefined;
+    readonly signal: AbortSignal;
+    readonly onFirstAction: (startedAt: number) => void;
+  }): Promise<void> {
+    const replyCmd =
+      extractLeadingSayCommand(input.decision.nextActionPlan) ??
+      buildReplyCommand(input.decision.userReply);
+    if (!replyCmd || input.signal.aborted) return;
+    const replyStartedAt = this.#clock();
+    this.#emit({
+      type: "command.dispatched",
+      taskId: input.handle.taskId,
+      command: replyCmd,
+      step: input.step,
+    });
+    input.onFirstAction(replyStartedAt);
+    const replyRes = await this.#executor.execute(
+      replyCmd,
+      input.frame,
+      input.signal,
+    );
+    if (!replyRes.preempted) {
+      this.#recordActionFinished(replyRes.finishedAt);
+    }
+    this.#history.recordActionResult(input.step, replyRes);
+    this.#emit({
+      type: "command.result",
+      taskId: input.handle.taskId,
+      result: replyRes,
+    });
   }
 
   // Wait at most once for the *current* image. An arriving frame wins even
@@ -7716,19 +7670,19 @@ export class LiveLoop {
             ? "already_used"
             : conditionalRoiSkipReason({
                 pointCrop: usedPointPrompt,
-                  command: cmd,
-                  frame: input.executionFrame,
-                  hasHighConfidenceAxHit: axHit,
-                  isMotionTurn: hasMotionContext,
-                  isTaskKind: handle.kind === "task",
-                  isSpeculative: input.speculative,
-                  hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
-                  hasPriorTaskActions: input.hasPriorTaskActions === true,
-                  hasActivePlan: input.hasActivePlan === true,
-                  ...(input.targetGoal !== undefined
-                    ? { targetGoal: input.targetGoal }
-                    : {}),
-                });
+                command: cmd,
+                frame: input.executionFrame,
+                hasHighConfidenceAxHit: axHit,
+                isMotionTurn: hasMotionContext,
+                isTaskKind: handle.kind === "task",
+                isSpeculative: input.speculative,
+                hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+                hasPriorTaskActions: input.hasPriorTaskActions === true,
+                hasActivePlan: input.hasActivePlan === true,
+                ...(input.targetGoal !== undefined
+                  ? { targetGoal: input.targetGoal }
+                  : {}),
+              });
         this.#diagnostic?.("roi.gate", {
           step,
           candidate: cmd.raw,
@@ -8105,7 +8059,8 @@ export class LiveLoop {
               Math.hypot(
                 succeededClick.x - prevClick.x,
                 succeededClick.y - prevClick.y,
-              ) > rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth);
+              ) >
+                rejectedClickRadius(prevClick.coordSpace, prevClick.frameWidth);
             if (handle.uncertainText && switchedTargetByClick) {
               handle.uncertainText = undefined;
               handle.uncertainTypingTarget = undefined;
@@ -9749,7 +9704,11 @@ export class LiveLoop {
             accepted = true;
             reason = "point_tight_noop_keep_wide";
           } else {
-            const coarseInner = pointCropRect(coarseX, coarseY, POINT_CROP_EDGE);
+            const coarseInner = pointCropRect(
+              coarseX,
+              coarseY,
+              POINT_CROP_EDGE,
+            );
             const excluded: readonly PointNormRect[] = [
               hopTight.actualRect ?? tightRect,
               coarseInner,
@@ -9782,7 +9741,9 @@ export class LiveLoop {
             finalY = hopTight.consistency.y;
             accepted = true;
             reason =
-              srcMax < 2200 ? "point_pyramid_1080_locked" : "point_pyramid_locked";
+              srcMax < 2200
+                ? "point_pyramid_1080_locked"
+                : "point_pyramid_locked";
           } else if (srcMax < 2200) {
             reason = "point_tight_1080_diverged_keep_coarse";
           } else {

@@ -426,6 +426,20 @@ function messagesContainImageDataUrl(
   return false;
 }
 
+export function parseStrictTypedChoice(
+  rawText: string,
+  minOptionId: number,
+  maxOptionId: number,
+): number {
+  const trimmed = rawText.trim();
+  if (!/^[0-9]$/.test(trimmed)) return -1;
+  const value = Number(trimmed);
+  // Explicit "0" always escalates, even when minOptionId === 1 on tick 1
+  // (never fabricate Action 1 when the model explicitly requested escalation).
+  if (value === 0) return 0;
+  return value >= minOptionId && value <= maxOptionId ? value : -1;
+}
+
 export function isLoopbackBaseUrl(baseUrl: string): boolean {
   if (!baseUrl) return false;
   try {
@@ -1929,6 +1943,184 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  #buildTypedChoiceRequestBody(
+    cfg: ResolvedLiveModelConfig,
+    preparedMessages: readonly ChatMessage[],
+    clampedMin: number,
+    clampedMax: number,
+    flags: {
+      readonly omitGrammar: boolean;
+      readonly omitChatTemplateKwargs: boolean;
+      readonly omitPreserveThinking: boolean;
+    },
+  ): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: cfg.model,
+      messages: preparedMessages,
+      stream: false,
+      max_tokens: 1,
+      temperature: 0,
+    };
+    if (!flags.omitGrammar) {
+      body.grammar = `root ::= [${String(clampedMin)}-${String(clampedMax)}]`;
+    }
+    if (!flags.omitChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg)) {
+      const isDeepSeek = /deepseek/i.test(cfg.model);
+      const isQwen4 = /\bqwen[-_]?4\b|qwen4/i.test(cfg.model);
+      const templateKwargs: Record<string, unknown> = {
+        enable_thinking: false,
+        ...(isDeepSeek ? { thinking_mode: "chat" } : {}),
+      };
+      if (
+        !flags.omitPreserveThinking &&
+        (this.#preserveThinkingOption !== undefined || isQwen4)
+      ) {
+        templateKwargs.preserve_thinking = false;
+      }
+      body.chat_template_kwargs = templateKwargs;
+    } else if (supportsFastReasoningEffortNone(cfg)) {
+      body.reasoning_effort = "none";
+    }
+    return body;
+  }
+
+  async #sendTypedChoiceHttp(
+    cfg: ResolvedLiveModelConfig,
+    preparedMessages: readonly ChatMessage[],
+    clampedMin: number,
+    clampedMax: number,
+    sessionId: string | undefined,
+    reqSignal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveTypedChoiceResult> {
+    if (!cfg.baseUrl) {
+      throw new SkydiveModelError(
+        "MODEL_CONFIG_ERROR",
+        `No baseUrl configured for live HTTP provider "${cfg.provider}"`,
+      );
+    }
+
+    const endpointKey = this.#endpointKey(cfg);
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const url = this.#resolveRequestUrl(cfg);
+    const headers = this.#buildHeaders(cfg, {
+      sessionId,
+      priority: "foreground",
+    });
+
+    const flags = {
+      omitGrammar: this.#unsupportedGrammarEndpoints.has(endpointKey),
+      omitChatTemplateKwargs:
+        this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey),
+      omitPreserveThinking:
+        this.#unsupportedPreserveThinkingEndpoints.has(endpointKey),
+    };
+
+    let response: Response | undefined;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      response = await fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(
+          this.#buildTypedChoiceRequestBody(
+            cfg,
+            preparedMessages,
+            clampedMin,
+            clampedMax,
+            flags,
+          ),
+        ),
+        signal: reqSignal,
+      });
+      if (response.ok) break;
+      const errText = await response.text().catch(() => "");
+      if (response.status !== 400 && response.status !== 422) {
+        throw new LiveHttpStatusError(
+          response.status,
+          `Typed decision request failed (${String(response.status)})`,
+          errText,
+        );
+      }
+      let retried = false;
+      if (
+        !flags.omitGrammar &&
+        /grammar|gbnf|extra_forbidden|unexpected/i.test(errText)
+      ) {
+        flags.omitGrammar = true;
+        this.#unsupportedGrammarEndpoints.add(endpointKey);
+        retried = true;
+      }
+      if (!flags.omitPreserveThinking && /preserve_thinking/i.test(errText)) {
+        flags.omitPreserveThinking = true;
+        this.#unsupportedPreserveThinkingEndpoints.add(endpointKey);
+        retried = true;
+      }
+      if (
+        !flags.omitChatTemplateKwargs &&
+        /chat_template_kwargs|enable_thinking/i.test(errText)
+      ) {
+        flags.omitChatTemplateKwargs = true;
+        this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+        retried = true;
+      }
+      if (!retried) {
+        throw new LiveHttpStatusError(
+          response.status,
+          `Typed decision request rejected (${String(response.status)})`,
+          errText,
+        );
+      }
+    }
+
+    if (!response || !response.ok) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        "Typed decision request failed after compatibility retries",
+      );
+    }
+
+    const payload = (await response.json()) as {
+      readonly choices?: ReadonlyArray<{
+        readonly message?: { readonly content?: string };
+        readonly text?: string;
+      }>;
+      readonly usage?: {
+        readonly prompt_tokens?: number;
+        readonly completion_tokens?: number;
+        readonly prompt_tokens_details?: { readonly cached_tokens?: number };
+        readonly cached_tokens?: number;
+      };
+    };
+
+    const raw = String(
+      payload.choices?.[0]?.message?.content ??
+        payload.choices?.[0]?.text ??
+        "",
+    ).trim();
+    const choiceId = parseStrictTypedChoice(raw, clampedMin, clampedMax);
+
+    const u = payload.usage;
+    const cachedTokens =
+      u?.prompt_tokens_details?.cached_tokens ?? u?.cached_tokens;
+    const usage: Usage | undefined =
+      u && typeof u.prompt_tokens === "number"
+        ? {
+            promptTokens: u.prompt_tokens,
+            completionTokens:
+              typeof u.completion_tokens === "number" ? u.completion_tokens : 1,
+            ...(typeof cachedTokens === "number" ? { cachedTokens } : {}),
+          }
+        : undefined;
+    if (usage) this.#lastUsage = usage;
+
+    return {
+      choiceId,
+      raw,
+      elapsedMs: Math.max(0, Math.round(this.#clock() - startedAt)),
+      ...(usage !== undefined ? { usage } : {}),
+    };
+  }
+
   /**
    * Single-pass typed discrete decision (`0..maxOptionId`, `max_tokens: 1`,
    * `temperature: 0`, `enable_thinking: false`, GBNF grammar constrained).
@@ -1949,17 +2141,15 @@ export class LiveModelClient implements LiveModel {
       clampedMax,
       Math.max(0, Math.round(options?.minOptionId ?? 0)),
     );
-    const parseTypedChoice = (rawText: string): number => {
-      const trimmed = rawText.trim();
-      if (!trimmed) return -1;
-      // Explicit "0" always escalates, even when minOptionId === 1 on tick 1
-      // (never fabricate Action 1 when the model explicitly requested escalation).
-      if (/^0(?:\b|$)/.test(trimmed)) return 0;
-      const digitMatch = new RegExp(
-        `[${String(clampedMin)}-${String(clampedMax)}]`,
-      ).exec(trimmed);
-      return digitMatch ? Number(digitMatch[0]) : -1;
-    };
+    const sessionId = options?.sessionId ?? this.#sessionId;
+
+    this.#discardActionProbe();
+    this.#foregroundActiveCalls += 1;
+    if (this.#foregroundActiveCalls + this.#backgroundActiveCalls === 1) {
+      this.#lastTtftMs = undefined;
+      this.#lastUsage = undefined;
+      this.#lastFinishReason = undefined;
+    }
 
     const startedAt = this.#clock();
     const timeoutController = new AbortController();
@@ -1974,11 +2164,11 @@ export class LiveModelClient implements LiveModel {
     const reqSignal = AbortSignal.any([signal, timeoutController.signal]);
     const preparedMessages = this.#applyImageDetail(messages);
 
-    // Non-openai-chat transports (adapter, anthropic, openai-responses) route
-    // through `#streamEndpoint` with `maxTokensOverride = 1` instead of posting
-    // an OpenAI Chat Completions payload to incompatible wire protocols.
-    if (cfg.transport !== "http" || cfg.wireProtocol !== "openai-chat") {
-      try {
+    try {
+      // Non-openai-chat transports (adapter, anthropic, openai-responses) route
+      // through `#streamEndpoint` with `maxTokensOverride = 1` instead of posting
+      // an OpenAI Chat Completions payload to incompatible wire protocols.
+      if (cfg.transport !== "http" || cfg.wireProtocol !== "openai-chat") {
         const callState = this.#createCallMetricsState();
         let raw = "";
         for await (const delta of this.#streamEndpoint(
@@ -1994,174 +2184,35 @@ export class LiveModelClient implements LiveModel {
         const usage = callState.usage;
         if (usage) this.#lastUsage = usage;
         return {
-          choiceId: parseTypedChoice(raw),
+          choiceId: parseStrictTypedChoice(raw, clampedMin, clampedMax),
           raw: raw.trim(),
           elapsedMs: Math.max(0, Math.round(this.#clock() - startedAt)),
           ...(usage !== undefined ? { usage } : {}),
         };
-      } finally {
-        clearTimeout(timer);
       }
-    }
 
-    if (!cfg.baseUrl) {
-      clearTimeout(timer);
-      throw new SkydiveModelError(
-        "MODEL_CONFIG_ERROR",
-        `No baseUrl configured for live HTTP provider "${cfg.provider}"`,
+      return await this.#sendTypedChoiceHttp(
+        cfg,
+        preparedMessages,
+        clampedMin,
+        clampedMax,
+        sessionId,
+        reqSignal,
+        startedAt,
       );
-    }
-
-    const endpointKey = this.#endpointKey(cfg);
-    const fetchFn = cfg.fetchFn ?? fetch;
-    const url = this.#resolveRequestUrl(cfg);
-    const headers = this.#buildHeaders(cfg, {
-      sessionId: options?.sessionId ?? this.#sessionId,
-      priority: "foreground",
-    });
-
-    let omitGrammar = this.#unsupportedGrammarEndpoints.has(endpointKey);
-    let omitChatTemplateKwargs =
-      this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
-    let omitPreserveThinking =
-      this.#unsupportedPreserveThinkingEndpoints.has(endpointKey);
-
-    const buildBody = (): Record<string, unknown> => {
-      const body: Record<string, unknown> = {
-        model: cfg.model,
-        messages: preparedMessages,
-        stream: false,
-        max_tokens: 1,
-        temperature: 0,
-      };
-      if (!omitGrammar) {
-        body.grammar = `root ::= [${String(clampedMin)}-${String(clampedMax)}]`;
-      }
-      if (!omitChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg)) {
-        const isDeepSeek = /deepseek/i.test(cfg.model);
-        const isQwen4 = /\bqwen[-_]?4\b|qwen4/i.test(cfg.model);
-        const templateKwargs: Record<string, unknown> = {
-          enable_thinking: false,
-          ...(isDeepSeek ? { thinking_mode: "chat" } : {}),
-        };
-        if (
-          !omitPreserveThinking &&
-          (this.#preserveThinkingOption !== undefined || isQwen4)
-        ) {
-          templateKwargs.preserve_thinking = false;
-        }
-        body.chat_template_kwargs = templateKwargs;
-      } else if (supportsFastReasoningEffortNone(cfg)) {
-        body.reasoning_effort = "none";
-      }
-      return body;
-    };
-
-    try {
-      let response: Response | undefined;
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        response = await fetchFn(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(buildBody()),
-          signal: reqSignal,
-        });
-        if (response.ok) break;
-        if (response.status !== 400 && response.status !== 422) {
-          const errText = await response.text().catch(() => "");
-          throw new LiveHttpStatusError(
-            response.status,
-            `Typed decision request failed (${String(response.status)})`,
-            errText,
-          );
-        }
-        const errText = await response.text().catch(() => "");
-        let retried = false;
-        if (
-          !omitGrammar &&
-          /grammar|gbnf|extra_forbidden|unexpected/i.test(errText)
-        ) {
-          omitGrammar = true;
-          this.#unsupportedGrammarEndpoints.add(endpointKey);
-          retried = true;
-        }
-        if (!omitPreserveThinking && /preserve_thinking/i.test(errText)) {
-          omitPreserveThinking = true;
-          this.#unsupportedPreserveThinkingEndpoints.add(endpointKey);
-          retried = true;
-        }
-        if (
-          !omitChatTemplateKwargs &&
-          /chat_template_kwargs|enable_thinking/i.test(errText)
-        ) {
-          omitChatTemplateKwargs = true;
-          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
-          retried = true;
-        }
-        if (!retried) {
-          throw new LiveHttpStatusError(
-            response.status,
-            `Typed decision request rejected (${String(response.status)})`,
-            errText,
-          );
-        }
-      }
-
-      if (!response || !response.ok) {
-        throw new SkydiveModelError(
-          "MODEL_REQUEST_FAILED",
-          "Typed decision request failed after compatibility retries",
-        );
-      }
-
-      const payload = (await response.json()) as {
-        readonly choices?: ReadonlyArray<{
-          readonly message?: { readonly content?: string };
-          readonly text?: string;
-        }>;
-        readonly usage?: {
-          readonly prompt_tokens?: number;
-          readonly completion_tokens?: number;
-          readonly prompt_tokens_details?: { readonly cached_tokens?: number };
-          readonly cached_tokens?: number;
-        };
-      };
-
-      const raw = String(
-        payload.choices?.[0]?.message?.content ??
-          payload.choices?.[0]?.text ??
-          "",
-      ).trim();
-      const choiceId = parseTypedChoice(raw);
-
-      const u = payload.usage;
-      const usage: Usage | undefined =
-        u && typeof u.prompt_tokens === "number"
-          ? {
-              promptTokens: u.prompt_tokens,
-              completionTokens:
-                typeof u.completion_tokens === "number"
-                  ? u.completion_tokens
-                  : 1,
-              ...(typeof (u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens) ===
-              "number"
-                ? {
-                    cachedTokens:
-                      u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens,
-                  }
-                : {}),
-            }
-          : undefined;
-      if (usage) this.#lastUsage = usage;
-
-      return {
-        choiceId,
-        raw,
-        elapsedMs: Math.max(0, Math.round(this.#clock() - startedAt)),
-        ...(usage !== undefined ? { usage } : {}),
-      };
     } finally {
       clearTimeout(timer);
+      this.#foregroundActiveCalls = Math.max(
+        0,
+        this.#foregroundActiveCalls - 1,
+      );
+      if (
+        !signal.aborted &&
+        this.#foregroundActiveCalls === 0 &&
+        sessionId !== undefined
+      ) {
+        this.#vision.turnEnded(sessionId);
+      }
     }
   }
 

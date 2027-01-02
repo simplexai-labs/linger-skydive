@@ -301,8 +301,6 @@ export interface LiveTypedChoiceResult {
   readonly raw: string;
   readonly elapsedMs: number;
   readonly usage?: Usage;
-  /** Optional top1-top2 margin when backend supplies logprobs/PostOpt. */
-  readonly margin?: number;
 }
 
 export interface LiveModel {

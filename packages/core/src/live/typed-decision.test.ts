@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DualTrackScheduler } from "./dual-track-scheduler.js";
 import * as jpegCodec from "./jpeg-codec.js";
 import { LiveLoop } from "./loop.js";
-import { LiveModelClient } from "./model-client.js";
+import { LiveModelClient, parseStrictTypedChoice } from "./model-client.js";
 import { parseSlowDecisionJson } from "./slow-gear.js";
 import {
   buildTypedDecisionMessages,
@@ -1215,5 +1216,231 @@ describe("Step 2 LiveLoop + TypedDecisionController integration", () => {
     });
     expect(pressStallOutcome.exitReason).toBe("static_stall");
     expect(pressStallOutcome.ticks).toBe(4);
+  });
+
+  it("fails closed on multi-digit and prose replies in parseStrictTypedChoice and chooseTypedOption", async () => {
+    // Direct unit checks across multi-digit, prose, and out-of-range outputs.
+    expect(parseStrictTypedChoice("0", 1, 2)).toBe(0);
+    expect(parseStrictTypedChoice(" 2\n", 1, 2)).toBe(2);
+    expect(parseStrictTypedChoice("10", 1, 2)).toBe(-1);
+    expect(parseStrictTypedChoice("12", 1, 2)).toBe(-1);
+    expect(parseStrictTypedChoice("01", 0, 2)).toBe(-1);
+    expect(parseStrictTypedChoice("3", 1, 2)).toBe(-1);
+    expect(
+      parseStrictTypedChoice("Looking at 2 frames, escalate (0)", 0, 3),
+    ).toBe(-1);
+    expect(parseStrictTypedChoice("Cannot pick 1, choose 0", 0, 3)).toBe(-1);
+    expect(parseStrictTypedChoice("Option 1", 0, 3)).toBe(-1);
+
+    // Non-GBNF HTTP endpoint returning multi-char/prose text must fail closed (-1).
+    const proseReplies = [
+      "10",
+      "12",
+      "Looking at 2 frames, escalate (0)",
+      "Cannot pick 1, choose 0",
+    ];
+    let idx = 0;
+    const httpClient = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:18100/v1",
+      model: "qwen4-35b-a3b",
+      apiKey: "test-key",
+      fetchFn: async () =>
+        Response.json({
+          choices: [{ message: { content: proseReplies[idx++] ?? "" } }],
+        }),
+    });
+    const signal = new AbortController().signal;
+    for (const _reply of proseReplies) {
+      const res = await httpClient.chooseTypedOption(
+        [{ role: "user", content: "choose" }],
+        3,
+        signal,
+      );
+      expect(res.choiceId).toBe(-1);
+    }
+
+    // Adapter / non-openai-chat transport returning prose also fails closed (-1).
+    const adapterClient = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "custom-adapter",
+      adapter: {
+        id: "mock-adapter",
+        provider: "openai-compatible",
+        model: "custom-adapter",
+        supportsVision: true,
+        async *planStream() {
+          yield "Cannot pick 1, choose 0";
+        },
+      },
+    });
+    const rAdapter = await adapterClient.chooseTypedOption(
+      [{ role: "user", content: "choose" }],
+      3,
+      signal,
+    );
+    expect(rAdapter.choiceId).toBe(-1);
+  });
+
+  it("accounts foreground calls during chooseTypedOption so prepareActionVision does not race", async () => {
+    vi.useFakeTimers();
+    try {
+      let loadCalls = 0;
+      let releaseTypedCall!: () => void;
+      const typedGate = new Promise<void>((resolve) => {
+        releaseTypedCall = resolve;
+      });
+      const client = new LiveModelClient({
+        provider: "openai-compatible",
+        model: "qwen",
+        baseUrl: "http://127.0.0.1:3426/v1",
+        sessionId: "s-typed",
+        frameDedup: true,
+        fetchFn: async (input) => {
+          const path = input instanceof Request ? input.url : String(input);
+          if (path.endsWith("/loads")) {
+            loadCalls += 1;
+            return Response.json({ idle: true });
+          }
+          await typedGate;
+          return Response.json({
+            choices: [{ message: { content: "1" } }],
+          });
+        },
+      });
+
+      const pending = client.chooseTypedOption(
+        [{ role: "user", content: "choose" }],
+        2,
+        new AbortController().signal,
+        { sessionId: "s-typed" },
+      );
+      await vi.advanceTimersByTimeAsync(1);
+      // While chooseTypedOption is in flight, foreground active count > 0 blocks /loads probe.
+      client.prepareActionVision("s-typed");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(loadCalls).toBe(0);
+
+      releaseTypedCall();
+      const res = await pending;
+      expect(res.choiceId).toBe(1);
+
+      // Once chooseTypedOption exits, foreground count returns to 0 and prepareActionVision works again.
+      client.prepareActionVision("s-typed");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(loadCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards activeLeasedKeys through DualTrackScheduler foreground executor wrappers", async () => {
+    let seq = 1;
+    const frames: LiveFrameSource = {
+      latest: () => makeFrame(seq, seq * 100),
+      async waitFresh() {
+        seq += 1;
+        return { frame: makeFrame(seq, seq * 100), fresh: true };
+      },
+      async capture() {
+        return makeFrame(seq, seq * 100);
+      },
+    };
+    const leased: string[] = [];
+    const executor: LiveExecutor = {
+      get activeLeasedKeys() {
+        return [...leased];
+      },
+      get hasActiveHeldInput() {
+        return leased.length > 0;
+      },
+      async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+        if (cmd.verb === "set_keys") {
+          leased.length = 0;
+          const keys = String(cmd.args.keys ?? "").trim();
+          if (keys) leased.push(...keys.split("+"));
+        }
+        const now = Date.now();
+        return { command: cmd, ok: true, startedAt: now, finishedAt: now + 1 };
+      },
+      async releaseAll() {
+        leased.length = 0;
+      },
+      beginTask() {},
+      async endTask() {
+        leased.length = 0;
+      },
+    };
+
+    let slowCalls = 0;
+    const seenHeldPrompts: string[] = [];
+    const model: LiveModel = {
+      async *streamFast() {
+        yield "set_keys right ttl=1200\n";
+      },
+      async completeSlow(): Promise<LiveSlowCompletion> {
+        slowCalls += 1;
+        if (slowCalls === 1) {
+          return {
+            content: JSON.stringify({
+              goal_met: false,
+              keep_running: true,
+              next_plan: "Use typed palette.",
+              control_palette: {
+                objective: "Advance right",
+                ttl_ms: 1200,
+                frames: 2,
+                max_ticks: 10,
+                actions: [
+                  { id: 1, label: "Move right", keys: ["right"] },
+                  { id: 2, label: "Stop", keys: [] },
+                ],
+              },
+            }),
+            elapsedMs: 10,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "Done.",
+          }),
+          elapsedMs: 10,
+        };
+      },
+      async chooseTypedOption(messages): Promise<LiveTypedChoiceResult> {
+        const userParts = messages[1]?.content;
+        const textPart = Array.isArray(userParts)
+          ? userParts.find((p) => p.type === "text")
+          : undefined;
+        if (textPart && textPart.type === "text") {
+          seenHeldPrompts.push(textPart.text);
+        }
+        const choiceId = seenHeldPrompts.length >= 2 ? 0 : 1;
+        return { choiceId, raw: String(choiceId), elapsedMs: 10 };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 131_072;
+      },
+    };
+
+    const scheduler = new DualTrackScheduler({
+      model,
+      foregroundExecutor: executor,
+      foregroundFrames: frames,
+    });
+    const result = await scheduler.runForegroundTask({
+      sessionId: "fg-leased",
+      prompt: "Advance continuously",
+      loopOptions: { params: { continuousControlWaitFreshMs: 5 } },
+    });
+    expect(result.event.status).toBe("completed");
+    // Tick 2 prompt MUST reflect `Held: right` through DualTrackScheduler's wrapper!
+    expect(seenHeldPrompts).toHaveLength(2);
+    expect(seenHeldPrompts[1]).toContain("Held: right");
+    await scheduler.close();
   });
 });

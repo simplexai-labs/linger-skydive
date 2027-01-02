@@ -23,6 +23,7 @@ import {
   normalizeSafeControlKey,
   parseLiveCommand,
 } from "./grammar.js";
+import type { SkydiveMode } from "../protocol/types.js";
 import type {
   ChatContentPart,
   ChatMessage,
@@ -33,10 +34,11 @@ import type {
   LiveControlPalette,
   LiveExecutor,
   LiveFrame,
-  LiveTypedChoiceResult,
   LiveFrameSource,
   LiveLogger,
   LiveModel,
+  LiveSlowDecision,
+  LiveTypedChoiceResult,
   Usage,
 } from "./types.js";
 
@@ -46,7 +48,6 @@ const MAX_PALETTE_FRAME_MAX_EDGE = 768;
 const DEFAULT_PALETTE_MAX_TICKS = 180;
 const MIN_PALETTE_MAX_TICKS = 10;
 const MAX_PALETTE_MAX_TICKS = 300;
-const MIN_CONFIDENCE_MARGIN = 0.15;
 const MODAL_JUMP_LUMA_DIFF = 0.3;
 // Per-tick threshold detects genuinely static/frozen screens (0..1 grid cell
 // out of 2240) without false-killing small sprites inside embedded iframes
@@ -386,7 +387,6 @@ export type TypedDecisionExitReason =
   | "model_escalate"
   | "static_stall"
   | "modal_transition"
-  | "low_margin"
   | "max_ticks"
   | "action_error"
   | "invalid_choice"
@@ -463,6 +463,183 @@ export function createResizedFrameEncoder(
   };
 }
 
+type NextFrameOutcome =
+  | { readonly kind: "frame"; readonly frame: LiveFrame }
+  | { readonly kind: "exit"; readonly reason: "interrupted" | "secure_input" };
+
+async function acquireTypedNextFrame(
+  frames: LiveFrameSource,
+  currentFrame: LiveFrame,
+  execStartSeq: number,
+  waitFreshMs: number,
+  signal: AbortSignal,
+  shouldInterrupt: () => boolean,
+  clock: LiveClock,
+): Promise<NextFrameOutcome> {
+  const latest = frames.latest();
+  if (latest?.secureInput === true) {
+    return { kind: "exit", reason: "secure_input" };
+  }
+  if (latest && latest.seq > execStartSeq) {
+    return { kind: "frame", frame: latest };
+  }
+  const fresh = await frames.waitFresh(
+    clock(),
+    waitFreshMs,
+    signal,
+    (f) => f.secureInput === true || f.seq > execStartSeq,
+  );
+  if (signal.aborted || shouldInterrupt()) {
+    return { kind: "exit", reason: "interrupted" };
+  }
+  if (
+    fresh.frame?.secureInput === true ||
+    frames.latest()?.secureInput === true
+  ) {
+    return { kind: "exit", reason: "secure_input" };
+  }
+  if (fresh.fresh && fresh.frame) {
+    return { kind: "frame", frame: fresh.frame };
+  }
+  const latestAfter = frames.latest();
+  return {
+    kind: "frame",
+    frame:
+      latestAfter && latestAfter.seq > execStartSeq
+        ? latestAfter
+        : currentFrame,
+  };
+}
+
+class TypedStallTracker {
+  #consecutiveStaticTicks = 0;
+  #anchorFrame: LiveFrame | undefined;
+  #anchorStallTicks = 0;
+  #sawLargeJumpRecently = false;
+  readonly #staticStallTicks: number;
+
+  constructor(initialFrame: LiveFrame | undefined, staticStallTicks: number) {
+    this.#anchorFrame = initialFrame;
+    this.#staticStallTicks = staticStallTicks;
+  }
+
+  observe(
+    action: LiveControlAction,
+    currentFrame: LiveFrame,
+    moved: boolean,
+    lumaDiff: number | undefined,
+  ): "static_stall" | "modal_transition" | undefined {
+    const issuedKeyInput =
+      (action.keys?.length ?? 0) > 0 ||
+      action.pulseKey !== undefined ||
+      action.pressKey !== undefined;
+    if (!this.#anchorFrame) {
+      this.#anchorFrame = currentFrame;
+    }
+    if (issuedKeyInput && this.#anchorFrame) {
+      const anchorDiff =
+        currentFrame === this.#anchorFrame
+          ? 0
+          : computeFrameLumaDiffRatio(this.#anchorFrame, currentFrame);
+      if (anchorDiff === undefined || anchorDiff >= ANCHOR_LUMA_THRESHOLD) {
+        this.#anchorFrame = currentFrame;
+        this.#anchorStallTicks = 0;
+      } else {
+        this.#anchorStallTicks += 1;
+        if (
+          this.#staticStallTicks > 0 &&
+          this.#anchorStallTicks >= this.#staticStallTicks * 2
+        ) {
+          return "static_stall";
+        }
+      }
+    } else if (!issuedKeyInput) {
+      this.#anchorFrame = currentFrame;
+      this.#anchorStallTicks = 0;
+    }
+
+    if (moved) {
+      this.#consecutiveStaticTicks = 0;
+      this.#sawLargeJumpRecently =
+        lumaDiff !== undefined && lumaDiff >= MODAL_JUMP_LUMA_DIFF;
+      return undefined;
+    }
+    this.#consecutiveStaticTicks += 1;
+    if (this.#sawLargeJumpRecently && this.#consecutiveStaticTicks >= 2) {
+      return "modal_transition";
+    }
+    if (
+      this.#staticStallTicks > 0 &&
+      this.#consecutiveStaticTicks >= this.#staticStallTicks
+    ) {
+      return "static_stall";
+    }
+    return undefined;
+  }
+}
+
+type TickFrameSelection =
+  | {
+      readonly kind: "ready";
+      readonly currentFrame: LiveFrame;
+      readonly prevFrame: LiveFrame | undefined;
+      readonly frameDataUrls: readonly string[];
+    }
+  | {
+      readonly kind: "exit";
+      readonly reason: "interrupted" | "secure_input" | "static_stall";
+    };
+
+async function prepareTypedTickFrames(
+  frames: LiveFrameSource,
+  currentFrame: LiveFrame | undefined,
+  prevFrame: LiveFrame | undefined,
+  frameCount: 1 | 2,
+  encodeFrame: (frame: LiveFrame) => Promise<string>,
+  signal: AbortSignal,
+  shouldInterrupt: () => boolean,
+): Promise<TickFrameSelection> {
+  if (signal.aborted || shouldInterrupt()) {
+    return { kind: "exit", reason: "interrupted" };
+  }
+  const latestCandidate = frames.latest();
+  if (latestCandidate?.secureInput === true) {
+    return { kind: "exit", reason: "secure_input" };
+  }
+  let nextCurr = currentFrame;
+  let nextPrev = prevFrame;
+  if (latestCandidate && (!nextCurr || latestCandidate.seq > nextCurr.seq)) {
+    nextPrev = nextCurr;
+    nextCurr = latestCandidate;
+  }
+  if (!nextCurr || nextCurr.secureInput === true) {
+    return {
+      kind: "exit",
+      reason: nextCurr?.secureInput ? "secure_input" : "static_stall",
+    };
+  }
+  const rolling: LiveFrame[] = [];
+  if (
+    frameCount === 2 &&
+    nextPrev &&
+    nextPrev.secureInput !== true &&
+    nextPrev.seq !== nextCurr.seq
+  ) {
+    rolling.push(nextPrev);
+  }
+  rolling.push(nextCurr);
+  const frameDataUrls = await Promise.all(rolling.map((f) => encodeFrame(f)));
+  if (signal.aborted || shouldInterrupt()) {
+    return { kind: "exit", reason: "interrupted" };
+  }
+  return {
+    kind: "ready",
+    currentFrame: nextCurr,
+    prevFrame: nextPrev,
+    frameDataUrls,
+  };
+}
+
 export async function runTypedDecisionBurst(
   opts: TypedDecisionRunOptions,
 ): Promise<TypedDecisionRunOutcome> {
@@ -490,12 +667,12 @@ export async function runTypedDecisionBurst(
     palette.frameMaxEdge,
     opts.frameQuality,
   );
+  const stallTracker = new TypedStallTracker(
+    currentFrame,
+    opts.staticStallTicks,
+  );
 
   let ticks = 0;
-  let consecutiveStaticTicks = 0;
-  let anchorFrame: LiveFrame | undefined = currentFrame;
-  let anchorStallTicks = 0;
-  let sawLargeJumpRecently = false;
   let totalLatencyMs = 0;
   let lastActionLabel: string | undefined;
   let lastError: string | undefined;
@@ -505,58 +682,30 @@ export async function runTypedDecisionBurst(
   opts.setCaptureFrameRate?.(opts.captureFps);
   try {
     while (ticks < palette.maxTicks) {
-      if (signal.aborted || opts.shouldInterrupt()) {
-        exitReason = "interrupted";
-        break;
-      }
-
-      const latestCandidate = frames.latest();
-      if (latestCandidate?.secureInput === true) {
-        exitReason = "secure_input";
-        break;
-      }
-      if (
-        latestCandidate &&
-        (!currentFrame || latestCandidate.seq > currentFrame.seq)
-      ) {
-        prevFrame = currentFrame;
-        currentFrame = latestCandidate;
-      }
-      if (!currentFrame || currentFrame.secureInput === true) {
-        exitReason = currentFrame?.secureInput
-          ? "secure_input"
-          : "static_stall";
-        break;
-      }
-
-      const rolling: LiveFrame[] = [];
-      if (
-        palette.frames === 2 &&
-        prevFrame &&
-        prevFrame.secureInput !== true &&
-        prevFrame.seq !== currentFrame.seq
-      ) {
-        rolling.push(prevFrame);
-      }
-      rolling.push(currentFrame);
-
-      const frameDataUrls = await Promise.all(
-        rolling.map((f) => encodeFrame(f)),
+      const prepared = await prepareTypedTickFrames(
+        frames,
+        currentFrame,
+        prevFrame,
+        palette.frames,
+        encodeFrame,
+        signal,
+        opts.shouldInterrupt,
       );
-      if (signal.aborted || opts.shouldInterrupt()) {
-        exitReason = "interrupted";
+      if (prepared.kind === "exit") {
+        exitReason = prepared.reason;
         break;
       }
+      currentFrame = prepared.currentFrame;
+      prevFrame = prepared.prevFrame;
 
-      const heldKeys = executor.activeLeasedKeys ?? [];
       // On tick 1 right after Arbiter explicitly entered this palette, actuate
       // a real option (1..K) so the model observes a 2-frame transition before
       // deciding whether to escalate (`0`).
       const minOptionId = ticks === 0 ? 1 : 0;
       const messages = buildTypedDecisionMessages({
         systemPrompt,
-        frameDataUrls,
-        heldKeys,
+        frameDataUrls: prepared.frameDataUrls,
+        heldKeys: executor.activeLeasedKeys ?? [],
         maxOptionId,
         minOptionId,
       });
@@ -605,25 +754,6 @@ export async function runTypedDecisionBurst(
         break;
       }
 
-      if (
-        decision.margin !== undefined &&
-        Number.isFinite(decision.margin) &&
-        decision.margin < MIN_CONFIDENCE_MARGIN
-      ) {
-        opts.logger?.info("skydive.live.typed_control_tick", {
-          taskId: opts.taskId,
-          tick: ticks,
-          choiceId: decision.choiceId,
-          label: "low_margin_escalate",
-          margin: decision.margin,
-          elapsedMs: decision.elapsedMs,
-          promptTokens: decision.usage?.promptTokens ?? 0,
-          cachedTokens: decision.usage?.cachedTokens ?? 0,
-        });
-        exitReason = "low_margin";
-        break;
-      }
-
       const action = actionById.get(decision.choiceId);
       const command = action
         ? controlActionToLiveCommand(action, palette.ttlMs)
@@ -648,49 +778,29 @@ export async function runTypedDecisionBurst(
         break;
       }
 
-      // Acquire next live frame with zero desktop settle delay.
-      let nextFrame: LiveFrame | undefined = frames.latest();
-      if (nextFrame?.secureInput === true) {
-        exitReason = "secure_input";
+      const nextOutcome = await acquireTypedNextFrame(
+        frames,
+        currentFrame,
+        execStartSeq,
+        opts.waitFreshMs,
+        signal,
+        opts.shouldInterrupt,
+        clock,
+      );
+      if (nextOutcome.kind === "exit") {
+        exitReason = nextOutcome.reason;
         break;
       }
-      if (!nextFrame || nextFrame.seq <= execStartSeq) {
-        const fresh = await frames.waitFresh(
-          clock(),
-          opts.waitFreshMs,
-          signal,
-          (f) => f.secureInput === true || f.seq > execStartSeq,
-        );
-        if (signal.aborted || opts.shouldInterrupt()) {
-          exitReason = "interrupted";
-          break;
-        }
-        if (
-          fresh.frame?.secureInput === true ||
-          frames.latest()?.secureInput === true
-        ) {
-          exitReason = "secure_input";
-          break;
-        }
-        if (fresh.fresh && fresh.frame) {
-          nextFrame = fresh.frame;
-        } else {
-          const latestAfter = frames.latest();
-          nextFrame =
-            latestAfter && latestAfter.seq > execStartSeq
-              ? latestAfter
-              : currentFrame;
-        }
-      }
+      const nextFrame = nextOutcome.frame;
 
       const lumaDiff =
-        nextFrame && nextFrame !== currentFrame
+        nextFrame !== currentFrame
           ? computeFrameLumaDiffRatio(currentFrame, nextFrame)
           : 0;
       const moved =
         lumaDiff !== undefined
           ? lumaDiff >= STATIC_LUMA_THRESHOLD
-          : nextFrame !== undefined && nextFrame.seq > currentFrame.seq;
+          : nextFrame.seq > currentFrame.seq;
 
       opts.logger?.info("skydive.live.typed_control_tick", {
         taskId: opts.taskId,
@@ -706,66 +816,21 @@ export async function runTypedDecisionBurst(
           : {}),
       });
 
-      if (nextFrame && nextFrame !== currentFrame) {
+      if (nextFrame !== currentFrame) {
         opts.onFrameObserved?.(nextFrame);
         prevFrame = currentFrame;
         currentFrame = nextFrame;
       }
 
-      const issuedKeyInput =
-        (action.keys?.length ?? 0) > 0 ||
-        action.pulseKey !== undefined ||
-        action.pressKey !== undefined;
-      if (!anchorFrame && currentFrame) {
-        anchorFrame = currentFrame;
-      }
-      let anchorStalled = false;
-      let anchorDiff: number | undefined;
-      if (issuedKeyInput && anchorFrame && currentFrame) {
-        anchorDiff =
-          currentFrame === anchorFrame
-            ? 0
-            : computeFrameLumaDiffRatio(anchorFrame, currentFrame);
-        if (anchorDiff === undefined || anchorDiff >= ANCHOR_LUMA_THRESHOLD) {
-          anchorFrame = currentFrame;
-          anchorStallTicks = 0;
-        } else {
-          anchorStallTicks += 1;
-          const anchorLimit = opts.staticStallTicks * 2;
-          if (opts.staticStallTicks > 0 && anchorStallTicks >= anchorLimit) {
-            anchorStalled = true;
-          }
-        }
-      } else if (!issuedKeyInput && currentFrame) {
-        anchorFrame = currentFrame;
-        anchorStallTicks = 0;
-      }
-
-      if (anchorStalled) {
-        exitReason = "static_stall";
+      const stallExit = stallTracker.observe(
+        action,
+        currentFrame,
+        moved,
+        lumaDiff,
+      );
+      if (stallExit) {
+        exitReason = stallExit;
         break;
-      }
-
-      if (moved) {
-        consecutiveStaticTicks = 0;
-        if (lumaDiff !== undefined && lumaDiff >= MODAL_JUMP_LUMA_DIFF) {
-          sawLargeJumpRecently = true;
-        } else {
-          sawLargeJumpRecently = false;
-        }
-      } else {
-        consecutiveStaticTicks += 1;
-        if (sawLargeJumpRecently && consecutiveStaticTicks >= 2) {
-          exitReason = "modal_transition";
-          break;
-        }
-        if (
-          opts.staticStallTicks > 0 &&
-          consecutiveStaticTicks >= opts.staticStallTicks
-        ) {
-          exitReason = "static_stall";
-          break;
-        }
       }
     }
   } finally {
@@ -785,5 +850,257 @@ export async function runTypedDecisionBurst(
     ...(lastError !== undefined ? { lastError } : {}),
     choiceCounts,
     ...(ticks > 0 ? { avgLatencyMs: Math.round(totalLatencyMs / ticks) } : {}),
+  };
+}
+
+export function formatTypedEscalationWarning(
+  outcome: TypedDecisionRunOutcome,
+): string {
+  const choicesStr = Object.entries(outcome.choiceCounts)
+    .map(([k, v]) => `${k}×${String(v)}`)
+    .join(", ");
+  const staticStallHint =
+    outcome.exitReason === "static_stall"
+      ? " Sustained keyboard input caused near-zero cumulative screen change — the interactive canvas/iframe likely lacks keyboard focus, is blocked by an overlay/dialog, or expects different keys. Do NOT blindly re-emit the same control_palette: omit control_palette and set next_plan to click directly inside the active interactive canvas/iframe or test the visible controls first."
+      : "";
+  return `Typed single-pass controller ran ${String(outcome.ticks)} tick(s) (choices: ${choicesStr || "none"}, avg=${String(outcome.avgLatencyMs ?? 0)}ms, last="${outcome.lastActionLabel ?? "none"}") and exited via "${outcome.exitReason}"${outcome.lastError ? ` (${outcome.lastError})` : ""}.${staticStallHint} Inspect the latest screen: if a popup/dialog/focus click is needed, omit control_palette and set next_plan to that exact action; if the objective is met or waiting on the user, stop; otherwise emit an updated control_palette to continue.`;
+}
+
+export interface TypedControlSessionReflection {
+  readonly decision: LiveSlowDecision;
+  readonly recalledSummary: string | undefined;
+}
+
+export interface TypedControlSessionOptions {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly initialPalette: LiveControlPalette;
+  readonly initialFrame: LiveFrame | undefined;
+  readonly maxRounds: number;
+  readonly hasExplicitStepBound: boolean;
+  readonly remainingStepBudget: () => number;
+  readonly model: LiveModel;
+  readonly executor: LiveExecutor;
+  readonly frames: LiveFrameSource;
+  readonly signal: AbortSignal;
+  readonly getMode: () => SkydiveMode;
+  readonly getAmendmentSeq: () => number;
+  readonly isInterrupted: (seenAmendmentSeq: number) => boolean;
+  readonly captureFps: number;
+  readonly frameQuality: number;
+  readonly waitFreshMs: number;
+  readonly staticStallTicks: number;
+  readonly setCaptureFrameRate?: (fps: number | undefined) => void;
+  readonly onUsage?: (usage: Usage) => boolean;
+  readonly onFrameObserved?: (frame: LiveFrame) => void;
+  readonly onActionExecuted?: (
+    tick: number,
+    result: LiveActionResult,
+    label: string,
+  ) => void;
+  readonly onHealthyBurst: () => void;
+  readonly reflectAfterBurst: (
+    frame: LiveFrame | undefined,
+    warning: string,
+  ) => Promise<TypedControlSessionReflection | undefined>;
+  readonly dispatchFinalReply: (
+    decision: LiveSlowDecision,
+    frame: LiveFrame | undefined,
+  ) => Promise<void>;
+  readonly sanitizeNextPlan: (raw: string) => string;
+  readonly planStartsWithDiscreteStep: (plan: string) => boolean;
+  readonly logger?: LiveLogger;
+  readonly clock?: LiveClock;
+}
+
+export type TypedControlSessionResult =
+  | {
+      readonly kind: "terminal";
+      readonly status: "failed" | "completed" | "paused";
+      readonly reason?: string;
+    }
+  | {
+      readonly kind: "handoff";
+      readonly currentFrame: LiveFrame | undefined;
+      readonly pendingFrames: LiveFrame[];
+      readonly planUpdate?: {
+        readonly activePlan: string | undefined;
+        readonly recalledSummary: string | undefined;
+        readonly justReflected: boolean;
+      };
+      readonly resetSlowDeclinedPalette: boolean;
+    };
+
+/**
+ * Orchestrates Step-2 typed decision rounds with Arbiter (`followSlow`)
+ * re-inspection between bursts until completion, interruption, or handoff back
+ * to standard Reflex mode.
+ */
+export async function runTypedControlSession(
+  opts: TypedControlSessionOptions,
+): Promise<TypedControlSessionResult> {
+  let activePalette: LiveControlPalette | undefined = opts.initialPalette;
+  let currentFrame = opts.initialFrame;
+  let pendingFrames: LiveFrame[] =
+    currentFrame && currentFrame.secureInput !== true ? [currentFrame] : [];
+  let seenAmendmentSeq = opts.getAmendmentSeq();
+  let planUpdate:
+    | {
+        readonly activePlan: string | undefined;
+        readonly recalledSummary: string | undefined;
+        readonly justReflected: boolean;
+      }
+    | undefined;
+  let resetSlowDeclinedPalette = false;
+  let typedRounds = 0;
+
+  while (
+    activePalette !== undefined &&
+    typedRounds < opts.maxRounds &&
+    opts.getMode() === "drive" &&
+    !opts.isInterrupted(seenAmendmentSeq)
+  ) {
+    typedRounds += 1;
+    let typedActionSucceeded = false;
+    const remainingBoundTicks = opts.hasExplicitStepBound
+      ? Math.max(1, opts.remainingStepBudget())
+      : activePalette.maxTicks;
+    const boundedPalette =
+      remainingBoundTicks < activePalette.maxTicks
+        ? { ...activePalette, maxTicks: remainingBoundTicks }
+        : activePalette;
+
+    const typedOutcome = await runTypedDecisionBurst({
+      taskId: opts.taskId,
+      sessionId: opts.sessionId,
+      palette: boundedPalette,
+      initialFrame: currentFrame ?? opts.frames.latest(),
+      model: opts.model,
+      executor: opts.executor,
+      frames: opts.frames,
+      signal: opts.signal,
+      shouldInterrupt: () => opts.isInterrupted(seenAmendmentSeq),
+      captureFps: opts.captureFps,
+      frameQuality: opts.frameQuality,
+      waitFreshMs: opts.waitFreshMs,
+      staticStallTicks: opts.staticStallTicks,
+      setCaptureFrameRate: opts.setCaptureFrameRate,
+      onUsage: opts.onUsage,
+      onFrameObserved: opts.onFrameObserved,
+      onActionExecuted: (tick, result, label) => {
+        if (result.ok) typedActionSucceeded = true;
+        opts.onActionExecuted?.(tick, result, label);
+      },
+      logger: opts.logger,
+      clock: opts.clock,
+    });
+
+    if (typedOutcome.lastFrame) {
+      currentFrame = typedOutcome.lastFrame;
+      pendingFrames =
+        typedOutcome.lastFrame.secureInput === true
+          ? []
+          : [typedOutcome.lastFrame];
+    }
+    const unhealthyTypedExit =
+      typedOutcome.exitReason === "static_stall" ||
+      typedOutcome.exitReason === "action_error" ||
+      typedOutcome.exitReason === "secure_input" ||
+      typedOutcome.exitReason === "invalid_choice";
+    if (typedActionSucceeded && !unhealthyTypedExit) {
+      opts.onHealthyBurst();
+    }
+    if (typedOutcome.exitReason === "budget_exceeded") {
+      return { kind: "terminal", status: "failed", reason: "budget_exceeded" };
+    }
+    if (typedOutcome.exitReason === "interrupted" || opts.signal.aborted) {
+      return {
+        kind: "handoff",
+        currentFrame,
+        pendingFrames,
+        planUpdate: {
+          activePlan: undefined,
+          recalledSummary: undefined,
+          justReflected: false,
+        },
+        resetSlowDeclinedPalette,
+      };
+    }
+    if (opts.hasExplicitStepBound && opts.remainingStepBudget() <= 0) {
+      break;
+    }
+
+    const typedReflectFrame =
+      opts.frames.latest() ?? typedOutcome.lastFrame ?? currentFrame;
+    const followSlow = await opts.reflectAfterBurst(
+      typedReflectFrame,
+      formatTypedEscalationWarning(typedOutcome),
+    );
+    if (!followSlow || opts.signal.aborted) {
+      currentFrame = opts.frames.latest() ?? typedReflectFrame;
+      pendingFrames =
+        currentFrame && currentFrame.secureInput !== true ? [currentFrame] : [];
+      return {
+        kind: "handoff",
+        currentFrame,
+        pendingFrames,
+        planUpdate: {
+          activePlan: undefined,
+          recalledSummary: undefined,
+          justReflected: false,
+        },
+        resetSlowDeclinedPalette,
+      };
+    }
+
+    if (
+      followSlow.decision.taskCompleted ||
+      !followSlow.decision.shouldContinue
+    ) {
+      await opts.dispatchFinalReply(followSlow.decision, typedReflectFrame);
+      return {
+        kind: "terminal",
+        status: followSlow.decision.taskCompleted ? "completed" : "paused",
+        ...(followSlow.decision.userReply
+          ? { reason: followSlow.decision.userReply }
+          : {}),
+      };
+    }
+
+    const nextActivePlan = opts.sanitizeNextPlan(
+      followSlow.decision.nextActionPlan,
+    );
+    planUpdate = {
+      activePlan: nextActivePlan,
+      recalledSummary: followSlow.recalledSummary,
+      justReflected: true,
+    };
+    seenAmendmentSeq = opts.getAmendmentSeq();
+    currentFrame = opts.frames.latest() ?? typedReflectFrame;
+    pendingFrames =
+      currentFrame && currentFrame.secureInput !== true ? [currentFrame] : [];
+
+    const immediateZeroEscalate =
+      typedOutcome.ticks <= 1 && typedOutcome.exitReason === "model_escalate";
+    if (
+      followSlow.decision.controlPalette &&
+      opts.getMode() === "drive" &&
+      !immediateZeroEscalate &&
+      !unhealthyTypedExit &&
+      !opts.planStartsWithDiscreteStep(nextActivePlan)
+    ) {
+      activePalette = followSlow.decision.controlPalette;
+    } else {
+      activePalette = undefined;
+      resetSlowDeclinedPalette = true;
+    }
+  }
+
+  return {
+    kind: "handoff",
+    currentFrame,
+    pendingFrames,
+    ...(planUpdate !== undefined ? { planUpdate } : {}),
+    resetSlowDeclinedPalette,
   };
 }
