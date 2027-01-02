@@ -65,17 +65,8 @@ import {
   controlEvidence,
   isControlText,
 } from "./exact-control.js";
-import {
-  LIVE_SET_KEYS_DEFAULT_PULSE_MS,
-  LIVE_SET_KEYS_DEFAULT_TTL_MS,
-  LIVE_SET_KEYS_MAX_PULSE_MS,
-  LIVE_SET_KEYS_MAX_TTL_MS,
-  LIVE_SET_KEYS_MIN_PULSE_MS,
-  LIVE_SET_KEYS_MIN_TTL_MS,
-  movementPair,
-  normalizeSafeControlKey,
-  parseLiveCommand,
-} from "./grammar.js";
+import { movementPair, parseLiveCommand } from "./grammar.js";
+import { AsyncKeyLeaseController } from "./key-lease.js";
 import {
   explicitScrollDirection,
   planExplicitScroll,
@@ -1247,24 +1238,7 @@ export class CompanionExecutor implements LiveExecutor {
   #calculatorEvaluatedByTypeAtMs: number | undefined;
   readonly #heldModifiers = new Set<string>();
   readonly #activeHeldKeys = new Set<string>();
-  readonly #leasedKeys = new Set<string>();
-  readonly #leasedKeyAssertedAtMs = new Map<string, number>();
-  readonly #pulsedKeys = new Set<string>();
-  readonly #pulsedKeyStartedAtMs = new Map<string, number>();
-  readonly #pulsedKeyTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  readonly #inFlightPulseReleases = new Map<string, Promise<void>>();
-  #keyLeaseGeneration = 0;
-  #keyLeaseTimer: ReturnType<typeof setTimeout> | undefined;
-  #keyLeaseContext:
-    | {
-        readonly sessionId: string;
-        readonly leaseEpoch: number;
-        readonly capturePid?: number;
-        readonly frontmostBundleId?: string;
-        readonly displayId?: number;
-        readonly frameGen?: number;
-      }
-    | undefined;
+  readonly #keyLease: AsyncKeyLeaseController;
   #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
@@ -1338,6 +1312,40 @@ export class CompanionExecutor implements LiveExecutor {
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.clock ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
+    this.#keyLease = new AsyncKeyLeaseController({
+      clock: this.#clock,
+      logger: this.#logger,
+      getSessionId: () => this.#getSessionId(),
+      isClientConnected: () => this.#transport.isClientConnected,
+      isDriveLeaseCurrent: (sessionId, leaseEpoch, target) =>
+        this.#getMode() === "drive" &&
+        this.#isCurrentInputLease(sessionId, leaseEpoch) &&
+        !this.#isSecureInputActive() &&
+        target?.capture_pid === this.#latestMeta?.capture_pid &&
+        target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
+        target?.display_id === this.#latestMeta?.display_id &&
+        target?.frame_gen === this.#latestMeta?.frame_gen,
+      sendStep: (item, signal, timeoutMs, heldKey, stillValid) =>
+        this.#sendSingleStepWithRetries(
+          [item],
+          undefined,
+          "drive",
+          true,
+          signal,
+          timeoutMs,
+          undefined,
+          heldKey,
+          stillValid,
+        ),
+      releaseAllDrive: (force) => this.#releaseHeldInput("drive", force),
+      hasOtherHeldInput: () => this.hasActiveHeldInput,
+      onHeldKeyAdded: (key) => {
+        this.#activeHeldKeys.add(key);
+      },
+      onHeldKeyRemoved: (key) => {
+        this.#activeHeldKeys.delete(key);
+      },
+    });
   }
 
   get activeLease(): DesktopActuatorLease | undefined {
@@ -1574,8 +1582,7 @@ export class CompanionExecutor implements LiveExecutor {
     return (
       this.#mouseHeld ||
       this.#anyHeldDuringTask ||
-      this.#leasedKeys.size > 0 ||
-      this.#pulsedKeys.size > 0
+      this.#keyLease.hasActiveLease
     );
   }
 
@@ -1584,13 +1591,12 @@ export class CompanionExecutor implements LiveExecutor {
       this.#mouseHeld ||
       this.#heldModifiers.size > 0 ||
       this.#activeHeldKeys.size > 0 ||
-      this.#leasedKeys.size > 0 ||
-      this.#pulsedKeys.size > 0
+      this.#keyLease.hasActiveLease
     );
   }
 
   get activeLeasedKeys(): readonly string[] {
-    return [...this.#leasedKeys];
+    return this.#keyLease.activeLeasedKeys;
   }
 
   get isMouseHeld(): boolean {
@@ -1658,11 +1664,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#controlBinding = undefined;
       this.#scrollMeta = undefined;
       this.#cancelPendingConfirm("secure_input");
-      if (
-        this.#leasedKeys.size > 0 ||
-        this.#pulsedKeys.size > 0 ||
-        this.hasActiveHeldInput
-      ) {
+      if (this.#keyLease.hasActiveLease || this.hasActiveHeldInput) {
         void this.#releaseHeldInput("drive");
       }
     }
@@ -1707,17 +1709,11 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     }
     if (
-      this.#keyLeaseContext !== undefined &&
-      (this.#leasedKeys.size > 0 || this.#pulsedKeys.size > 0) &&
-      (this.#keyLeaseContext.capturePid !== meta.capture_pid ||
-        this.#keyLeaseContext.frontmostBundleId !== meta.frontmost_bundle_id ||
-        this.#keyLeaseContext.displayId !== meta.display_id ||
-        this.#keyLeaseContext.frameGen !== meta.frame_gen ||
-        this.#isSecureInputActive())
+      this.#keyLease.shouldReleaseForMeta(meta, this.#isSecureInputActive())
     ) {
       this.#logger.info("skydive.live.async_key_lease", {
         phase: "context_changed_release",
-        released: [...this.#leasedKeys, ...this.#pulsedKeys],
+        released: this.#keyLease.trackedKeys,
       });
       void this.#releaseHeldInput("drive");
     }
@@ -2586,7 +2582,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   invalidateCapture(): void {
-    if (this.#leasedKeys.size > 0 || this.#pulsedKeys.size > 0) {
+    if (this.#keyLease.hasActiveLease) {
       void this.#releaseHeldInput("drive");
     } else {
       this.#clearKeyLeaseTimers();
@@ -2660,8 +2656,7 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         this.#mouseHeld ||
         this.#anyHeldDuringTask ||
-        this.#leasedKeys.size > 0 ||
-        this.#pulsedKeys.size > 0 ||
+        this.#keyLease.hasActiveLease ||
         this.hasUnsettledInput(sessionId)
       ) {
         await this.releaseAll();
@@ -2689,28 +2684,15 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   #clearKeyLeaseTimers(): void {
-    this.#keyLeaseGeneration += 1;
-    if (this.#keyLeaseTimer !== undefined) {
-      clearTimeout(this.#keyLeaseTimer);
-      this.#keyLeaseTimer = undefined;
-    }
-    for (const timer of this.#pulsedKeyTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.#pulsedKeyTimers.clear();
-    this.#pulsedKeys.clear();
-    this.#pulsedKeyStartedAtMs.clear();
-    this.#leasedKeys.clear();
-    this.#leasedKeyAssertedAtMs.clear();
-    this.#keyLeaseContext = undefined;
+    this.#keyLease.clear();
   }
 
-  async #releaseHeldInput(mode: SkydiveMode): Promise<void> {
+  async #releaseHeldInput(mode: SkydiveMode, force = false): Promise<void> {
     const sessionId = this.#getSessionId();
     const hadUnsettled = this.hasUnsettledInput(sessionId);
-    const hadLeasedOrPulsed =
-      this.#leasedKeys.size > 0 || this.#pulsedKeys.size > 0;
+    const hadLeasedOrPulsed = this.#keyLease.hasActiveLease;
     const shouldSend =
+      force ||
       this.#mouseHeld ||
       this.#anyHeldDuringTask ||
       this.#heldModifiers.size > 0 ||
@@ -2730,7 +2712,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
     let effectiveMode = mode;
     if (effectiveMode !== "drive" && effectiveMode !== "background") {
-      if (!hadLeasedOrPulsed) {
+      if (!hadLeasedOrPulsed && !force) {
         this.createInputRecoveryConfirm(sessionId)?.();
         return;
       }
@@ -3334,9 +3316,7 @@ export class CompanionExecutor implements LiveExecutor {
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
     const pairedMovement =
-      cmd.verb === "hold_key"
-        ? movementPair(String(cmd.args.key))
-        : undefined;
+      cmd.verb === "hold_key" ? movementPair(String(cmd.args.key)) : undefined;
     if (pairedMovement && mode !== "drive") {
       return refuse("paired_movement_requires_drive", undefined, safetyVerdict);
     }
@@ -3344,6 +3324,13 @@ export class CompanionExecutor implements LiveExecutor {
       if (pairedMovement) {
         return refuse(
           "paired_movement_requires_confirmation",
+          undefined,
+          safetyVerdict,
+        );
+      }
+      if (cmd.verb === "set_keys") {
+        return refuse(
+          "set_keys_requires_confirmation",
           undefined,
           safetyVerdict,
         );
@@ -3389,7 +3376,7 @@ export class CompanionExecutor implements LiveExecutor {
 
     // Release any async-leased keys cleanly before executing a discrete or
     // blocking GUI command (such as clicking a menu/modal or typing).
-    if (this.#leasedKeys.size > 0 || this.#pulsedKeys.size > 0) {
+    if (this.#keyLease.hasActiveLease) {
       await this.#releaseHeldInput(mode);
     }
 
@@ -3756,18 +3743,8 @@ export class CompanionExecutor implements LiveExecutor {
         // false so `#resolveDispatchFrameSeq` preserves the exact pinned F0
         // `frame_seq` and pixel-freshness verification stays 100% intact.
         retriedPixelProbe = true;
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            signal.removeEventListener("abort", onAbort);
-            resolve();
-          }, 140);
-          const onAbort = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          signal.addEventListener("abort", onAbort, { once: true });
-        });
-        if (signal.aborted) {
+        const slept = await this.#sleepInterruptible(140, signal);
+        if (!slept || signal.aborted) {
           return this.#finishResult(
             cmd,
             startedAt,
@@ -4351,548 +4328,63 @@ export class CompanionExecutor implements LiveExecutor {
     );
   }
 
-  async #releasePulsedKey(
-    pulseKey: string,
-    sessionId: string,
-    leaseEpoch: number,
-    leaseGeneration: number,
-    target: MediaFrameMetaData | undefined,
-  ): Promise<void> {
-    if (
-      this.#keyLeaseGeneration !== leaseGeneration ||
-      !this.#pulsedKeys.has(pulseKey) ||
-      this.#leasedKeys.has(pulseKey)
-    ) {
-      return;
-    }
-    this.#pulsedKeys.delete(pulseKey);
-    this.#pulsedKeyStartedAtMs.delete(pulseKey);
-    if (
-      this.#getSessionId() !== sessionId ||
-      !this.#transport.isClientConnected
-    ) {
-      return;
-    }
-    const stillSameContext = (): boolean =>
-      this.#keyLeaseGeneration === leaseGeneration &&
-      this.#getMode() === "drive" &&
-      this.#isCurrentInputLease(sessionId, leaseEpoch) &&
-      !this.#isSecureInputActive() &&
-      target?.capture_pid === this.#latestMeta?.capture_pid &&
-      target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
-      target?.display_id === this.#latestMeta?.display_id &&
-      target?.frame_gen === this.#latestMeta?.frame_gen;
-    if (!stillSameContext()) {
-      if (this.#keyLeaseGeneration === leaseGeneration) {
-        await this.#releaseHeldInput("drive");
-      }
-      return;
-    }
-    const sendPromise = (async () => {
-      const res = await this.#sendSingleStepWithRetries(
-        [{ line: `release ${pulseKey}`, verb: "release", args: [pulseKey] }],
-        undefined,
-        "drive",
-        true,
-        new AbortController().signal,
-        Math.min(this.#receiptTimeoutMs, HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS),
-        undefined,
-        undefined,
-        stillSameContext,
-      );
-      // If a newer `set_keys` tick mutated or cleared the lease while this
-      // release was in flight, never clobber the newer tick's held keys.
-      if (this.#keyLeaseGeneration !== leaseGeneration) {
-        return;
-      }
-      if (res.ok) {
-        this.#activeHeldKeys.delete(pulseKey);
-        if (this.#leasedKeys.size === 0 && this.#pulsedKeys.size === 0) {
-          this.#keyLeaseContext = undefined;
-        }
-      } else {
-        await this.#releaseHeldInput("drive");
-      }
-    })();
-    this.#inFlightPulseReleases.set(pulseKey, sendPromise);
-    try {
-      await sendPromise;
-    } finally {
-      if (this.#inFlightPulseReleases.get(pulseKey) === sendPromise) {
-        this.#inFlightPulseReleases.delete(pulseKey);
-      }
-    }
-  }
-
-  #armKeyLeaseWatchdog(
-    ttlMs: number,
-    sessionId: string,
-    leaseEpoch: number,
-    target: MediaFrameMetaData | undefined,
-  ): void {
-    if (this.#keyLeaseTimer !== undefined) {
-      clearTimeout(this.#keyLeaseTimer);
-      this.#keyLeaseTimer = undefined;
-    }
-    if (this.#leasedKeys.size === 0 && this.#pulsedKeys.size === 0) {
-      this.#keyLeaseContext = undefined;
-      return;
-    }
-    this.#keyLeaseContext = {
-      sessionId,
-      leaseEpoch,
-      capturePid: target?.capture_pid,
-      frontmostBundleId: target?.frontmost_bundle_id,
-      displayId: target?.display_id,
-      frameGen: target?.frame_gen,
-    };
-    if (this.#leasedKeys.size === 0) {
-      // Pulse-only command: keep `#keyLeaseContext` armed for focus-change
-      // auto-release without starting a redundant sustained-lease TTL timer.
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (this.#keyLeaseTimer !== timer) return;
-      this.#keyLeaseTimer = undefined;
-      if (this.#leasedKeys.size === 0) return;
-      const released = [...this.#leasedKeys];
-      this.#logger.info("skydive.live.async_key_lease", {
-        phase: "ttl_expired",
-        released,
-        ttlMs,
-      });
-      void this.#releaseHeldInput("drive");
-    }, ttlMs);
-    timer.unref?.();
-    this.#keyLeaseTimer = timer;
-  }
-
   async #executeSetKeys(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
     signal: AbortSignal,
     startedAt: number,
   ): Promise<LiveActionResult> {
-    const mode = this.#getMode();
-    if (mode !== "drive") {
-      return this.#finishResult(cmd, startedAt, false, "set_keys_requires_drive");
+    if (this.#getMode() !== "drive") {
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "set_keys_requires_drive",
+      );
     }
     if (!this.#transport.isClientConnected) {
-      return this.#finishResult(cmd, startedAt, false, "companion_disconnected");
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "companion_disconnected",
+      );
     }
-
-    const rawKeys = String(cmd.args.keys ?? "").trim();
-    const desiredKeys: string[] = [];
-    if (rawKeys.length > 0) {
-      for (const part of rawKeys.split("+")) {
-        const safe = normalizeSafeControlKey(part);
-        if (!safe) {
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            "unsupported_control_key",
-          );
-        }
-        if (!desiredKeys.includes(safe)) desiredKeys.push(safe);
-      }
-      if (desiredKeys.length > 2) {
-        return this.#finishResult(cmd, startedAt, false, "too_many_keys");
-      }
-    }
-
-    const rawPulseKey =
-      typeof cmd.args.pulseKey === "string" ? cmd.args.pulseKey.trim() : "";
-    const pulseKey = rawPulseKey
-      ? normalizeSafeControlKey(rawPulseKey)
-      : undefined;
-    if (rawPulseKey && !pulseKey) {
-      return this.#finishResult(cmd, startedAt, false, "invalid_pulse");
-    }
-    const rawPulseMs = Number(cmd.args.pulseMs ?? LIVE_SET_KEYS_DEFAULT_PULSE_MS);
-    const pulseMs = Number.isFinite(rawPulseMs)
-      ? Math.min(
-          LIVE_SET_KEYS_MAX_PULSE_MS,
-          Math.max(LIVE_SET_KEYS_MIN_PULSE_MS, Math.round(rawPulseMs)),
-        )
-      : LIVE_SET_KEYS_DEFAULT_PULSE_MS;
-
-    const rawTtlMs = Number(cmd.args.ttlMs ?? LIVE_SET_KEYS_DEFAULT_TTL_MS);
-    const ttlMs = Number.isFinite(rawTtlMs)
-      ? Math.min(
-          LIVE_SET_KEYS_MAX_TTL_MS,
-          Math.max(LIVE_SET_KEYS_MIN_TTL_MS, Math.round(rawTtlMs)),
-        )
-      : LIVE_SET_KEYS_DEFAULT_TTL_MS;
-
-    if (desiredKeys.length === 0 && !pulseKey) {
-      const released = [...this.#leasedKeys, ...this.#pulsedKeys];
-      const ipcSent = released.length > 0 ? 1 : 0;
-      if (released.length > 0 || this.hasActiveHeldInput) {
-        await this.#releaseHeldInput("drive");
-      } else {
-        this.#clearKeyLeaseTimers();
-      }
-      this.#logger.info("skydive.live.async_key_lease", {
-        phase: "clear",
-        desired: [],
-        held: [],
-        added: [],
-        released,
-        ttlMs,
-        ipcSent,
-      });
-      return this.#finishResult(cmd, startedAt, true);
-    }
-
     const sessionId = this.#getSessionId();
     const lease = this.#ensureTaskLease();
     if (!lease) {
       return this.#finishResult(cmd, startedAt, false, "lease_preempted");
     }
     const target = this.#latestMeta;
-    const current = (): boolean =>
-      this.#getMode() === "drive" &&
-      this.#isCurrentInputLease(sessionId, lease.epoch) &&
-      !this.#isSecureInputActive(frame) &&
-      target?.capture_pid === this.#latestMeta?.capture_pid &&
-      target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
-      target?.display_id === this.#latestMeta?.display_id &&
-      target?.frame_gen === this.#latestMeta?.frame_gen;
-
-    if (!current()) {
-      await this.#releaseHeldInput("drive");
-      return this.#finishResult(cmd, startedAt, false, "stale_context");
-    }
-
-    // If a prior lease belonged to a different target/window, release first.
-    if (
-      this.#keyLeaseContext !== undefined &&
-      (this.#keyLeaseContext.sessionId !== sessionId ||
-        this.#keyLeaseContext.capturePid !== target?.capture_pid ||
-        this.#keyLeaseContext.frontmostBundleId !==
-          target?.frontmost_bundle_id ||
-        this.#keyLeaseContext.displayId !== target?.display_id ||
-        this.#keyLeaseContext.frameGen !== target?.frame_gen)
-    ) {
-      await this.#releaseHeldInput("drive");
-    }
-
-    const desiredSet = new Set(desiredKeys);
-    const nowMs = this.#clock();
-    const SOFT_REASSERT_INTERVAL_MS = 1600;
-    const leaseGeneration = ++this.#keyLeaseGeneration;
-    const toReassert: string[] = [];
-    const toRelease = [...this.#leasedKeys].filter(
-      (k) => !desiredSet.has(k) && !this.#pulsedKeys.has(k),
-    );
-    // Keep at most one active pulsed key at a time (never accumulate distinct
-    // pulsed keys across rapid ticks). Release any stale distinct pulsed key
-    // that is neither desired as a sustained key nor the new pulseKey.
-    const stalePulsedToRelease = [...this.#pulsedKeys].filter(
-      (k) => !desiredSet.has(k) && k !== pulseKey,
-    );
-    for (const k of stalePulsedToRelease) {
-      const oldTimer = this.#pulsedKeyTimers.get(k);
-      if (oldTimer !== undefined) {
-        clearTimeout(oldTimer);
-        this.#pulsedKeyTimers.delete(k);
-      }
-    }
-    const toHold: string[] = [];
-    for (const k of desiredKeys) {
-      if (this.#pulsedKeys.has(k)) {
-        // Promote an already-down pulsed key into sustained lease without redundant IPC.
-        const existingPulse = this.#pulsedKeyTimers.get(k);
-        if (existingPulse !== undefined) {
-          clearTimeout(existingPulse);
-          this.#pulsedKeyTimers.delete(k);
-        }
-        this.#pulsedKeys.delete(k);
-        this.#pulsedKeyStartedAtMs.delete(k);
-        this.#leasedKeys.add(k);
-        this.#leasedKeyAssertedAtMs.set(k, nowMs);
-      } else if (!this.#leasedKeys.has(k)) {
-        toHold.push(k);
-      } else {
-        const lastAssert = this.#leasedKeyAssertedAtMs.get(k) ?? 0;
-        if (nowMs - lastAssert >= SOFT_REASSERT_INTERVAL_MS) {
-          toReassert.push(k);
-        }
-      }
-    }
-
-    const releaseTimeout = Math.min(
-      this.#receiptTimeoutMs,
-      HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
-    );
-    let ipcSent = 0;
-
-    this.#onStatusLabel?.(
-      "working",
-      this.#describeActionLabel(cmd),
-      target?.seq,
-      this.#latestAx?.table_id,
-    );
-
-    for (const key of stalePulsedToRelease) {
-      ipcSent += 1;
-      const up = await this.#sendSingleStepWithRetries(
-        [{ line: `release ${key}`, verb: "release", args: [key] }],
-        undefined,
-        "drive",
-        true,
-        signal,
-        releaseTimeout,
-        undefined,
-        undefined,
-        current,
-      );
-      if (!up.ok) {
-        await this.#releaseHeldInput("drive");
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          up.error ?? "pulse_release_failed",
-        );
-      }
-      this.#pulsedKeys.delete(key);
-      this.#pulsedKeyStartedAtMs.delete(key);
-      this.#activeHeldKeys.delete(key);
-    }
-
-    for (const key of toRelease) {
-      ipcSent += 1;
-      const up = await this.#sendSingleStepWithRetries(
-        [{ line: `release ${key}`, verb: "release", args: [key] }],
-        undefined,
-        "drive",
-        true,
-        signal,
-        releaseTimeout,
-        undefined,
-        undefined,
-        current,
-      );
-      if (!up.ok) {
-        await this.#releaseHeldInput("drive");
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          up.error ?? "release_failed",
-        );
-      }
-      this.#leasedKeys.delete(key);
-      this.#leasedKeyAssertedAtMs.delete(key);
-      this.#activeHeldKeys.delete(key);
-    }
-
-    // Periodically re-assert long-held keys (release + immediate hold, ~2ms)
-    // so apps/canvas engines that clear internal key maps on scene resets or
-    // respawns receive a fresh keyDown event without OS hardware repeat.
-    for (const key of toReassert) {
-      ipcSent += 2;
-      const up = await this.#sendSingleStepWithRetries(
-        [{ line: `release ${key}`, verb: "release", args: [key] }],
-        undefined,
-        "drive",
-        true,
-        signal,
-        releaseTimeout,
-        undefined,
-        undefined,
-        current,
-      );
-      if (!up.ok) {
-        await this.#releaseHeldInput("drive");
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          up.error ?? "reassert_release_failed",
-        );
-      }
-      this.#leasedKeys.delete(key);
-      this.#activeHeldKeys.delete(key);
-      const down = await this.#sendSingleStepWithRetries(
-        [{ line: `hold ${key}`, verb: "hold", args: [key] }],
-        undefined,
-        "drive",
-        true,
-        signal,
+    const res = await this.#keyLease.execute({
+      cmd,
+      sessionId,
+      leaseEpoch: lease.epoch,
+      target,
+      signal,
+      holdTimeoutMs: this.#receiptTimeoutMs,
+      releaseTimeoutMs: Math.min(
         this.#receiptTimeoutMs,
-        undefined,
-        key,
-        current,
-      );
-      if (!down.ok) {
-        await this.#releaseHeldInput("drive");
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          down.error ?? "reassert_hold_failed",
+        HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
+      ),
+      isTargetCurrent: () =>
+        this.#getMode() === "drive" &&
+        this.#isCurrentInputLease(sessionId, lease.epoch) &&
+        !this.#isSecureInputActive(frame) &&
+        target?.capture_pid === this.#latestMeta?.capture_pid &&
+        target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
+        target?.display_id === this.#latestMeta?.display_id &&
+        target?.frame_gen === this.#latestMeta?.frame_gen,
+      onBeforeIpc: () => {
+        this.#onStatusLabel?.(
+          "working",
+          this.#describeActionLabel(cmd),
+          target?.seq,
+          this.#latestAx?.table_id,
         );
-      }
-      this.#leasedKeys.add(key);
-      this.#leasedKeyAssertedAtMs.set(key, this.#clock());
-      this.#activeHeldKeys.add(key);
-    }
-
-    for (const key of toHold) {
-      const pendingRelease = this.#inFlightPulseReleases.get(key);
-      if (pendingRelease) {
-        await pendingRelease;
-      }
-      ipcSent += 1;
-      const down = await this.#sendSingleStepWithRetries(
-        [{ line: `hold ${key}`, verb: "hold", args: [key] }],
-        undefined,
-        "drive",
-        true,
-        signal,
-        this.#receiptTimeoutMs,
-        undefined,
-        key,
-        current,
-      );
-      if (!down.ok) {
-        await this.#releaseHeldInput("drive");
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          down.error ?? "hold_failed",
-        );
-      }
-      this.#leasedKeys.add(key);
-      this.#leasedKeyAssertedAtMs.set(key, this.#clock());
-      this.#activeHeldKeys.add(key);
-    }
-
-    let firedPulseKey: string | undefined;
-    if (pulseKey && !desiredSet.has(pulseKey)) {
-      const pendingRelease = this.#inFlightPulseReleases.get(pulseKey);
-      if (pendingRelease) {
-        await pendingRelease;
-      }
-      const pulseNow = this.#clock();
-      const pulseStartedAt = this.#pulsedKeyStartedAtMs.get(pulseKey);
-      // Edge-triggered actions (e.g. jump/fire) cannot re-trigger while the key
-      // stays continuously held across landings. Once a pulse has already been
-      // held long enough for a full-height arc (>= 280 ms), cleanly release and
-      // re-press so consecutive pulse ticks produce a fresh keyDown edge.
-      if (
-        this.#pulsedKeys.has(pulseKey) &&
-        pulseStartedAt !== undefined &&
-        pulseNow - pulseStartedAt >= 280
-      ) {
-        const oldTimer = this.#pulsedKeyTimers.get(pulseKey);
-        if (oldTimer !== undefined) {
-          clearTimeout(oldTimer);
-          this.#pulsedKeyTimers.delete(pulseKey);
-        }
-        ipcSent += 1;
-        const up = await this.#sendSingleStepWithRetries(
-          [{ line: `release ${pulseKey}`, verb: "release", args: [pulseKey] }],
-          undefined,
-          "drive",
-          true,
-          signal,
-          releaseTimeout,
-          undefined,
-          undefined,
-          current,
-        );
-        if (!up.ok) {
-          await this.#releaseHeldInput("drive");
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            up.error ?? "pulse_rearm_release_failed",
-          );
-        }
-        this.#pulsedKeys.delete(pulseKey);
-        this.#pulsedKeyStartedAtMs.delete(pulseKey);
-        this.#activeHeldKeys.delete(pulseKey);
-      }
-      if (!this.#pulsedKeys.has(pulseKey)) {
-        ipcSent += 1;
-        const down = await this.#sendSingleStepWithRetries(
-          [{ line: `hold ${pulseKey}`, verb: "hold", args: [pulseKey] }],
-          undefined,
-          "drive",
-          true,
-          signal,
-          this.#receiptTimeoutMs,
-          undefined,
-          pulseKey,
-          current,
-        );
-        if (!down.ok) {
-          await this.#releaseHeldInput("drive");
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            down.error ?? "pulse_hold_failed",
-          );
-        }
-        this.#pulsedKeys.add(pulseKey);
-        this.#pulsedKeyStartedAtMs.set(pulseKey, this.#clock());
-        this.#activeHeldKeys.add(pulseKey);
-      }
-      firedPulseKey = pulseKey;
-      const prevTimer = this.#pulsedKeyTimers.get(pulseKey);
-      if (prevTimer !== undefined) {
-        clearTimeout(prevTimer);
-      }
-      const pulseTimer = setTimeout(() => {
-        if (this.#pulsedKeyTimers.get(pulseKey) === pulseTimer) {
-          this.#pulsedKeyTimers.delete(pulseKey);
-        }
-        void this.#releasePulsedKey(
-          pulseKey,
-          sessionId,
-          lease.epoch,
-          leaseGeneration,
-          target,
-        );
-      }, pulseMs);
-      pulseTimer.unref?.();
-      this.#pulsedKeyTimers.set(pulseKey, pulseTimer);
-    }
-
-    // Re-verify context after async `hold`/`pulse` receipts return: if focus,
-    // display, frame_gen, or secure_input changed while the initial `hold` was
-    // in flight, release immediately so keys never stick down in the new app.
-    if (signal.aborted || !current()) {
-      await this.#releaseHeldInput("drive");
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        signal.aborted ? "aborted" : "stale_context",
-      );
-    }
-
-    this.#armKeyLeaseWatchdog(ttlMs, sessionId, lease.epoch, target);
-
-    this.#logger.info("skydive.live.async_key_lease", {
-      phase: "update",
-      desired: desiredKeys,
-      held: [...this.#leasedKeys],
-      added: toHold,
-      released: toRelease,
-      ...(toReassert.length > 0 ? { reasserted: toReassert } : {}),
-      ...(firedPulseKey ? { pulseKey: firedPulseKey, pulseMs } : {}),
-      ttlMs,
-      ipcSent,
+      },
     });
-    return this.#finishResult(cmd, startedAt, true);
+    return this.#finishResult(cmd, startedAt, res.ok, res.error);
   }
 
   // Keep all four edges bound to the original target and lease. A missing

@@ -69,6 +69,7 @@ no new package plumbing). Exported from `packages/core/src/index.ts` as
 | `live/prompts.ts`            | Shared system prompt + per-mode user-turn builders (§6).                                               |
 | `live/model-client.ts`       | Multi-message streaming chat client (§7).                                                              |
 | `live/frames.ts`             | Frame store: downscale, dedup, sequence, diff ratio, motion sampling, fresh-frame wait (§8).           |
+| `live/key-lease.ts`          | Non-blocking async key-state lease controller (`set_keys`, TTL watchdog, pulse timers, §5).            |
 | `live/loop.ts`               | The live loop state machine (§9).                                                                      |
 | `live/typed-decision.ts`     | Single-pass typed continuous-control sub-loop (`control_palette`, 1-token decisions, §9.8).            |
 | `live/slow-gear.ts`          | Verifier/planner call, JSON decision parsing, tool rounds (§10).                                       |
@@ -464,12 +465,20 @@ attaches the think-recorded frames (motion-sampled).
 When Slow gear optionally emits a validated `control_palette` (and the task is
 not blocked on an unclicked discrete setup/focus step), the loop enters a
 bounded single-pass typed decision sub-loop (`live/typed-decision.ts`): capture
-FPS temporarily overrides to 12 FPS, each tick sends a compact KV-cached
-system prefix + rolling 2-frame window (`max_tokens=1`, `temperature=0`,
-thinking disabled) to choose a single digit option ID (`1..N` mapped to
-`set_keys` lease transitions, or `0` to escalate), and exits cleanly back to
-Slow gear on `0`, modal jump, dual-threshold static stall, tick cap, or
-new voice/user interruption (releasing leased keys and restoring configured `displayFrameRate`, default 4 FPS).
+FPS temporarily overrides to 12 FPS (clamped to `1..10` FPS on the current
+Windows helper), each tick sends a compact KV-cached system prefix + rolling
+2-frame window (`max_tokens=1`, `temperature=0`, thinking disabled) to choose a
+single digit option ID (`1..N` mapped to `set_keys` lease transitions, or `0`
+to escalate), and exits cleanly back to Slow gear on `0`, modal jump,
+dual-threshold static stall, tick cap, or new voice/user interruption
+(releasing leased keys and restoring configured `displayFrameRate`, default
+4 FPS).
+
+> **Windows companion note**: On Windows 11 (`skydive-helper`), per-key
+> `release <key>` currently clears the helper's `has_held_inputs` flag while
+> other keys remain down, `skydive-win` enforces a 10 s cumulative hold
+> watchdog until all keys are released, and `frame_rate` clamps to `1..10` FPS;
+> full multi-key Windows parity requires follow-up helper updates.
 
 ### 9.9 Task end
 
@@ -564,8 +573,15 @@ For every ingested frame compute ratio vs previous ingested frame.
   live pixels while leaving the original reference in place. Bound controls
   and approvals keep their own frame references.
 - Retry a recoverable `stale_context` once with fresh metadata. If the companion
-  reports `skipped_before_down=image_superseded` or `user_input_superseded_frame`,
-  return the refusal to the loop without replaying the old coordinates.
+  reports `skipped_before_down=image_superseded` with transient
+  `pixel_check=unavailable` or `pixel_check=timeout` on an unconfirmed
+  `click`/`double_click` (before any `stale_context` metadata retry, while the
+  pinned F0 `frame_seq` and `frame_gen` remain intact and Secure Input is
+  inactive), wait 140 ms and retry once preserving the exact pinned F0
+  `frame_seq`. For all other `skipped_before_down=image_superseded` outcomes
+  (including `pixel_check=changed` or `approvedGrant`) and for
+  `user_input_superseded_frame`, return the refusal to the loop immediately
+  without replaying the old coordinates.
 - AX targeting (keeps calculator-class accuracy): for `click`/`double_click`
   whose point falls inside an AX element known from the latest `ax.elements`
   snapshot, attach `element` / `target` refs (via `ax-candidate-selector`) so the

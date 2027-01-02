@@ -323,6 +323,198 @@ describe("Step 1 CompanionExecutor: async key-state lease", () => {
     await executor.endTask();
     executor.dispose();
   });
+
+  it("preserves an in-flight pulse when a steady sustained-only set_keys tick arrives 85ms later", async () => {
+    vi.useFakeTimers();
+    try {
+      const { executor, sentPackets } = setupExecutor();
+      const signal = new AbortController().signal;
+
+      // Tick 1: move right + 220ms jump pulse
+      const r1 = await executor.execute(
+        parseLiveCommand("set_keys right ttl=1200 pulse=space:220")!,
+        makeFrame(1),
+        signal,
+      );
+      expect(r1.ok).toBe(true);
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold right",
+        "hold space",
+      ]);
+
+      // 85ms later (~12 FPS), Tick 2 chooses steady movement `set_keys right ttl=1200`
+      await vi.advanceTimersByTimeAsync(85);
+      const r2 = await executor.execute(
+        parseLiveCommand("set_keys right ttl=1200")!,
+        makeFrame(2),
+        signal,
+      );
+      expect(r2.ok).toBe(true);
+      // Must NOT cancel `space` early at 85ms!
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold right",
+        "hold space",
+      ]);
+
+      // Still held at 185ms
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold right",
+        "hold space",
+      ]);
+
+      // Released cleanly once the 220ms pulse finishes (at 235ms)
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold right",
+        "hold space",
+        "release space",
+      ]);
+      expect(executor.activeLeasedKeys).toEqual(["right"]);
+
+      await executor.endTask();
+      executor.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forces cleanup and never strands a pulsed key when releaseAll invalidates an in-flight hold", async () => {
+    vi.useFakeTimers();
+    try {
+      const sentPackets: ComputerCommandsData[] = [];
+      let resolveInFlightHold: (() => void) | undefined;
+      let holdPacketCmdId: string | undefined;
+
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type !== "computer.commands") return true;
+            const packet = data as ComputerCommandsData;
+            sentPackets.push(packet);
+            const line = packet.cmds[0]?.line ?? "";
+            if (line === "hold space" && !holdPacketCmdId) {
+              holdPacketCmdId = packet.cmd_id;
+              resolveInFlightHold = () => {
+                executor.onCommandResult({
+                  cmd_id: packet.cmd_id,
+                  ok: true,
+                  status: "succeeded",
+                  observed: {},
+                });
+              };
+              return true;
+            }
+            queueMicrotask(() => {
+              executor.onCommandResult({
+                cmd_id: packet.cmd_id,
+                ok: true,
+                status: "succeeded",
+                observed: {},
+              });
+            });
+            return true;
+          },
+        },
+        getMode: () => "drive",
+        getSessionId: () => "sess-race",
+      });
+      executor.onFrameMeta(makeMeta());
+      executor.beginTask();
+
+      // Start pulse-only command; `hold space` is now in flight awaiting receipt.
+      const execPromise = executor.execute(
+        parseLiveCommand("set_keys none pulse=space:400")!,
+        makeFrame(1),
+        new AbortController().signal,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual(["hold space"]);
+
+      // Concurrent invalidation via releaseAll() fires before `hold space` resolves.
+      await executor.releaseAll();
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold space",
+        "release all",
+      ]);
+
+      // In-flight `hold space` now resolves ok:true AFTER the earlier releaseAll().
+      resolveInFlightHold!();
+      const res = await execPromise;
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("stale_context");
+      // Must force a post-invalidation `release all` so `space` cannot stay down!
+      expect(sentPackets.map((p) => p.cmds[0]!.line)).toEqual([
+        "hold space",
+        "release all",
+        "release all",
+      ]);
+      expect(executor.activeLeasedKeys).toEqual([]);
+      expect(executor.hasActiveHeldInput).toBe(false);
+
+      // No stale pulse timer was armed.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sentPackets).toHaveLength(3);
+
+      await executor.endTask();
+      executor.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses set_keys upfront when SafetyGate requires human confirmation instead of dropping approvedGrant", async () => {
+    const sentLines: string[] = [];
+    const confirmCalls: unknown[] = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type !== "computer.commands") return true;
+          const packet = data as ComputerCommandsData;
+          sentLines.push(...packet.cmds.map((c) => c.line));
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getSessionId: () => "sess-confirm",
+      onConfirmRequested: (req) => confirmCalls.push(req),
+    });
+    executor.onFrameMeta(makeMeta({ frontmost_bundle_id: "com.apple.Safari" }));
+    executor.onAxElements({
+      table_id: "ax-pay",
+      frame_seq: 1,
+      target_bundle_id: "com.apple.Safari",
+      target_pid: 4242,
+      truncated: false,
+      elements: [
+        {
+          n: 1,
+          role: "AXButton",
+          name: "Pay now",
+          enabled: true,
+          bounds: [200, 200, 120, 36],
+          actions: ["AXPress"],
+          is_focused_editable: true,
+        },
+      ],
+    });
+    executor.beginTask();
+
+    const blocked = await executor.execute(
+      parseLiveCommand("set_keys none pulse=space:220")!,
+      makeFrame(1),
+      new AbortController().signal,
+    );
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toBe("set_keys_requires_confirmation");
+    expect(sentLines).toEqual([]);
+    expect(confirmCalls).toEqual([]);
+
+    await executor.endTask();
+    executor.dispose();
+  });
 });
 
 describe("Step 1 LiveLoop: rolling 512px continuous control & static stall escalation", () => {
