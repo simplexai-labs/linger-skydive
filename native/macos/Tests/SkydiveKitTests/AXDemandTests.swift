@@ -201,6 +201,49 @@ final class AXDemandTests: XCTestCase {
         }
     }
 
+    func testOnlyLateSuccessfulDiscoveryResumesATimedOutStillOnce() {
+        let state = AXPrivacyCoverage()
+        let retry = DispatchSemaphore(value: 0)
+        guard case .start(let ticket) = state.lookup(pid: 42, access: access, complete: false)
+        else { return XCTFail() }
+        XCTAssertFalse(state.waitUntilIdle(for: ticket, deadline: .now()) { retry.signal() })
+        XCTAssertEqual(retry.wait(timeout: .now()), .timedOut)
+        // A targeted retry replaces the generic warmup and runs outside the AX lock.
+        XCTAssertFalse(state.finish(ticket, rectangles: [rect], complete: false))
+        XCTAssertEqual(retry.wait(timeout: .now()), .success)
+        XCTAssertFalse(state.finish(ticket, rectangles: [rect], complete: false))
+        XCTAssertTrue(state.waitUntilIdle(for: ticket, deadline: .now() + .seconds(1)) { retry.signal() })
+        XCTAssertEqual(retry.wait(timeout: .now()), .timedOut)
+    }
+
+    func testAlreadyCommittedDiscoveryResumesAStillThatMissedItsDeadline() {
+        let state = AXPrivacyCoverage()
+        let retry = DispatchSemaphore(value: 0)
+        guard case .start(let ticket) = state.lookup(pid: 42, access: access, complete: false)
+        else { return XCTFail() }
+        XCTAssertTrue(state.finish(ticket, rectangles: [rect], complete: false))
+        XCTAssertFalse(state.waitUntilIdle(for: ticket, deadline: .now()) { retry.signal() })
+        XCTAssertEqual(retry.wait(timeout: .now()), .success)
+    }
+
+    func testLateStillRetryDoesNotSurviveFailureInvalidationOrReset() {
+        for reason in ["failure", "invalidate", "reset"] {
+            let state = AXPrivacyCoverage()
+            let retry = DispatchSemaphore(value: 0)
+            guard case .start(let ticket) = state.lookup(pid: 42, access: access, complete: false)
+            else { return XCTFail() }
+            XCTAssertFalse(state.waitUntilIdle(for: ticket, deadline: .now()) { retry.signal() })
+            if reason == "invalidate" { state.invalidate(pid: 42) }
+            if reason == "reset" { state.reset() }
+            _ = state.finish(ticket, rectangles: reason == "failure" ? nil : [rect], complete: false)
+            state.reset()
+            guard case .start(let next) = state.lookup(pid: 42, access: access, complete: false)
+            else { return XCTFail() }
+            XCTAssertTrue(state.finish(next, rectangles: [rect], complete: false))
+            XCTAssertEqual(retry.wait(timeout: .now()), .timedOut)
+        }
+    }
+
     func testSheetLinksAndEmptyDialogFallback() {
         let window = AXChildLinks.expand(role: "AXWindow", children: [1], sheets: { [1, 2] },
                                          contents: { [] }, visible: { [] }, focused: { nil })

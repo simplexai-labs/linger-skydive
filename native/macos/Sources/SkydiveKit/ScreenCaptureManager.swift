@@ -1083,6 +1083,14 @@ struct PostActionFrames {
         return true
     }
 
+    func canRetry(_ request: StillFrameRequest, since started: Double) -> Bool {
+        guard lastActionMs <= started else { return false }
+        switch request {
+        case .postAction: return pending == request
+        case .inspect: return request.tier == .inspect || !hasStandardFrame(since: started)
+        }
+    }
+
     func hasStandardFrame(since time: Double) -> Bool { lastStandardMs >= time }
     var awaitingWakeFrame: Bool { !hasStandardFrame(since: lastWakeMs) }
 
@@ -1402,15 +1410,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let fields: [CGRect]
         let valid: @Sendable () -> Bool
     }
-    var prepareSecureRects: (@Sendable (pid_t?, AXWindowAccess, Bool, DispatchTime?) -> Redaction?)?
+    typealias StillRetry = @Sendable () -> Void
+    var prepareSecureRects: (@Sendable (pid_t?, AXWindowAccess, Bool, DispatchTime?, StillRetry?) -> Redaction?)?
 
     // A missing proof is distinct from an empty set of sensitive rectangles.
     // Call outside stateLock. Never let an optional provider turn a denial
     // into an unmasked capture.
     private func redaction(for pid: pid_t?, secondary: Bool = false,
-                           waitUpTo deadline: DispatchTime? = nil) -> Redaction? {
+                           waitUpTo deadline: DispatchTime? = nil, onLateSuccess: StillRetry? = nil) -> Redaction? {
         guard let prepareSecureRects else { return Redaction(fields: [], valid: { true }) }
-        return prepareSecureRects(pid, currentWindowAccess, secondary, deadline)
+        return prepareSecureRects(pid, currentWindowAccess, secondary, deadline, onLateSuccess)
     }
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
@@ -4187,14 +4196,21 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
-    private func captureStill(_ request: StillFrameRequest, preparing ticket: UUID? = nil) {
+    private func captureStill(_ request: StillFrameRequest, preparing ticket: UUID? = nil,
+                              retry: (pid: pid_t, generation: UUID, started: Double)? = nil) {
         let inFlightToken = beginInFlightCaptureToken()
-        let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool)? in
+        let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool, UUID)? in
             guard isRunning, let stream, let source = snapshotSource else { return nil }
-            if case .postAction(let timeMs, _, _) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
-            return (stream, source.filter, source.display, activeCaptureRect, targetFPS, captureMode != .background && showsCursor)
+            if let retry {
+                guard source.windowAccess.generation == retry.generation,
+                      postActionFrames.canRetry(request, since: retry.started) else { return nil }
+            } else if case .postAction(let timeMs, _, _) = request, postActionFrames.pendingAfterMs != timeMs {
+                return nil
+            }
+            return (stream, source.filter, source.display, activeCaptureRect, targetFPS,
+                    captureMode != .background && showsCursor, source.windowAccess.generation)
         }
-        guard let (stream, filter, display, crop, fps, cursor) = context else {
+        guard let (stream, filter, display, crop, fps, cursor, generation) = context else {
             inFlightToken.complete()
             return
         }
@@ -4204,7 +4220,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return
         }
         let front = readFrontmostAndCursor()
-        guard captureAllowed(frontBundle: front.bundleID) else {
+        guard retry == nil || retry?.pid == front.pid, captureAllowed(frontBundle: front.bundleID) else {
             inFlightToken.complete()
             return
         }
@@ -4225,12 +4241,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if request.labelArea != nil { config.showsCursor = false }
         let preCaptureMasks: Redaction?
         if ticket == nil {
-            // Refresh an expired, action-invalidated, or newly-focused app's AX
-            // privacy proof before sampling pixels so no capture buffer is held
-            // while waiting and the post-capture `masks.valid()` check spans the
-            // capture window. Allow up to 250 ms so large newly-focused trees
-            // (e.g. browsers) settle inside LiveLoop's post-action window.
-            guard let masks = redaction(for: front.pid, waitUpTo: .now() + .milliseconds(250)) else {
+            // A late AX result can resume this still once. Re-issue the original
+            // request so its owner, OCR area and verification baseline survive.
+            var onLateSuccess: StillRetry?
+            if retry == nil, let pid = front.pid {
+                let started = SkydiveProtocolConstants.monotonicNowMs()
+                onLateSuccess = { [weak self] in
+                    self?.captureQueue.async { [weak self] in
+                        self?.captureStill(request, retry: (pid, generation, started))
+                    }
+                }
+            }
+            // Resolve privacy before sampling so the wait holds no pixel buffer.
+            guard let masks = redaction(for: front.pid, waitUpTo: .now() + .milliseconds(250),
+                                        onLateSuccess: onLateSuccess) else {
                 inFlightToken.complete()
                 return
             }
