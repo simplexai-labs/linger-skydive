@@ -5520,4 +5520,197 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop("shutdown");
   });
+
+  it("re-pins shifted wide-tracked click frame_seq to F_now while preserving F0 capture_monotonic_ms (WHI-2174)", async () => {
+    const W = 400;
+    const H = 200;
+    const makeMovingButtonJpeg = (cx: number, cy: number): Uint8Array => {
+      const rgba = new Uint8Array(W * H * 4);
+      for (let i = 0; i < W * H; i += 1) {
+        rgba[i * 4] = 244;
+        rgba[i * 4 + 1] = 246;
+        rgba[i * 4 + 2] = 250;
+        rgba[i * 4 + 3] = 255;
+      }
+      for (let y = cy - 16; y < cy + 16; y += 1) {
+        for (let x = cx - 36; x < cx + 36; x += 1) {
+          const isBorder =
+            x < cx - 34 || x >= cx + 34 || y < cy - 14 || y >= cy + 14;
+          const idx = (y * W + x) * 4;
+          rgba[idx] = isBorder ? 18 : 37;
+          rgba[idx + 1] = isBorder ? 52 : 99;
+          rgba[idx + 2] = isBorder ? 140 : 235;
+          rgba[idx + 3] = 255;
+        }
+      }
+      for (let dy = -7; dy <= 7; dy += 1) {
+        for (let dx = -16; dx <= 16; dx += 1) {
+          // Asymmetric non-periodic arrow + badge glyph so NCC has a single sharp peak.
+          const isBar = dx >= -13 && dx <= -8 && Math.abs(dy) <= 6;
+          const isShaft = dx >= -4 && dx <= 7 && Math.abs(dy) <= 2;
+          const isHead = dx >= 4 && dx <= 13 && Math.abs(dy) <= 13 - dx;
+          if (isBar || isShaft || isHead) {
+            const idx = ((cy + dy) * W + (cx + dx)) * 4;
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = 255;
+          }
+        }
+      }
+      const encoded = jpegCodec.encode({ width: W, height: H, data: rgba }, 92);
+      return new Uint8Array(
+        encoded.data.buffer,
+        encoded.data.byteOffset,
+        encoded.data.byteLength,
+      );
+    };
+
+    const makeDisplayMeta = (seq: number, captureMonotonicMs: number) =>
+      makeFrameMeta(seq, {
+        width: W,
+        height: H,
+        scale: 1,
+        active_display_rect: [0, 0, W, H],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, W, H],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        capture_monotonic_ms: captureMonotonicMs,
+      });
+
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-whi-2174-shifted-frame-seq",
+    });
+    const client = pair.createCompanionClient();
+    const thinkingLabelSeqsBeforeDispatch: number[] = [];
+    const dispatchedPayloads: ComputerCommandsData[] = [];
+
+    let fastStep = 0;
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive", coordinateSpace: "pixels" },
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 25,
+      },
+      liveModel: {
+        async *streamFast() {
+          fastStep += 1;
+          if (fastStep === 1) {
+            // While the model is deciding on F0 (seq=10, t=1000ms), a newer frame F_now
+            // (seq=11, t=1500ms) arrives with the target button shifted +58px right.
+            client.sendEnvelope("media.frame.meta", makeDisplayMeta(11, 1_500));
+            client.sendBinary(
+              BINARY_KIND_JPEG,
+              Date.now(),
+              11,
+              makeMovingButtonJpeg(158, 100),
+            );
+            await new Promise((r) => setTimeout(r, 10));
+            // Pixel (100, 100) on 400x200 frame (F0 button center).
+            yield "click 100 100\n";
+          } else {
+            yield 'done "Clicked shifted button"\n';
+          }
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.label.updated") {
+        const d = msg.data as { state?: string; frame_seq?: number };
+        if (
+          dispatchedPayloads.length === 0 &&
+          d.state === "thinking" &&
+          typeof d.frame_seq === "number"
+        ) {
+          thinkingLabelSeqsBeforeDispatch.push(d.frame_seq);
+        }
+      }
+      if (msg.type === "computer.commands") {
+        const data = msg.data;
+        dispatchedPayloads.push(data);
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          lease_epoch: data.lease_epoch,
+        });
+        client.sendEnvelope("media.frame.meta", makeDisplayMeta(12, 2_000));
+        client.sendBinary(
+          BINARY_KIND_JPEG,
+          Date.now(),
+          12,
+          makeMovingButtonJpeg(158, 100),
+        );
+      }
+    });
+
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.1.0",
+      pid: 9797,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    client.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    client.sendEnvelope("media.frame.meta", makeDisplayMeta(10, 1_000));
+    client.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      10,
+      makeMovingButtonJpeg(100, 100),
+    );
+
+    const turn = await host.runTurn("Click the moving blue button");
+    expect(turn.ok).toBe(true);
+    expect(dispatchedPayloads).toHaveLength(1);
+    const payload = dispatchedPayloads[0]!;
+    // Native ClickObservation.patchMatches must compare against F_now (seq 11),
+    // while hasExternalMutatingInputAfter must still guard the full window since F0 (1000ms).
+    const clickCmd = payload.cmds[0] as {
+      verb: string;
+      target?: { x: number; y: number };
+    };
+    expect({
+      frame_seq: payload.frame_seq,
+      input_capture_monotonic_ms: payload.input_capture_monotonic_ms,
+      lastThinkingPinSeq: thinkingLabelSeqsBeforeDispatch.at(-1),
+      verb: clickCmd.verb,
+    }).toEqual({
+      frame_seq: 11,
+      input_capture_monotonic_ms: 1_000,
+      lastThinkingPinSeq: 11,
+      verb: "click",
+    });
+    expect(Math.abs((clickCmd.target?.x ?? 0) - 158)).toBeLessThanOrEqual(2);
+    expect(Math.abs((clickCmd.target?.y ?? 0) - 100)).toBeLessThanOrEqual(2);
+
+    await host.stop("shutdown");
+  });
 });

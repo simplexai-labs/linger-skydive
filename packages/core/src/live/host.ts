@@ -5836,6 +5836,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
           // P1 static precision grounding for visual clicks without reliable AX hit:
           // verify F0 -> F_now patch freshness and veto ambiguous control-gap clicks.
+          let dispatchFrame = frame;
           if (
             preemptReason === undefined &&
             !isOverlay &&
@@ -5879,6 +5880,15 @@ export class LiveSkydiveHost extends EventEmitter {
                     preemptReason = "stale_visual_target";
                   } else if (freshness.status === "shifted") {
                     groundedPt = freshness.adjustedPoint;
+                    dispatchFrame = {
+                      ...compatibleLiveNow,
+                      ...(activeChunkFrame.captureMonotonicMs !== undefined
+                        ? {
+                            captureMonotonicMs:
+                              activeChunkFrame.captureMonotonicMs,
+                          }
+                        : {}),
+                    };
                   }
                 }
               }
@@ -6022,9 +6032,12 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#frameStore.latest() ?? activeChunkFrame;
           this.#fastStepInFlightActions += 1;
           try {
+            if (dispatchFrame !== frame && dispatchFrame !== undefined) {
+              baseExecutor.freezeActionBasis?.(dispatchFrame);
+            }
             const actionResult = await baseExecutor.execute(
               effectiveCmd,
-              frame,
+              dispatchFrame,
               signal,
             );
             if (!isOverlay && !isMove && !isCanvas) {

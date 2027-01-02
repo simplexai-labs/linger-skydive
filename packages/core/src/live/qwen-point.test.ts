@@ -472,5 +472,91 @@ describe("Qwen4 point protocol", () => {
     expect(vetoExecuted.filter((c) => c.kind === "gui")).toHaveLength(0);
     expect(vetoCall).toBeGreaterThanOrEqual(4);
     expect(vetoOutcome.status).toBe("completed");
+
+    // P2-1: roi_mismatch ({"x":-2,"y":-2}) MUST still veto even when allowStage2NoopVeto is false
+    // (e.g. maxStepsPerTask: 1) on a non-"Click" goal routed through usePointCropPyramid.
+    let mismatchCall = 0;
+    const mismatchExecuted: LiveCommand[] = [];
+    const mismatchModel = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "qwen4-local",
+      apiKey: "test",
+      fetchFn: async () => {
+        mismatchCall += 1;
+        if (mismatchCall === 1) return response("click 400 400\n");
+        return response('{"x":-2,"y":-2}');
+      },
+    });
+    const mismatchLoop = new LiveLoop({
+      model: mismatchModel,
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+          mismatchExecuted.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1010, finishedAt: 1020 };
+        },
+      },
+      frames: frameSource,
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      clock: () => 1000,
+      sleep: async () => {},
+      params: { maxStepsPerTask: 1, fastBurstMaxSteps: 1 },
+    });
+    await mismatchLoop.submitTask("Toggle Auto-Save", "voice");
+    expect(mismatchExecuted.filter((c) => c.kind === "gui")).toHaveLength(0);
+
+    // P2-2: if Hop 1 triggers HTTP 422 (disabling point schemas) and its text retry
+    // returns not_in_crop, #runPointExclusionReask MUST NOT send a doomed 1280px re-ask call.
+    const schema422Bodies: Record<string, unknown>[] = [];
+    const schema422Model = new LiveModelClient({
+      baseUrl: "https://example.com/v1",
+      model: "qwen4-local",
+      apiKey: "test",
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body !== "string") throw new Error("Missing body");
+        const body = JSON.parse(init.body) as Record<string, unknown>;
+        schema422Bodies.push(body);
+        if (schema422Bodies.length === 1) return response("click 400 400\n");
+        if (body.response_format) {
+          return new Response("Unsupported response_format", { status: 422 });
+        }
+        return response("not_in_crop\n");
+      },
+    });
+    const schema422Loop = new LiveLoop({
+      model: schema422Model,
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+          return { command: cmd, ok: true, startedAt: 1010, finishedAt: 1020 };
+        },
+      },
+      frames: frameSource,
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      clock: () => 1000,
+      sleep: async () => {},
+      params: { maxStepsPerTask: 1, fastBurstMaxSteps: 1 },
+    });
+    await schema422Loop.submitTask("Toggle Auto-Save", "voice");
+    expect(schema422Model.supportsPointGrounding()).toBe(false);
+    // Zero doomed #runPointExclusionReask call (none of the requests should include the exclusion prompt).
+    const sawExclusionReask = schema422Bodies.some((b) =>
+      JSON.stringify(b.messages ?? "").includes("Already checked and NOT found"),
+    );
+    expect(sawExclusionReask).toBe(false);
+    // Only Hop 1 attempted the json_schema point call (HTTP 422); #runPointExclusionReask was skipped.
+    const pointSchemaCalls = schema422Bodies.filter(
+      (b) =>
+        typeof b.response_format === "object" &&
+        b.response_format !== null &&
+        (b.response_format as { type?: string }).type === "json_schema",
+    );
+    expect(pointSchemaCalls).toHaveLength(1);
   });
 });

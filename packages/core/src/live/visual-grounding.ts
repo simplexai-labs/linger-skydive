@@ -138,40 +138,50 @@ function extractLumaWindow(
   return out;
 }
 
-function computeNccFromWindow(
-  refZeroMean: Float32Array,
-  refNorm: number,
-  win: Float32Array,
-  winW: number,
-  topLeftX: number,
-  topLeftY: number,
-  patchSize: number,
-): number {
-  const count = patchSize * patchSize;
-  let sum = 0;
-  let sumSq = 0;
-  let dot = 0;
-  let k = 0;
-  for (let py = 0; py < patchSize; py++) {
-    let wIdx = (topLeftY + py) * winW + topLeftX;
-    for (let px = 0; px < patchSize; px++) {
-      const v = win[wIdx++]!;
-      sum += v;
-      sumSq += v * v;
-      dot += refZeroMean[k++]! * v;
-    }
-  }
-  const mean = sum / count;
-  const variance = Math.max(0, sumSq - count * mean * mean);
-  const candNorm = Math.sqrt(variance);
-  if (candNorm < 1e-3 || refNorm < 1e-3) return 0;
-  return dot / (refNorm * candNorm);
-}
-
 interface PatchMatchStats {
   readonly ncc: number;
   readonly mean: number;
   readonly std: number;
+}
+
+interface ZeroMeanPatch {
+  readonly raw: Float32Array;
+  readonly zeroMean: Float32Array;
+  readonly mean: number;
+  readonly std: number;
+  readonly norm: number;
+}
+
+interface CoarsePeak {
+  readonly dx: number;
+  readonly dy: number;
+  readonly ncc: number;
+}
+
+interface RefinedPeak extends PatchMatchStats {
+  readonly dx: number;
+  readonly dy: number;
+}
+
+function buildZeroMeanPatch(data: Float32Array): ZeroMeanPatch {
+  const n = data.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += data[i]!;
+  mean /= Math.max(1, n);
+  const zeroMean = new Float32Array(n);
+  let sq = 0;
+  for (let i = 0; i < n; i++) {
+    const d = data[i]! - mean;
+    zeroMean[i] = d;
+    sq += d * d;
+  }
+  return {
+    raw: data,
+    zeroMean,
+    mean,
+    std: Math.sqrt(sq / Math.max(1, n)),
+    norm: Math.sqrt(sq),
+  };
 }
 
 function computePatchStatsFromWindow(
@@ -205,6 +215,26 @@ function computePatchStatsFromWindow(
   return { ncc, mean, std };
 }
 
+function computeNccFromWindow(
+  refZeroMean: Float32Array,
+  refNorm: number,
+  win: Float32Array,
+  winW: number,
+  topLeftX: number,
+  topLeftY: number,
+  patchSize: number,
+): number {
+  return computePatchStatsFromWindow(
+    refZeroMean,
+    refNorm,
+    win,
+    winW,
+    topLeftX,
+    topLeftY,
+    patchSize,
+  ).ncc;
+}
+
 function downsampleBoxLuma(
   buf: Float32Array,
   w: number,
@@ -232,86 +262,89 @@ function downsampleBoxLuma(
   return { data: out, width: dw, height: dh };
 }
 
+function patchRgbMean(
+  img: DecodedRgbaImage,
+  cx: number,
+  cy: number,
+  radius: number,
+): readonly [number, number, number] {
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  for (let dy = -radius; dy <= radius; dy++) {
+    const py = Math.max(0, Math.min(img.height - 1, cy + dy));
+    const rowOff = py * img.width;
+    for (let dx = -radius; dx <= radius; dx++) {
+      const px = Math.max(0, Math.min(img.width - 1, cx + dx));
+      const idx = (rowOff + px) * 4;
+      rSum += img.data[idx]!;
+      gSum += img.data[idx + 1]!;
+      bSum += img.data[idx + 2]!;
+      count += 1;
+    }
+  }
+  const n = Math.max(1, count);
+  return [rSum / n, gSum / n, bSum / n];
+}
+
 /**
- * Wide coarse-to-fine local template tracker invoked only when the tight ±16 px
- * check misses (e.g. a button sliding continuously during model inference).
- * Uses a 3x3 box-filtered coarse pyramid (alias-free on 1-2 px text strokes)
- * followed by exact 1 px full-resolution refinement. Requires a textured
- * reference patch, high NCC (>= 0.90), luminance consistency, destination change
- * (stationary-sibling guard), and a unique peak (margin >= 0.10).
+ * Verifies RGB channel consistency so same-luminance colored decoys (e.g.
+ * primary blue #2563eb vs danger red #dc2626) are never matched across a shift.
  */
-function trackWideMovingTarget(
+function hasConsistentPatchRgb(
   f0: DecodedRgbaImage,
   fNow: DecodedRgbaImage,
-  point: readonly [number, number],
+  cx0: number,
+  cy0: number,
+  cx1: number,
+  cy1: number,
+  radius: number,
+): boolean {
+  const [r0, g0, b0] = patchRgbMean(f0, cx0, cy0, radius);
+  const [r1, g1, b1] = patchRgbMean(fNow, cx1, cy1, radius);
+  const dr = Math.abs(r0 - r1);
+  const dg = Math.abs(g0 - g1);
+  const db = Math.abs(b0 - b1);
+  return (
+    Math.max(dr, dg, db) <= 24 &&
+    Math.hypot(dr, dg, db) <= 32
+  );
+}
+
+function selectTexturedReferencePatch(
+  f0: DecodedRgbaImage,
   cx: number,
   cy: number,
   baseRadius: number,
-  maxTrackShift: number,
-): StaticTargetFreshnessResult | undefined {
-  if (maxTrackShift <= 0) return undefined;
+): { readonly radius: number; readonly patch: ZeroMeanPatch } | undefined {
   const maxSafeRadius = Math.floor(Math.min(f0.width, f0.height) / 6);
   const candidateRadii =
-    baseRadius < 20 && maxSafeRadius >= 20
-      ? [baseRadius, 20]
-      : [baseRadius];
-
-  let trackRadius = baseRadius;
-  let refPatch: Float32Array | undefined;
-  let refMean = 0;
-  let refStd = 0;
-  let refZeroMean: Float32Array | undefined;
-  let refNorm = 0;
-
+    baseRadius < 20 && maxSafeRadius >= 20 ? [baseRadius, 20] : [baseRadius];
   for (const r of candidateRadii) {
-    if (
-      cx < r ||
-      cx >= f0.width - r ||
-      cy < r ||
-      cy >= f0.height - r
-    ) {
+    if (cx < r || cx >= f0.width - r || cy < r || cy >= f0.height - r) {
       continue;
     }
-    const patch = extractPatchLuma(f0, cx, cy, r);
-    const n = patch.length;
-    let m = 0;
-    for (let i = 0; i < n; i++) m += patch[i]!;
-    m /= n;
-    const zm = new Float32Array(n);
-    let sq = 0;
-    for (let i = 0; i < n; i++) {
-      const d = patch[i]! - m;
-      zm[i] = d;
-      sq += d * d;
-    }
-    const std = Math.sqrt(sq / n);
-    if (std >= 8.0) {
-      trackRadius = r;
-      refPatch = patch;
-      refMean = m;
-      refStd = std;
-      refZeroMean = zm;
-      refNorm = Math.sqrt(sq);
-      break;
+    const patch = buildZeroMeanPatch(extractPatchLuma(f0, cx, cy, r));
+    if (patch.std >= 8.0 && patch.norm >= 1e-3) {
+      return { radius: r, patch };
     }
   }
-  if (!refPatch || !refZeroMean || refNorm < 1e-3) return undefined;
+  return undefined;
+}
 
-  const patchSize = trackRadius * 2 + 1;
-  const minDx = Math.max(-maxTrackShift, trackRadius - cx);
-  const maxDx = Math.min(maxTrackShift, fNow.width - 1 - trackRadius - cx);
-  const minDy = Math.max(-maxTrackShift, trackRadius - cy);
-  const maxDy = Math.min(maxTrackShift, fNow.height - 1 - trackRadius - cy);
-  if (minDx > maxDx || minDy > maxDy) return undefined;
-
-  const winX0 = cx + minDx - trackRadius;
-  const winY0 = cy + minDy - trackRadius;
-  const winW = maxDx - minDx + patchSize;
-  const winH = maxDy - minDy + patchSize;
-  const searchWin = extractLumaWindow(fNow, winX0, winY0, winW, winH);
-
-  // Build 2x2 box-filtered coarse pyramid to avoid phase aliasing on 1-2 px text strokes.
-  const pyrScale = 2;
+function findCoarseNmsSeeds(
+  refPatch: Float32Array,
+  patchSize: number,
+  searchWin: Float32Array,
+  winW: number,
+  winH: number,
+  minDx: number,
+  maxDx: number,
+  minDy: number,
+  maxDy: number,
+  pyrScale: number,
+): readonly CoarsePeak[] {
   const refPyr = downsampleBoxLuma(refPatch, patchSize, patchSize, pyrScale);
   const winPyr = downsampleBoxLuma(searchWin, winW, winH, pyrScale);
   if (
@@ -320,23 +353,12 @@ function trackWideMovingTarget(
     winPyr.width < refPyr.width ||
     winPyr.height < refPyr.height
   ) {
-    return undefined;
+    return [];
   }
+  const refPyrStats = buildZeroMeanPatch(refPyr.data);
+  if (refPyrStats.norm < 1e-3) return [];
 
-  let refPyrMean = 0;
-  for (let i = 0; i < refPyr.data.length; i++) refPyrMean += refPyr.data[i]!;
-  refPyrMean /= refPyr.data.length;
-  const refPyrZero = new Float32Array(refPyr.data.length);
-  let refPyrSq = 0;
-  for (let i = 0; i < refPyr.data.length; i++) {
-    const d = refPyr.data[i]! - refPyrMean;
-    refPyrZero[i] = d;
-    refPyrSq += d * d;
-  }
-  const refPyrNorm = Math.sqrt(refPyrSq);
-  if (refPyrNorm < 1e-3) return undefined;
-
-  const coarseCandidates: Array<{ dx: number; dy: number; ncc: number }> = [];
+  const coarseCandidates: CoarsePeak[] = [];
   const maxPy = winPyr.height - refPyr.height;
   const maxPx = winPyr.width - refPyr.width;
   for (let py = 0; py <= maxPy; py++) {
@@ -346,8 +368,8 @@ function trackWideMovingTarget(
       const dx = minDx + px * pyrScale;
       if (dx > maxDx) break;
       const ncc = computeNccFromWindow(
-        refPyrZero,
-        refPyrNorm,
+        refPyrStats.zeroMean,
+        refPyrStats.norm,
         winPyr.data,
         winPyr.width,
         px,
@@ -359,10 +381,9 @@ function trackWideMovingTarget(
       }
     }
   }
-  if (coarseCandidates.length === 0) return undefined;
   coarseCandidates.sort((a, b) => b.ncc - a.ncc);
 
-  const nmsSeeds: Array<{ dx: number; dy: number; ncc: number }> = [];
+  const nmsSeeds: CoarsePeak[] = [];
   for (const cand of coarseCandidates) {
     if (
       nmsSeeds.every((s) => Math.hypot(cand.dx - s.dx, cand.dy - s.dy) >= 8)
@@ -371,42 +392,119 @@ function trackWideMovingTarget(
       if (nmsSeeds.length >= 24) break;
     }
   }
-  const topSeeds = nmsSeeds.slice(0, 6);
+  return nmsSeeds;
+}
 
-  const visited = new Set<number>();
-  const refinedPeaks: Array<{
-    dx: number;
-    dy: number;
-    ncc: number;
-    mean: number;
-    std: number;
-  }> = [];
-  const spanX = maxDx - minDx + 1;
-  const refineRadius = pyrScale + 1;
-  for (const seed of topSeeds) {
-    const yStart = Math.max(minDy, seed.dy - refineRadius);
-    const yEnd = Math.min(maxDy, seed.dy + refineRadius);
-    const xStart = Math.max(minDx, seed.dx - refineRadius);
-    const xEnd = Math.min(maxDx, seed.dx + refineRadius);
+function refineSeedsAtFullRes(
+  seeds: readonly CoarsePeak[],
+  refineRadius: number,
+  bounds: {
+    readonly minDx: number;
+    readonly maxDx: number;
+    readonly minDy: number;
+    readonly maxDy: number;
+  },
+  ref: ZeroMeanPatch,
+  searchWin: Float32Array,
+  winW: number,
+  patchSize: number,
+  visited: Set<number>,
+  onCandidate: (peak: RefinedPeak) => void,
+): void {
+  const spanX = bounds.maxDx - bounds.minDx + 1;
+  for (const seed of seeds) {
+    const yStart = Math.max(bounds.minDy, seed.dy - refineRadius);
+    const yEnd = Math.min(bounds.maxDy, seed.dy + refineRadius);
+    const xStart = Math.max(bounds.minDx, seed.dx - refineRadius);
+    const xEnd = Math.min(bounds.maxDx, seed.dx + refineRadius);
     for (let dy = yStart; dy <= yEnd; dy++) {
-      const topY = dy - minDy;
+      const topY = dy - bounds.minDy;
       for (let dx = xStart; dx <= xEnd; dx++) {
-        const key = (dy - minDy) * spanX + (dx - minDx);
+        const key = (dy - bounds.minDy) * spanX + (dx - bounds.minDx);
         if (visited.has(key)) continue;
         visited.add(key);
         const stats = computePatchStatsFromWindow(
-          refZeroMean,
-          refNorm,
+          ref.zeroMean,
+          ref.norm,
           searchWin,
           winW,
-          dx - minDx,
+          dx - bounds.minDx,
           topY,
           patchSize,
         );
-        refinedPeaks.push({ dx, dy, ...stats });
+        onCandidate({ dx, dy, ...stats });
       }
     }
   }
+}
+
+/**
+ * Wide coarse-to-fine local template tracker invoked only when the tight ±16 px
+ * check misses (e.g. a button sliding continuously during model inference).
+ * Uses a 2x2 box-filtered coarse pyramid (alias-free on 1-2 px text strokes)
+ * followed by exact 1 px full-resolution refinement. Requires a textured
+ * reference patch, high NCC (>= 0.90), luma + RGB consistency, destination
+ * change (stationary-sibling guard), and a unique peak (margin >= 0.10).
+ */
+function trackWideMovingTarget(
+  f0: DecodedRgbaImage,
+  fNow: DecodedRgbaImage,
+  point: readonly [number, number],
+  cx: number,
+  cy: number,
+  baseRadius: number,
+  maxTrackShift: number,
+): StaticTargetFreshnessResult | undefined {
+  if (maxTrackShift <= 0) return undefined;
+  const selected = selectTexturedReferencePatch(f0, cx, cy, baseRadius);
+  if (!selected) return undefined;
+  const { radius: trackRadius, patch: ref } = selected;
+
+  const patchSize = trackRadius * 2 + 1;
+  const bounds = {
+    minDx: Math.max(-maxTrackShift, trackRadius - cx),
+    maxDx: Math.min(maxTrackShift, fNow.width - 1 - trackRadius - cx),
+    minDy: Math.max(-maxTrackShift, trackRadius - cy),
+    maxDy: Math.min(maxTrackShift, fNow.height - 1 - trackRadius - cy),
+  };
+  if (bounds.minDx > bounds.maxDx || bounds.minDy > bounds.maxDy) {
+    return undefined;
+  }
+
+  const winX0 = cx + bounds.minDx - trackRadius;
+  const winY0 = cy + bounds.minDy - trackRadius;
+  const winW = bounds.maxDx - bounds.minDx + patchSize;
+  const winH = bounds.maxDy - bounds.minDy + patchSize;
+  const searchWin = extractLumaWindow(fNow, winX0, winY0, winW, winH);
+
+  const pyrScale = 2;
+  const nmsSeeds = findCoarseNmsSeeds(
+    ref.raw,
+    patchSize,
+    searchWin,
+    winW,
+    winH,
+    bounds.minDx,
+    bounds.maxDx,
+    bounds.minDy,
+    bounds.maxDy,
+    pyrScale,
+  );
+  if (nmsSeeds.length === 0) return undefined;
+
+  const visited = new Set<number>();
+  const refinedPeaks: RefinedPeak[] = [];
+  refineSeedsAtFullRes(
+    nmsSeeds.slice(0, 6),
+    pyrScale + 1,
+    bounds,
+    ref,
+    searchWin,
+    winW,
+    patchSize,
+    visited,
+    (p) => refinedPeaks.push(p),
+  );
   if (refinedPeaks.length === 0) return undefined;
 
   let best = refinedPeaks[0]!;
@@ -415,16 +513,23 @@ function trackWideMovingTarget(
   }
   if (best.ncc < 0.9) return undefined;
   if (
-    Math.abs(best.mean - refMean) > 18.0 ||
-    Math.abs(best.std - refStd) > Math.max(8.0, refStd * 0.35)
+    Math.abs(best.mean - ref.mean) > 18.0 ||
+    Math.abs(best.std - ref.std) > Math.max(8.0, ref.std * 0.35) ||
+    !hasConsistentPatchRgb(
+      f0,
+      fNow,
+      cx,
+      cy,
+      cx + best.dx,
+      cy + best.dy,
+      trackRadius,
+    )
   ) {
     return undefined;
   }
 
   // Stationary-sibling guard: a genuinely moving target occupies pixels that
-  // were NOT already identical at the destination in F0. If F0 and F_now are
-  // virtually unchanged at (cx + best.dx, cy + best.dy), that match is an
-  // existing stationary sibling control rather than our translated target.
+  // were NOT already identical at the destination in F0.
   const destF0 = extractPatchLuma(f0, cx + best.dx, cy + best.dy, trackRadius);
   const destFNow = extractPatchLuma(
     fNow,
@@ -449,33 +554,27 @@ function trackWideMovingTarget(
       secondPeakNcc = p.ncc;
     }
   }
-  // Also refine distinct distant NMS coarse peaks beyond topSeeds so an
-  // identical duplicate control is never hidden behind raw grid halos.
-  for (const c of nmsSeeds.slice(6)) {
-    if (Math.hypot(c.dx - best.dx, c.dy - best.dy) < 10) continue;
-    const yStart = Math.max(minDy, c.dy - pyrScale);
-    const yEnd = Math.min(maxDy, c.dy + pyrScale);
-    const xStart = Math.max(minDx, c.dx - pyrScale);
-    const xEnd = Math.min(maxDx, c.dx + pyrScale);
-    for (let dy = yStart; dy <= yEnd; dy++) {
-      for (let dx = xStart; dx <= xEnd; dx++) {
-        if (Math.hypot(dx - best.dx, dy - best.dy) < 6) continue;
-        const key = (dy - minDy) * spanX + (dx - minDx);
-        if (visited.has(key)) continue;
-        visited.add(key);
-        const stats = computePatchStatsFromWindow(
-          refZeroMean,
-          refNorm,
-          searchWin,
-          winW,
-          dx - minDx,
-          dy - minDy,
-          patchSize,
-        );
-        if (stats.ncc > secondPeakNcc) secondPeakNcc = stats.ncc;
+  const distantSeeds = nmsSeeds
+    .slice(6)
+    .filter((c) => Math.hypot(c.dx - best.dx, c.dy - best.dy) >= 10);
+  refineSeedsAtFullRes(
+    distantSeeds,
+    pyrScale,
+    bounds,
+    ref,
+    searchWin,
+    winW,
+    patchSize,
+    visited,
+    (p) => {
+      if (
+        p.ncc > secondPeakNcc &&
+        Math.hypot(p.dx - best.dx, p.dy - best.dy) >= 6
+      ) {
+        secondPeakNcc = p.ncc;
       }
-    }
-  }
+    },
+  );
 
   if (secondPeakNcc >= best.ncc - 0.1) {
     return {

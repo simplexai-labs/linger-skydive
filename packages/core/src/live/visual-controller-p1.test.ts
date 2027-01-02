@@ -655,5 +655,60 @@ describe("P1 bounded 2-5 step visually verified static short sequences", () => {
       { maxTrackShiftPx: 96 },
     );
     expect(ambiguousMove.status).toBe("ambiguous");
+
+    // 4) Same-luminance color-swap decoy guard: primary blue (#2563eb, luma ~95.8)
+    // vs danger red (#dc2626, luma ~92.7) with identical shape/glyph at dy = -56 px
+    // MUST be rejected as "changed" rather than redirecting onto the red danger decoy.
+    const makeColoredButtonFrame = (
+      y0: number,
+      r: number,
+      g: number,
+      b: number,
+    ): Uint8Array => {
+      const w = 320;
+      const h = 240;
+      const rgba = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        rgba[i * 4] = 244;
+        rgba[i * 4 + 1] = 246;
+        rgba[i * 4 + 2] = 250;
+        rgba[i * 4 + 3] = 255;
+      }
+      for (let y = y0; y < y0 + 36; y++) {
+        for (let x = 90; x < 210; x++) {
+          const idx = (y * w + x) * 4;
+          rgba[idx] = r;
+          rgba[idx + 1] = g;
+          rgba[idx + 2] = b;
+          rgba[idx + 3] = 255;
+        }
+      }
+      // White glyph centered inside the button so luma NCC is ~1.0.
+      const cx = 150;
+      const cy = y0 + 18;
+      for (let dy = -6; dy <= 6; dy++) {
+        for (let dx = -12; dx <= 12; dx++) {
+          if (((dx + 13) * 7 + (dy + 7) * 5) % 4 === 0) {
+            const idx = ((cy + dy) * w + (cx + dx)) * 4;
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = 255;
+          }
+        }
+      }
+      return new Uint8Array(
+        jpegCodec.encode({ width: w, height: h, data: rgba }, 92).data,
+      );
+    };
+    const f0BlueContinue = makeColoredButtonFrame(140, 0x25, 0x63, 0xeb);
+    const fNowRedDelete = makeColoredButtonFrame(84, 0xdc, 0x26, 0x26);
+    const redDecoyCheck = verifyStaticTargetFreshness(
+      f0BlueContinue,
+      fNowRedDelete,
+      [150, 158],
+      { maxTrackShiftPx: 96 },
+    );
+    expect(redDecoyCheck.status).toBe("changed");
   });
 });

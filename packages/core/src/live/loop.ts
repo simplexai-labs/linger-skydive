@@ -7031,7 +7031,7 @@ export class LiveLoop {
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
               (input.allowStage2NoopVeto === true ||
-                (usedPointPrompt &&
+                (usePointCropPyramid &&
                   roiRefinement.vetoedReason === "roi_mismatch")) &&
               !hasPriorGuiResult;
             this.#diagnostic?.("roi.choice", {
@@ -8573,7 +8573,8 @@ export class LiveLoop {
       signal.aborted ||
       !this.#tokenBudgetGuard.checkBudget().allowed ||
       frame.secureInput === true ||
-      this.#frames.latest()?.secureInput === true
+      this.#frames.latest()?.secureInput === true ||
+      (this.#model as ExtendedLiveModel).supportsPointGrounding?.() === false
     ) {
       return {
         budgetExceeded: !this.#tokenBudgetGuard.checkBudget().allowed,
