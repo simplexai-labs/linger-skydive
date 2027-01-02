@@ -413,12 +413,28 @@ describe("admitted observations", () => {
       }
     },
   );
-  it.each(["waitFresh other app", "pre-action legacy timestamp"])(
-    "rejects out-of-scope or pre-action frames on uncertain typing without probing (%s)",
+  it.each([
+    "waitFresh other app",
+    "pre-action legacy timestamp",
+    "queued frame during wait",
+    "queued frame during probe",
+  ])(
+    "reviews uncertain typing only on a fresh same-target arrival (%s)",
     async (scenario) => {
       let now = 1100;
       const clock = () => now;
-      const frames = new LiveFrameStore({ clock });
+      const duringWait = scenario === "queued frame during wait";
+      const duringProbe = scenario === "queued frame during probe";
+      let probes = 0;
+      const frames = new LiveFrameStore({
+        clock,
+        requestPreflightCapture: () => {
+          probes++;
+          if (!duringProbe) return false;
+          setImmediate(deliverQueuedFrames);
+          return true;
+        },
+      });
       const observations = new ObservationStore(clock);
       const ingest = (
         data: MediaFrameMetaData,
@@ -434,33 +450,33 @@ describe("admitted observations", () => {
         return f;
       };
       ingest({ ...meta(1), capture_monotonic_ms: 100 }, 1, 1100);
-      let probes = 0;
+      // Match the host: ingest notifies registered waiters before record().
+      function deliverQueuedFrames() {
+        // The wait path also exercises identical pixels with a new capture.
+        ingest({ ...meta(2), capture_monotonic_ms: 105 }, duringWait ? 1 : 2);
+        ingest({ ...meta(3), capture_monotonic_ms: 120 }, duringWait ? 1 : 3);
+      }
+      const sent: string[] = [];
       const reviews: string[] = [];
       const loop = new LiveLoop({
         clock,
         observations,
-        params: { postActionFreshTimeoutMs: 10 },
-        frames: {
-          latest: () => frames.latest(),
-          capture: async () => frames.latest(),
-          waitFresh: (afterTs, timeoutMs, signal, accept) =>
-            frames.waitFresh(afterTs, timeoutMs, signal, accept),
-          captureAfterAction: async () => {
-            probes++;
-            return undefined;
-          },
-        },
+        params: { postActionFreshTimeoutMs: duringWait ? 400 : 10 },
+        frames,
         executor: {
           beginTask: () => {},
           endTask: async () => {},
           releaseAll: async () => {},
           execute: async (command) => {
-            if (scenario === "waitFresh other app") {
-              ingest(
-                { ...meta(2), capture_monotonic_ms: 120, capture_pid: 22 },
-                2,
-                1100,
-              );
+            sent.push(command.verb);
+            if (scenario !== "pre-action legacy timestamp") {
+              if (duringWait) setImmediate(deliverQueuedFrames);
+              if (scenario === "waitFresh other app") {
+                ingest(
+                  { ...meta(2), capture_monotonic_ms: 120, capture_pid: 22 },
+                  2,
+                );
+              }
               return {
                 command,
                 ok: false,
@@ -500,10 +516,19 @@ describe("admitted observations", () => {
       });
       try {
         const turn = await loop.submitTask("fill and continue");
-        expect(reviews).toHaveLength(0);
-        expect(turn.status).toBe("failed");
-        expect(turn.reason).toBe("type_effect_unknown");
-        if (scenario === "waitFresh other app") expect(probes).toBe(0);
+        expect(sent).toEqual(["type"]);
+        expect(probes).toBe(
+          duringWait || scenario === "waitFresh other app" ? 0 : 1,
+        );
+        if (duringWait || duringProbe) {
+          expect(turn.status).toBe("completed");
+          expect(reviews).toHaveLength(1);
+          expect(reviews[0]).toContain("Do not retype");
+        } else {
+          expect(reviews).toHaveLength(0);
+          expect(turn.status).toBe("failed");
+          expect(turn.reason).toBe("type_effect_unknown");
+        }
       } finally {
         await loop.close();
       }
