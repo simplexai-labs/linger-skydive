@@ -126,6 +126,20 @@ export interface LiveParams {
   /** Minimum burst-level non-oscillating luma diff ratio counted as host-verified visual progress. */
   readonly burstProgressMinLumaDiff: number;
   readonly receiptTimeoutMs: number;
+  /** Rolling visual max-edge (px) used during continuous `set_keys` / typed keyboard control. */
+  readonly continuousControlFrameMaxEdge: number;
+  /** JPEG quality used for rolling continuous-control frames. */
+  readonly continuousControlFrameQuality: number;
+  /** Companion capture frame rate (FPS) requested while continuous keyboard control is active. */
+  readonly continuousControlCaptureFps: number;
+  /** Max wait (ms) for a newer streaming frame between continuous `set_keys` ticks. */
+  readonly continuousControlWaitFreshMs: number;
+  /** Compact Fast output token cap during continuous `set_keys` control. */
+  readonly continuousControlMaxTokens: number;
+  /** Consecutive static ticks (`lumaDiff < 0.002`) before releasing keys and escalating to Slow. */
+  readonly continuousControlStaticStallTicks: number;
+  /** Maximum continuous control ticks per task (separate from desktop `maxStepsPerTask`). */
+  readonly continuousControlMaxTicks: number;
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
@@ -219,6 +233,13 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   maxPostRoiZoomMisses: 2,
   burstProgressMinLumaDiff: 0.008,
   receiptTimeoutMs: T.receiptTimeoutMs,
+  continuousControlFrameMaxEdge: 512,
+  continuousControlFrameQuality: 55,
+  continuousControlCaptureFps: 12,
+  continuousControlWaitFreshMs: 85,
+  continuousControlMaxTokens: 28,
+  continuousControlStaticStallTicks: 5,
+  continuousControlMaxTicks: 240,
 });
 
 export function validateExecutionLimit(limit: number | null | undefined): void {

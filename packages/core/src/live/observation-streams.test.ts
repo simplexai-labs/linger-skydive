@@ -245,6 +245,67 @@ describe("admitted observations", () => {
       }
     },
   );
+  it("probes once and continues when a succeeded pointer click activates another app on the same display", async () => {
+    const clock = () => 1100;
+    const observations = new ObservationStore(clock);
+    let current = frame(1);
+    observations.record(current, { ...meta(1), capture_pid: 21 });
+    const sent: string[] = [];
+    let probes = 0;
+    const loop = new LiveLoop({
+      clock,
+      observations,
+      sleep: async () => {},
+      frames: {
+        latest: () => current,
+        capture: async () => current,
+        waitFresh: async () => ({ fresh: false }),
+        captureAfterAction: async () => {
+          probes += 1;
+          current = { ...frame(current.companionSeq + 1), captureMonotonicMs: 120 };
+          observations.record(current, { ...meta(current.companionSeq), capture_pid: 22 });
+          return current;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          sent.push(command.verb);
+          // Simulate macOS activating the clicked window during mouseDown (before completedMonotonicMs=110).
+          current = { ...frame(2), captureMonotonicMs: 102 };
+          observations.record(current, { ...meta(2), capture_pid: 22 });
+          return {
+            command,
+            ok: true,
+            startedAt: 1100,
+            finishedAt: 1100,
+            completedMonotonicMs: 110,
+          };
+        },
+      },
+      model: {
+        async *streamFast() {
+          yield sent.length ? 'done "focused"\n' : "click 300 400\n";
+        },
+        completeSlow: async () => ({
+          content: '{"goal_met":true,"keep_running":false}',
+          elapsedMs: 0,
+        }),
+        prefill: async () => {},
+        detectMaxModelLen: async () => undefined,
+      },
+    });
+    try {
+      const result = await loop.submitTask("开始玩游戏");
+      expect(sent).toEqual(["click"]);
+      expect(probes).toBe(1);
+      expect(result.status).toBe("completed");
+    } finally {
+      await loop.close();
+    }
+  });
   it.each([
     "same target",
     "other app",
@@ -981,6 +1042,39 @@ describe("admitted observations", () => {
       { ...meta(2), ...change },
     );
     expect(store.resolveJoin(initial, revision)).toBeUndefined();
+  });
+
+  it("isSameDisplayFocusShift accepts a single same-display focus shift and rejects frameGen, interruption, display, or A->B->A changes", () => {
+    const store = new ObservationStore(() => 1100);
+    const f1 = frame(1);
+    store.record(f1, { ...meta(1), capture_pid: 21 });
+    const rev1 = store.scopeOf(f1)!;
+
+    // Single same-display focus shift -> allowed.
+    const f2 = frame(2);
+    store.record(f2, { ...meta(2), capture_pid: 22 });
+    expect(store.isSameDisplayFocusShift(rev1, f2)).toBe(true);
+
+    // Second shift (A -> B -> A bounce) -> rejected for rev1!
+    const f3 = frame(3);
+    store.record(f3, { ...meta(3), capture_pid: 21 });
+    expect(store.isSameDisplayFocusShift(rev1, f3)).toBe(false);
+
+    // interruption_revision change -> rejected!
+    const rev3 = store.scopeOf(f3)!;
+    const f4 = frame(4);
+    store.record(f4, {
+      ...meta(4),
+      capture_pid: 22,
+      interruption_revision: 9,
+    });
+    expect(store.isSameDisplayFocusShift(rev3, f4)).toBe(false);
+
+    // frameGen change -> rejected!
+    const rev4 = store.scopeOf(f4)!;
+    const f5 = { ...frame(5), frameGen: 2 };
+    store.record(f5, { ...meta(5), capture_pid: 23, interruption_revision: 9 });
+    expect(store.isSameDisplayFocusShift(rev4, f5)).toBe(false);
   });
 
   it("requires a fresh matching image after eviction", () => {

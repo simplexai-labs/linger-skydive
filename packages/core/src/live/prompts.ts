@@ -239,8 +239,8 @@ export function buildLiveSystemPrompt(options: {
     dragDsl,
     scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
-    "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
-    "- For diagonal or combined movement+action use hold_key KEY+KEY MS (e.g. one horizontal and one vertical/jump key) with no other key held. In active real-time moving scenes, avoid blind holds > 500 ms: use short reactive holds (180..450 ms) to observe oncoming hazards, use brief hold_key KEY 180..300 instead of a tiny press tap when jump/action height depends on hold duration, and never emit done after a single move during continuous play/control.",
+    "- hold_key KEY MS (50..10000) | set_keys <keys|none> ttl=MS [pulse=KEY:MS] (non-blocking ≤2 safe keys: a-z, 0-9, arrows, space) | key_down KEY / key_up KEY | wait MS (50..2500)",
+    "- For continuous real-time control, prefer non-blocking `set_keys` (e.g. `set_keys right ttl=1200`, `set_keys right ttl=1200 pulse=space:220`, `set_keys none`) as a single raw line with no brackets or `#` comments; switch to `click`/`press`/`escalate` if menus/dialogs block progress. If a live canvas is already active, click a static spot once if unfocused and drive with `set_keys` instead of spamming Enter; never emit `done` mid-play.",
     canvasShapeDsl,
     hudInkDsl,
     '- escalate "reason" (hand off to Arbiter gear for shell probes or timeline recall) | noop | done "summary"',
@@ -265,7 +265,7 @@ export function buildLiveSystemPrompt(options: {
     'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
     `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, \`run_shell <command>\`, or \`run_code <js>\` (isolated deterministic JS sandbox with \`math\`, \`json\`, \`csv\`, \`dom\`, \`text\` helpers returning structured JSON).${shellNote}`,
-    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Never set \`goal_met=true\` while \`next_plan\` still prescribes an action or an ongoing interactive control/play goal continues; in live moving scenes prefer short reactive holds (200..450 ms) or combined \`hold_key K1+K2 MS\` instead of multi-second blind holds. Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
+    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write concrete steps in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot if Reflex oscillated). Never set \`goal_met=true\` while actions or continuous play remain. For active real-time keyboard control (only when the target app is already frontmost and focused — omit whenever \`open_app\`, a focus click, or menu/dialog selection must run first), you may include optional \`"control_palette"\` (\`{objective, ttl_ms, frames: 2, max_ticks, actions: [{id: 1..9, label, when, keys, pulse_key?, pulse_ms?}]}\`, 2–8 mutually exclusive non-modifier options: always include a concise \`when\` condition, keep steady movement separate from occasional \`pulse_key\` \`180–240ms\` jump/action options, no near-duplicate variants, and no escalate option since \`0\` auto-escalates). Set \`keep_running=false\` when waiting on user credentials or clarification (put question in \`user_reply\`).`,
     "",
     "## Ambient Screen-Change Watch",
     'On `Trigger: screen change` turns without user input, emit `noop` unless an active watch condition fired or immediate assistance is warranted (`say "…"` or 1 action).',
@@ -638,7 +638,7 @@ export const SLOW_TOOLS_DESCRIPTION =
   "Arbiter probes: roi_zoom X Y W H | recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> | run_code <js> (sandboxed deterministic math/JSON/CSV/DOM transform; bounded timeout).";
 
 const ARBITER_JSON_CONTRACT =
-  'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string} (optional: "progress_made": bool, "stuck": bool).';
+  'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string} (optional: "progress_made": bool, "stuck": bool, "control_palette": {...}).';
 
 export function slowReflectTurn(
   input: PointerFeedback & {
@@ -786,4 +786,41 @@ export function watchCleanupTurn(input: {
 
 export function interruptedCommit(executedRaw: readonly string[]): string {
   return [...executedRaw, "# interrupted by user"].join("\n");
+}
+
+/**
+ * Byte-constant system prompt for continuous real-time keyboard control ticks.
+ * Kept static across ticks of the same goal/plan so the LLM server KV cache
+ * stays 100% warm while only the rolling 2-frame visual window updates.
+ */
+export function buildContinuousControlSystemPrompt(input: {
+  readonly goal: string;
+  readonly activePlan?: string;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
+}): string {
+  const coordNote =
+    input.coordinateSpace === "norm1000"
+      ? "If a menu, dialog, or overlay button blocks continuous control, emit `click X Y` (normalized 0..1000), `press KEY`, or `escalate \"reason\"`."
+      : "If a menu, dialog, or overlay button blocks continuous control, emit `click X Y` (exact pixels), `press KEY`, or `escalate \"reason\"`.";
+  const lines = [
+    "You are in high-frequency real-time continuous keyboard control mode.",
+    `Objective: ${input.goal}`,
+    ...(input.activePlan ? [`Active plan: ${input.activePlan}`] : []),
+    "You receive the 2 most recent chronological frames (previous -> current) plus currently held keys.",
+    "Respond with STRICTLY ONE raw DSL command line — ZERO prose, ZERO `#` comments, ZERO markdown, ZERO square brackets:",
+    "- Examples: `set_keys right ttl=1200` | `set_keys w+d ttl=1200` | `set_keys right ttl=1200 pulse=space:220` | `set_keys none`",
+    "- Sustain up to 2 non-modifier keys (a-z, 0-9, up/down/left/right, space) seamlessly across frames without pausing; optionally fire one non-blocking timed `pulse=KEY:MS` (80..450 ms) for an action/jump key that is NOT already sustained.",
+    `- ${coordNote}`,
+    "Compare the two frames carefully every tick: judge real motion, oncoming obstacles/hazards, and open space fresh from the pixels, and react immediately (change direction or add a pulse when an obstacle or hazard approaches — never blindly repeat one key).",
+  ];
+  return lines.join("\n");
+}
+
+export function continuousControlUserLine(input: {
+  readonly heldKeys: readonly string[];
+  readonly tick: number;
+  readonly maxTicks: number;
+}): string {
+  const held = input.heldKeys.length > 0 ? input.heldKeys.join("+") : "none";
+  return `Held: ${held} | Tick: ${String(input.tick)}/${String(input.maxTicks)}`;
 }

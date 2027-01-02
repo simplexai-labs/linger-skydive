@@ -680,6 +680,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   readonly #settingsDefaults: SkydiveSettingsState;
   #settings: SkydiveSettingsState;
+  #activeCaptureFpsOverride: number | undefined;
   #extraSettingsMetadata: Record<string, string> = {};
   #saveSettingsOnPrivacyClear = false;
   #enabled: boolean;
@@ -1380,6 +1381,7 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
       getMode: () => this.#settings.mode,
+      setCaptureFrameRate: (fps) => this.#setCaptureFrameRateOverride(fps),
       assessSpeculativeClick: (cmd, frame) => {
         if (this.#settings.mode !== "drive") return false;
         const verdict = this.#executor.assessCommandSafetySync(cmd, frame);
@@ -4961,6 +4963,32 @@ export class LiveSkydiveHost extends EventEmitter {
               ext.preencodeFrame!(jpegBytes, opts),
           }
         : {}),
+      ...(typeof baseModel.chooseTypedOption === "function"
+        ? {
+            chooseTypedOption: (
+              messages: ChatMessage[],
+              maxOptionId: number,
+              signal: AbortSignal,
+              options?: {
+                readonly sessionId?: string;
+                readonly minOptionId?: number;
+              },
+            ) => {
+              this.#beginFastStep();
+              return baseModel.chooseTypedOption!(
+                messages,
+                maxOptionId,
+                signal,
+                {
+                  sessionId: options?.sessionId ?? this.#sessionId,
+                  ...(options?.minOptionId !== undefined
+                    ? { minOptionId: options.minOptionId }
+                    : {}),
+                },
+              );
+            },
+          }
+        : {}),
     };
   }
 
@@ -4978,6 +5006,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "hotkey":
       case "key_down":
       case "hold_key":
+      case "set_keys":
       case "drag":
       case "mouse_down":
       case "stroke":
@@ -5223,6 +5252,9 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       get isMouseHeld(): boolean {
         return ext.isMouseHeld === true;
+      },
+      get activeLeasedKeys(): readonly string[] | undefined {
+        return ext.activeLeasedKeys;
       },
       hasHighConfidenceAxHit: (
         cmd: LiveCommand,
@@ -7553,6 +7585,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;
       this.#companionCaptureState = undefined;
+      this.#activeCaptureFpsOverride = undefined;
       this.#lastCompanionCaptureGeneration = -1;
       this.#capturePowerState = "active";
       this.#clearIdleHibernateTimer();
@@ -10172,12 +10205,29 @@ export class LiveSkydiveHost extends EventEmitter {
     });
   }
 
+  #setCaptureFrameRateOverride(fps: number | undefined): void {
+    const next =
+      fps !== undefined && Number.isFinite(fps)
+        ? Math.min(20, Math.max(1, Math.round(fps)))
+        : undefined;
+    if (next === this.#activeCaptureFpsOverride) return;
+    this.#activeCaptureFpsOverride = next;
+    this.#logger.info("skydive.live.capture_fps_override", {
+      fps: next ?? this.#settings.displayFrameRate,
+      active: next !== undefined,
+    });
+    if (this.#companionConnected) {
+      this.#syncCompanionSettings(false);
+    }
+  }
+
   #syncCompanionSettings(includeSections: boolean): void {
     this.#server.sendJson("settings.response", {
       request_id: randomUUID(),
       sections: includeSections ? this.getSettings() : undefined,
       mode: this.#settings.mode,
-      frame_rate: this.#settings.displayFrameRate,
+      frame_rate:
+        this.#activeCaptureFpsOverride ?? this.#settings.displayFrameRate,
       shows_cursor: this.#settings.compositeVideoCursor,
       single_display: true,
       quiet_periods: this.#currentQuietPeriods(),

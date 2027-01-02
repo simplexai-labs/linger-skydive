@@ -70,6 +70,7 @@ no new package plumbing). Exported from `packages/core/src/index.ts` as
 | `live/model-client.ts`       | Multi-message streaming chat client (§7).                                                              |
 | `live/frames.ts`             | Frame store: downscale, dedup, sequence, diff ratio, motion sampling, fresh-frame wait (§8).           |
 | `live/loop.ts`               | The live loop state machine (§9).                                                                      |
+| `live/typed-decision.ts`     | Single-pass typed continuous-control sub-loop (`control_palette`, 1-token decisions, §9.8).            |
 | `live/slow-gear.ts`          | Verifier/planner call, JSON decision parsing, tool rounds (§10).                                       |
 | `live/triggers.ts`           | Trigger router: frames → live push / screen watch; transcripts → speculative / task (§11).             |
 | `live/companion-executor.ts` | Grammar command → companion wire commands, AX targeting, overlay, say (§12).                           |
@@ -199,6 +200,7 @@ Options are `key=value` tokens.
 | `scroll X Y DX DY`                                                           | DY>0 = down       | gui                                    |
 | `type "text"`                                                                |                   | gui                                    |
 | `press KEY` / `hotkey K1+K2[+K3]`                                            |                   | gui                                    |
+| `set_keys <keys\|none> [ttl=MS] [pulse=KEY[:MS]]`                            | safe non-modifier keys (≤2 held) | gui (async key-state lease, TTL watchdog, set-diff IPC) |
 | `wait MS`                                                                    | clamp 50..2500    | control (interruptible, §9.4)          |
 | `stroke X1 Y1 X2 Y2 …`                                                       | in-app drag brush | gui                                    |
 | `circle CX CY R [SEGMENTS]` / `ellipse CX CY RX RY [ANGLE]` without `color=` | in-app drag       | gui                                    |
@@ -458,6 +460,16 @@ the previous kept frame. After the decision: `task_completed` ⇒ deliver a
 leading `say` from the plan if present, finish; `!should_continue` ⇒ paused;
 else `active_plan = next_action_plan`, reset burst counters, next fast step
 attaches the think-recorded frames (motion-sampled).
+
+When Slow gear optionally emits a validated `control_palette` (and the task is
+not blocked on an unclicked discrete setup/focus step), the loop enters a
+bounded single-pass typed decision sub-loop (`live/typed-decision.ts`): capture
+FPS temporarily overrides to 12 FPS, each tick sends a compact KV-cached
+system prefix + rolling 2-frame window (`max_tokens=1`, `temperature=0`,
+thinking disabled) to choose a single digit option ID (`1..N` mapped to
+`set_keys` lease transitions, or `0` to escalate), and exits cleanly back to
+Slow gear on `0`, modal jump, dual-threshold static stall, tick cap, or
+new voice/user interruption (releasing leased keys and restoring configured `displayFrameRate`, default 4 FPS).
 
 ### 9.9 Task end
 

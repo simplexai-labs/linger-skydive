@@ -54,6 +54,7 @@ import type {
   LiveLogger,
   LiveModel,
   LiveSlowCompletion,
+  LiveTypedChoiceResult,
   SlowCallOptions,
   SlowGeneration,
   Usage,
@@ -1473,6 +1474,7 @@ export class LiveModelClient implements LiveModel {
   readonly #unsupportedSlowReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedPointSchemas = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
+  readonly #unsupportedGrammarEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
   readonly #unsupportedPreserveThinkingEndpoints = new Set<string>();
   readonly #unitTemperatureThinkingEndpoints = new Set<string>();
@@ -1567,6 +1569,7 @@ export class LiveModelClient implements LiveModel {
       this.#unsupportedSlowReasoningEffortEndpoints.clear();
       this.#unsupportedPointSchemas.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
+      this.#unsupportedGrammarEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
       this.#unsupportedPreserveThinkingEndpoints.clear();
       this.#unitTemperatureThinkingEndpoints.clear();
@@ -1923,6 +1926,242 @@ export class LiveModelClient implements LiveModel {
       ) {
         this.#vision.turnEnded(callState.sessionId);
       }
+    }
+  }
+
+  /**
+   * Single-pass typed discrete decision (`0..maxOptionId`, `max_tokens: 1`,
+   * `temperature: 0`, `enable_thinking: false`, GBNF grammar constrained).
+   * Falls back gracefully without `grammar` if an upstream endpoint rejects it.
+   */
+  async chooseTypedOption(
+    messages: ChatMessage[],
+    maxOptionId: number,
+    signal: AbortSignal,
+    options?: {
+      readonly sessionId?: string;
+      readonly minOptionId?: number;
+    },
+  ): Promise<LiveTypedChoiceResult> {
+    const cfg = this.#endpoints[this.#activeIndex]!;
+    const clampedMax = Math.min(9, Math.max(1, Math.round(maxOptionId)));
+    const clampedMin = Math.min(
+      clampedMax,
+      Math.max(0, Math.round(options?.minOptionId ?? 0)),
+    );
+    const parseTypedChoice = (rawText: string): number => {
+      const trimmed = rawText.trim();
+      if (!trimmed) return -1;
+      // Explicit "0" always escalates, even when minOptionId === 1 on tick 1
+      // (never fabricate Action 1 when the model explicitly requested escalation).
+      if (/^0(?:\b|$)/.test(trimmed)) return 0;
+      const digitMatch = new RegExp(
+        `[${String(clampedMin)}-${String(clampedMax)}]`,
+      ).exec(trimmed);
+      return digitMatch ? Number(digitMatch[0]) : -1;
+    };
+
+    const startedAt = this.#clock();
+    const timeoutController = new AbortController();
+    const timeoutMs = Math.min(
+      this.#requestTimeoutMs > 0 ? this.#requestTimeoutMs : 8_000,
+      8_000,
+    );
+    const timer = setTimeout(() => {
+      timeoutController.abort(new Error("typed_choice_timeout"));
+    }, timeoutMs);
+    timer.unref?.();
+    const reqSignal = AbortSignal.any([signal, timeoutController.signal]);
+    const preparedMessages = this.#applyImageDetail(messages);
+
+    // Non-openai-chat transports (adapter, anthropic, openai-responses) route
+    // through `#streamEndpoint` with `maxTokensOverride = 1` instead of posting
+    // an OpenAI Chat Completions payload to incompatible wire protocols.
+    if (cfg.transport !== "http" || cfg.wireProtocol !== "openai-chat") {
+      try {
+        const callState = this.#createCallMetricsState();
+        let raw = "";
+        for await (const delta of this.#streamEndpoint(
+          cfg,
+          preparedMessages,
+          "fast",
+          reqSignal,
+          1,
+          callState,
+        )) {
+          raw += delta.contentDelta;
+        }
+        const usage = callState.usage;
+        if (usage) this.#lastUsage = usage;
+        return {
+          choiceId: parseTypedChoice(raw),
+          raw: raw.trim(),
+          elapsedMs: Math.max(0, Math.round(this.#clock() - startedAt)),
+          ...(usage !== undefined ? { usage } : {}),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!cfg.baseUrl) {
+      clearTimeout(timer);
+      throw new SkydiveModelError(
+        "MODEL_CONFIG_ERROR",
+        `No baseUrl configured for live HTTP provider "${cfg.provider}"`,
+      );
+    }
+
+    const endpointKey = this.#endpointKey(cfg);
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const url = this.#resolveRequestUrl(cfg);
+    const headers = this.#buildHeaders(cfg, {
+      sessionId: options?.sessionId ?? this.#sessionId,
+      priority: "foreground",
+    });
+
+    let omitGrammar = this.#unsupportedGrammarEndpoints.has(endpointKey);
+    let omitChatTemplateKwargs =
+      this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
+    let omitPreserveThinking =
+      this.#unsupportedPreserveThinkingEndpoints.has(endpointKey);
+
+    const buildBody = (): Record<string, unknown> => {
+      const body: Record<string, unknown> = {
+        model: cfg.model,
+        messages: preparedMessages,
+        stream: false,
+        max_tokens: 1,
+        temperature: 0,
+      };
+      if (!omitGrammar) {
+        body.grammar = `root ::= [${String(clampedMin)}-${String(clampedMax)}]`;
+      }
+      if (!omitChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg)) {
+        const isDeepSeek = /deepseek/i.test(cfg.model);
+        const isQwen4 = /\bqwen[-_]?4\b|qwen4/i.test(cfg.model);
+        const templateKwargs: Record<string, unknown> = {
+          enable_thinking: false,
+          ...(isDeepSeek ? { thinking_mode: "chat" } : {}),
+        };
+        if (
+          !omitPreserveThinking &&
+          (this.#preserveThinkingOption !== undefined || isQwen4)
+        ) {
+          templateKwargs.preserve_thinking = false;
+        }
+        body.chat_template_kwargs = templateKwargs;
+      } else if (supportsFastReasoningEffortNone(cfg)) {
+        body.reasoning_effort = "none";
+      }
+      return body;
+    };
+
+    try {
+      let response: Response | undefined;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(buildBody()),
+          signal: reqSignal,
+        });
+        if (response.ok) break;
+        if (response.status !== 400 && response.status !== 422) {
+          const errText = await response.text().catch(() => "");
+          throw new LiveHttpStatusError(
+            response.status,
+            `Typed decision request failed (${String(response.status)})`,
+            errText,
+          );
+        }
+        const errText = await response.text().catch(() => "");
+        let retried = false;
+        if (
+          !omitGrammar &&
+          /grammar|gbnf|extra_forbidden|unexpected/i.test(errText)
+        ) {
+          omitGrammar = true;
+          this.#unsupportedGrammarEndpoints.add(endpointKey);
+          retried = true;
+        }
+        if (!omitPreserveThinking && /preserve_thinking/i.test(errText)) {
+          omitPreserveThinking = true;
+          this.#unsupportedPreserveThinkingEndpoints.add(endpointKey);
+          retried = true;
+        }
+        if (
+          !omitChatTemplateKwargs &&
+          /chat_template_kwargs|enable_thinking/i.test(errText)
+        ) {
+          omitChatTemplateKwargs = true;
+          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+          retried = true;
+        }
+        if (!retried) {
+          throw new LiveHttpStatusError(
+            response.status,
+            `Typed decision request rejected (${String(response.status)})`,
+            errText,
+          );
+        }
+      }
+
+      if (!response || !response.ok) {
+        throw new SkydiveModelError(
+          "MODEL_REQUEST_FAILED",
+          "Typed decision request failed after compatibility retries",
+        );
+      }
+
+      const payload = (await response.json()) as {
+        readonly choices?: ReadonlyArray<{
+          readonly message?: { readonly content?: string };
+          readonly text?: string;
+        }>;
+        readonly usage?: {
+          readonly prompt_tokens?: number;
+          readonly completion_tokens?: number;
+          readonly prompt_tokens_details?: { readonly cached_tokens?: number };
+          readonly cached_tokens?: number;
+        };
+      };
+
+      const raw = String(
+        payload.choices?.[0]?.message?.content ??
+          payload.choices?.[0]?.text ??
+          "",
+      ).trim();
+      const choiceId = parseTypedChoice(raw);
+
+      const u = payload.usage;
+      const usage: Usage | undefined =
+        u && typeof u.prompt_tokens === "number"
+          ? {
+              promptTokens: u.prompt_tokens,
+              completionTokens:
+                typeof u.completion_tokens === "number"
+                  ? u.completion_tokens
+                  : 1,
+              ...(typeof (u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens) ===
+              "number"
+                ? {
+                    cachedTokens:
+                      u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens,
+                  }
+                : {}),
+            }
+          : undefined;
+      if (usage) this.#lastUsage = usage;
+
+      return {
+        choiceId,
+        raw,
+        elapsedMs: Math.max(0, Math.round(this.#clock() - startedAt)),
+        ...(usage !== undefined ? { usage } : {}),
+      };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

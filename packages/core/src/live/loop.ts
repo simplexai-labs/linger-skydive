@@ -112,7 +112,9 @@ import {
 import {
   MODE_FAST,
   afterSlowTurn,
+  buildContinuousControlSystemPrompt,
   buildLiveSystemPrompt,
+  continuousControlUserLine,
   fastContinuationTurn,
   firstTaskTurn,
   interruptedCommit,
@@ -133,6 +135,10 @@ import {
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
+import {
+  createResizedFrameEncoder,
+  runTypedDecisionBurst,
+} from "./typed-decision.js";
 import { stripVoiceFillers } from "./triggers.js";
 import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
 import type {
@@ -241,6 +247,8 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
+  /** Optional dynamic companion capture FPS override (pass `undefined` to restore default). */
+  readonly setCaptureFrameRate?: (fps: number | undefined) => void;
   /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
   readonly assessSpeculativeClick?: (
     cmd: LiveCommand,
@@ -659,6 +667,38 @@ function frameToLedgerImage(
   };
 }
 
+function planStartsWithDiscreteStep(plan: string): boolean {
+  const cleaned = plan
+    .trim()
+    .replace(
+      /^(?:(?:step|步骤)\s*\d+\s*[:.、：]?|\d+\s*[.、)）:]|[-*•])\s*/i,
+      "",
+    );
+  return /^(?:click|double_click|right_click|press\s+(?:enter|return|escape|esc|tab)|type|open_url|open_app|scroll|drag|hotkey|wait|点击|单击|双击|按(?:下)?\s*(?:enter|回车|esc|空格|space)|打开|激活|切回|先点|先按)/i.test(
+    cleaned,
+  );
+}
+
+function planStartsWithFocusOrAppStep(plan: string): boolean {
+  const cleaned = plan
+    .trim()
+    .replace(
+      /^(?:(?:step|步骤)\s*\d+\s*[:.、：]?|\d+\s*[.、)）:]|[-*•])\s*/i,
+      "",
+    );
+  return /^(?:click|double_click|right_click|open_app|open_url|点击|单击|双击|先点|打开|激活|切回)/i.test(
+    cleaned,
+  );
+}
+
+function sanitizePromptAppName(app: string): string {
+  return app
+    .replace(/[\p{Cc}"`\\]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
 function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
   if (!frame || frame.secureInput === true) return undefined;
   return {
@@ -849,6 +889,7 @@ export class LiveLoop {
   #acceptingSpeech = false;
   #pendingBackgroundNotes: string[] = [];
   #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
+  #goalAmendmentSeq = 0;
   #hasPendingLiveSpeech = false;
   #hasUrgentLiveSpeech = false;
   #activeWaitHasQueuedFollowUps = false;
@@ -897,6 +938,7 @@ export class LiveLoop {
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  readonly #setCaptureFrameRate: ((fps: number | undefined) => void) | undefined;
   readonly #onDemandAx: () => boolean;
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
@@ -954,6 +996,7 @@ export class LiveLoop {
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#setCaptureFrameRate = options.setCaptureFrameRate;
     this.#onDemandAx = options.onDemandAx ?? (() => false);
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#inspectRoi = options.inspectRoi;
@@ -1689,6 +1732,7 @@ export class LiveLoop {
     const trimmed = text.trim();
     if (!trimmed) return false;
     this.#goalAmendments.push({ text: trimmed, ts });
+    this.#goalAmendmentSeq += 1;
     if (this.#goalAmendments.length > 6) {
       this.#goalAmendments.splice(0, this.#goalAmendments.length - 6);
     }
@@ -2310,6 +2354,7 @@ export class LiveLoop {
         reason = err instanceof Error ? err.message : "clear_failed";
       }
     } finally {
+      this.#setCaptureFrameRate?.(undefined);
       try {
         await this.#executor.releaseAll();
       } catch {
@@ -2473,6 +2518,7 @@ export class LiveLoop {
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
     this.#goalAmendments = [];
+    this.#goalAmendmentSeq = 0;
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
     this.#acceptingSpeech = kind === "task";
@@ -2605,6 +2651,7 @@ export class LiveLoop {
       }
     } finally {
       this.#acceptingSpeech = false;
+      this.#setCaptureFrameRate?.(undefined);
       try {
         await this.#executor.releaseAll();
       } catch {
@@ -3094,9 +3141,45 @@ export class LiveLoop {
     let passiveWaitTurns = 0;
     let burst = 0;
     let motionBurstDeferrals = 0;
+    let continuousActive = false;
+    let continuousTicks = 0;
+    let continuousBurstTicks = 0;
+    let continuousMovingTicks = 0;
+    let continuousStaticTicks = 0;
+    let slowDeclinedPaletteInTask = false;
+    let continuousPrevFrame: LiveFrame | undefined;
+    let continuousLastCmdRaw: string | undefined;
+    const encodeContinuousFrame512 = createResizedFrameEncoder(
+      this.#params.continuousControlFrameMaxEdge,
+      this.#params.continuousControlFrameQuality,
+    );
+    const continuousMaxTicks = Math.max(
+      1,
+      this.#params.executionStepLimit ??
+        maxTurns ??
+        this.#params.continuousControlMaxTicks,
+    );
+    const hasExplicitStepBound =
+      this.#params.executionStepLimit != null || maxTurns != null;
+    const exitContinuousMode = (
+      reason: string,
+      summaryTarget?: string[],
+    ): void => {
+      if (!continuousActive) return;
+      continuousActive = false;
+      this.#setCaptureFrameRate?.(undefined);
+      continuousStaticTicks = 0;
+      continuousPrevFrame = undefined;
+      if (continuousBurstTicks > 0) {
+        const note = `Continuous keyboard control ran ${String(continuousBurstTicks)} tick(s) (last: ${continuousLastCmdRaw ?? "none"}, exit: ${reason}).`;
+        summaryTarget?.push(note);
+        continuousBurstTicks = 0;
+      }
+    };
     let consecutiveWaitSteps = 0;
     let consecutiveStaticNoProgressGuiSteps = 0;
     let consecutiveStaleContextSteps = 0;
+    let lastStaleFrameSeq: number | undefined;
     let consecutiveSuppressedCycles = 0;
     let consecutiveSlowCompleteOverrides = 0;
     let realtimePrematureDoneNudges = 0;
@@ -3186,6 +3269,8 @@ export class LiveLoop {
     let nextTurnWarnings: string[] = [];
 
     let taskHadAnyGuiAction = false;
+    let taskHadSucceededClick = false;
+    let paletteDeferrals = 0;
     let taskHadAnyOverlayAction = false;
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
@@ -3294,6 +3379,7 @@ export class LiveLoop {
       const stepObsTiming: { visionJoinMs?: number; visionJoined?: boolean } =
         {};
       if (
+        !continuousActive &&
         currentFrame &&
         pendingFrames.length === 1 &&
         pendingFrames[0] === currentFrame &&
@@ -3642,10 +3728,72 @@ export class LiveLoop {
       const singleTargetActivePlan =
         activePlan !== undefined &&
         isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal);
+      let continuousCustomMessages: ChatMessage[] | undefined;
+      if (continuousActive && hadLiveNotes) {
+        // Never drop spoken steering/live notes behind the compact Step-1 prompt.
+        exitContinuousMode("live_speech", nextTurnWarnings);
+        await this.#executor.releaseAll();
+      }
+      if (
+        continuousActive &&
+        !localCommand &&
+        executionFrame &&
+        executionFrame.secureInput !== true
+      ) {
+        const rollingFrames: LiveFrame[] = [];
+        if (
+          continuousPrevFrame &&
+          continuousPrevFrame.secureInput !== true &&
+          continuousPrevFrame.seq !== executionFrame.seq
+        ) {
+          rollingFrames.push(continuousPrevFrame);
+        }
+        rollingFrames.push(executionFrame);
+        const encodedUrls = await Promise.all(
+          rollingFrames.map((f) => encodeContinuousFrame512(f)),
+        );
+        if (signal.aborted) break;
+        const heldKeys = this.#executor.activeLeasedKeys ?? [];
+        const userParts: Array<
+          | { type: "image_url"; image_url: { url: string } }
+          | { type: "text"; text: string }
+        > = encodedUrls.map((url) => ({
+          type: "image_url" as const,
+          image_url: { url },
+        }));
+        userParts.push({
+          type: "text",
+          text: continuousControlUserLine({
+            heldKeys,
+            tick: continuousTicks + 1,
+            maxTicks: continuousMaxTicks,
+          }),
+        });
+        continuousCustomMessages = [
+          {
+            role: "system",
+            content: buildContinuousControlSystemPrompt({
+              goal: effectiveGoal,
+              ...(activePlan ? { activePlan } : {}),
+              coordinateSpace: coordSpace,
+            }),
+          },
+          {
+            role: "user",
+            content: userParts,
+          },
+        ];
+      }
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
         ...(stepDedupReplyText !== undefined
           ? { dedupReplyText: stepDedupReplyText }
+          : {}),
+        ...(continuousCustomMessages !== undefined
+          ? {
+              customMessages: continuousCustomMessages,
+              maxTokens: this.#params.continuousControlMaxTokens,
+            }
           : {}),
         handle,
         step: turnIndex,
@@ -3655,6 +3803,7 @@ export class LiveLoop {
         attachFrames: pendingFrames,
         // A standalone point prompt cannot carry history, instructions or display switching.
         allowPointGrounding:
+          continuousCustomMessages === undefined &&
           appendOptions.tag === "first_task" &&
           !this.#customInstructions &&
           !this.#hasExplicitSystemPrompt &&
@@ -3674,8 +3823,10 @@ export class LiveLoop {
         targetGoal: effectiveGoal,
         hasPriorTaskActions: taskHadAnyGuiAction && !allowRecoveryRoi,
         hasActivePlan: activePlan !== undefined && !singleTargetActivePlan,
-        skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
+        skipAuto4KRoiZoom:
+          shouldSkip4KRoiZoom || continuousCustomMessages !== undefined,
         allowStage2NoopVeto:
+          continuousCustomMessages === undefined &&
           !awaitingSlowRoiVerification &&
           roiVetoCountInTask < (roiMismatchContinuationUsed ? 2 : 1) &&
           !taskHadAnyGuiAction &&
@@ -3863,6 +4014,16 @@ export class LiveLoop {
         taskHadAnyGuiAction = true;
         burstHadGuiAttempt = true;
       }
+      if (
+        succeededGuiResults.some(
+          (r) =>
+            r.command.verb === "click" ||
+            r.command.verb === "double_click" ||
+            r.command.verb === "right_click",
+        )
+      ) {
+        taskHadSucceededClick = true;
+      }
       const hasOverlayAction = stepRes.results.some(
         (r) => r.command.kind === "overlay",
       );
@@ -3874,6 +4035,10 @@ export class LiveLoop {
 
       let preflightSwapWarning: string | undefined;
       if (stepRes.targetChangedAborted && stepRes.targetChangedFrame) {
+        if (continuousActive) {
+          exitContinuousMode("target_changed_abort", nextTurnWarnings);
+          await this.#executor.releaseAll();
+        }
         const freshAfterSwap = stepRes.targetChangedFrame;
         // Prune queued live frames older than or equal to the preflight frame
         // so subsequent steps cannot rewind `currentFrame` or disable 4K ROI zoom.
@@ -3900,6 +4065,7 @@ export class LiveLoop {
       const allGuiFailedStale =
         hasGuiAction &&
         guiResults.every((r) => !r.ok && isStaleContextError(r.error));
+      let staleAnimatedClickPivot = false;
       if (allGuiFailedStale) {
         const staleReason = guiResults[0]?.error ?? "stale_context";
         if (
@@ -3944,10 +4110,22 @@ export class LiveLoop {
           continue;
         }
         consecutiveStaleContextSteps += 1;
-        if (
-          consecutiveStaleContextSteps >=
-          this.#params.maxConsecutiveStaleContextSteps
-        ) {
+        const frameStuckOnSameSeq =
+          currentFrame !== undefined &&
+          lastStaleFrameSeq !== undefined &&
+          currentFrame.seq <= lastStaleFrameSeq;
+        lastStaleFrameSeq = currentFrame?.seq;
+        const isPointerOnlyStale = guiResults.every(
+          (r) =>
+            r.command.verb === "click" ||
+            r.command.verb === "double_click" ||
+            r.command.verb === "right_click",
+        );
+        const staleLimit =
+          !frameStuckOnSameSeq && isPointerOnlyStale
+            ? this.#params.maxConsecutiveStaleContextSteps * 2
+            : this.#params.maxConsecutiveStaleContextSteps;
+        if (consecutiveStaleContextSteps >= staleLimit) {
           flushFastStepTiming();
           return {
             steps: step,
@@ -3959,8 +4137,17 @@ export class LiveLoop {
             hadGuiAttempt: true,
           };
         }
+        if (
+          !frameStuckOnSameSeq &&
+          isPointerOnlyStale &&
+          consecutiveStaleContextSteps >=
+            this.#params.maxConsecutiveStaleContextSteps
+        ) {
+          staleAnimatedClickPivot = true;
+        }
       } else if (succeededGuiResults.length > 0) {
         consecutiveStaleContextSteps = 0;
+        lastStaleFrameSeq = undefined;
       }
 
       // Single-intent standalone launch fast completion (`open_app` / `open_url`):
@@ -4037,9 +4224,33 @@ export class LiveLoop {
       if (preflightSwapWarning !== undefined) {
         slowWarnings.push(preflightSwapWarning);
       }
+      if (staleAnimatedClickPivot) {
+        const safeFrontApp = currentFrame?.frontmostApp
+          ? sanitizePromptAppName(currentFrame.frontmostApp)
+          : "";
+        const frontAppNote = safeFrontApp
+          ? ` Current OS frontmost app is "${safeFrontApp}".`
+          : "";
+        const pivotMsg = !taskHadSucceededClick
+          ? `Pointer clicks were rejected by stale_context/image_superseded while live frames keep advancing.${frontAppNote} If the visible window/browser on this display is NOT "${safeFrontApp || "frontmost"}", FIRST emit \`open_app "<Visible App Name>"\` to activate it and give it OS focus, THEN click a uniform static background area inside the window/canvas. Do NOT emit control_palette or keyboard-only actions until the target window is actually frontmost and focused.`
+          : `Pointer clicks on this rapidly animating surface were rejected by stale_context/image_superseded while live frames keep advancing.${frontAppNote} Switch to keyboard control (set_keys / control_palette) if the focused canvas is already live, or click a static non-animating spot.`;
+        slowWarnings.push(pivotMsg);
+        nextTurnWarnings.push(pivotMsg);
+      }
 
       // Post-action settle + fresh-frame wait (§9.5).
       const lastGui = guiResults.at(-1);
+      const isSetKeysStep =
+        guiResults.length === 1 && lastGui?.command.verb === "set_keys";
+      const setKeysHasControl =
+        isSetKeysStep &&
+        lastGui.ok &&
+        (String(lastGui.command.args.keys ?? "").trim().length > 0 ||
+          (typeof lastGui.command.args.pulseKey === "string" &&
+            lastGui.command.args.pulseKey.trim().length > 0));
+      let continuousStaticStallReached = false;
+      let continuousMaxTicksReached = false;
+      let paletteHandoffRequested = false;
       const movement =
         guiResults.length === 1 && lastGui?.ok && !repeatRequested
           ? movementKey(lastGui.command, effectiveGoal)
@@ -4189,6 +4400,54 @@ export class LiveLoop {
           slowWarnings.push(
             "The latest text input may already have taken effect. Do not retype it. Verify the field on the fresh screen before proceeding. If the result is unclear, pause and tell the user.",
           );
+        } else if (isSetKeysStep && lastGui.ok) {
+          // Non-blocking async key-state lease: skip 180 ms desktop settle wait
+          // and grab the next 12 FPS streaming frame within a bounded budget.
+          const latestNow = this.#frames.latest();
+          if (
+            latestNow &&
+            latestNow.secureInput !== true &&
+            latestNow.seq > preStepLatestSeq
+          ) {
+            flushFastStepTiming(0);
+            postFrame = latestNow;
+            currentFrame = latestNow;
+            this.#history.recordFrame(latestNow, "post_action");
+          } else {
+            const freshRes = await this.#frames.waitFresh(
+              freshAfterTs,
+              this.#params.continuousControlWaitFreshMs,
+              signal,
+              (frame) =>
+                frame.secureInput !== true && frame.seq > preStepLatestSeq,
+            );
+            flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
+            if (signal.aborted) break;
+            if (
+              freshRes.fresh &&
+              freshRes.frame &&
+              freshRes.frame.secureInput !== true
+            ) {
+              postFrame = freshRes.frame;
+              currentFrame = freshRes.frame;
+              this.#history.recordFrame(freshRes.frame, "post_action");
+            } else {
+              const latestAfter = this.#frames.latest();
+              if (
+                latestAfter &&
+                latestAfter.secureInput !== true &&
+                latestAfter.seq > preStepLatestSeq
+              ) {
+                postFrame = latestAfter;
+                currentFrame = latestAfter;
+                this.#history.recordFrame(latestAfter, "post_action");
+              } else {
+                // Keep observing without triggering desktop stale-frame warnings;
+                // truly static screens are caught by continuousStaticTicks.
+                postFrame = executionFrame;
+              }
+            }
+          }
         } else if (
           companionAlreadyDeliveredFreshFrame &&
           latestBeforeWait &&
@@ -4212,16 +4471,49 @@ export class LiveLoop {
           }
         } else if (succeededGuiResults.length === 0) {
           // All GUI actions failed: skip post-action UI settle sleep.
+          const isNewerThanExecution = (frame: LiveFrame): boolean =>
+            !frame.secureInput &&
+            (executionFrame === undefined ||
+              frame.seq > executionFrame.seq ||
+              frame.companionSeq > executionFrame.companionSeq);
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             Math.min(80, this.#params.postActionFreshTimeoutMs),
             signal,
           );
+          let recovered: LiveFrame | undefined =
+            freshRes.frame && freshRes.fresh ? freshRes.frame : undefined;
+          if (!recovered && allGuiFailedStale && !signal.aborted) {
+            // A `stale_context` / `image_superseded` rejection typically means
+            // a newer frame arrived before `finishedAt` (so `waitFresh` missed
+            // it) or companion hasn't streamed the new JPEG yet. Advance
+            // `currentFrame` before the next step instead of retrying blind
+            // against the exact same superseded frame seq.
+            const latestNow = this.#frames.latest();
+            if (latestNow && isNewerThanExecution(latestNow)) {
+              recovered = latestNow;
+            } else if (this.#frames.captureAfterAction) {
+              recovered = await this.#frames
+                .captureAfterAction({
+                  signal,
+                  timeoutMs: Math.min(400, this.#params.postActionFreshTimeoutMs),
+                  accept: isNewerThanExecution,
+                })
+                .catch(() => undefined);
+            } else {
+              const captured = await this.#frames
+                .capture()
+                .catch(() => undefined);
+              if (captured && isNewerThanExecution(captured)) {
+                recovered = captured;
+              }
+            }
+          }
           flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
-          if (freshRes.frame && freshRes.fresh) {
-            postFrame = freshRes.frame;
-            currentFrame = freshRes.frame;
-            this.#history.recordFrame(freshRes.frame, "post_action");
+          if (recovered) {
+            postFrame = recovered;
+            currentFrame = recovered;
+            this.#history.recordFrame(recovered, "post_action");
             // A new screenshot isn't proof that a rejected command worked.
           }
         } else {
@@ -4284,6 +4576,26 @@ export class LiveLoop {
           // Text entry can leave the last streamed frame just before the
           // key receipt. Refresh the view once, never replay the input.
           const latestObs = this.#observations?.latest();
+          // Clicking an unfocused window (e.g. after switching displays) is
+          // expected to change frontmost_bundle_id / capture_pid on the same
+          // display, bumping ObservationStore's scope revision during mouseDown
+          // before mouseUp completes. Probe once on the new same-display scope
+          // instead of pausing the task as `stale_context`.
+          const isPointerClick =
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !repeatRequested &&
+            (lastGui.command.verb === "click" ||
+              lastGui.command.verb === "double_click");
+          const sameDisplayFocusShift =
+            isPointerClick &&
+            executionScope !== undefined &&
+            latestObs !== undefined &&
+            !latestObs.secureInput &&
+            this.#observations?.isSameDisplayFocusShift(
+              executionScope,
+              latestObs,
+            ) === true;
           const keyboardEdit =
             latestObs !== undefined &&
             latestObs !== executionFrame &&
@@ -4298,13 +4610,17 @@ export class LiveLoop {
                 /^(?:enter|return)$/i.test(String(lastGui.command.args.key))));
           if (
             !postFrame &&
-            (movement || gameSelection || keyboardEdit) &&
-            executionScope !== undefined &&
+            (movement || gameSelection || keyboardEdit || sameDisplayFocusShift) &&
             latestObs &&
-            this.#observations?.scopeOf(latestObs) === executionScope &&
+            ((executionScope !== undefined &&
+              this.#observations?.scopeOf(latestObs) === executionScope) ||
+              sameDisplayFocusShift) &&
             this.#frames.captureAfterAction &&
             !stepHadPreempted
           ) {
+            const expectedProbeScope = sameDisplayFocusShift
+              ? this.#observations?.scopeOf(latestObs)
+              : executionScope;
             const probe = await this.#frames
               .captureAfterAction({
                 signal,
@@ -4313,9 +4629,25 @@ export class LiveLoop {
               })
               .catch(() => undefined);
             if (signal.aborted) break;
+            const probeScope = probe
+              ? this.#observations?.scopeOf(probe)
+              : undefined;
+            // Allow at most ONE same-display focus shift between executionScope
+            // and probe (if already shifted before the probe, probe MUST stay
+            // on expectedProbeScope — reject a second jump or A->B->A bounce).
+            const allowedClickFocusChange =
+              isPointerClick &&
+              !sameDisplayFocusShift &&
+              executionScope !== undefined &&
+              probe !== undefined &&
+              !probe.secureInput &&
+              this.#observations?.isSameDisplayFocusShift(
+                executionScope,
+                probe,
+              ) === true;
             if (
               !probe ||
-              this.#observations.scopeOf(probe) !== executionScope ||
+              (probeScope !== expectedProbeScope && !allowedClickFocusChange) ||
               !isPostAction(probe)
             ) {
               return {
@@ -4592,51 +4924,124 @@ export class LiveLoop {
           allowRecoveryRoi = false;
         }
 
-        if (!repeatRequested) {
-          // Switching from a tap to a hold follows the movement hint. On
-          // static non-game surfaces a different hold duration is also new.
-          const stepSig =
-            direction &&
-            (screenMovedDuringAction ||
-              GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
-              GAME_SELECTION_GOAL_RE.test(effectiveGoal))
-              ? `movement ${lastGui.command.verb} ${direction}`
-              : guiResults
-                  .map((r) => commandSignature(r.command.raw))
-                  .join(" | ");
-          // A full loop around a square takes four moves. Never extend
-          // detection to four-step workflows involving clicks or typing.
-          const movementOnly =
-            direction &&
-            cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
-          cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
-
-          if (isSinglePointerClick) {
-            const clickRadius =
-              coordSpace === "norm1000"
-                ? 12
-                : Math.max(
-                    12,
-                    Math.round((executionFrame?.width ?? 1280) * 0.012),
-                  );
-            const nearClickMoved =
-              measuredActionLumaDiff !== undefined
-                ? measuredActionLumaDiff >= 0.001
-                : screenMovedDuringAction;
-            const nearPeriod = nearClickWindow.push(
-              {
-                verb: singleClickAction.verb,
-                x: singleClickAction.x,
-                y: singleClickAction.y,
-              },
-              clickRadius,
-              nearClickMoved,
-            );
-            if (cyclePeriod === 0 && nearPeriod > 0) {
-              cyclePeriod = nearPeriod;
+        if (isSetKeysStep) {
+          const setKeysMoved =
+            measuredActionLumaDiff !== undefined
+              ? measuredActionLumaDiff >= 0.002
+              : postFrame !== undefined &&
+                executionFrame !== undefined &&
+                postFrame.seq > executionFrame.seq;
+          if (setKeysMoved) {
+            screenMovedDuringAction = true;
+            burstHadActiveMotion = true;
+            consecutiveStaticNoProgressGuiSteps = 0;
+            continuousStaticTicks = 0;
+            continuousMovingTicks += 1;
+          }
+          if (setKeysHasControl) {
+            if (!continuousActive) {
+              continuousActive = true;
+              this.#setCaptureFrameRate?.(
+                this.#params.continuousControlCaptureFps,
+              );
             }
-          } else if (!isSingleEscapePress) {
-            nearClickWindow.clear();
+            continuousTicks += 1;
+            continuousBurstTicks += 1;
+            continuousPrevFrame = executionFrame;
+            continuousLastCmdRaw = lastGui.command.raw;
+            if (!setKeysMoved) {
+              continuousStaticTicks += 1;
+            }
+            if (
+              !hasExplicitStepBound &&
+              !slowDeclinedPaletteInTask &&
+              typeof this.#model.chooseTypedOption === "function" &&
+              (continuousMovingTicks >= 2 || continuousBurstTicks >= 4)
+            ) {
+              paletteHandoffRequested = true;
+              slowWarnings.push(
+                "Continuous keyboard control is active. Emit control_palette (2-8 non-modifier options, ids 1..9) in your JSON response right now so the single-pass typed controller can drive at high frequency (ignore decorative in-scene banners or outer webpage links); omit control_palette only if a blocking modal/dialog/focus click is strictly required first.",
+              );
+            } else if (
+              this.#params.continuousControlStaticStallTicks > 0 &&
+              continuousStaticTicks >=
+                this.#params.continuousControlStaticStallTicks
+            ) {
+              continuousStaticStallReached = true;
+              slowWarnings.push(
+                `Continuous keyboard control produced no visible screen change across ${String(continuousStaticTicks)} consecutive ticks (possible pause menu, modal, focus loss, or end screen). Inspect the latest screen and decide next step.`,
+              );
+            } else if (continuousTicks >= continuousMaxTicks) {
+              continuousMaxTicksReached = true;
+            } else if (!hasExplicitStepBound) {
+              // Keep continuous control ticks on their own budget instead of
+              // tripping the 36-step / 12-burst desktop interaction caps.
+              step = Math.max(1, step - 1);
+              burst = Math.max(0, burst - 1);
+            }
+          } else {
+            exitContinuousMode(
+              lastGui.ok ? "released" : "error",
+              nextTurnWarnings,
+            );
+          }
+        } else {
+          if (continuousActive) {
+            exitContinuousMode(
+              lastGui.command.verb,
+              nextTurnWarnings,
+            );
+          }
+          // After a discrete GUI interaction (e.g., dismissing a popup/menu),
+          // allow re-synthesizing a control_palette once continuous keys resume.
+          slowDeclinedPaletteInTask = false;
+          continuousMovingTicks = 0;
+          if (!repeatRequested) {
+            // Switching from a tap to a hold follows the movement hint. On
+            // static non-game surfaces a different hold duration is also new.
+            const stepSig =
+              direction &&
+              (screenMovedDuringAction ||
+                GAME_MOVEMENT_GOAL_RE.test(effectiveGoal) ||
+                GAME_SELECTION_GOAL_RE.test(effectiveGoal))
+                ? `movement ${lastGui.command.verb} ${direction}`
+                : guiResults
+                    .map((r) => commandSignature(r.command.raw))
+                    .join(" | ");
+            // A full loop around a square takes four moves. Never extend
+            // detection to four-step workflows involving clicks or typing.
+            const movementOnly =
+              direction &&
+              cycleWindow.items.slice(-7).every((s) => s.startsWith("movement "));
+            cyclePeriod = cycleWindow.push(stepSig, movementOnly ? 4 : 3);
+
+            if (isSinglePointerClick) {
+              const clickRadius =
+                coordSpace === "norm1000"
+                  ? 12
+                  : Math.max(
+                      12,
+                      Math.round((executionFrame?.width ?? 1280) * 0.012),
+                    );
+              const nearClickMoved =
+                measuredActionLumaDiff !== undefined
+                  ? measuredActionLumaDiff >= 0.001
+                  : screenMovedDuringAction;
+              const nearPeriod = nearClickWindow.push(
+                {
+                  verb: singleClickAction.verb,
+                  x: singleClickAction.x,
+                  y: singleClickAction.y,
+                },
+                clickRadius,
+                nearClickMoved,
+              );
+              if (cyclePeriod === 0 && nearPeriod > 0) {
+                cyclePeriod = nearPeriod;
+              }
+            } else if (!isSingleEscapePress) {
+              nearClickWindow.clear();
+            }
           }
         }
       } else if (stepRes.rejectedClickBlocked !== undefined) {
@@ -4977,9 +5382,18 @@ export class LiveLoop {
         nextTurnWarnings.push(directionWarning);
       if (effectiveCyclePeriod > 0) {
         allowRecoveryRoi = true;
+        const repeatedRaw = lastGui?.command.raw;
+        const repeatedStartKey =
+          lastGui?.command.verb === "press" &&
+          /^(?:enter|return|space)$/i.test(String(lastGui.command.args.key ?? ""));
+        const pivotHint = repeatedStartKey
+          ? ` Do NOT repeat "${repeatedRaw}" again — if the interactive canvas is already live (timer ticking, entities moving, or avatar visible), immediately emit control_palette JSON (2-8 movement/action options, ids 1..9) with stuck=false so the single-pass real-time controller takes over instead of pressing Enter/Start.`
+          : repeatedRaw
+            ? ` Do NOT repeat "${repeatedRaw}" again.`
+            : "";
         const msg =
           directionWarning ??
-          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}). If there was no progress, plan a different safe route (e.g. focus the browser address bar by shortcut instead of clicking). Never resubmit an uncertain action. If a new route is viable, set keep_running=true and stuck=false. Otherwise explain the obstacle and stop.`;
+          `Repeated GUI action cycle detected (period ${String(effectiveCyclePeriod)}).${pivotHint} If there was no progress, plan a different safe route (e.g. focus the browser address bar by shortcut instead of clicking). Never resubmit an uncertain action. If a new route is viable, set keep_running=true and stuck=false. Otherwise explain the obstacle and stop.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -5038,7 +5452,7 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
       }
       const burstCapReached = burst >= maxBurst;
-      const maxStepsReached = step >= stepLimit;
+      const maxStepsReached = step >= stepLimit || continuousMaxTicksReached;
       const hitScreenEdge = guiResults.some(
         (r) => !r.ok && r.error === "screen_edge",
       );
@@ -5084,7 +5498,10 @@ export class LiveLoop {
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
         effectiveCyclePeriod > 0 ||
+        staleAnimatedClickPivot ||
         staticNoProgressReached ||
+        continuousStaticStallReached ||
+        paletteHandoffRequested ||
         postRoiZoomMissReached ||
         repeatedNoEffectDrag ||
         waitCapReached ||
@@ -5154,6 +5571,26 @@ export class LiveLoop {
         pendingFrames = nextMotionFrames;
         pendingMotionSummary = nextMotionSummary;
         continue;
+      }
+
+      // Leaving Fast burst (reflection, done, escalate, or stall): release any
+      // async-leased keys and restore normal capture frame rate before Slow thinks.
+      if (continuousActive || (this.#executor.activeLeasedKeys?.length ?? 0) > 0) {
+        await this.#executor.releaseAll();
+        exitContinuousMode(
+          paletteHandoffRequested
+            ? "palette_handoff"
+            : continuousStaticStallReached
+              ? "static_stall"
+              : continuousMaxTicksReached
+                ? "max_ticks"
+                : stepRes.sawEscalate
+                  ? "escalate"
+                  : stepRes.sawDone
+                    ? "done"
+                    : "stop_fast",
+          slowWarnings,
+        );
       }
 
       // Smart reflect policy (§9.7) + P2 speech-act state machine:
@@ -5342,6 +5779,7 @@ export class LiveLoop {
         bareDoneWithoutAction ||
         taskHadAnyError ||
         effectiveCyclePeriod > 0 ||
+        staleAnimatedClickPivot ||
         staticNoProgressReached ||
         postRoiZoomMissReached ||
         repeatedNoEffectDrag ||
@@ -6165,6 +6603,12 @@ export class LiveLoop {
       if (
         maxStalledBursts > 0 &&
         !realtimeStallExcluded &&
+        !(
+          slowRes.decision.controlPalette !== undefined &&
+          slowRes.decision.stuck !== true &&
+          this.#getMode() === "drive" &&
+          typeof this.#model.chooseTypedOption === "function"
+        ) &&
         (consecutiveStalledBursts >= maxStalledBursts ||
           (slowRes.decision.stuck === true &&
             hasHostStallEvidence &&
@@ -6272,6 +6716,293 @@ export class LiveLoop {
       if (thinkFrames.length > 0) {
         currentFrame = thinkFrames[thinkFrames.length - 1];
       }
+
+      if (paletteHandoffRequested && !slowRes.decision.controlPalette) {
+        slowDeclinedPaletteInTask = true;
+      }
+
+      // Step 2: Single-Pass Typed Decision Loop (arXiv:2612.41022).
+      // When Arbiter emits a validated `control_palette`, run the high-frequency
+      // single-token typed controller until it escalates (0, modal transition,
+      // static stall, max_ticks, or interruption), then let Arbiter re-inspect.
+      // Track monotonic `#goalAmendmentSeq` (since `#goalAmendments` is capped at 6)
+      // so only a *new* amendment arriving after entering Step 2 interrupts it.
+      let seenAmendmentSeq = this.#goalAmendmentSeq;
+      const shouldDeferPaletteToDiscreteFirstStep =
+        (!taskHadAnyGuiAction &&
+          burstStallSignal === undefined &&
+          planStartsWithDiscreteStep(activePlan ?? "")) ||
+        ((!taskHadSucceededClick || paletteDeferrals === 0) &&
+          planStartsWithFocusOrAppStep(activePlan ?? ""));
+      if (
+        shouldDeferPaletteToDiscreteFirstStep &&
+        slowRes.decision.controlPalette
+      ) {
+        paletteDeferrals += 1;
+      }
+      let activePalette =
+        this.#getMode() === "drive" &&
+        typeof this.#model.chooseTypedOption === "function" &&
+        !shouldDeferPaletteToDiscreteFirstStep
+          ? slowRes.decision.controlPalette
+          : undefined;
+      continuousMovingTicks = 0;
+      let typedRounds = 0;
+      const maxTypedRounds = hasExplicitStepBound
+        ? Math.max(1, stepLimit - step)
+        : 24;
+      while (
+        activePalette !== undefined &&
+        typedRounds < maxTypedRounds &&
+        this.#getMode() === "drive" &&
+        !signal.aborted &&
+        !this.#softPaused &&
+        !this.#hasPendingLiveSpeech &&
+        this.#goalAmendmentSeq === seenAmendmentSeq
+      ) {
+        typedRounds += 1;
+        let typedActionSucceeded = false;
+        const remainingBoundTicks = hasExplicitStepBound
+          ? Math.max(1, stepLimit - step)
+          : activePalette.maxTicks;
+        const boundedPalette =
+          remainingBoundTicks < activePalette.maxTicks
+            ? { ...activePalette, maxTicks: remainingBoundTicks }
+            : activePalette;
+        const typedOutcome = await runTypedDecisionBurst({
+          taskId: handle.taskId,
+          sessionId: this.#sessionId,
+          palette: boundedPalette,
+          initialFrame: currentFrame ?? this.#frames.latest(),
+          model: this.#model,
+          executor: this.#executor,
+          frames: this.#frames,
+          signal,
+          shouldInterrupt: () =>
+            signal.aborted ||
+            this.#getMode() !== "drive" ||
+            this.#softPaused ||
+            this.#hasPendingLiveSpeech ||
+            this.#goalAmendmentSeq !== seenAmendmentSeq,
+          captureFps: this.#params.continuousControlCaptureFps,
+          frameQuality: this.#params.continuousControlFrameQuality,
+          waitFreshMs: this.#params.continuousControlWaitFreshMs,
+          staticStallTicks: this.#params.continuousControlStaticStallTicks,
+          setCaptureFrameRate: this.#setCaptureFrameRate,
+          onUsage: (usage) => {
+            this.#metrics?.recordUsage?.(usage);
+            const uncached =
+              Math.max(
+                0,
+                Math.floor(usage.promptTokens || 0) -
+                  Math.floor(usage.cachedTokens ?? 0),
+              ) + Math.max(0, Math.floor(usage.completionTokens || 0));
+            return this.#tokenBudgetGuard.recordTokens(uncached).allowed;
+          },
+          onFrameObserved: (frame) => {
+            this.#history.recordFrame(frame, "post_action");
+          },
+          onActionExecuted: (_tick, result) => {
+            if (result.ok) {
+              typedActionSucceeded = true;
+              taskHadAnyGuiAction = true;
+              if (hasExplicitStepBound) {
+                step += 1;
+                this.#currentTaskStep = reportedSteps();
+              }
+            }
+            this.#history.recordActionResult(reportedSteps(), result);
+          },
+          logger: this.#logger,
+          clock: this.#clock,
+        });
+
+        if (typedOutcome.lastFrame) {
+          currentFrame = typedOutcome.lastFrame;
+          pendingFrames =
+            typedOutcome.lastFrame.secureInput === true
+              ? []
+              : [typedOutcome.lastFrame];
+        }
+        const unhealthyTypedExit =
+          typedOutcome.exitReason === "static_stall" ||
+          typedOutcome.exitReason === "action_error" ||
+          typedOutcome.exitReason === "secure_input" ||
+          typedOutcome.exitReason === "invalid_choice";
+        if (typedActionSucceeded && !unhealthyTypedExit) {
+          consecutiveStalledBursts = 0;
+        }
+        if (typedOutcome.exitReason === "budget_exceeded") {
+          return {
+            steps: reportedSteps(),
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: "failed",
+            reason: "budget_exceeded",
+          };
+        }
+        if (typedOutcome.exitReason === "interrupted" || signal.aborted) {
+          // Clear stale pre-burst plan so Fast re-evaluates fresh voice/user state.
+          activePlan = undefined;
+          recalledSummary = undefined;
+          justReflected = false;
+          break;
+        }
+        if (hasExplicitStepBound && step >= stepLimit) {
+          break;
+        }
+
+        // Escalated back to Arbiter: inspect the fresh post-burst screen.
+        const typedReflectFrame =
+          this.#frames.latest() ?? typedOutcome.lastFrame ?? currentFrame;
+        const attachTypedReflectFrame =
+          typedReflectFrame !== undefined &&
+          typedReflectFrame.secureInput !== true &&
+          typedReflectFrame.seq !== this.#lastCommittedImageSeq();
+        const choicesStr = Object.entries(typedOutcome.choiceCounts)
+          .map(([k, v]) => `${k}×${String(v)}`)
+          .join(", ");
+        const staticStallHint =
+          typedOutcome.exitReason === "static_stall"
+            ? " Sustained keyboard input caused near-zero cumulative screen change — the interactive canvas/iframe likely lacks keyboard focus, is blocked by an overlay/dialog, or expects different keys. Do NOT blindly re-emit the same control_palette: omit control_palette and set next_plan to click directly inside the active interactive canvas/iframe or test the visible controls first."
+            : "";
+        const typedWarning = `Typed single-pass controller ran ${String(typedOutcome.ticks)} tick(s) (choices: ${choicesStr || "none"}, avg=${String(typedOutcome.avgLatencyMs ?? 0)}ms, last="${typedOutcome.lastActionLabel ?? "none"}") and exited via "${typedOutcome.exitReason}"${typedOutcome.lastError ? ` (${typedOutcome.lastError})` : ""}.${staticStallHint} Inspect the latest screen: if a popup/dialog/focus click is needed, omit control_palette and set next_plan to that exact action; if the objective is met or waiting on the user, stop; otherwise emit an updated control_palette to continue.`;
+
+        const typedReflectAc = new AbortController();
+        handle.reflection = typedReflectAc;
+        const onParentAbort = (): void => {
+          typedReflectAc.abort(signal.reason);
+        };
+        signal.addEventListener("abort", onParentAbort, { once: true });
+        let followSlow;
+        try {
+          followSlow = await this.#slowGear.reflect({
+            goal: resolveEffectiveGoal(),
+            step: reportedSteps(),
+            maxSteps,
+            executed: [],
+            postFrame: typedReflectFrame,
+            attachPostFrame: attachTypedReflectFrame,
+            warnings: [typedWarning],
+            signal: typedReflectAc.signal,
+          });
+        } catch (err) {
+          if (!typedReflectAc.signal.aborted && !signal.aborted) {
+            throw err;
+          }
+        } finally {
+          signal.removeEventListener("abort", onParentAbort);
+          if (handle.reflection === typedReflectAc) {
+            handle.reflection = undefined;
+          }
+        }
+
+        if (!followSlow || signal.aborted || typedReflectAc.signal.aborted) {
+          activePlan = undefined;
+          recalledSummary = undefined;
+          justReflected = false;
+          currentFrame = this.#frames.latest() ?? typedReflectFrame;
+          pendingFrames =
+            currentFrame && currentFrame.secureInput !== true
+              ? [currentFrame]
+              : [];
+          break;
+        }
+        if (attachTypedReflectFrame && typedReflectFrame) {
+          this.#lastCommittedFrame = typedReflectFrame;
+        }
+
+        this.#emit({
+          type: "slow_decision",
+          taskId: handle.taskId,
+          step: reportedSteps(),
+          elapsedMs: followSlow.elapsedMs,
+          decision: followSlow.decision,
+        });
+        this.#logger?.info("skydive.live.slow_decision", {
+          taskId: handle.taskId,
+          step: reportedSteps(),
+          elapsedMs: followSlow.elapsedMs,
+          decision: followSlow.decision,
+        });
+
+        if (
+          followSlow.decision.taskCompleted ||
+          !followSlow.decision.shouldContinue
+        ) {
+          const replyCmd =
+            extractLeadingSayCommand(followSlow.decision.nextActionPlan) ??
+            buildReplyCommand(followSlow.decision.userReply);
+          if (replyCmd && !signal.aborted) {
+            const replyStep = reportedSteps();
+            const replyStartedAt = this.#clock();
+            this.#emit({
+              type: "command.dispatched",
+              taskId: handle.taskId,
+              command: replyCmd,
+              step: replyStep,
+            });
+            onFirstAction(replyStartedAt);
+            const replyRes = await this.#executor.execute(
+              replyCmd,
+              typedReflectFrame,
+              signal,
+            );
+            if (!replyRes.preempted) {
+              this.#recordActionFinished(replyRes.finishedAt);
+            }
+            this.#history.recordActionResult(replyStep, replyRes);
+            this.#emit({
+              type: "command.result",
+              taskId: handle.taskId,
+              result: replyRes,
+            });
+          }
+          return {
+            steps: reportedSteps(),
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: followSlow.decision.taskCompleted ? "completed" : "paused",
+            ...(followSlow.decision.userReply
+              ? { reason: followSlow.decision.userReply }
+              : {}),
+          };
+        }
+
+        activePlan = sanitizeSlowPlanForFastGear(
+          followSlow.decision.nextActionPlan,
+        );
+        recalledSummary = followSlow.recalledSummary;
+        justReflected = true;
+        seenAmendmentSeq = this.#goalAmendmentSeq;
+        currentFrame = this.#frames.latest() ?? typedReflectFrame;
+        pendingFrames =
+          currentFrame && currentFrame.secureInput !== true
+            ? [currentFrame]
+            : [];
+
+        const immediateZeroEscalate =
+          typedOutcome.ticks <= 1 &&
+          typedOutcome.exitReason === "model_escalate";
+        if (
+          followSlow.decision.controlPalette &&
+          this.#getMode() === "drive" &&
+          !immediateZeroEscalate &&
+          !unhealthyTypedExit &&
+          !planStartsWithDiscreteStep(activePlan)
+        ) {
+          activePalette = followSlow.decision.controlPalette;
+        } else {
+          // Arbiter wants standard Reflex mode (e.g. click an upgrade/menu card,
+          // focus an iframe, or execute a discrete recovery step after tick-1 0
+          // or an unhealthy typed exit like static_stall / secure_input).
+          activePalette = undefined;
+          slowDeclinedPaletteInTask = false;
+          continuousMovingTicks = 0;
+        }
+      }
     }
 
     if (signal.aborted) {
@@ -6340,6 +7071,8 @@ export class LiveLoop {
     readonly executionFrame: LiveFrame | undefined;
     readonly lastBoundary?: ActionBoundary;
     readonly localCommand?: LiveCommand;
+    readonly customMessages?: ChatMessage[];
+    readonly maxTokens?: number;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly targetGoal?: string;
@@ -6540,6 +7273,8 @@ export class LiveLoop {
     let requestMessages: ChatMessage[];
     if (input.localCommand) {
       requestMessages = [];
+    } else if (input.customMessages) {
+      requestMessages = input.customMessages;
     } else if (input.ephemeral) {
       const extraTokens =
         estimateLiveTextTokens(userText) +
@@ -7542,7 +8277,7 @@ export class LiveLoop {
       };
 
       try {
-        if (!input.ephemeral) {
+        if (!input.ephemeral && !input.customMessages) {
           sentLedgerEstimate = this.#ledger.estimateTokens();
           sentLedgerEpoch = this.#ledger.prefixEpoch;
         }
@@ -7562,10 +8297,14 @@ export class LiveLoop {
           stepStreamAc.signal,
           {
             ...(pointGrounding ? { pointGrounding } : {}),
+            ...(input.maxTokens !== undefined
+              ? { maxTokens: input.maxTokens }
+              : {}),
             priority: this.#priority,
             sessionId: this.#sessionId,
             onContextOverflow: (info) => {
               if (
+                input.customMessages !== undefined ||
                 (info.sessionId !== undefined &&
                   info.sessionId !== this.#sessionId) ||
                 overflowAttempt !== 0 ||
@@ -7877,7 +8616,14 @@ export class LiveLoop {
 
     if (interrupted) {
       // Lossless interrupt commit (§9.3.4).
-      if (input.ephemeral) {
+      if (input.customMessages) {
+        if (attemptedLines.length > 0) {
+          this.#history.recordAssistantReply(
+            interruptedCommit(attemptedLines),
+            this.#clock(),
+          );
+        }
+      } else if (input.ephemeral) {
         if (attemptedLines.length > 0) {
           this.#ledger.commitEphemeral();
           if (safeFrames.length > 0) {
@@ -7944,7 +8690,11 @@ export class LiveLoop {
         : fatalErrorReason;
       stoppedTranscript = [...attemptedLines, "# failed: " + code].join("\n");
     }
-    if (input.ephemeral && !results.some((result) => result.ok)) {
+    if (input.customMessages) {
+      const assistantText =
+        stoppedTranscript ?? (rawChunks.join("").trim() || "noop");
+      this.#history.recordAssistantReply(assistantText, this.#clock());
+    } else if (input.ephemeral && !results.some((result) => result.ok)) {
       this.#ledger.discardEphemeral();
     } else {
       if (input.ephemeral) {

@@ -216,6 +216,7 @@ export interface LiveExecutor {
   readonly hasActiveHeldInput?: boolean;
   readonly hasHeldInput?: boolean;
   readonly isMouseHeld?: boolean;
+  readonly activeLeasedKeys?: readonly string[];
   releaseAll(): Promise<void>;
   beginTask(): void;
   endTask(): Promise<void>;
@@ -271,6 +272,39 @@ export interface LiveSlowCompletion {
   elapsedMs: number;
 }
 
+export interface LiveControlAction {
+  /** Action digit `1..9` (`0` is always reserved for escalation to Arbiter). */
+  readonly id: number;
+  readonly label: string;
+  /** Optional concise trigger condition specifying when this option should be picked. */
+  readonly when?: string;
+  /** Sustained safe non-modifier keys (`0..2` keys, empty array releases all). */
+  readonly keys?: readonly string[];
+  /** Optional non-blocking timed pulse key fired alongside `keys`. */
+  readonly pulseKey?: string;
+  readonly pulseMs?: number;
+  /** Optional discrete key press (mutually exclusive with sustained `keys`). */
+  readonly pressKey?: string;
+}
+
+export interface LiveControlPalette {
+  readonly objective: string;
+  readonly ttlMs: number;
+  readonly frameMaxEdge: number;
+  readonly frames: 1 | 2;
+  readonly maxTicks: number;
+  readonly actions: readonly LiveControlAction[];
+}
+
+export interface LiveTypedChoiceResult {
+  readonly choiceId: number;
+  readonly raw: string;
+  readonly elapsedMs: number;
+  readonly usage?: Usage;
+  /** Optional top1-top2 margin when backend supplies logprobs/PostOpt. */
+  readonly margin?: number;
+}
+
 export interface LiveModel {
   /** Optional bounded join before the loop freezes a foreground observation. */
   joinVisionFrame?(
@@ -286,6 +320,16 @@ export interface LiveModel {
     s: AbortSignal,
     options?: SlowCallOptions,
   ): Promise<LiveSlowCompletion>;
+  /** Single-pass typed discrete decision (`minOptionId..maxOptionId`, `max_tokens: 1`, GBNF-constrained). */
+  chooseTypedOption?(
+    messages: ChatMessage[],
+    maxOptionId: number,
+    signal: AbortSignal,
+    options?: {
+      readonly sessionId?: string;
+      readonly minOptionId?: number;
+    },
+  ): Promise<LiveTypedChoiceResult>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
   detectMaxModelLen(): Promise<number | undefined>;
   readonly lastTtftMs?: number;
@@ -334,6 +378,7 @@ export interface LiveSlowDecision {
   userReply?: string;
   progressMade?: boolean;
   stuck?: boolean;
+  controlPalette?: LiveControlPalette;
 }
 
 export interface LiveTaskCompletedEvent {
