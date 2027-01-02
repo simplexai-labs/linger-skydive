@@ -439,6 +439,124 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     });
   });
 
+  it("retries once preserving the exact pinned F0 frame_seq on transient pixel_check=unavailable", async () => {
+    const sent: ComputerCommandsData[] = [];
+    const executor = new CompanionExecutor({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const batch = data as unknown as ComputerCommandsData;
+            sent.push(batch);
+            const attempt = sent.length;
+            queueMicrotask(() => {
+              if (attempt === 1) {
+                executor.onFrameMeta(makeFrameMeta(batch.frame_seq + 1));
+                executor.onCommandResult({
+                  cmd_id: batch.cmd_id,
+                  ok: false,
+                  status: "skipped",
+                  code: "stale_context",
+                  error: "stale_context",
+                  observed: {
+                    skipped_before_down: "image_superseded",
+                    pixel_check: "unavailable",
+                  },
+                });
+              } else {
+                executor.onCommandResult({
+                  cmd_id: batch.cmd_id,
+                  ok: true,
+                  status: "succeeded",
+                });
+              }
+            });
+          }
+          return true;
+        },
+        sendBinary: () => true,
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+    });
+    const meta = makeFrameMeta(1);
+    executor.onFrameMeta(meta);
+    const frame: LiveFrame = {
+      seq: 1,
+      companionSeq: 1,
+      frameGen: 1,
+      ts: 1000,
+      captureMonotonicMs: 100,
+      width: 1000,
+      height: 1000,
+      jpeg: Uint8Array.of(255, 216, 255, 217),
+    };
+    executor.freezeActionBasis(frame);
+    const result = await executor.execute(
+      parseLiveCommand("click 300 450")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(result.ok).toBe(true);
+    expect(sent).toHaveLength(2);
+    // Both attempts MUST preserve the exact original pinned F0 frame_seq=1!
+    expect(sent[0]!.frame_seq).toBe(1);
+    expect(sent[1]!.frame_seq).toBe(1);
+  });
+
+  it("never retries pixel_check=changed on image_superseded", async () => {
+    const sent: ComputerCommandsData[] = [];
+    const executor = new CompanionExecutor({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const batch = data as unknown as ComputerCommandsData;
+            sent.push(batch);
+            queueMicrotask(() => {
+              executor.onCommandResult({
+                cmd_id: batch.cmd_id,
+                ok: false,
+                status: "skipped",
+                code: "stale_context",
+                error: "stale_context",
+                observed: {
+                  skipped_before_down: "image_superseded",
+                  pixel_check: "changed",
+                },
+              });
+            });
+          }
+          return true;
+        },
+        sendBinary: () => true,
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+    });
+    executor.onFrameMeta(makeFrameMeta(1));
+    const frame: LiveFrame = {
+      seq: 1,
+      companionSeq: 1,
+      frameGen: 1,
+      ts: 1000,
+      captureMonotonicMs: 100,
+      width: 1000,
+      height: 1000,
+      jpeg: Uint8Array.of(255, 216, 255, 217),
+    };
+    executor.freezeActionBasis(frame);
+    const result = await executor.execute(
+      parseLiveCommand("click 300 450")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(result.ok).toBe(false);
+    expect(sent).toHaveLength(1);
+  });
+
   const windowsMenu = {
     n: 1,
     name: "Styles",

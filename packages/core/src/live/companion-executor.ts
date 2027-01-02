@@ -66,6 +66,7 @@ import {
   isControlText,
 } from "./exact-control.js";
 import { movementPair, parseLiveCommand } from "./grammar.js";
+import { AsyncKeyLeaseController } from "./key-lease.js";
 import {
   explicitScrollDirection,
   planExplicitScroll,
@@ -1237,6 +1238,7 @@ export class CompanionExecutor implements LiveExecutor {
   #calculatorEvaluatedByTypeAtMs: number | undefined;
   readonly #heldModifiers = new Set<string>();
   readonly #activeHeldKeys = new Set<string>();
+  readonly #keyLease: AsyncKeyLeaseController;
   #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
@@ -1310,6 +1312,40 @@ export class CompanionExecutor implements LiveExecutor {
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.clock ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
+    this.#keyLease = new AsyncKeyLeaseController({
+      clock: this.#clock,
+      logger: this.#logger,
+      getSessionId: () => this.#getSessionId(),
+      isClientConnected: () => this.#transport.isClientConnected,
+      isDriveLeaseCurrent: (sessionId, leaseEpoch, target) =>
+        this.#getMode() === "drive" &&
+        this.#isCurrentInputLease(sessionId, leaseEpoch) &&
+        !this.#isSecureInputActive() &&
+        target?.capture_pid === this.#latestMeta?.capture_pid &&
+        target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
+        target?.display_id === this.#latestMeta?.display_id &&
+        target?.frame_gen === this.#latestMeta?.frame_gen,
+      sendStep: (item, signal, timeoutMs, heldKey, stillValid) =>
+        this.#sendSingleStepWithRetries(
+          [item],
+          undefined,
+          "drive",
+          true,
+          signal,
+          timeoutMs,
+          undefined,
+          heldKey,
+          stillValid,
+        ),
+      releaseAllDrive: (force) => this.#releaseHeldInput("drive", force),
+      hasOtherHeldInput: () => this.hasActiveHeldInput,
+      onHeldKeyAdded: (key) => {
+        this.#activeHeldKeys.add(key);
+      },
+      onHeldKeyRemoved: (key) => {
+        this.#activeHeldKeys.delete(key);
+      },
+    });
   }
 
   get activeLease(): DesktopActuatorLease | undefined {
@@ -1543,15 +1579,24 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   get hasHeldInput(): boolean {
-    return this.#mouseHeld || this.#anyHeldDuringTask;
+    return (
+      this.#mouseHeld ||
+      this.#anyHeldDuringTask ||
+      this.#keyLease.hasActiveLease
+    );
   }
 
   get hasActiveHeldInput(): boolean {
     return (
       this.#mouseHeld ||
       this.#heldModifiers.size > 0 ||
-      this.#activeHeldKeys.size > 0
+      this.#activeHeldKeys.size > 0 ||
+      this.#keyLease.hasActiveLease
     );
+  }
+
+  get activeLeasedKeys(): readonly string[] {
+    return this.#keyLease.activeLeasedKeys;
   }
 
   get isMouseHeld(): boolean {
@@ -1600,6 +1645,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   dispose(): void {
     this.#stopLeaseHeartbeatTimer();
+    this.#clearKeyLeaseTimers();
     this.#cancelPendingConfirm("shutdown");
     this.#flushAllReceipts("shutdown");
     this.#flushAllMetaAndAxWaiters();
@@ -1618,6 +1664,9 @@ export class CompanionExecutor implements LiveExecutor {
       this.#controlBinding = undefined;
       this.#scrollMeta = undefined;
       this.#cancelPendingConfirm("secure_input");
+      if (this.#keyLease.hasActiveLease || this.hasActiveHeldInput) {
+        void this.#releaseHeldInput("drive");
+      }
     }
   }
 
@@ -1658,6 +1707,15 @@ export class CompanionExecutor implements LiveExecutor {
         }
       }
       return;
+    }
+    if (
+      this.#keyLease.shouldReleaseForMeta(meta, this.#isSecureInputActive())
+    ) {
+      this.#logger.info("skydive.live.async_key_lease", {
+        phase: "context_changed_release",
+        released: this.#keyLease.trackedKeys,
+      });
+      void this.#releaseHeldInput("drive");
     }
     if (
       this.#displayLocked &&
@@ -2428,11 +2486,13 @@ export class CompanionExecutor implements LiveExecutor {
 
   onInputNack(nack: ComputerInputNackData): void {
     if (nack.held_released.length > 0) {
+      this.#clearKeyLeaseTimers();
       this.#heldModifiers.clear();
       this.#activeHeldKeys.clear();
       this.#mouseHeld = false;
     }
     if (nack.reason === "secure_input") {
+      this.#clearKeyLeaseTimers();
       this.#secureInputFlag = true;
       this.#mouseHeld = false;
       this.#cancelPendingConfirm("secure_input");
@@ -2442,6 +2502,7 @@ export class CompanionExecutor implements LiveExecutor {
       nack.reason === "user_stop" ||
       nack.reason === "protected_app"
     ) {
+      this.#clearKeyLeaseTimers();
       this.#mouseHeld = false;
       this.#cancelPendingConfirm(`nack:${nack.reason}`);
     }
@@ -2521,6 +2582,11 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   invalidateCapture(): void {
+    if (this.#keyLease.hasActiveLease) {
+      void this.#releaseHeldInput("drive");
+    } else {
+      this.#clearKeyLeaseTimers();
+    }
     this.#controlBinding = undefined;
     this.#actionBasis = undefined;
     this.#pinnedPlanningFrameSeq = undefined;
@@ -2550,6 +2616,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#lastExplicitSwitchDisplay = undefined;
     this.#suppressedDisplayMismatchSeq = undefined;
     this.#batchSeq = 0;
+    this.#clearKeyLeaseTimers();
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
@@ -2559,6 +2626,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   beginTask(): void {
+    this.#clearKeyLeaseTimers();
     this.#controlBinding = undefined;
     this.#pinnedPlanningFrameSeq = undefined;
     this.#safetyGate.beginTurn();
@@ -2588,12 +2656,14 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         this.#mouseHeld ||
         this.#anyHeldDuringTask ||
+        this.#keyLease.hasActiveLease ||
         this.hasUnsettledInput(sessionId)
       ) {
         await this.releaseAll();
       }
     } finally {
       const hadDisplayLock = this.#displayLocked;
+      this.#clearKeyLeaseTimers();
       this.#taskActive = false;
       this.#taskSurfaceRefreshedCaptureMs = undefined;
       this.#displayLocked = false;
@@ -2613,15 +2683,23 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#releaseHeldInput(this.#getMode());
   }
 
-  async #releaseHeldInput(mode: SkydiveMode): Promise<void> {
+  #clearKeyLeaseTimers(): void {
+    this.#keyLease.clear();
+  }
+
+  async #releaseHeldInput(mode: SkydiveMode, force = false): Promise<void> {
     const sessionId = this.#getSessionId();
     const hadUnsettled = this.hasUnsettledInput(sessionId);
+    const hadLeasedOrPulsed = this.#keyLease.hasActiveLease;
     const shouldSend =
+      force ||
       this.#mouseHeld ||
       this.#anyHeldDuringTask ||
       this.#heldModifiers.size > 0 ||
       this.#activeHeldKeys.size > 0 ||
+      hadLeasedOrPulsed ||
       hadUnsettled;
+    this.#clearKeyLeaseTimers();
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#heldModifiers.clear();
@@ -2632,9 +2710,15 @@ export class CompanionExecutor implements LiveExecutor {
     if (!this.#transport.isClientConnected) {
       return;
     }
-    if (mode !== "drive" && mode !== "background") {
-      this.createInputRecoveryConfirm(sessionId)?.();
-      return;
+    let effectiveMode = mode;
+    if (effectiveMode !== "drive" && effectiveMode !== "background") {
+      if (!hadLeasedOrPulsed && !force) {
+        this.createInputRecoveryConfirm(sessionId)?.();
+        return;
+      }
+      // Mode switched away from drive while async keys were leased/pulsed:
+      // still send held-input cleanup (`isHeldInputCleanup`) so keys cannot stick.
+      effectiveMode = "drive";
     }
     const cmdId = this.#randomId();
     // Omit observation capture timestamps (`input_capture_monotonic_ms` /
@@ -2642,7 +2726,7 @@ export class CompanionExecutor implements LiveExecutor {
     // turn-final cleanup without requiring an active actuator lease epoch.
     const payload: ComputerCommandsData = {
       cmd_id: cmdId,
-      mode,
+      mode: effectiveMode,
       frame_seq: this.#latestMeta?.seq ?? 0,
       frame_gen: this.#latestMeta?.frame_gen ?? 0,
       batch_seq: ++this.#batchSeq,
@@ -3228,12 +3312,11 @@ export class CompanionExecutor implements LiveExecutor {
       ((safetyVerdict.reason === "persistent_key_hold" &&
         (cmd.verb === "key_down" ||
           cmd.verb === "hold_key" ||
+          cmd.verb === "set_keys" ||
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
     const pairedMovement =
-      cmd.verb === "hold_key"
-        ? movementPair(String(cmd.args.key))
-        : undefined;
+      cmd.verb === "hold_key" ? movementPair(String(cmd.args.key)) : undefined;
     if (pairedMovement && mode !== "drive") {
       return refuse("paired_movement_requires_drive", undefined, safetyVerdict);
     }
@@ -3241,6 +3324,13 @@ export class CompanionExecutor implements LiveExecutor {
       if (pairedMovement) {
         return refuse(
           "paired_movement_requires_confirmation",
+          undefined,
+          safetyVerdict,
+        );
+      }
+      if (cmd.verb === "set_keys") {
+        return refuse(
+          "set_keys_requires_confirmation",
           undefined,
           safetyVerdict,
         );
@@ -3272,6 +3362,22 @@ export class CompanionExecutor implements LiveExecutor {
         );
       }
       approvedGrant = confirmOutcome.grant;
+    }
+
+    if (cmd.verb === "set_keys") {
+      const leaseRes = await this.#executeSetKeys(
+        cmd,
+        frame,
+        signal,
+        startedAt,
+      );
+      return { ...leaseRes, verdict: safetyVerdict };
+    }
+
+    // Release any async-leased keys cleanly before executing a discrete or
+    // blocking GUI command (such as clicking a menu/modal or typing).
+    if (this.#keyLease.hasActiveLease) {
+      await this.#releaseHeldInput(mode);
     }
 
     if (cmd.verb === "hold_key") {
@@ -3332,6 +3438,7 @@ export class CompanionExecutor implements LiveExecutor {
 
     let retriedLease = false;
     let retriedContext = false;
+    let retriedPixelProbe = false;
     let retriedAxFallback = false;
 
     while (true) {
@@ -3609,6 +3716,57 @@ export class CompanionExecutor implements LiveExecutor {
           built = directBuilt;
           continue;
         }
+      }
+
+      if (
+        !binding &&
+        !receipt.ok &&
+        !localScroll &&
+        !built.compoundCenter &&
+        !retriedPixelProbe &&
+        !retriedContext &&
+        !approvedGrant &&
+        !signal.aborted &&
+        code === "stale_context" &&
+        frame?.companionSeq !== undefined &&
+        this.#pinnedPlanningFrameSeq === frame.companionSeq &&
+        receipt.observed?.skipped_before_down === "image_superseded" &&
+        (receipt.observed?.pixel_check === "unavailable" ||
+          receipt.observed?.pixel_check === "timeout") &&
+        (cmd.verb === "click" || cmd.verb === "double_click")
+      ) {
+        // Hovering onto a freshly activated or heavy browser window can
+        // invalidate its AX privacy mask right before `checkBeforeDown`,
+        // causing the 150 ms redaction scan to return `unavailable`/`timeout`
+        // even when target pixels did not change. Wait briefly for the
+        // in-flight scan to cache and retry ONCE while keeping `retriedContext`
+        // false so `#resolveDispatchFrameSeq` preserves the exact pinned F0
+        // `frame_seq` and pixel-freshness verification stays 100% intact.
+        retriedPixelProbe = true;
+        const slept = await this.#sleepInterruptible(140, signal);
+        if (!slept || signal.aborted) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            "aborted",
+            built.landing,
+          );
+        }
+        if (
+          this.#isSecureInputActive(frame) ||
+          this.#latestMeta?.frame_gen !== frameGen ||
+          this.#pinnedPlanningFrameSeq !== frame.companionSeq
+        ) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            receipt.error ?? code ?? "stale_context",
+            built.landing,
+          );
+        }
+        continue;
       }
 
       if (
@@ -4168,6 +4326,65 @@ export class CompanionExecutor implements LiveExecutor {
       switched,
       switched ? undefined : "display_switch_timeout",
     );
+  }
+
+  async #executeSetKeys(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveActionResult> {
+    if (this.#getMode() !== "drive") {
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "set_keys_requires_drive",
+      );
+    }
+    if (!this.#transport.isClientConnected) {
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "companion_disconnected",
+      );
+    }
+    const sessionId = this.#getSessionId();
+    const lease = this.#ensureTaskLease();
+    if (!lease) {
+      return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+    }
+    const target = this.#latestMeta;
+    const res = await this.#keyLease.execute({
+      cmd,
+      sessionId,
+      leaseEpoch: lease.epoch,
+      target,
+      signal,
+      holdTimeoutMs: this.#receiptTimeoutMs,
+      releaseTimeoutMs: Math.min(
+        this.#receiptTimeoutMs,
+        HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
+      ),
+      isTargetCurrent: () =>
+        this.#getMode() === "drive" &&
+        this.#isCurrentInputLease(sessionId, lease.epoch) &&
+        !this.#isSecureInputActive(frame) &&
+        target?.capture_pid === this.#latestMeta?.capture_pid &&
+        target?.frontmost_bundle_id === this.#latestMeta?.frontmost_bundle_id &&
+        target?.display_id === this.#latestMeta?.display_id &&
+        target?.frame_gen === this.#latestMeta?.frame_gen,
+      onBeforeIpc: () => {
+        this.#onStatusLabel?.(
+          "working",
+          this.#describeActionLabel(cmd),
+          target?.seq,
+          this.#latestAx?.table_id,
+        );
+      },
+    });
+    return this.#finishResult(cmd, startedAt, res.ok, res.error);
   }
 
   // Keep all four edges bound to the original target and lease. A missing
@@ -5053,6 +5270,37 @@ export class CompanionExecutor implements LiveExecutor {
               args: [keys],
             },
           ],
+          holdsInput: true,
+          releasesMouse: false,
+        };
+      }
+
+      case "set_keys": {
+        const rawKeys = String(cmd.args.keys ?? "").trim();
+        const keys = rawKeys
+          ? rawKeys
+              .split("+")
+              .map((k) => k.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+        const pulseKey =
+          typeof cmd.args.pulseKey === "string"
+            ? cmd.args.pulseKey.trim().toLowerCase()
+            : "";
+        const allKeys = [...keys, ...(pulseKey ? [pulseKey] : [])];
+        if (allKeys.length === 0) {
+          return {
+            cmds: [{ line: "release all", verb: "release", args: ["all"] }],
+            holdsInput: false,
+            releasesMouse: false,
+          };
+        }
+        return {
+          cmds: allKeys.map((k) => ({
+            line: `hold ${k}`,
+            verb: "hold",
+            args: [k],
+          })),
           holdsInput: true,
           releasesMouse: false,
         };
@@ -6159,6 +6407,18 @@ export class CompanionExecutor implements LiveExecutor {
       case "hold_key":
       case "key_down":
         return `Holding ${String(cmd.args.key ?? "key")}...`;
+      case "set_keys": {
+        const keys = String(cmd.args.keys ?? "").trim();
+        const pulse =
+          typeof cmd.args.pulseKey === "string" && cmd.args.pulseKey.trim()
+            ? ` + ${cmd.args.pulseKey.trim()}`
+            : "";
+        return keys
+          ? `Controlling ${keys}${pulse}...`
+          : pulse
+            ? `Pulsing ${String(cmd.args.pulseKey)}...`
+            : "Releasing keys...";
+      }
       case "key_up":
         return `Releasing ${String(cmd.args.key ?? "key")}...`;
       case "scroll":
@@ -6417,6 +6677,36 @@ export class CompanionExecutor implements LiveExecutor {
           args: [combo],
           keys: splitCombo(combo),
         };
+        break;
+      }
+      case "set_keys": {
+        const rawKeys = String(cmd.args.keys ?? "")
+          .trim()
+          .toLowerCase();
+        const pulseKey =
+          typeof cmd.args.pulseKey === "string"
+            ? cmd.args.pulseKey.trim().toLowerCase()
+            : "";
+        const allKeys = [
+          ...(rawKeys ? splitCombo(rawKeys) : []),
+          ...(pulseKey ? [pulseKey] : []),
+        ];
+        parsed =
+          allKeys.length === 0
+            ? {
+                line: cmd.raw,
+                verb: "release",
+                category: "acting",
+                args: ["all"],
+                keys: [],
+              }
+            : {
+                line: cmd.raw,
+                verb: "hold",
+                category: "acting",
+                args: [allKeys.join("+")],
+                keys: allKeys,
+              };
         break;
       }
       case "key_up": {

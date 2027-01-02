@@ -1188,6 +1188,9 @@ export class DualTrackScheduler {
       get isMouseHeld(): boolean {
         return binding.executor.isMouseHeld === true;
       },
+      get activeLeasedKeys(): readonly string[] | undefined {
+        return binding.executor.activeLeasedKeys;
+      },
       beginTask: () => binding.executor.beginTask(),
       endTask: () => binding.executor.endTask(),
       releaseAll: () => binding.executor.releaseAll(),
@@ -1235,6 +1238,9 @@ export class DualTrackScheduler {
       },
       get isMouseHeld(): boolean {
         return binding.executor.isMouseHeld === true;
+      },
+      get activeLeasedKeys(): readonly string[] | undefined {
+        return binding.executor.activeLeasedKeys;
       },
       beginTask: () => binding.executor.beginTask(),
       endTask: () => binding.executor.endTask(),

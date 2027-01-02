@@ -13,6 +13,18 @@ import {
 
 const MAX_AGE_MS = 1500;
 
+interface ScopeFingerprint {
+  readonly frameGen: number;
+  readonly displayId: number;
+  readonly activeDisplayRectKey: string;
+  readonly scale: number;
+  readonly width: number;
+  readonly height: number;
+  readonly interruptionRevision: number | undefined;
+  readonly exclusionEpoch: number | undefined;
+  readonly focusKey: string;
+}
+
 /** Only references to admitted live frames, never a second JPEG/AX transport. */
 export class ObservationStore {
   static readonly #MAX_PINNED_REFERENCES = 2;
@@ -23,6 +35,7 @@ export class ObservationStore {
   #bytes = 0;
   #scope = "";
   #scopeRevision = 0;
+  readonly #scopeMetaByRevision = new Map<number, ScopeFingerprint>();
   #pid: number | undefined;
   #bundle: string | undefined;
   #exclusionEpoch?: number;
@@ -92,6 +105,22 @@ export class ObservationStore {
     this.#pid = meta.capture_pid;
     this.#bundle = bundle;
     this.#scope = scope;
+    this.#scopeMetaByRevision.set(this.#scopeRevision, {
+      frameGen: frame.frameGen,
+      displayId: meta.display_id,
+      activeDisplayRectKey: JSON.stringify(meta.active_display_rect),
+      scale: meta.scale,
+      width: meta.width,
+      height: meta.height,
+      interruptionRevision: meta.interruption_revision,
+      exclusionEpoch: meta.exclusion_epoch,
+      focusKey: `${meta.frontmost_bundle_id ?? ""}|${String(meta.capture_pid ?? "")}|${bundle ?? ""}`,
+    });
+    for (const rev of this.#scopeMetaByRevision.keys()) {
+      if (rev < this.#scopeRevision - 4) {
+        this.#scopeMetaByRevision.delete(rev);
+      }
+    }
     this.#frames.push(frame);
     this.#latestAt = this.monotonic();
     this.#bytes += frame.jpeg.byteLength;
@@ -262,6 +291,33 @@ export class ObservationStore {
   // the selection even if the new scope happens to have the same fields.
   scopeOf(frame: LiveFrame): number | undefined {
     return this.contains(frame) ? this.#scopeRevision : undefined;
+  }
+
+  /**
+   * Returns `true` only when `toFrame` belongs to the immediate next scope
+   * revision (`fromRevision + 1`) on the exact same display, geometry,
+   * frame generation, interruption revision, and exclusion epoch — differing
+   * strictly in focus identity (app/PID) as expected when clicking an
+   * unfocused window on the active display. Rejects A->B->A bounces,
+   * multi-hop shifts, display changes, and human interruption bumps.
+   */
+  isSameDisplayFocusShift(fromRevision: number, toFrame: LiveFrame): boolean {
+    if (!this.contains(toFrame)) return false;
+    if (this.#scopeRevision !== fromRevision + 1) return false;
+    const prev = this.#scopeMetaByRevision.get(fromRevision);
+    const curr = this.#scopeMetaByRevision.get(this.#scopeRevision);
+    if (!prev || !curr) return false;
+    return (
+      prev.displayId === curr.displayId &&
+      prev.frameGen === curr.frameGen &&
+      prev.activeDisplayRectKey === curr.activeDisplayRectKey &&
+      prev.scale === curr.scale &&
+      prev.width === curr.width &&
+      prev.height === curr.height &&
+      prev.interruptionRevision === curr.interruptionRevision &&
+      prev.exclusionEpoch === curr.exclusionEpoch &&
+      prev.focusKey !== curr.focusKey
+    );
   }
 
   resolveJoin(selected: LiveFrame, revision: number): LiveFrame | undefined {

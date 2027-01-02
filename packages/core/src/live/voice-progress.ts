@@ -62,16 +62,16 @@ export function interruptionNotice(
           : "I stopped because dragging did not visibly move the target.";
       case "post_roi_miss":
         return zh
-          ? "放大检查后仍无法确认操作生效，已停止。"
-          : "I stopped because I couldn't verify the action even after zooming in.";
+          ? "放大查看后没找到合适位置，先停下来了。"
+          : "I stopped because I couldn't locate the target even after zooming in.";
       case "static_no_progress":
         return zh
           ? "连续操作后画面没有明显变化，已停止。"
           : "I stopped because the screen didn't change after several actions.";
       default:
         return zh
-          ? "无法确认上一步生效，也没找到可靠的下一步，已停止。"
-          : "I stopped because I couldn't verify progress or find a reliable next step.";
+          ? "这一步暂时没能继续推进，先停下来了。"
+          : "I stopped because this step couldn't make progress.";
     }
   }
   if (event.status === "max_steps")
@@ -88,24 +88,24 @@ export function interruptionNotice(
       if (event.status === "failed") {
         if (!event.hadGuiAttempt) return;
         return zh
-          ? "无法确认操作目标是否仍然有效，系统拒绝了这次操作，任务已停止。"
-          : "I stopped because I couldn't verify that the intended target was still valid.";
+          ? "页面刚刚发生变化，为避免误操作先停下来了。"
+          : "I stopped to avoid a misclick because the screen changed.";
       }
       return zh
         ? "没能获取当前窗口的最新画面，已暂停，以免误操作。"
         : "I paused because I couldn't get a current view of the window.";
     case "type_effect_unknown":
       return zh
-        ? "无法确认文字是否已输入，为避免重复输入，已停止。"
-        : "I stopped to avoid typing twice because I couldn't verify the input.";
+        ? "刚才的文字可能没输进去，为避免重复输入先停下来了。"
+        : "I stopped to avoid typing twice because the input may not have landed.";
     case "repeated_roi":
       return zh
-        ? "反复放大检查后仍无法确定目标位置，已暂停。"
+        ? "反复放大检查后仍没找到目标位置，先暂停了。"
         : "I paused because I couldn't locate the target after zooming in.";
     case "scroll_unconfirmed":
       return zh
-        ? "无法确认页面是否已滚动，已暂停。"
-        : "I paused because I couldn't confirm whether the page scrolled.";
+        ? "页面好像还没滚过去，先暂停一下。"
+        : "I paused because the page may not have scrolled.";
     case "budget_exceeded":
       return zh
         ? "已达到模型用量上限，任务还没完成。"
@@ -303,7 +303,7 @@ export class VoiceProgress {
     if (!t || t.ended !== undefined) return;
     if (t.pending) return "正在等待操作回执。";
     if (t.receipt?.outcome === "failed") return "上一步未成功，正在处理。";
-    if (t.receipt?.outcome === "unknown") return "上一步的结果还没有确认。";
+    if (t.receipt?.outcome === "unknown") return "还在等上一步生效。";
     return processingStatus(now - t.startedAt);
   }
 

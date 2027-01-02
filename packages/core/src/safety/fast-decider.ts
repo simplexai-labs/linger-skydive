@@ -161,9 +161,6 @@ const BENIGN_SINGLE_PRESS_KEYS = new Set([
   "end",
 ]);
 
-const DIRECTIONAL_ACTIVATION_PAIR_KEY_RE =
-  /^(?:[adws]|(?:arrow)?(?:up|down|left|right))$/;
-
 /** Match the native key aliases. Modifier shortcuts are handled separately. */
 export function activationKey(
   command: ParsedCommand,
@@ -188,13 +185,9 @@ export function activationKey(
         return;
     }
   }
-  if (command.verb === "hold" && keys?.length === 2) {
-    const [first, second] = keys as [string, string];
+  if (command.verb === "hold" && keys && keys.length >= 2) {
     const isSpace = (k: string) => k === "space" || k === "spacebar";
-    if (
-      (isSpace(first) && DIRECTIONAL_ACTIVATION_PAIR_KEY_RE.test(second)) ||
-      (isSpace(second) && DIRECTIONAL_ACTIVATION_PAIR_KEY_RE.test(first))
-    ) {
+    if (keys.some(isSpace)) {
       return "space";
     }
   }

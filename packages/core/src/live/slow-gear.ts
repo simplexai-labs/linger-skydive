@@ -45,6 +45,7 @@ import {
   type PointerFeedback,
   type FrameDims,
 } from "./prompts.js";
+import { parseControlPalette } from "./typed-decision.js";
 import type {
   LiveClock,
   LiveFrame,
@@ -462,6 +463,9 @@ export function parseSlowDecisionJson(
         : undefined;
     const progressMade = coerceBoolean(obj.progress_made ?? obj.progressMade);
     const stuck = coerceBoolean(obj.stuck ?? obj.is_stuck ?? obj.isStuck);
+    const controlPalette = parseControlPalette(
+      obj.control_palette ?? obj.controlPalette,
+    );
 
     return {
       taskCompleted,
@@ -470,6 +474,7 @@ export function parseSlowDecisionJson(
       ...(userReply !== undefined ? { userReply } : {}),
       ...(progressMade !== undefined ? { progressMade } : {}),
       ...(stuck !== undefined ? { stuck } : {}),
+      ...(controlPalette !== undefined ? { controlPalette } : {}),
     };
   }
   return undefined;

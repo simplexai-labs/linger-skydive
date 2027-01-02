@@ -89,6 +89,12 @@ export const LIVE_WAIT_MIN_MS = 50;
 export const LIVE_WAIT_MAX_MS = 2500;
 export const LIVE_HOLD_KEY_MIN_MS = 50;
 export const LIVE_HOLD_KEY_MAX_MS = 10_000;
+export const LIVE_SET_KEYS_DEFAULT_TTL_MS = 1200;
+export const LIVE_SET_KEYS_MIN_TTL_MS = 250;
+export const LIVE_SET_KEYS_MAX_TTL_MS = 2500;
+export const LIVE_SET_KEYS_DEFAULT_PULSE_MS = 200;
+export const LIVE_SET_KEYS_MIN_PULSE_MS = 80;
+export const LIVE_SET_KEYS_MAX_PULSE_MS = 450;
 
 export const LIVE_GRAMMAR_VERBS = [
   "say",
@@ -111,6 +117,7 @@ export const LIVE_GRAMMAR_VERBS = [
   "press",
   "hotkey",
   "hold_key",
+  "set_keys",
   "key_down",
   "key_up",
   "wait",
@@ -138,6 +145,7 @@ export const LIVE_HELD_INPUT_VERBS: ReadonlySet<string> = new Set([
   "mouse_down",
   "mouse_up",
   "hold_key",
+  "set_keys",
   "key_down",
   "key_up",
   "hold",
@@ -188,6 +196,7 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   mousedown: "mouse_down",
   mouseup: "mouse_up",
   holdkey: "hold_key",
+  setkeys: "set_keys",
   keydown: "key_down",
   keyup: "key_up",
   hold: "key_down",
@@ -262,6 +271,10 @@ export function liveHeldInputDelta(cmd: LiveCommand): -1 | 0 | 1 {
     cmd.verb === "hold"
   ) {
     return 1;
+  }
+  if (cmd.verb === "set_keys") {
+    const keys = String(cmd.args.keys ?? "").trim();
+    return keys.length > 0 ? 1 : -1;
   }
   if (
     cmd.verb === "mouse_up" ||
@@ -1037,6 +1050,52 @@ function hasPlaceholderKeyToken(key: string): boolean {
     .some((part) => PLACEHOLDER_KEY_TOKEN_RE.test(part.trim()));
 }
 
+const SAFE_CONTROL_KEY_RE = /^(?:[a-z0-9]|up|down|left|right|space)$/;
+
+/**
+ * Normalizes a non-modifier directional/action key allowed for async
+ * `set_keys` leases and single-pass typed control palettes. Rejects all
+ * modifiers, OS shortcuts, navigation/deletion keys, and placeholders.
+ */
+export function normalizeSafeControlKey(raw: string): string | undefined {
+  const part = normalizeKeyPart(raw).toLowerCase();
+  if (!part || PLACEHOLDER_KEY_TOKEN_RE.test(part)) return undefined;
+  return SAFE_CONTROL_KEY_RE.test(part) ? part : undefined;
+}
+
+const SET_KEYS_CLEAR_TOKENS = new Set(["none", "release", "clear", "stop", "off"]);
+
+function clampSetKeysTtlMs(ms: number): number {
+  return Math.min(
+    LIVE_SET_KEYS_MAX_TTL_MS,
+    Math.max(LIVE_SET_KEYS_MIN_TTL_MS, Math.round(ms)),
+  );
+}
+
+function clampSetKeysPulseMs(ms: number): number {
+  return Math.min(
+    LIVE_SET_KEYS_MAX_PULSE_MS,
+    Math.max(LIVE_SET_KEYS_MIN_PULSE_MS, Math.round(ms)),
+  );
+}
+
+function parseSetKeysPulse(
+  raw: string,
+): { readonly key: string; readonly ms: number } | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parts = trimmed.split(":");
+  if (parts.length > 2) return undefined;
+  const key = normalizeSafeControlKey(parts[0]!);
+  if (!key) return undefined;
+  if (parts.length === 1 || !parts[1]!.trim()) {
+    return { key, ms: LIVE_SET_KEYS_DEFAULT_PULSE_MS };
+  }
+  const parsedMs = parsePositiveHoldMs(parts[1]!);
+  if (parsedMs === undefined) return undefined;
+  return { key, ms: clampSetKeysPulseMs(parsedMs) };
+}
+
 function normalizeKeyCombo(tokens: readonly Token[]): string {
   return tokens
     .map(normalizeSingleKeyToken)
@@ -1607,6 +1666,75 @@ function parseVerbArgs(
       args.key = key;
       args.requestedMs = Math.round(holdMs);
       args.ms = clampHoldKeyMs(holdMs);
+      return { kind: "gui", args };
+    }
+    case "set_keys": {
+      const effectivePositional: Token[] = [];
+      const effectiveOpts = new Map<string, Token>(optMap);
+      for (const tok of positionalRaw) {
+        const bracketed = /^\[([a-zA-Z_][\w-]*)=(.+)\]$/.exec(tok.text.trim());
+        if (bracketed) {
+          effectiveOpts.set(bracketed[1]!.toLowerCase(), {
+            key: bracketed[1]!.toLowerCase(),
+            text: bracketed[2]!.trim(),
+            quoted: false,
+          });
+        } else {
+          effectivePositional.push(tok);
+        }
+      }
+      const keyTokens =
+        effectivePositional.length > 0
+          ? effectivePositional
+          : effectiveOpts.get("keys")
+            ? [effectiveOpts.get("keys")!]
+            : effectiveOpts.get("key")
+              ? [effectiveOpts.get("key")!]
+              : [];
+      if (keyTokens.length === 0) throw new ArgError("missing_keys");
+      const rawJoined = keyTokens
+        .map(normalizeSingleKeyToken)
+        .join("+")
+        .trim();
+      const firstLower = keyTokens[0]!.text.trim().toLowerCase();
+      const sustained: string[] = [];
+      if (keyTokens.length === 1 && SET_KEYS_CLEAR_TOKENS.has(firstLower)) {
+        // Explicit release of all leased keys.
+      } else {
+        const parts = rawJoined
+          .split("+")
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (parts.length === 0) throw new ArgError("missing_keys");
+        for (const part of parts) {
+          if (SET_KEYS_CLEAR_TOKENS.has(part.toLowerCase())) {
+            throw new ArgError("invalid_keys");
+          }
+          const safe = normalizeSafeControlKey(part);
+          if (!safe) throw new ArgError("unsupported_control_key");
+          if (!sustained.includes(safe)) sustained.push(safe);
+        }
+        if (sustained.length > 2) throw new ArgError("too_many_keys");
+      }
+
+      let ttlMs = LIVE_SET_KEYS_DEFAULT_TTL_MS;
+      const ttlOpt = effectiveOpts.get("ttl") ?? effectiveOpts.get("ms");
+      if (ttlOpt !== undefined) {
+        const parsedTtl = parsePositiveHoldMs(ttlOpt.text);
+        if (parsedTtl === undefined) throw new ArgError("invalid_ttl");
+        ttlMs = clampSetKeysTtlMs(parsedTtl);
+      }
+
+      const pulseOpt = effectiveOpts.get("pulse");
+      if (pulseOpt !== undefined) {
+        const parsedPulse = parseSetKeysPulse(pulseOpt.text);
+        if (!parsedPulse) throw new ArgError("invalid_pulse");
+        args.pulseKey = parsedPulse.key;
+        args.pulseMs = parsedPulse.ms;
+      }
+
+      args.keys = sustained.join("+");
+      args.ttlMs = ttlMs;
       return { kind: "gui", args };
     }
     case "key_down": {
