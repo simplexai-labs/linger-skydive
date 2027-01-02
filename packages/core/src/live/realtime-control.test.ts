@@ -737,4 +737,120 @@ describe("Step 1 LiveLoop: rolling 512px continuous control & static stall escal
     expect(isRoiEligibleGoal("帮我玩游戏")).toBe(false);
     expect(isRoiEligibleGoal("继续玩")).toBe(false);
   });
+
+  it("grants one screen_edge pivot grace burst when Slow switches to a hotkey after a prior stall", async () => {
+    let seq = 1;
+    const frames: LiveFrameSource = {
+      latest: () => makeFrame(seq, seq * 100),
+      async waitFresh() {
+        seq += 1;
+        return { frame: makeFrame(seq, seq * 100), fresh: true };
+      },
+      async capture() {
+        return makeFrame(seq, seq * 100);
+      },
+    };
+    const executed: string[] = [];
+    const executor: LiveExecutor = {
+      async execute(cmd: LiveCommand): Promise<LiveActionResult> {
+        executed.push(cmd.raw);
+        const now = Date.now();
+        if (cmd.raw === "click 243 14") {
+          return {
+            command: cmd,
+            ok: false,
+            error: "screen_edge",
+            startedAt: now,
+            finishedAt: now + 1,
+          };
+        }
+        return { command: cmd, ok: true, startedAt: now, finishedAt: now + 1 };
+      },
+      async releaseAll() {},
+      beginTask() {},
+      async endTask() {},
+    };
+
+    let fastStep = 0;
+    let slowCall = 0;
+    const model: LiveModel = {
+      async *streamFast() {
+        fastStep += 1;
+        if (fastStep <= 2) {
+          // Burst 1: repeat click -> triggers period-1 action_cycle (stalledBursts = 1).
+          yield "click 500 500\n";
+          return;
+        }
+        if (fastStep === 3) {
+          // Burst 2: follows Slow's menu-bar click -> rejected by screen_edge.
+          yield "click 243 14\n";
+          return;
+        }
+        if (fastStep === 4) {
+          // Burst 3 (granted by screen_edge pivot grace): runs Slow's hotkey!
+          yield "hotkey cmd+shift+b\n";
+          return;
+        }
+        yield 'done "opened bookmarks"\n';
+      },
+      async completeSlow(): Promise<LiveSlowCompletion> {
+        slowCall += 1;
+        if (slowCall === 1) {
+          return {
+            content: JSON.stringify({
+              goal_met: false,
+              keep_running: true,
+              next_plan: "click 243 14",
+              progress_made: false,
+              stuck: false,
+            }),
+            elapsedMs: 5,
+          };
+        }
+        if (slowCall === 2) {
+          return {
+            content: JSON.stringify({
+              goal_met: false,
+              keep_running: true,
+              next_plan:
+                "Step 1: hotkey cmd+shift+B to reveal the Chrome bookmark bar, then click working",
+              progress_made: false,
+              stuck: false,
+            }),
+            elapsedMs: 5,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "Opened bookmarks.",
+          }),
+          elapsedMs: 5,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 131_072;
+      },
+    };
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      params: {
+        maxConsecutiveStalledBursts: 2,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 5,
+      },
+      sleep: async () => {},
+    });
+    const outcome = await loop.submitTask("打开 Chrome 收藏夹里的 working");
+    expect(outcome.status).toBe("completed");
+    expect(executed).toContain("click 243 14");
+    expect(executed).toContain("hotkey cmd+shift+b");
+    await loop.close();
+  });
 });

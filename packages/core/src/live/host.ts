@@ -6996,8 +6996,8 @@ export class LiveSkydiveHost extends EventEmitter {
           completedEvent.reason === "type_effect_unknown"
         ) {
           terminalNotice = isZh
-            ? "未能确认文字已成功输入，请检查当前输入框后再试。"
-            : "I couldn't confirm the text was entered. Please check the input field and try again.";
+            ? "刚才的文字可能没输进去，请检查一下输入框后再试。"
+            : "The text may not have gone through. Please check the input field and try again.";
         } else if (
           effectiveStatus === "paused" &&
           (completedEvent.reason === "stale_context" ||
@@ -9056,7 +9056,25 @@ export class LiveSkydiveHost extends EventEmitter {
           progress.status !== "blocked" &&
           progress.status !== "waiting" &&
           jevScore.choice !== "IGNORE";
-        if (weakUncalibratedIgnore || idleUncalibratedClarify) {
+        const isBareProgressQuery =
+          /^(?:现在呢|好了吗|完成了吗|查完了吗|发完了吗|打开了吗|点开了吗|点到了吗|找到了吗|成功了吗|停了吗|怎么样了?|到哪了?|有进展吗|进展(?:怎么样|如何)|进度(?:怎么样|如何)?|done\??|is it done\??|did it work\??|how'?s it going\??)[?？。!！\s]*$/iu.test(
+            text.trim(),
+          );
+        const idleUncalibratedAsk =
+          decision === "progress_query" &&
+          lowConfidence &&
+          !ctx.activeTaskRunning &&
+          !this.#loop.hasActiveTask &&
+          !ctx.pendingConfirm &&
+          !this.#executor.hasPendingConfirmation &&
+          !followUp &&
+          !isBareProgressQuery &&
+          (progress.status === "idle" || progress.status === "completed");
+        if (
+          weakUncalibratedIgnore ||
+          idleUncalibratedClarify ||
+          idleUncalibratedAsk
+        ) {
           const freshCtx = {
             ...ctx,
             activeTaskRunning: this.#loop.hasActiveTask,
@@ -9069,8 +9087,10 @@ export class LiveSkydiveHost extends EventEmitter {
                 : fallback.decision;
             reason = weakUncalibratedIgnore
               ? "jev_uncalibrated_ignore_fallback"
-              : "jev_uncalibrated_clarify_fallback";
-          } else if (idleUncalibratedClarify) {
+              : idleUncalibratedAsk
+                ? "jev_uncalibrated_ask_fallback"
+                : "jev_uncalibrated_clarify_fallback";
+          } else if (idleUncalibratedClarify || idleUncalibratedAsk) {
             decision = "drop";
             reason = fallback.reason;
           }
@@ -9281,11 +9301,13 @@ export class LiveSkydiveHost extends EventEmitter {
           ? "正在等你确认，确认前不会继续操作。"
           : this.#progress?.status === "stopped"
             ? "上一轮已经停止。"
-            : this.#progress?.status === "completed"
-              ? "上一轮已结束，但我无法确认操作是否生效。"
-              : this.#progress?.status === "blocked"
-                ? "上一步遇到了问题，我无法确认操作是否生效。"
-                : "我还没有能确认的操作结果。";
+            : this.#progress?.status === "waiting"
+              ? "上一轮已暂停，需要继续告诉我一声。"
+              : this.#progress?.status === "completed"
+                ? "上一轮已经结束了，需要继续可以告诉我。"
+                : this.#progress?.status === "blocked"
+                  ? "刚才那一步可能没生效，可以先看看页面，需要的话再告诉我。"
+                  : "当前没有进行中的任务，需要帮忙直接说就好。";
         if (challenge && !answer) {
           this.#dispatchSay(
             "还没有核实页面上的目标。请再说一次要找的名字。",

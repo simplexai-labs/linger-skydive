@@ -352,7 +352,9 @@ describe("voice final intent routing", () => {
     );
     send("现在呢？");
     await vi.waitFor(() => expect(counters().progress_query).toBe(1));
-    expect(says.map((s) => s.text)).toEqual(["我还没有能确认的操作结果。"]);
+    expect(says.map((s) => s.text)).toEqual([
+      "当前没有进行中的任务，需要帮忙直接说就好。",
+    ]);
     expect(synthesized).toEqual([says[0]?.text]);
   });
   it("does not announce completion or restart a task when ASK has no receipt", async () => {
@@ -371,7 +373,7 @@ describe("voice final intent routing", () => {
     });
     expect(says.map((x) => x.text)).toEqual([
       "结束",
-      "上一轮已结束，但我无法确认操作是否生效。",
+      "上一轮已经结束了，需要继续可以告诉我。",
     ]);
     expect(submit).not.toHaveBeenCalled();
   });
@@ -821,6 +823,60 @@ describe("voice final intent routing", () => {
       expect(submit).toHaveBeenCalledWith("去顶问号方块", "voice"),
     );
     expect(submit).toHaveBeenCalledTimes(2);
+  });
+  it("routes idle uncalibrated JEV ASK on conversational questions to new_task while dropping fillers and preserving bare progress queries", async () => {
+    const classify = vi
+      .fn<VoiceIntentClassifier>()
+      .mockResolvedValueOnce({
+        ...score("ASK"),
+        calibrated: false,
+        confidence: 0.45,
+        margin: 0.12,
+      })
+      .mockResolvedValueOnce({
+        ...score("ASK"),
+        calibrated: false,
+        confidence: 0.5,
+        margin: 0.2,
+      })
+      .mockResolvedValueOnce({
+        ...score("ASK"),
+        calibrated: false,
+        confidence: 0.47,
+        margin: 0.15,
+      })
+      .mockResolvedValueOnce({
+        ...score("ASK"),
+        calibrated: false,
+        confidence: 0.56,
+        margin: 0.29,
+      });
+    const { host, send, counters } = await fixture(classify);
+    const submit = vi.spyOn(host.loop, "submitTask");
+
+    // 1. Ambient filler misclassified as low-confidence uncalibrated ASK drops silently.
+    send("好的");
+    await vi.waitFor(() => expect(counters().drop).toBe(1));
+    expect(submit).not.toHaveBeenCalled();
+
+    // 2. Explicit bare idle progress query stays on progress_query (no spurious VLM turn).
+    send("现在呢？");
+    await vi.waitFor(() => expect(counters().progress_query).toBe(1));
+    expect(submit).not.toHaveBeenCalled();
+
+    // 3. Conversational question while idle goes to new_task.
+    send("你还在听我说话吗？");
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("你还在听我说话吗？", "voice"),
+    );
+    await vi.waitFor(() => expect(host.loop.hasActiveTask).toBe(false));
+
+    // 4. Low-confidence uncalibrated ASK right after completion on a conversational question also goes to new_task.
+    send("什么叫没有能确认的操作结果？");
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("什么叫没有能确认的操作结果？", "voice"),
+    );
+    expect(counters().progress_query).toBe(1);
   });
   it("promotes a mid-speech steer to a new task when the previous task finishes during classification", async () => {
     let releaseTask!: () => void;

@@ -3185,6 +3185,7 @@ export class LiveLoop {
     let realtimePrematureDoneNudges = 0;
     // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
     let consecutiveStalledBursts = 0;
+    let usedScreenEdgePivotGrace = false;
     let consecutivePlannedWaitReflects = 0;
     let postRoiZoomMisses = 0;
     let awaitingSlowRoiVerification = false;
@@ -6600,6 +6601,24 @@ export class LiveLoop {
       const nextPlan = sanitizeSlowPlanForFastGear(
         slowRes.decision.nextActionPlan,
       );
+      // When a protected `screen_edge` (menu bar / Dock) rejection exhausted
+      // the stall budget and Slow pivoted to a concrete non-pointer route (e.g.
+      // `hotkey cmd+shift+B`), grant one grace burst so the shortcut executes
+      // instead of dying immediately on `stall_budget_exhausted`.
+      if (
+        maxStalledBursts > 0 &&
+        !realtimeStallExcluded &&
+        consecutiveStalledBursts >= maxStalledBursts &&
+        hitScreenEdge &&
+        !usedScreenEdgePivotGrace &&
+        slowRes.decision.stuck !== true &&
+        /^(?:(?:(?:step|步骤)\s*1[.)、:：]?|1[.)、:：])\s*)?(?:hotkey|press|open_app|open_url|type)\b/i.test(
+          nextPlan,
+        )
+      ) {
+        usedScreenEdgePivotGrace = true;
+        consecutiveStalledBursts = maxStalledBursts - 1;
+      }
       if (
         maxStalledBursts > 0 &&
         !realtimeStallExcluded &&

@@ -119,8 +119,9 @@ describe("read-only task progress", () => {
         4,
       );
       if (hadGuiAttempt) {
-        expect(p.answer(5, false)).toMatch(/无法确认.*拒绝.*已停止/);
+        expect(p.answer(5, false)).toMatch(/页面刚刚发生变化.*先停下来/);
         expect(p.answer(5, false)).not.toContain("焦点");
+        expect(p.answer(5, false)).not.toContain("无法确认");
       } else expect(p.answer(5, false)).toBeUndefined();
     }
   });
