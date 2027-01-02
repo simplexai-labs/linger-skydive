@@ -81,6 +81,54 @@ final class AXDemandTests: XCTestCase {
         }
     }
 
+    func testProactiveRefreshPreservesConcurrentCapturesOnlyUntilTheirOriginalExpiry() {
+        for complete in [false, true] {
+            let state = AXPrivacyCoverage()
+            let expiry = complete ? 2.0 : 0.5
+            guard case .start(let first) = state.lookup(pid: 42, access: access, complete: complete, now: 0),
+                  state.finish(first, rectangles: [rect], complete: complete, now: 0),
+                  case .ready(let old) = state.lookup(pid: 42, access: access, complete: complete,
+                                                     minRemainingLifetime: 0.26, now: expiry - 0.27),
+                  case .start(let next) = state.lookup(pid: 42, access: access, complete: complete,
+                                                       minRemainingLifetime: 0.26, now: expiry - 0.25)
+            else { return XCTFail() }
+
+            XCTAssertTrue(state.valid(old, access: access, now: expiry - 0.24))
+            guard case .ready = state.lookup(pid: 42, access: access, complete: complete, now: expiry - 0.23),
+                  case .pending(next) = state.lookup(pid: 42, access: access, complete: complete,
+                                                     minRemainingLifetime: 0.26, now: expiry - 0.22)
+            else { return XCTFail() }
+            XCTAssertTrue(state.finish(next, rectangles: [rect], complete: complete, now: expiry - 0.2))
+            XCTAssertTrue(state.valid(old, access: access, now: expiry - 0.1))
+            XCTAssertFalse(state.valid(old, access: access, now: expiry))
+            guard case .ready = state.lookup(pid: 42, access: access, complete: complete, now: expiry)
+            else { return XCTFail() }
+        }
+    }
+
+    func testProactiveRefreshCannotReviveRevokedOrChangedMasks() {
+        enum Change: CaseIterable { case masks, failure, invalidation, permission, pid, filter }
+        for change in Change.allCases {
+            let state = AXPrivacyCoverage()
+            guard case .start(let first) = state.lookup(pid: 42, access: access, complete: false, now: 0),
+                  state.finish(first, rectangles: [rect], complete: false, now: 0),
+                  case .ready(let old) = state.lookup(pid: 42, access: access, complete: false, now: 0.1),
+                  case .start(let next) = state.lookup(pid: 42, access: access, complete: false,
+                                                       minRemainingLifetime: 0.26, now: 0.25)
+            else { return XCTFail() }
+            switch change {
+            case .masks, .failure: break
+            case .invalidation: state.invalidate(pid: 42)
+            case .permission: _ = state.permissionChanged(trusted: false)
+            case .pid: _ = state.lookup(pid: 43, access: access, complete: false, now: 0.26)
+            case .filter: _ = state.lookup(pid: 42, access: AXWindowAccess(), complete: false, now: 0.26)
+            }
+            let fields: [CGRect]? = change == .failure ? nil : (change == .masks ? [] : [rect])
+            _ = state.finish(next, rectangles: fields, complete: false, now: 0.27)
+            XCTAssertFalse(state.valid(old, access: access, now: 0.28))
+        }
+    }
+
     func testResizeDuringDiscoveryCoalescesAndRevocationRejectsLateResults() {
         let state = AXPrivacyCoverage()
         guard case .start(let ticket) = state.lookup(pid: 42, access: access, complete: true) else { return XCTFail() }

@@ -60,7 +60,8 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         let revision: UInt64
     }
     struct Snapshot: Sendable {
-        let ticket: Ticket
+        // The first discovery in an uninterrupted run of identical masks.
+        let proof: Ticket
         let rectangles: [CGRect]
         let checkedAt: TimeInterval
         let lifetime: TimeInterval
@@ -114,7 +115,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
 
     func invalidate(pid: pid_t? = nil, valueOnly: Bool = false) {
         lock.withLock {
-            if let pid, pid != (current?.ticket.pid ?? inFlight?.pid) { return }
+            if let pid, pid != (current?.proof.pid ?? inFlight?.pid) { return }
             if valueOnly, current?.rectangles.isEmpty == true { return }
             // Retire the fence immediately. Keep the slot until the worker
             // acknowledges cancellation, coalescing bursts during live resize.
@@ -129,11 +130,16 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         lock.withLock {
             guard !permissionDenied, access.allowsProcess(pid) else { return .pending(nil) }
             let lifetime = complete ? 2.0 : 0.5
-            if let current, current.ticket.pid == pid, current.ticket.generation == access.generation,
-               now - current.checkedAt + max(0, minRemainingLifetime) < min(current.lifetime, lifetime) {
-                return .ready(current)
+            if let current, current.proof.pid == pid, current.proof.generation == access.generation,
+               current.lifetime <= lifetime, now - current.checkedAt < current.lifetime {
+                if now - current.checkedAt + max(0, minRemainingLifetime) < current.lifetime {
+                    return .ready(current)
+                }
+                // Only this caller needs more time. Keep concurrent captures
+                // and nonblocking stream reads valid during the refresh.
+            } else {
+                current = nil
             }
-            current = nil
             if let inFlight {
                 if inFlight.pid != pid || inFlight.generation != access.generation { revision &+= 1 }
                 return .pending(inFlight)
@@ -160,11 +166,16 @@ final class AXPrivacyCoverage: @unchecked Sendable {
             defer { signalWaitersLocked() }
             guard ticket.revision == revision else { return true }
             guard let rectangles else {
+                current = nil
                 retryAfter = now + 0.25
                 return false
             }
-            current = Snapshot(ticket: ticket, rectangles: rectangles, checkedAt: now,
-                               lifetime: complete ? 2.0 : 0.5)
+            let lifetime = complete ? 2.0 : 0.5
+            let proof = current.flatMap { previous in
+                previous.lifetime <= lifetime && now - previous.checkedAt < previous.lifetime &&
+                    previous.rectangles == rectangles ? previous.proof : nil
+            } ?? ticket
+            current = Snapshot(proof: proof, rectangles: rectangles, checkedAt: now, lifetime: lifetime)
             return true
         }
     }
@@ -190,7 +201,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
     func valid(_ snapshot: Snapshot, access: AXWindowAccess,
                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.withLock {
-            current?.ticket == snapshot.ticket && access.generation == snapshot.ticket.generation &&
+            current?.proof == snapshot.proof && access.generation == snapshot.proof.generation &&
                 now - snapshot.checkedAt < snapshot.lifetime
         }
     }
