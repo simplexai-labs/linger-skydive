@@ -4111,43 +4111,41 @@ export class LiveLoop {
 
         const settleStartedAt = this.#clock();
         if (uncertainType) {
-          // Typing may be visible despite failed native readback. A staler
-          // frame cannot establish what was inserted or justify another try.
+          // Ingest wakes waiters before the host records the observation. A
+          // missing scope here says nothing about whether the target changed.
+          const isUncertainCandidate = (frame: LiveFrame): boolean =>
+            (capturedAfterAction(frame, lastGui) ??
+              frame.ts >= lastGui.finishedAt) &&
+            (frame.seq > preStepLatestSeq ||
+              (executionFrame !== undefined &&
+                frame.seq === executionFrame.seq &&
+                frame.companionSeq > executionFrame.companionSeq &&
+                frame.frameGen === executionFrame.frameGen &&
+                frame.activeDisplayId === executionFrame.activeDisplayId));
+          const acceptUncertainWait = (frame: LiveFrame): boolean =>
+            frame.secureInput === true || isUncertainCandidate(frame);
+          // After await, require admission in the execution scope. Reusing
+          // identical pixels also requires the original frame to be retained.
           const isValidUncertainFresh = (
             frame: LiveFrame | undefined,
           ): frame is LiveFrame => {
+            if (!frame || frame.secureInput || !isUncertainCandidate(frame)) {
+              return false;
+            }
+            if (!this.#observations) return true;
             if (
-              !frame ||
-              frame.secureInput ||
-              !(
-                capturedAfterAction(frame, lastGui) ??
-                frame.ts >= lastGui.finishedAt
-              ) ||
-              (this.#observations !== undefined &&
-                executionScope !== undefined &&
-                this.#observations.scopeOf(frame) !== executionScope)
+              executionScope !== undefined &&
+              this.#observations.scopeOf(frame) !== executionScope
             ) {
               return false;
             }
-            // Identical pixels keep their image sequence. Only a new capture
-            // of the same target can reuse those pixels for review.
-            const recaptured =
-              executionFrame !== undefined &&
-              frame.seq === executionFrame.seq &&
-              frame.companionSeq > executionFrame.companionSeq &&
-              frame.frameGen === executionFrame.frameGen &&
-              frame.activeDisplayId === executionFrame.activeDisplayId &&
-              (!this.#observations ||
-                (this.#observations.contains(executionFrame) &&
-                  this.#observations.contains(frame)));
-            return frame.seq > preStepLatestSeq || recaptured;
+            return (
+              frame.seq > preStepLatestSeq ||
+              (executionFrame !== undefined &&
+                this.#observations.contains(executionFrame) &&
+                this.#observations.contains(frame))
+            );
           };
-          const acceptUncertainWait = (frame: LiveFrame): boolean =>
-            frame.secureInput === true ||
-            (this.#observations !== undefined &&
-              executionScope !== undefined &&
-              this.#observations.scopeOf(frame) !== executionScope) ||
-            isValidUncertainFresh(frame);
           let fresh = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,

@@ -648,8 +648,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
-        captureManager.prepareSecureRects = { [weak self] pid, access, secondary, deadline in
-            self?.captureRedaction(pid: pid, access: access, secondary: secondary, waitUpTo: deadline)
+        captureManager.prepareSecureRects = { [weak self] pid, access, secondary, deadline, onLateSuccess in
+            self?.captureRedaction(pid: pid, access: access, secondary: secondary, waitUpTo: deadline,
+                                   onLateSuccess: onLateSuccess)
         }
         captureManager.onDisplayInvalidated = { [weak self] in
             // Do not wait for a new JPEG. A detached display may never
@@ -2818,7 +2819,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     /// before failing closed.
     private func captureRedaction(pid: pid_t?, access: AXWindowAccess,
                                   secondary: Bool,
-                                  waitUpTo deadline: DispatchTime? = nil) -> ScreenCaptureManager.Redaction? {
+                                  waitUpTo deadline: DispatchTime? = nil,
+                                  onLateSuccess: (@Sendable () -> Void)? = nil) -> ScreenCaptureManager.Redaction? {
         guard stateLock.withLock({ axDemandLocked.active }) else {
             return .init(fields: axBuilder.visibleSecureRects(), valid: { [weak self] in
                 guard let self else { return false }
@@ -2891,6 +2893,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             // up front so they do not expire mid-capture and falsely return `.unavailable`.
             let minRemaining: TimeInterval = waitDeadline != nil ? 0.26 : 0
             let canWait = waitDeadline != nil && attempt + 1 < maxAttempts
+            let pending: AXPrivacyCoverage.Ticket
             switch axPrivacy.lookup(pid: pid, access: liveAccess, complete: complete,
                                     minRemainingLifetime: minRemaining) {
             case .ready(let snapshot):
@@ -2902,12 +2905,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 })
             case .start(let ticket):
                 dispatchDiscovery(ticket: ticket, access: liveAccess, complete: complete, immediate: canWait)
-                guard canWait, let waitDeadline,
-                      axPrivacy.waitUntilIdle(for: ticket, deadline: waitDeadline) else { return nil }
+                pending = ticket
             case .pending(let ticket):
-                guard canWait, let waitDeadline, let ticket,
-                      axPrivacy.waitUntilIdle(for: ticket, deadline: waitDeadline) else { return nil }
+                guard let ticket else { return nil }
+                pending = ticket
             }
+            guard canWait, let waitDeadline,
+                  axPrivacy.waitUntilIdle(for: pending, deadline: waitDeadline, onLateSuccess: onLateSuccess)
+            else { return nil }
         }
         return nil
     }

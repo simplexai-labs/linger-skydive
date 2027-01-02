@@ -60,7 +60,8 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         let revision: UInt64
     }
     struct Snapshot: Sendable {
-        let ticket: Ticket
+        // The first discovery in an uninterrupted run of identical masks.
+        let proof: Ticket
         let rectangles: [CGRect]
         let checkedAt: TimeInterval
         let lifetime: TimeInterval
@@ -75,6 +76,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
     private var revision: UInt64 = 0
     private var current: Snapshot?
     private var inFlight: Ticket?
+    private var lateStill: (@Sendable () -> Void)?
     private var permissionDenied = false
     private var retryAfter: TimeInterval = 0
     private var waiters: [(id: UUID, sem: DispatchSemaphore)] = []
@@ -90,6 +92,7 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         revision &+= 1
         current = nil
         inFlight = nil
+        lateStill = nil
         retryAfter = 0
         signalWaitersLocked()
     }
@@ -114,8 +117,8 @@ final class AXPrivacyCoverage: @unchecked Sendable {
 
     func invalidate(pid: pid_t? = nil, valueOnly: Bool = false) {
         lock.withLock {
-            if let pid, pid != (current?.ticket.pid ?? inFlight?.pid) { return }
-            if valueOnly, current?.rectangles.isEmpty == true { return }
+            if let pid, pid != (current?.proof.pid ?? inFlight?.pid) { return }
+            if valueOnly, inFlight == nil, current?.rectangles.isEmpty == true { return }
             // Retire the fence immediately. Keep the slot until the worker
             // acknowledges cancellation, coalescing bursts during live resize.
             current = nil
@@ -129,11 +132,16 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         lock.withLock {
             guard !permissionDenied, access.allowsProcess(pid) else { return .pending(nil) }
             let lifetime = complete ? 2.0 : 0.5
-            if let current, current.ticket.pid == pid, current.ticket.generation == access.generation,
-               now - current.checkedAt + max(0, minRemainingLifetime) < min(current.lifetime, lifetime) {
-                return .ready(current)
+            if let current, current.proof.pid == pid, current.proof.generation == access.generation,
+               current.lifetime <= lifetime, now - current.checkedAt < current.lifetime {
+                if now - current.checkedAt + max(0, minRemainingLifetime) < current.lifetime {
+                    return .ready(current)
+                }
+                // Only this caller needs more time. Keep concurrent captures
+                // and nonblocking stream reads valid during the refresh.
+            } else {
+                current = nil
             }
-            current = nil
             if let inFlight {
                 if inFlight.pid != pid || inFlight.generation != access.generation { revision &+= 1 }
                 return .pending(inFlight)
@@ -150,47 +158,68 @@ final class AXPrivacyCoverage: @unchecked Sendable {
         lock.withLock { inFlight == ticket && revision == ticket.revision }
     }
 
-    /// Return true only when a new sample should be requested. A permanent
-    /// AX failure cannot create a tight retry loop.
+    /// Return true only when a generic warmup is needed. A timed-out still
+    /// resumes its own request instead, preserving the action binding.
     func finish(_ ticket: Ticket, rectangles: [CGRect]?, complete: Bool,
                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        lock.withLock {
+        var resume: (@Sendable () -> Void)?
+        defer { resume?() }
+        return lock.withLock {
             guard inFlight == ticket else { return false }
             inFlight = nil
-            defer { signalWaitersLocked() }
+            defer {
+                lateStill = nil
+                signalWaitersLocked()
+            }
             guard ticket.revision == revision else { return true }
             guard let rectangles else {
+                current = nil
                 retryAfter = now + 0.25
                 return false
             }
-            current = Snapshot(ticket: ticket, rectangles: rectangles, checkedAt: now,
-                               lifetime: complete ? 2.0 : 0.5)
-            return true
+            let lifetime = complete ? 2.0 : 0.5
+            let proof = current.flatMap { previous in
+                previous.lifetime <= lifetime && now - previous.checkedAt < previous.lifetime &&
+                    previous.rectangles == rectangles ? previous.proof : nil
+            } ?? ticket
+            current = Snapshot(proof: proof, rectangles: rectangles, checkedAt: now, lifetime: lifetime)
+            resume = lateStill
+            return resume == nil
         }
     }
 
     /// Blocks until `ticket` is no longer in flight or `deadline` passes.
-    /// Returns `true` immediately when `ticket` already settled before waiting so
-    /// fast `axQueue` completions cannot lose a wakeup.
-    func waitUntilIdle(for ticket: Ticket, deadline: DispatchTime) -> Bool {
+    /// A still that misses its deadline may resume once after this discovery
+    /// succeeds. Never invoke its capture callback under the coverage lock.
+    func waitUntilIdle(for ticket: Ticket, deadline: DispatchTime,
+                       onLateSuccess: (@Sendable () -> Void)? = nil) -> Bool {
         let entry: (id: UUID, sem: DispatchSemaphore)? = lock.withLock {
             guard inFlight == ticket else { return nil }
             let pair = (UUID(), DispatchSemaphore(value: 0))
             waiters.append(pair)
             return pair
         }
-        guard let entry else { return true }
-        let waited = entry.sem.wait(timeout: deadline) == .success
-        lock.withLock {
-            waiters.removeAll { $0.id == entry.id }
+        let settled = entry.map { $0.sem.wait(timeout: deadline) == .success } ?? true
+        let inTime = settled && (onLateSuccess == nil || DispatchTime.now() < deadline)
+        let resumeNow = lock.withLock {
+            if let entry { waiters.removeAll { $0.id == entry.id } }
+            guard !inTime, let onLateSuccess, ticket.revision == revision else { return false }
+            if inFlight == ticket {
+                // Coalesce repeated misses on the serial capture queue.
+                lateStill = onLateSuccess
+                return false
+            }
+            // Discovery committed between the timeout and reacquiring the lock.
+            return current != nil
         }
-        return waited
+        if resumeNow { onLateSuccess?() }
+        return inTime
     }
 
     func valid(_ snapshot: Snapshot, access: AXWindowAccess,
                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.withLock {
-            current?.ticket == snapshot.ticket && access.generation == snapshot.ticket.generation &&
+            current?.proof == snapshot.proof && access.generation == snapshot.proof.generation &&
                 now - snapshot.checkedAt < snapshot.lifetime
         }
     }

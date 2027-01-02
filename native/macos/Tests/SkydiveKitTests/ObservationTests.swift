@@ -758,6 +758,27 @@ final class ObservationTests: XCTestCase {
         XCTAssertTrue(frames.publish(at: 205, request: nil))
     }
 
+    func testLateAXRetryKeepsTheOriginalStillUntilDeliveredOrSuperseded() throws {
+        var frames = PostActionFrames()
+        let area = CGRect(x: 10, y: 20, width: 40, height: 80)
+        let probe = StillFrameRequest.inspect(id: "probe", tier: .standard)
+        XCTAssertTrue(frames.request(after: 100, labelsIn: area, owner: 42))
+        let original = try XCTUnwrap(frames.pending)
+        XCTAssertTrue(frames.canRetry(original, since: 135))
+        XCTAssertEqual(frames.liveLabelArea(at: 420, pid: 42), area)
+        XCTAssertNil(frames.liveLabelArea(at: 420, pid: 43))
+        XCTAssertTrue(frames.canRetry(probe, since: 135))
+        XCTAssertTrue(frames.publish(at: 425, request: nil))
+        XCTAssertFalse(frames.canRetry(original, since: 135))
+        XCTAssertFalse(frames.canRetry(probe, since: 135))
+
+        XCTAssertTrue(frames.request(after: 500))
+        let newer = try XCTUnwrap(frames.pending)
+        XCTAssertTrue(frames.request(after: 600))
+        XCTAssertFalse(frames.canRetry(newer, since: 535))
+        XCTAssertFalse(frames.canRetry(probe, since: 535))
+    }
+
     func testPostActionFrameUsesLiveStreamWhenFreshAndDropsLateStill() {
         var frames = PostActionFrames()
         XCTAssertTrue(frames.request(after: 200))
