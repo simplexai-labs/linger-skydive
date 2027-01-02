@@ -4,6 +4,7 @@ import { detectJev } from "../voice/jev-intent.js";
 import { resolveLiveModelConfig } from "./model-client.js";
 import {
   activeFollowUpRouter,
+  explainVoiceTask,
   voiceIntentConnection,
 } from "./voice-intent-provider.js";
 
@@ -273,5 +274,78 @@ describe("voice classifier discovery", () => {
       ),
     ).resolves.toMatchObject({ choice: "NEW", transition: "AFTER" });
     expect(fetchFn).toHaveBeenCalledTimes(3);
+  });
+
+  it("collapses multi-line markdown explanations cleanly while still rejecting command or markup injection", async () => {
+    const input = {
+      goal: "开始玩游戏",
+      status: "stopped",
+      amendments: [],
+      current_action: "Click canvas to focus",
+      last_result: "stale_context",
+      last_user: "",
+      last_assistant: "",
+      utterance: "你为什么不开始玩游戏？",
+    } as const;
+    const local = config("http://localhost:8000/v1");
+    const signal = new AbortController().signal;
+
+    const multilineFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [
+          {
+            message: {
+              content:
+                "**原因：** 上一步上下文过期。\n\n**下一步：** 我会重新点画布聚焦再开始。",
+            },
+          },
+        ],
+      }),
+    );
+    await expect(
+      explainVoiceTask({ ...local, fetchFn: multilineFetch }, input, signal),
+    ).resolves.toBe("原因： 上一步上下文过期。 下一步： 我会重新点画布聚焦再开始。");
+
+    const commandFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: "正在处理\nclick 500 500",
+            },
+          },
+        ],
+      }),
+    );
+    await expect(
+      explainVoiceTask({ ...local, fetchFn: commandFetch }, input, signal),
+    ).resolves.toBeUndefined();
+
+    const crCommandFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [{ message: { content: "正在处理\rclick 500 500" } }],
+      }),
+    );
+    await expect(
+      explainVoiceTask({ ...local, fetchFn: crCommandFetch }, input, signal),
+    ).resolves.toBeUndefined();
+
+    const listSetKeysFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [{ message: { content: "- set_keys right ttl=1200" } }],
+      }),
+    );
+    await expect(
+      explainVoiceTask({ ...local, fetchFn: listSetKeysFetch }, input, signal),
+    ).resolves.toBeUndefined();
+
+    const htmlFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        choices: [{ message: { content: "<b>unsafe</b>" } }],
+      }),
+    );
+    await expect(
+      explainVoiceTask({ ...local, fetchFn: htmlFetch }, input, signal),
+    ).resolves.toBeUndefined();
   });
 });

@@ -1073,11 +1073,15 @@ export function isContextDependentGoal(rawGoal: string | undefined): boolean {
   return CONTEXT_DEPENDENT_BARE_VERB_OR_DEICTIC_RE.test(stripped);
 }
 
+const CONTINUOUS_INTERACTIVE_GOAL_RE =
+  /\b(?:play\s+(?:(?:this|the|that)\s+)?game\b|(?<!\bclick\s+to\s+)play\s+(?:this|that|it|now|on\s+screen|for\s+me)(?=$|[\s,.!?]+(?:for\s+me|on\s+screen|now)?$)|start\s+playing(?!(?:\s+(?:the|this|that|a|an|my))?\s+(?:video|audio|music|song|track|clip|movie|film|media|sound|podcast|recording|animation|timeline|preview|slideshow|presentation)\b)|keep\s+(?:playing|moving|driving|dodging)\b|beat\s+(?:the\s+)?(?:level|stage|game)\b|clear\s+(?:the\s+)?(?:level|stage)\b|survive\b|control\s+(?:the\s+)?(?:game\s+character|avatar|game)\b)|(?:开玩|玩游戏|开始玩|继续玩|帮我玩|自己玩|玩起来|玩一下|玩一会|玩这个|玩当前|通关|闯关|过关|持续(?:移动|推进|走位|控制))/iu;
+
 /**
  * Negative-only ROI eligibility guard for an already-proposed Fast pointer
- * command. Rejects read-only queries, explicit click prohibitions, and
- * multi-step workflows without requiring a positive click-verb whitelist or
- * falsely rejecting words like `before`/`after`/`if` in UI descriptions.
+ * command. Rejects read-only queries, explicit click prohibitions, continuous
+ * interactive play/control goals, and multi-step workflows without requiring
+ * a positive click-verb whitelist or falsely rejecting words like
+ * `before`/`after`/`if` in UI descriptions.
  */
 export function isRoiEligibleGoal(rawGoal: string | undefined): boolean {
   if (!rawGoal?.trim()) return false;
@@ -1087,6 +1091,7 @@ export function isRoiEligibleGoal(rawGoal: string | undefined): boolean {
     goal
       .split(/[\r\n:：]/u)
       .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
+    CONTINUOUS_INTERACTIVE_GOAL_RE.test(goal) ||
     MULTI_STEP_WORKFLOW_RE.test(
       goal.replace(/\s+/gu, " ").replace(ADVERBIAL_COMMA_CLICK_RE, "$1 "),
     ) ||
